@@ -35,8 +35,12 @@ function _sensitivity_context(
     # One registration per continuation — `_refresh_sensitivity_context!` reuses this
     # topology-invariant factorization on every batched pass without counting again.
     _count_symbolic_factor!(data)
+    cd = data.controlled_devices
+    n_dev = isnothing(cd) ? 0 : GroupOffsets(cd).total
+    block = Matrix{Float64}(undef, n, clamp(n_dev, 1, SENSITIVITY_BLOCK_SIZE))
     return _SensitivityContext(
         lin_cache, residual, J, zeros(n), zeros(n), copy(view(data.bus_type, :, ts)), probe,
+        block,
     )
 end
 
@@ -130,7 +134,7 @@ end
 # Row convention: F[2b−1] active, F[2b] reactive balance at bus b (see `_update_residual_values!`).
 # Returns `false` when no analytic form exists here; caller then falls back to the FD probe.
 function _dF_dp!(
-    rhs::Vector{Float64},
+    rhs::AbstractVector{Float64},
     d::ControlledBranch,
     ::ACPowerFlowResidual,
     data,
@@ -154,7 +158,7 @@ function _dF_dp!(
 end
 
 function _dF_dp!(
-    rhs::Vector{Float64},
+    rhs::AbstractVector{Float64},
     d::Union{ControlledSwitchedShunt, ControlledFACTS},
     ::ACPowerFlowResidual,
     data,
@@ -170,7 +174,13 @@ function _dF_dp!(
 end
 
 # Polar: x[2b−1] is Vm directly, so dVm/dp = −sol[2b−1] (dx/dp = −J⁻¹·∂F/∂p).
-_dVm_from_sol(::ACPowerFlowResidual, sol::Vector{Float64}, cbus::Int, data, ts::Int) =
+_dVm_from_sol(
+    ::ACPowerFlowResidual,
+    sol::AbstractVector{Float64},
+    cbus::Int,
+    data,
+    ts::Int,
+) =
     -sol[2 * cbus - 1]
 
 function _linear_plant_sign(d, data, ts::Int, ctx::_SensitivityContext)
@@ -178,28 +188,27 @@ function _linear_plant_sign(d, data, ts::Int, ctx::_SensitivityContext)
     return _quantity_sensitivity(regulated_quantity(d), d, ctx, data, ts)
 end
 
-function _quantity_sensitivity(::BusVoltage, d, ctx::_SensitivityContext, data, ts::Int)
-    cbus = controlled_bus_ix(d)
-    # Voltage is a free state only at PQ (PV/REF pin it), so dVm/dp = 0 there by construction —
-    # matches the FD probe's behavior and freezes the device via the caller's gain floor.
-    if data.bus_type[cbus, ts] != PSY.ACBusTypes.PQ
-        return 0.0, true
-    end
+function _quantity_sensitivity(q, d, ctx::_SensitivityContext, data, ts::Int)
+    _gain_is_pinned(q, d, data, ts) && return 0.0, true
     copyto!(ctx.sol, ctx.rhs)
     solve!(ctx.lin_cache, ctx.sol)        # sol = J⁻¹·(∂F/∂p)
-    return _dVm_from_sol(ctx.residual, ctx.sol, cbus, data, ts), true
+    return _gain_from_sol(q, d, ctx.sol, ctx, data, ts), true
 end
 
-function _quantity_sensitivity(
-    q::Union{ReactivePowerFlow, ActivePowerFlow},
-    d,
-    ctx::_SensitivityContext,
-    data,
-    ts::Int,
+# Voltage is a free state only at PQ (PV/REF pin it), so dVm/dp = 0 there by construction —
+# matches the FD probe's behavior and freezes the device via the caller's gain floor.
+_gain_is_pinned(::BusVoltage, d, data, ts::Int) =
+    data.bus_type[controlled_bus_ix(d), ts] != PSY.ACBusTypes.PQ
+_gain_is_pinned(::Union{ReactivePowerFlow, ActivePowerFlow}, d, data, ts::Int) = false
+
+# The plant gain dy/dp from a solved column `sol = J⁻¹·∂F/∂p`.
+_gain_from_sol(::BusVoltage, d, sol, ctx::_SensitivityContext, data, ts::Int) =
+    _dVm_from_sol(ctx.residual, sol, controlled_bus_ix(d), data, ts)
+function _gain_from_sol(
+    q::Union{ReactivePowerFlow, ActivePowerFlow}, d, sol, ctx::_SensitivityContext,
+    data, ts::Int,
 )
-    copyto!(ctx.sol, ctx.rhs)
-    solve!(ctx.lin_cache, ctx.sol)        # sol = J⁻¹·(∂F/∂p)
-    return _flow_component(q, _dSf_dp(d, ctx.residual, ctx.sol, data, ts)), true
+    return _flow_component(q, _dSf_dp(d, ctx.residual, sol, data, ts))
 end
 
 # ∂S_f/∂(θ_f, θ_t, Vm_f, Vm_t) in polar coordinates.
@@ -229,7 +238,7 @@ end
 function _dSf_dp(
     d::ControlledBranch,
     ::ACPowerFlowResidual,
-    sol::Vector{Float64},
+    sol::AbstractVector{Float64},
     data,
     ts::Int,
 )
@@ -246,7 +255,8 @@ end
 
 # Vm is a free state only at PQ; θ at PQ and PV; REF carries neither (see `update_state!`).
 function _polar_bus_term(
-    bt::PSY.ACBusTypes.Value, sol::Vector{Float64}, b::Int, cVm::ComplexF64, cθ::ComplexF64,
+    bt::PSY.ACBusTypes.Value, sol::AbstractVector{Float64}, b::Int, cVm::ComplexF64,
+    cθ::ComplexF64,
 )
     if bt == PSY.ACBusTypes.PQ
         return -(cVm * sol[2 * b - 1] + cθ * sol[2 * b])
@@ -254,6 +264,52 @@ function _polar_bus_term(
         return -(cθ * sol[2 * b])
     end
     return 0.0 + 0.0im
+end
+
+# Right-hand sides per blocked sensitivity solve. One multi-RHS backend call per block replaces
+# one triangular solve per device, which on a ~100k-bus case was ~98% of the continuation.
+const SENSITIVITY_BLOCK_SIZE = 128
+
+# Blocked `_linear_plant_sign` over `devices[i]` for `i in which`, writing `g[i]` and `ok[i]`
+# with the same results and the same `ok` semantics. Valid because nothing in between mutates
+# `ctx.lin_cache` or the state `_dF_dp!` reads: every device solves against the same J.
+function _linear_plant_signs!(
+    g::AbstractVector{Float64}, ok::AbstractVector{Bool}, devices, which,
+    data, ts::Int, ctx::_SensitivityContext,
+)
+    B = ctx.block
+    k = size(B, 2)
+    cols = Vector{Int}(undef, k)   # device index held by each filled column
+    m = 0
+    for i in which
+        d = devices[i]
+        col = view(B, :, m + 1)
+        if !_dF_dp!(col, d, ctx.residual, data, ts)
+            g[i], ok[i] = 0.0, false
+        elseif _gain_is_pinned(regulated_quantity(d), d, data, ts)
+            g[i], ok[i] = 0.0, true
+        else
+            m += 1
+            cols[m] = i
+            if m == k
+                _flush_sensitivity_block!(g, ok, devices, cols, B, m, data, ts, ctx)
+                m = 0
+            end
+        end
+    end
+    m > 0 && _flush_sensitivity_block!(g, ok, devices, cols, B, m, data, ts, ctx)
+    return
+end
+
+function _flush_sensitivity_block!(g, ok, devices, cols, B, m::Int, data, ts::Int, ctx)
+    solve!(ctx.lin_cache, view(B, :, 1:m))   # columns ← J⁻¹·∂F/∂p
+    for j in 1:m
+        i = cols[j]
+        d = devices[i]
+        g[i] = _gain_from_sol(regulated_quantity(d), d, view(B, :, j), ctx, data, ts)
+        ok[i] = true
+    end
+    return
 end
 
 # ── Rectangular CI and MCPB ───────────────────────────────────────────────────────────────
@@ -335,7 +391,7 @@ end
 # F = V·conj(I) − S_spec: ΔP in slot 0, ΔQ in slot 1. A PV bus's second row is the `|V|²`
 # constraint, which carries no p dependence.
 function _stamp_dI!(
-    rhs::Vector{Float64},
+    rhs::AbstractVector{Float64},
     r::ACRectangularCIResidual,
     i::Int,
     dI::ComplexF64,
@@ -357,7 +413,7 @@ end
 #   PV  — real-power balance + `|V|²` row (p-independent; reactive injection cannot move either).
 #   REF — current balance, real-first.
 function _stamp_dI!(
-    rhs::Vector{Float64},
+    rhs::AbstractVector{Float64},
     r::ACMixedCPBResidual,
     i::Int,
     dI::ComplexF64,
@@ -379,7 +435,7 @@ end
 
 # One body for both formulations: the device supplies ΔI, the formulation supplies the stamp.
 function _dF_dp!(
-    rhs::Vector{Float64},
+    rhs::AbstractVector{Float64},
     d,
     r::_RectOrMixedResidual,
     data,
@@ -397,7 +453,7 @@ end
 # residuals' own guard — never binds at a converged base.
 function _dVm_from_sol(
     r::_RectOrMixedResidual,
-    sol::Vector{Float64},
+    sol::AbstractVector{Float64},
     cbus::Int,
     data,
     ts::Int,
@@ -428,7 +484,8 @@ end
 
 # Rect/mixed: (e, f) are free states at PQ and PV; REF slots hold (P, Q), so its voltage is fixed.
 function _dSf_dp(
-    d::ControlledBranch, r::_RectOrMixedResidual, sol::Vector{Float64}, data, ts::Int,
+    d::ControlledBranch, r::_RectOrMixedResidual, sol::AbstractVector{Float64}, data,
+    ts::Int,
 )
     f, t = d.from_ix, d.to_ix
     Vf, Vt = ComplexF64(_bus_voltage(r, f)), ComplexF64(_bus_voltage(r, t))
@@ -441,7 +498,8 @@ function _dSf_dp(
 end
 
 function _rect_bus_term(
-    bt::PSY.ACBusTypes.Value, sol::Vector{Float64}, off::Int, ce::ComplexF64, cf::ComplexF64,
+    bt::PSY.ACBusTypes.Value, sol::AbstractVector{Float64}, off::Int, ce::ComplexF64,
+    cf::ComplexF64,
 )
     if bt == PSY.ACBusTypes.REF
         return 0.0 + 0.0im
