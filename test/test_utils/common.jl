@@ -1,5 +1,5 @@
 const SYSTEM_REIMPORT_COMPARISON_TOLERANCE = 1e-10
-# PSS/E RAW numerics round-trip through Float32 (see `better_float_to_buf` in psse_export.jl),
+# PSS/E RAW numerics round-trip through Float32 (see `fastprint` in psse_export.jl),
 # so a re-imported value can differ from the original by up to ~1 Float32 ULP (relative
 # eps(Float32) ≈ 1.2e-7). This relative tolerance absorbs that with margin.
 const SYSTEM_REIMPORT_RELATIVE_TOLERANCE = 1e-6
