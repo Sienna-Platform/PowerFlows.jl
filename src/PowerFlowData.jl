@@ -672,6 +672,41 @@ function make_and_initialize_power_flow_data(
     return data
 end
 
+# What every network reduction keeps for `pf`, as `PNM.Ybus` keywords: the buses of the components
+# `pf` selects, and the available branches it selects, each kept as its own arc. Converter AC
+# terminals are always kept, whatever the solve mode: reducing a VSC or interconnecting converter
+# bus away would drop the converter from the joint model or mishandle its injection.
+function _reduction_exemptions(pf::PowerFlowEvaluationModel, sys::PSY.System)
+    return (
+        irreducible_buses = PSY.make_selector(
+            _dc_converter_selector(),
+            get_irreducible_buses(pf),
+        ),
+        scheduled_branches = _irreducible_branch_components(pf, sys),
+    )
+end
+
+function _irreducible_branch_components(pf::PowerFlowEvaluationModel, sys::PSY.System)
+    branches = PSY.ACTransmission[]
+    for component in PSY.get_available_components(get_irreducible_branches(pf), sys)
+        _push_irreducible_branch!(branches, component)
+    end
+    return branches
+end
+
+_push_irreducible_branch!(
+    branches::Vector{PSY.ACTransmission},
+    branch::PSY.ACTransmission,
+) =
+    push!(branches, branch)
+_push_irreducible_branch!(::Vector{PSY.ACTransmission}, component::PSY.Component) = throw(
+    ArgumentError(
+        "irreducible_branches selects $(nameof(typeof(component))) " *
+        "\"$(PSY.get_name(component))\", which is not an AC branch. Select it with " *
+        "irreducible_buses to keep its bus.",
+    ),
+)
+
 # `PNM.find_subnetworks(sys)` builds a second, default Ybus only to find the islands; the one
 # already built stores them, keyed by reference bus. A reduced Ybus has reduced bus axes, so
 # reductions keep the `sys` path.
@@ -751,14 +786,10 @@ function PowerFlowData(
 )
     network_reductions = get_network_reductions(pf)
     network_reduction_message(network_reductions, pf)
-    # Converter AC terminals are ALWAYS irreducible — independent of `model_dc_network`. Reducing a
-    # VSC/IC bus away would lose the converter (silently drop it from the joint model, or mishandle
-    # its injection when DC modeling is off), so the protection must not depend on the solve mode.
-    irreducible_buses = _dc_converter_selector()
     power_network_matrix = PNM.Ybus(
         sys;
         network_reductions = network_reductions,
-        irreducible_buses = irreducible_buses,
+        _reduction_exemptions(pf, sys)...,
         make_arc_admittance_matrices = true,
         include_constant_impedance_loads = false,
     )
@@ -817,7 +848,7 @@ function PowerFlowData(
     ybus = PNM.Ybus(
         sys;
         network_reductions = network_reductions,
-        irreducible_buses = _dc_converter_selector(),
+        _reduction_exemptions(pf, sys)...,
         make_arc_admittance_matrices = pf.lossy_flows,
     )
     power_network_matrix = PNM.ABA_Matrix(ybus)
@@ -886,7 +917,7 @@ function PowerFlowData(
     # get the network matrices
     ybus = PNM.Ybus(sys;
         network_reductions = network_reductions,
-        irreducible_buses = _dc_converter_selector())
+        _reduction_exemptions(pf, sys)...)
     power_network_matrix = PNM.PTDF(ybus)
     aux_network_matrix = PNM.ABA_Matrix(ybus)
     # `get_arc_axis(data)`/`get_bus_lookup(data)` read the PTDF (metadata) matrix for this method.
@@ -938,7 +969,7 @@ function PowerFlowData(
     # get the network matrices
     ybus = PNM.Ybus(sys;
         network_reductions = network_reductions,
-        irreducible_buses = _dc_converter_selector())
+        _reduction_exemptions(pf, sys)...)
     # evaluates an empty virtual PTDF
     power_network_matrix = PNM.VirtualPTDF(ybus; linear_solver = get_linear_solver(pf))
     aux_network_matrix = PNM.ABA_Matrix(ybus)
