@@ -171,7 +171,7 @@ end
     pf = DCPowerFlow(;
         irreducible_buses = PSY.make_selector(PSY.PowerLoad, PSY.get_name(load)),
     )
-    protected = PNM.get_irreducible_bus_numbers(sys, PF._irreducible_bus_selector(pf))
+    protected = PNM.get_irreducible_bus_numbers(sys, PF._irreducible_bus_selector(pf, sys))
     @test terminals ⊆ protected
     @test PSY.get_number(PSY.get_bus(load)) in protected
 end
