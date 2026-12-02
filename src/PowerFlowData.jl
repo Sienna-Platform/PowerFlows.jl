@@ -672,31 +672,10 @@ function make_and_initialize_power_flow_data(
     return data
 end
 
-# The buses every network reduction keeps for `pf`: those of the components `pf` selects, the
-# ends of the available branches it selects, which keeps each as its own arc, and the converter
-# AC terminals whatever the solve mode. The branches go in one filter selector: a list selector
-# holds a tuple, which compiles anew for every selection size.
-function _irreducible_bus_selector(pf::PowerFlowEvaluationModel, sys::PSY.System)
-    branches = Set{Int}()
-    for component in PSY.get_available_components(get_irreducible_branches(pf), sys)
-        _push_irreducible_branch!(branches, component)
-    end
-    return PSY.make_selector(
-        _dc_converter_selector(),
-        get_irreducible_buses(pf),
-        PSY.make_selector(b -> IS.get_id(b) in branches, PSY.ACTransmission),
-    )
-end
-
-_push_irreducible_branch!(branches::Set{Int}, branch::PSY.ACTransmission) =
-    push!(branches, IS.get_id(branch))
-_push_irreducible_branch!(::Set{Int}, component::PSY.Component) = throw(
-    ArgumentError(
-        "irreducible_branches selects $(nameof(typeof(component))) " *
-        "\"$(PSY.get_name(component))\", which is not an AC branch. Select it with " *
-        "irreducible_buses to keep its bus.",
-    ),
-)
+# The components whose buses every network reduction keeps for `pf`: those `pf` selects, and the
+# converter AC terminals whatever the solve mode.
+_irreducible_bus_selector(pf::PowerFlowEvaluationModel) =
+    PSY.make_selector(_dc_converter_selector(), get_irreducible_buses(pf))
 
 # `PNM.find_subnetworks(sys)` builds a second, default Ybus only to find the islands; the one
 # already built stores them, keyed by reference bus. A reduced Ybus has reduced bus axes, so
@@ -780,7 +759,7 @@ function PowerFlowData(
     power_network_matrix = PNM.Ybus(
         sys;
         network_reductions = network_reductions,
-        irreducible_buses = _irreducible_bus_selector(pf, sys),
+        irreducible_buses = _irreducible_bus_selector(pf),
         make_arc_admittance_matrices = true,
         include_constant_impedance_loads = false,
     )
@@ -839,7 +818,7 @@ function PowerFlowData(
     ybus = PNM.Ybus(
         sys;
         network_reductions = network_reductions,
-        irreducible_buses = _irreducible_bus_selector(pf, sys),
+        irreducible_buses = _irreducible_bus_selector(pf),
         make_arc_admittance_matrices = pf.lossy_flows,
     )
     power_network_matrix = PNM.ABA_Matrix(ybus)
@@ -909,7 +888,7 @@ function PowerFlowData(
     ybus = PNM.Ybus(
         sys;
         network_reductions = network_reductions,
-        irreducible_buses = _irreducible_bus_selector(pf, sys),
+        irreducible_buses = _irreducible_bus_selector(pf),
     )
     power_network_matrix = PNM.PTDF(ybus)
     aux_network_matrix = PNM.ABA_Matrix(ybus)
@@ -963,7 +942,7 @@ function PowerFlowData(
     ybus = PNM.Ybus(
         sys;
         network_reductions = network_reductions,
-        irreducible_buses = _irreducible_bus_selector(pf, sys),
+        irreducible_buses = _irreducible_bus_selector(pf),
     )
     # evaluates an empty virtual PTDF
     power_network_matrix = PNM.VirtualPTDF(ybus; linear_solver = get_linear_solver(pf))
