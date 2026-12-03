@@ -475,12 +475,15 @@ with the specified solver type.
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge
     near-zero-impedance branches that carry a tiny nonzero resistance (PSS/E-style).
-- `irreducible_buses::IS.ComponentSelector`: Components whose buses every network reduction
-    keeps, such as a shunt or load to be outaged, a bus whose voltage is monitored, or a branch
-    to be opened by a later network modification: a branch keeps both its ends, so the
-    reductions keep it as its own arc. See `PNM.get_irreducible_bus_numbers` for the buses each
-    component type keeps. The AC terminals of VSC lines and interconnecting converters are
-    always kept. Default selects nothing.
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Number of time steps to solve. Default is `1`.
 - `time_step_names::Vector{String}`: Names for each time step. Default is an empty vector.
 - `correct_bustypes::Bool`: Whether to automatically correct bus types based on available generation.
@@ -734,12 +737,15 @@ polar state layout and have no rectangular equivalent.
 - `skip_redistribution::Bool`: Default `false`.
 - `distribute_slack_proportional_to_headroom::Bool`: Default `false`.
 - `network_reductions::Vector{PNM.NetworkReduction}`: Default empty.
-- `irreducible_buses::IS.ComponentSelector`: Components whose buses every network reduction
-    keeps, such as a shunt or load to be outaged, a bus whose voltage is monitored, or a branch
-    to be opened by a later network modification: a branch keeps both its ends, so the
-    reductions keep it as its own arc. See `PNM.get_irreducible_bus_numbers` for the buses each
-    component type keeps. The AC terminals of VSC lines and interconnecting converters are
-    always kept. Default selects nothing.
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Default `1`.
 - `time_step_names::Vector{String}`: Default empty.
 - `correct_bustypes::Bool`: Default `false`.
@@ -885,12 +891,15 @@ polar state layout and have no mixed current-power equivalent.
 - `skip_redistribution::Bool`: Default `false`.
 - `distribute_slack_proportional_to_headroom::Bool`: Default `false`.
 - `network_reductions::Vector{PNM.NetworkReduction}`: Default empty.
-- `irreducible_buses::IS.ComponentSelector`: Components whose buses every network reduction
-    keeps, such as a shunt or load to be outaged, a bus whose voltage is monitored, or a branch
-    to be opened by a later network modification: a branch keeps both its ends, so the
-    reductions keep it as its own arc. See `PNM.get_irreducible_bus_numbers` for the buses each
-    component type keeps. The AC terminals of VSC lines and interconnecting converters are
-    always kept. Default selects nothing.
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Default `1`.
 - `time_step_names::Vector{String}`: Default empty.
 - `correct_bustypes::Bool`: Default `false`.
@@ -1040,12 +1049,15 @@ or section 4 of the [MATPOWER docs](https://matpower.org/docs/MATPOWER-manual-4.
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge
     near-zero-impedance branches that carry a tiny nonzero resistance (PSS/E-style).
-- `irreducible_buses::IS.ComponentSelector`: Components whose buses every network reduction
-    keeps, such as a shunt or load to be outaged, a bus whose voltage is monitored, or a branch
-    to be opened by a later network modification: a branch keeps both its ends, so the
-    reductions keep it as its own arc. See `PNM.get_irreducible_bus_numbers` for the buses each
-    component type keeps. The AC terminals of VSC lines and interconnecting converters are
-    always kept. Default selects nothing.
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Number of time steps to solve. Default is `1`.
 - `time_step_names::Vector{String}`: Names for each time step. Default is an empty vector.
 - `correct_bustypes::Bool`: Whether to automatically correct bus types based on available generation.
@@ -1136,12 +1148,15 @@ for details.
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge
     near-zero-impedance branches that carry a tiny nonzero resistance (PSS/E-style).
-- `irreducible_buses::IS.ComponentSelector`: Components whose buses every network reduction
-    keeps, such as a shunt or load to be outaged, a bus whose voltage is monitored, or a branch
-    to be opened by a later network modification: a branch keeps both its ends, so the
-    reductions keep it as its own arc. See `PNM.get_irreducible_bus_numbers` for the buses each
-    component type keeps. The AC terminals of VSC lines and interconnecting converters are
-    always kept. Default selects nothing.
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Number of time steps to solve. Default is `1`.
 - `time_step_names::Vector{String}`: Names for each time step. Default is an empty vector.
 - `correct_bustypes::Bool`: Whether to automatically correct bus types based on available generation.
@@ -1224,12 +1239,15 @@ where creating and storing the full PTDF matrix would be infeasible or slow. See
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge
     near-zero-impedance branches that carry a tiny nonzero resistance (PSS/E-style).
-- `irreducible_buses::IS.ComponentSelector`: Components whose buses every network reduction
-    keeps, such as a shunt or load to be outaged, a bus whose voltage is monitored, or a branch
-    to be opened by a later network modification: a branch keeps both its ends, so the
-    reductions keep it as its own arc. See `PNM.get_irreducible_bus_numbers` for the buses each
-    component type keeps. The AC terminals of VSC lines and interconnecting converters are
-    always kept. Default selects nothing.
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Number of time steps to solve. Default is `1`.
 - `time_step_names::Vector{String}`: Names for each time step. Default is an empty vector.
 - `correct_bustypes::Bool`: Whether to automatically correct bus types based on available generation.
