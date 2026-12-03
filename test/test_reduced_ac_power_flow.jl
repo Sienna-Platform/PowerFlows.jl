@@ -333,6 +333,31 @@ end
     @test PF.solve_power_flow!(data)
 end
 
+@testset "Shunt on an ISOLATED bus does not break results post-processing" begin
+    # PNM leaves both the bus and its shunt out of the Ybus, so the shunt's withdrawal must be
+    # skipped when results are written, not KeyError in the bus lookup.
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 30, 10)
+    _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
+    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 1.0, 0.0)
+    y2 = 0.01 + 0.05im
+    add_component!(sys, FixedAdmittance(; name = "sh2", available = true, bus = b2, Y = y2))
+    add_component!(sys,
+        FixedAdmittance(; name = "sh99", available = true, bus = biso, Y = 0.0 + 0.1im))
+    pf = PF.ACPowerFlow{NewtonRaphsonACPowerFlow}(; correct_bustypes = false)
+    data = PF.PowerFlowData(pf, sys)
+    @test PF.solve_power_flow!(data)
+    fa_powers = PF._calculate_fixed_admittance_powers(sys, data, 1)
+    ix2 = PF.get_bus_lookup(data)[2]
+    vm2 = PF.get_bus_magnitude(data)[ix2, 1]
+    @test collect(keys(fa_powers)) == [ix2]
+    @test all(fa_powers[ix2] .≈ (real(y2) * vm2^2, -imag(y2) * vm2^2))
+    @test PF.solve_power_flow(pf, sys) isa Dict
+end
+
 # Two degree-two chains that share an endpoint pair are electrically parallel, so the
 # reduction groups them onto one arc: `parallel_branch_map` holds a group whose members are
 # `BranchesSeries` rather than physical branches. Per-branch reporting therefore has to

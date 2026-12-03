@@ -40,6 +40,9 @@ function _calculate_fixed_admittance_powers(
     busIxToFAPower = Dict{Int64, Tuple{Float64, Float64}}()
     for l in PSY.get_available_components(PSY.FixedAdmittance, sys)
         b = PSY.get_bus(l)
+        # Buses outside the network (ISOLATED or islanded with no merge representative) are
+        # absent from `bus_lookup`, and PNM leaves their shunts out of the Y-bus.
+        haskey(bus_lookup, PNM.get_mapped_bus_number(nrd, PSY.get_number(b))) || continue
         bus_ix = PNM.get_bus_index(PSY.get_number(b), bus_lookup, nrd)
         Vm_squared =
             if get_bus_type(data)[bus_ix, time_step] == PSY.ACBusTypes.PQ
