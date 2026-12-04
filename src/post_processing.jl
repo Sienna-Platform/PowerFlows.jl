@@ -34,23 +34,20 @@ function _calculate_fixed_admittance_powers(
     data::PowerFlowData,
     time_step::Int,
 )
-    nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
-    bus_lookup = get_bus_lookup(data)
-
     busIxToFAPower = Dict{Int64, Tuple{Float64, Float64}}()
     for l in PSY.get_available_components(PSY.FixedAdmittance, sys)
-        b = PSY.get_bus(l)
-        bus_ix = PNM.get_bus_index(PSY.get_number(b), bus_lookup, nrd)
-        Vm_squared =
-            if get_bus_type(data)[bus_ix, time_step] == PSY.ACBusTypes.PQ
-                get_bus_magnitude(data)[bus_ix, time_step]^2
-            else # PV/REF bus, so V is known.
-                PSY.get_magnitude(b, u"CU")^2
-            end
-        sumSoFar = get(busIxToFAPower, bus_ix, (0.0, 0.0))
-        y1, y2 = real(PSY.get_Y(l)), imag(PSY.get_Y(l))
-        busIxToFAPower[bus_ix] =
-            (sumSoFar[1] + y1 * Vm_squared, sumSoFar[2] - y2 * Vm_squared)
+        _with_bus_ix(data, l) do bus_ix
+            Vm_squared =
+                if get_bus_type(data)[bus_ix, time_step] == PSY.ACBusTypes.PQ
+                    get_bus_magnitude(data)[bus_ix, time_step]^2
+                else # PV/REF bus, so V is known.
+                    PSY.get_magnitude(PSY.get_bus(l), u"CU")^2
+                end
+            sumSoFar = get(busIxToFAPower, bus_ix, (0.0, 0.0))
+            y1, y2 = real(PSY.get_Y(l)), imag(PSY.get_Y(l))
+            busIxToFAPower[bus_ix] =
+                (sumSoFar[1] + y1 * Vm_squared, sumSoFar[2] - y2 * Vm_squared)
+        end
     end
     return busIxToFAPower
 end
@@ -2229,8 +2226,16 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
         error("update_system! does not support systems with network reductions.")
     end
     bus_injectors = _build_bus_injector_map(get_pf(data), sys)
+    removed_buses = PNM.get_removed_buses(nrd)
+    bus_lookup = get_bus_lookup(data)
     for bus in PSY.get_components(PSY.ACBus, sys)
-        bus_index = get_bus_lookup(data)[PSY.get_number(bus)]
+        # Same rule as `_with_bus_ix`: PNM records ISOLATED buses as removed.
+        bus_number = PSY.get_number(bus)
+        bus_number in removed_buses && continue
+        if !haskey(bus_lookup, bus_number)
+            error("Bus $(PSY.get_name(bus)) ($(bus_number)) is not in the power flow.")
+        end
+        bus_index = bus_lookup[bus_number]
         bus_type = data.bus_type[bus_index, time_step]  # use this instead of bus.bustype to account for PV -> PQ
         if bus_type == PSY.ACBusTypes.REF
             # For REF bus, voltage and angle are fixed; update active and reactive
