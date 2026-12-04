@@ -367,6 +367,12 @@ end
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
+    # A second live island with its own REF: each REF's slack must reach its own source.
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.REF, 230, 1.0, 0.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0, 0.0)
+    _add_simple_source!(sys, b3, 0.0, 0.0)
+    _add_simple_load!(sys, b4, 50, 20)
+    _add_simple_line!(sys, b3, b4, 5e-3, 5e-3, 1e-3)
     biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 0.97, 0.1)
     pf = PF.ACPowerFlow{NewtonRaphsonACPowerFlow}()
     exporter = PSSEExporter(sys, :v33, mktempdir())
@@ -379,6 +385,12 @@ end
     b2_exported = get_component(ACBus, exporter.system, "bus_2")
     @test get_magnitude(b2_exported, u"CU") ≈
           PF.get_bus_magnitude(data)[PF.get_bus_lookup(data)[2], 1]
+    for n in (1, 3)
+        src = get_component(Source, exporter.system, "source_$n")
+        p_ref = PF.get_bus_active_power_injections(data)[PF.get_bus_lookup(data)[n], 1]
+        @test p_ref > 0.0
+        @test get_active_power(src, u"SU") ≈ p_ref
+    end
 end
 
 # Two degree-two chains that share an endpoint pair are electrically parallel, so the
