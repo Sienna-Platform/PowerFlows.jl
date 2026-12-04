@@ -358,6 +358,29 @@ end
     @test PF.solve_power_flow(pf, sys) isa Dict
 end
 
+@testset "PSS/E export of a solved system with an ISOLATED bus" begin
+    # `update_exporter!` writes the solution back through `update_system!`, which must skip
+    # the ISOLATED bus (removed by PNM) and leave its fields unchanged.
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 30, 10)
+    _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
+    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 0.97, 0.1)
+    pf = PF.ACPowerFlow{NewtonRaphsonACPowerFlow}()
+    exporter = PSSEExporter(sys, :v33, mktempdir())
+    data = PF.PowerFlowData(pf, sys)
+    @test PF.solve_power_flow!(data)
+    update_exporter!(exporter, data)
+    biso_exported = get_component(ACBus, exporter.system, "bus_99")
+    @test get_magnitude(biso_exported, u"CU") == 0.97
+    @test get_angle(biso_exported) == 0.1
+    b2_exported = get_component(ACBus, exporter.system, "bus_2")
+    @test get_magnitude(b2_exported, u"CU") ≈
+          PF.get_bus_magnitude(data)[PF.get_bus_lookup(data)[2], 1]
+end
+
 # Two degree-two chains that share an endpoint pair are electrically parallel, so the
 # reduction groups them onto one arc: `parallel_branch_map` holds a group whose members are
 # `BranchesSeries` rather than physical branches. Per-branch reporting therefore has to
