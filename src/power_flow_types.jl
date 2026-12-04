@@ -475,6 +475,15 @@ with the specified solver type.
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge
     near-zero-impedance branches that carry a tiny nonzero resistance (PSS/E-style).
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Number of time steps to solve. Default is `1`.
 - `time_step_names::Vector{String}`: Names for each time step. Default is an empty vector.
 - `correct_bustypes::Bool`: Whether to automatically correct bus types based on available generation.
@@ -511,6 +520,7 @@ struct ACPolarPowerFlow{ACSolver <: ACPowerFlowSolverType} <: AbstractACPowerFlo
     skip_redistribution::Bool
     distribute_slack_proportional_to_headroom::Bool
     network_reductions::Vector{PNM.NetworkReduction}
+    irreducible_buses::IS.ComponentSelector
     time_steps::Int
     time_step_names::Vector{String}
     correct_bustypes::Bool
@@ -567,6 +577,7 @@ function ACPolarPowerFlow{ACSolver}(;
     skip_redistribution::Bool = false,
     distribute_slack_proportional_to_headroom::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
+    irreducible_buses::IS.ComponentSelector = PSY.make_selector(),
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
@@ -624,6 +635,7 @@ function ACPolarPowerFlow{ACSolver}(;
         skip_redistribution,
         distribute_slack_proportional_to_headroom,
         network_reductions,
+        irreducible_buses,
         time_steps,
         time_step_names,
         correct_bustypes,
@@ -654,6 +666,7 @@ get_distribute_slack_proportional_to_headroom(pf::AbstractACPowerFlow) =
 get_slack_participation_factors(pf::AbstractACPowerFlow) =
     pf.generator_slack_participation_factors
 get_network_reductions(pf::AbstractACPowerFlow) = pf.network_reductions
+get_irreducible_buses(pf::AbstractACPowerFlow) = pf.irreducible_buses
 get_time_steps(pf::AbstractACPowerFlow) = pf.time_steps
 get_time_step_names(pf::AbstractACPowerFlow) = pf.time_step_names
 get_correct_bustypes(pf::AbstractACPowerFlow) = pf.correct_bustypes
@@ -724,6 +737,15 @@ polar state layout and have no rectangular equivalent.
 - `skip_redistribution::Bool`: Default `false`.
 - `distribute_slack_proportional_to_headroom::Bool`: Default `false`.
 - `network_reductions::Vector{PNM.NetworkReduction}`: Default empty.
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Default `1`.
 - `time_step_names::Vector{String}`: Default empty.
 - `correct_bustypes::Bool`: Default `false`.
@@ -746,6 +768,7 @@ struct ACRectangularPowerFlow{ACSolver <: ACPowerFlowSolverType} <:
     skip_redistribution::Bool
     distribute_slack_proportional_to_headroom::Bool
     network_reductions::Vector{PNM.NetworkReduction}
+    irreducible_buses::IS.ComponentSelector
     time_steps::Int
     time_step_names::Vector{String}
     correct_bustypes::Bool
@@ -765,6 +788,7 @@ function ACRectangularPowerFlow{ACSolver}(;
     skip_redistribution::Bool = false,
     distribute_slack_proportional_to_headroom::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
+    irreducible_buses::IS.ComponentSelector = PSY.make_selector(),
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
@@ -824,6 +848,7 @@ function ACRectangularPowerFlow{ACSolver}(;
         skip_redistribution,
         distribute_slack_proportional_to_headroom,
         network_reductions,
+        irreducible_buses,
         time_steps,
         time_step_names,
         correct_bustypes,
@@ -866,6 +891,15 @@ polar state layout and have no mixed current-power equivalent.
 - `skip_redistribution::Bool`: Default `false`.
 - `distribute_slack_proportional_to_headroom::Bool`: Default `false`.
 - `network_reductions::Vector{PNM.NetworkReduction}`: Default empty.
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Default `1`.
 - `time_step_names::Vector{String}`: Default empty.
 - `correct_bustypes::Bool`: Default `false`.
@@ -888,6 +922,7 @@ struct ACMixedPowerFlow{ACSolver <: ACPowerFlowSolverType} <:
     skip_redistribution::Bool
     distribute_slack_proportional_to_headroom::Bool
     network_reductions::Vector{PNM.NetworkReduction}
+    irreducible_buses::IS.ComponentSelector
     time_steps::Int
     time_step_names::Vector{String}
     correct_bustypes::Bool
@@ -907,6 +942,7 @@ function ACMixedPowerFlow{ACSolver}(;
     skip_redistribution::Bool = false,
     distribute_slack_proportional_to_headroom::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
+    irreducible_buses::IS.ComponentSelector = PSY.make_selector(),
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
@@ -962,6 +998,7 @@ function ACMixedPowerFlow{ACSolver}(;
         skip_redistribution,
         distribute_slack_proportional_to_headroom,
         network_reductions,
+        irreducible_buses,
         time_steps,
         time_step_names,
         correct_bustypes,
@@ -987,6 +1024,7 @@ get_calculate_voltage_stability_factors(::AbstractDCPowerFlow) = false
 # Getters for fields shared across DC power flow types
 # (slightly duplicative: could create common supertype between AC and DC)
 get_network_reductions(pf::AbstractDCPowerFlow) = pf.network_reductions
+get_irreducible_buses(pf::AbstractDCPowerFlow) = pf.irreducible_buses
 get_time_steps(pf::AbstractDCPowerFlow) = pf.time_steps
 get_time_step_names(pf::AbstractDCPowerFlow) = pf.time_step_names
 get_correct_bustypes(pf::AbstractDCPowerFlow) = pf.correct_bustypes
@@ -1011,6 +1049,15 @@ or section 4 of the [MATPOWER docs](https://matpower.org/docs/MATPOWER-manual-4.
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge
     near-zero-impedance branches that carry a tiny nonzero resistance (PSS/E-style).
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Number of time steps to solve. Default is `1`.
 - `time_step_names::Vector{String}`: Names for each time step. Default is an empty vector.
 - `correct_bustypes::Bool`: Whether to automatically correct bus types based on available generation.
@@ -1038,6 +1085,7 @@ struct DCPowerFlow <: AbstractDCPowerFlow
     distribute_slack_proportional_to_headroom::Bool
     skip_redistribution::Bool
     network_reductions::Vector{PNM.NetworkReduction}
+    irreducible_buses::IS.ComponentSelector
     time_steps::Int
     time_step_names::Vector{String}
     correct_bustypes::Bool
@@ -1054,6 +1102,7 @@ function DCPowerFlow(;
     distribute_slack_proportional_to_headroom::Bool = false,
     skip_redistribution::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
+    irreducible_buses::IS.ComponentSelector = PSY.make_selector(),
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
@@ -1070,6 +1119,7 @@ function DCPowerFlow(;
         distribute_slack_proportional_to_headroom,
         skip_redistribution,
         network_reductions,
+        irreducible_buses,
         time_steps,
         time_step_names,
         correct_bustypes,
@@ -1098,6 +1148,15 @@ for details.
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge
     near-zero-impedance branches that carry a tiny nonzero resistance (PSS/E-style).
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Number of time steps to solve. Default is `1`.
 - `time_step_names::Vector{String}`: Names for each time step. Default is an empty vector.
 - `correct_bustypes::Bool`: Whether to automatically correct bus types based on available generation.
@@ -1120,6 +1179,7 @@ struct PTDFDCPowerFlow <: AbstractDCPowerFlow
     distribute_slack_proportional_to_headroom::Bool
     skip_redistribution::Bool
     network_reductions::Vector{PNM.NetworkReduction}
+    irreducible_buses::IS.ComponentSelector
     time_steps::Int
     time_step_names::Vector{String}
     correct_bustypes::Bool
@@ -1136,6 +1196,7 @@ function PTDFDCPowerFlow(;
     distribute_slack_proportional_to_headroom::Bool = false,
     skip_redistribution::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
+    irreducible_buses::IS.ComponentSelector = PSY.make_selector(),
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
@@ -1152,6 +1213,7 @@ function PTDFDCPowerFlow(;
         distribute_slack_proportional_to_headroom,
         skip_redistribution,
         network_reductions,
+        irreducible_buses,
         time_steps,
         time_step_names,
         correct_bustypes,
@@ -1177,6 +1239,15 @@ where creating and storing the full PTDF matrix would be infeasible or slow. See
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge
     near-zero-impedance branches that carry a tiny nonzero resistance (PSS/E-style).
+- `irreducible_buses::IS.ComponentSelector`: Components whose buses the radial, degree-two
+    and zero-impedance reductions keep, such as a shunt or load to be outaged, a bus whose
+    voltage is monitored, or a branch to be opened by a later network modification: a branch
+    keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
+    pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
+    component type keeps. Those reductions also always keep the AC terminals of VSC lines and
+    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    its study buses, so a selected component outside them is folded into the Ward equivalent.
+    Default selects nothing.
 - `time_steps::Int`: Number of time steps to solve. Default is `1`.
 - `time_step_names::Vector{String}`: Names for each time step. Default is an empty vector.
 - `correct_bustypes::Bool`: Whether to automatically correct bus types based on available generation.
@@ -1207,6 +1278,7 @@ struct vPTDFDCPowerFlow <: AbstractDCPowerFlow
     distribute_slack_proportional_to_headroom::Bool
     skip_redistribution::Bool
     network_reductions::Vector{PNM.NetworkReduction}
+    irreducible_buses::IS.ComponentSelector
     time_steps::Int
     time_step_names::Vector{String}
     correct_bustypes::Bool
@@ -1225,6 +1297,7 @@ function vPTDFDCPowerFlow(;
     distribute_slack_proportional_to_headroom::Bool = false,
     skip_redistribution::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
+    irreducible_buses::IS.ComponentSelector = PSY.make_selector(),
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
@@ -1253,6 +1326,7 @@ function vPTDFDCPowerFlow(;
         distribute_slack_proportional_to_headroom,
         skip_redistribution,
         network_reductions,
+        irreducible_buses,
         time_steps,
         time_step_names,
         correct_bustypes,
