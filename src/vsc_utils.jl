@@ -69,7 +69,7 @@ end
 _has_dc_conductance(line::PSY.TwoTerminalVSCLine) = !iszero(PSY.get_g(line))
 
 # The VSC / MTDC converters whose AC buses network reduction must keep. Passed to PNM as
-# `irreducible_buses`, which keeps the arc buses of a VSC line and the bus of an interconnecting
+# `irreducible_components`, which keeps the arc buses of a VSC line and the bus of an interconnecting
 # converter — a reduced-away terminal would silently drop that converter from the joint AC↔DC
 # model. Skips `g == 0` VSC lines (not modeled jointly).
 function _dc_converter_selector()
