@@ -35,7 +35,7 @@ function _write_pom_artifact(
         sorted
     end
     position = Dict(name => i for (i, name) in enumerate(sorted))
-    (ids, _) = IS.resolve_component_axis(sys, PSY.ACBus, names)
+    (ids, _) = IS.resolve_ids_and_names(sys, PSY.ACBus, names)
     bus_axis = IS.ComponentAxis([IS.ComponentAxisColumn("ACBus", true)], length(names))
     exec_axis = IS.ExecutionAxis(Dates.DateTime(2024, 1, 1), Dates.Day(1), _POM_EXECUTIONS)
     horizon_axis = IS.HorizonAxis(Dates.Hour(1), _POM_HORIZON)

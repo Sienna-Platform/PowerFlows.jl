@@ -26,6 +26,13 @@ const BRANCH_OUTPUT_TYPES = (
     PowerFlowBranchReactivePowerToFrom,
 )
 
+const LCC_OUTPUT_TYPES = (
+    PowerFlowLCCRectifierTap,
+    PowerFlowLCCInverterTap,
+    PowerFlowLCCRectifierThyristorAngle,
+    PowerFlowLCCInverterThyristorAngle,
+)
+
 _branch_meta(::Type{<:PSY.ThreeWindingTransformer}, circuit::Int) = "circuit_$circuit"
 _branch_meta(::Type{<:PSY.ACTransmission}, ::Int) = ""
 
@@ -149,7 +156,7 @@ function _output_descriptor(
 end
 
 function _component_axis(sys::PSY.System, ::Type{U}, labels::Vector{String}) where {U}
-    (ids, _) = IS.resolve_component_axis(sys, U, labels)
+    (ids, _) = IS.resolve_ids_and_names(sys, U, labels)
     if isempty(ids) && !isempty(labels)
         error(
             "The $U axis resolved to labels without component ids. PowerFlows writes only " *
@@ -184,7 +191,8 @@ end
 Write the solved `data` as an outputs artifact in `dir`: `outputs.json`, `outputs.h5`, and the
 bundle of `sys`. The artifact has one model `"model"` of type `"power_flow"`. It holds the bus
 voltages, the bus input rows, the branch flows per concrete branch type, the loss and voltage
-stability factors when `data` holds them, the per-step `PowerFlowConverged` flag, and the
+stability factors when `data` holds them, the LCC taps and thyristor angles of AC data with
+LCCs, the per-step `PowerFlowConverged` flag, and the
 `solver_stats` table. Power values are on the system base. `PowerFlowHVDCNetPower` holds the
 generic two-terminal HVDC power only, without the LCC and VSC power. The model settings name
 the formulation and the solver, and for AC data the tolerance and the iteration cap.
@@ -255,7 +263,7 @@ function _write_outputs(
         end
     end
 
-    groups = get_groups(branch_output_rows(data))
+    groups = branch_output_rows(data)
     n_time_steps = length(get_time_step_map(data))
     for (U, names) in _branch_axis_names(groups)
         (axis, axis_datum) = _component_axis(sys, U, names)
@@ -277,6 +285,21 @@ function _write_outputs(
                     ),
                 )
             end
+        end
+    end
+
+    if has_output(first(LCC_OUTPUT_TYPES), data)
+        (lcc_axis, lcc_axis_data) =
+            _component_axis(sys, PSY.TwoTerminalLCCLine, collect(get_lcc_names(data)))
+        add_component_axis!(lcc_axis, lcc_axis_data)
+        for T in LCC_OUTPUT_TYPES
+            add_dataset!(
+                T,
+                string(nameof(PSY.TwoTerminalLCCLine)),
+                "",
+                IS.OutputAxis[time_ax, lcc_axis],
+                output_array(T, data),
+            )
         end
     end
 

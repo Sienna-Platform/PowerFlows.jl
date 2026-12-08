@@ -10,20 +10,15 @@ const BUS_INPUT_TYPES = (
     PowerFlowHVDCNetPower,
 )
 
-_is_reactive_input(::Type{<:PowerFlowBusInputType}) = false
-_is_reactive_input(::Type{PowerFlowReactivePowerInjection}) = true
-_is_reactive_input(::Type{PowerFlowReactivePowerWithdrawal}) = true
-_is_reactive_input(::Type{PowerFlowReactivePowerConstantCurrentWithdrawal}) = true
-_is_reactive_input(::Type{PowerFlowReactivePowerConstantImpedanceWithdrawal}) = true
-
-const REACTIVE_INPUT_TYPES = filter(_is_reactive_input, BUS_INPUT_TYPES)
+const REACTIVE_INPUT_TYPES = filter(_is_reactive, BUS_INPUT_TYPES)
 
 # In order of precedence: the PowerFlows entry, then the POM entry.
 const VOLTAGE_ANGLE_ENTRIES = ("PowerFlowVoltageAngle", "VoltageAngle")
 const VOLTAGE_MAGNITUDE_ENTRIES = ("PowerFlowVoltageMagnitude", "VoltageMagnitude")
 const LOADED_VOLTAGE_TOLERANCE = 1e-9
 
-_bus_dataset_key(entry::String) = (entry, string(nameof(PSY.ACBus)), "")
+_dataset_key(entry::String, ::Type{U}) where {U} = (entry, string(nameof(U)), "")
+_bus_dataset_key(entry::String) = _dataset_key(entry, PSY.ACBus)
 
 _seeds_angle(bus_type::PSY.ACBusTypes.Value) = bus_type != PSY.ACBusTypes.REF
 _seeds_magnitude(bus_type::PSY.ACBusTypes.Value) = bus_type == PSY.ACBusTypes.PQ
@@ -43,26 +38,35 @@ function _outputs_model_name(reader::IS.OutputsReader, model::String)
     return only(models)
 end
 
-function _dataset_axis_names(reader::IS.OutputsReader, model_name::String, entry::String)
-    key = _bus_dataset_key(entry)
+function _dataset_axis_names(
+    reader::IS.OutputsReader,
+    model_name::String,
+    entry::String,
+    ::Type{U} = PSY.ACBus,
+) where {U}
+    key = _dataset_key(entry, U)
     datasets = IS.get_datasets(IS.get_model(reader, model_name))
     return IS.get_axis_names(datasets[findfirst(d -> IS.dataset_key(d) == key, datasets)])
 end
 
-# Values as a `n_labels × n_time_steps` matrix, with the label, the `PowerFlowData` row, and
-# whether the bus is the representative of that row, for each matrix row.
-function _read_bus_dataset(
+const BusAxisCache = Dict{String, Tuple{Vector{String}, Vector{Int}, Vector{Bool}}}
+
+# Values of `entry` on its one `U` axis as a `n_labels × n_time_steps` matrix, and the name of
+# that axis. `axis_labels(axis_name)` gives the labels of the axis; `noun` names a label in errors.
+function _read_component_matrix(
+    axis_labels::Function,
     reader::IS.OutputsReader,
     model_name::String,
     entry::String,
+    ::Type{U},
+    noun::String,
     data::PowerFlowData,
-    sys::PSY.System,
     execution::Int,
-)
+) where {U}
     axis_of(name) = IS.get_axis(reader, model_name, name)
     selection = Colon()
     if any(name -> IS.is_append_axis(axis_of(name)),
-        _dataset_axis_names(reader, model_name, entry))
+        _dataset_axis_names(reader, model_name, entry, U))
         selection = execution
     elseif execution != 1
         error(
@@ -71,27 +75,20 @@ function _read_bus_dataset(
         )
     end
     (values, axis_names) = IS.read_dataset(
-        Float64, reader, model_name, entry, string(nameof(PSY.ACBus));
+        Float64, reader, model_name, entry, string(nameof(U));
         execution = selection,
     )
     component_dims = findall(name -> IS.takes_axis_data(axis_of(name)), axis_names)
     if ndims(values) != 2 || length(component_dims) != 1
         error(
             "Dataset $entry of model $model_name has the axes $axis_names after the " *
-            "execution selection. Expected one bus axis and one time axis.",
+            "execution selection. Expected one $noun axis and one time axis.",
         )
     end
-    bus_dim = only(component_dims)
+    component_dim = only(component_dims)
     matrix = values::Matrix{Float64}
-    if bus_dim == 2
+    if component_dim == 2
         matrix = permutedims(matrix)
-    end
-    labels = vec(IS.get_labels(IS.read_axis_data(reader, model_name, axis_names[bus_dim])))
-    if length(labels) != size(matrix, 1)
-        error(
-            "Dataset $entry of model $model_name has $(size(matrix, 1)) bus entries, " *
-            "but its axis $(axis_names[bus_dim]) has $(length(labels)) labels.",
-        )
     end
     n_steps = length(get_time_step_map(data))
     if size(matrix, 2) != n_steps
@@ -100,7 +97,40 @@ function _read_bus_dataset(
             "but the power flow data has $n_steps time steps.",
         )
     end
-    (rows, is_representative) = _bus_rows(data, sys, labels)
+    axis_name = axis_names[component_dim]
+    n_labels = length(axis_labels(axis_name))
+    if n_labels != size(matrix, 1)
+        error(
+            "Dataset $entry of model $model_name has $(size(matrix, 1)) $noun entries, " *
+            "but its axis $axis_name has $n_labels labels.",
+        )
+    end
+    return (matrix, axis_name)
+end
+
+# Values as a `n_labels × n_time_steps` matrix, with the label, the `PowerFlowData` row, and
+# whether the bus is the representative of that row, for each matrix row. `bus_axes` holds the
+# resolved bus axes of one `load_outputs!` call, by axis name.
+function _read_bus_dataset(
+    bus_axes::BusAxisCache,
+    reader::IS.OutputsReader,
+    model_name::String,
+    entry::String,
+    data::PowerFlowData,
+    sys::PSY.System,
+    execution::Int,
+)
+    (matrix, axis_name) = _read_component_matrix(
+        reader, model_name, entry, PSY.ACBus, "bus", data, execution,
+    ) do name
+        (axis_labels, _, _) = get!(bus_axes, name) do
+            labels_of_axis = vec(IS.get_labels(IS.read_axis_data(reader, model_name, name)))
+            (axis_rows, axis_is_representative) = _bus_rows(data, sys, labels_of_axis)
+            return (labels_of_axis, axis_rows, axis_is_representative)
+        end
+        return axis_labels
+    end
+    (labels, rows, is_representative) = bus_axes[axis_name]
     return (matrix, labels, rows, is_representative)
 end
 
@@ -117,6 +147,7 @@ end
 # The full input array of `T`: every row gets a value, and labels on one row add.
 function _read_bus_input(
     ::Type{T},
+    bus_axes::BusAxisCache,
     declared,
     reader::IS.OutputsReader,
     model_name::String,
@@ -132,7 +163,7 @@ function _read_bus_input(
         )
     end
     (values, labels, rows, _) =
-        _read_bus_dataset(reader, model_name, entry, data, sys, execution)
+        _read_bus_dataset(bus_axes, reader, model_name, entry, data, sys, execution)
     buffer = zeros(size(output_array(T, data)))
     covered = falses(size(buffer, 1))
     for t in axes(values, 2), (i, row) in enumerate(rows)
@@ -151,9 +182,95 @@ function _read_bus_input(
     return buffer
 end
 
+# Inverse of `_written_bus_array`: DC `data` also holds the fixed LCC and VSC injections in
+# `bus_hvdc_net_power`, from its own model.
+_loaded_bus_array!(::Type, buffer::Matrix{Float64}, ::PowerFlowData, ::PSY.System) = buffer
+function _loaded_bus_array!(
+    ::Type{PowerFlowHVDCNetPower},
+    buffer::Matrix{Float64},
+    data::PowerFlowData,
+    sys::PSY.System,
+)
+    buffer .+= _lcc_vsc_fixed_power(data, sys)
+    return buffer
+end
+
+# The LCC state of `T` as a `n_lcc × n_time_steps` matrix in the row order of `data`. The labels
+# of the dataset must be the LCC names of `data`, in any order.
+function _read_lcc_state(
+    ::Type{T},
+    reader::IS.OutputsReader,
+    model_name::String,
+    data::PowerFlowData,
+    execution::Int,
+) where {T <: PowerFlowLCCOutputType}
+    entry = entry_name(T)
+    labels = String[]
+    (matrix, _) = _read_component_matrix(
+        reader, model_name, entry, PSY.TwoTerminalLCCLine, "LCC", data, execution,
+    ) do name
+        append!(labels, vec(IS.get_labels(IS.read_axis_data(reader, model_name, name))))
+        return labels
+    end
+    n_steps = size(matrix, 2)
+    names = get_lcc_names(data)
+    absent = setdiff(names, labels)
+    extra = setdiff(labels, names)
+    if !isempty(absent) || !isempty(extra) || length(labels) != length(names)
+        error(
+            "Dataset $entry of model $model_name has LCC labels that differ from the LCCs " *
+            "of the power flow data. Missing: $(collect(absent)). Extra: $(collect(extra)).",
+        )
+    end
+    row_of = Dict(name => i for (i, name) in enumerate(names))
+    buffer = zeros(length(names), n_steps)
+    for t in 1:n_steps, (i, label) in enumerate(labels)
+        value = matrix[i, t]
+        if isnan(value)
+            error(
+                "Dataset $entry of model $model_name holds NaN at time step " *
+                "\"$(get_time_step_map(data)[t])\" for LCC \"$label\".",
+            )
+        end
+        buffer[row_of[label], t] = value
+    end
+    return buffer
+end
+
+# The LCC state buffers paired with their `data` arrays. Empty when `data` has no LCC state or
+# the model holds none of it. A model that holds only some of the four datasets throws.
+function _read_lcc_states(
+    declared,
+    reader::IS.OutputsReader,
+    model_name::String,
+    data::PowerFlowData,
+    execution::Int,
+)
+    if !has_output(first(LCC_OUTPUT_TYPES), data)
+        return Pair{Matrix{Float64}, Matrix{Float64}}[]
+    end
+    missing_types = filter(
+        T -> !(_dataset_key(entry_name(T), PSY.TwoTerminalLCCLine) in declared),
+        LCC_OUTPUT_TYPES,
+    )
+    if length(missing_types) == length(LCC_OUTPUT_TYPES)
+        return Pair{Matrix{Float64}, Matrix{Float64}}[]
+    elseif !isempty(missing_types)
+        error(
+            "Model $model_name declares some but not all LCC state rows. " *
+            "It has no $(join(entry_name.(missing_types), ", ")) dataset on TwoTerminalLCCLine.",
+        )
+    end
+    return [
+        output_array(T, data) => _read_lcc_state(T, reader, model_name, data, execution)
+        for T in LCC_OUTPUT_TYPES
+    ]
+end
+
 # Seeded values and, per entry, the index of the label that seeded it (0: not seeded). Only the
 # representative bus of a row seeds it: a merged radial leaf does not share its voltage.
 function _read_bus_voltage(
+    bus_axes::BusAxisCache,
     seeds::Function,
     entry::String,
     reader::IS.OutputsReader,
@@ -163,7 +280,7 @@ function _read_bus_voltage(
     execution::Int,
 )
     (values, labels, rows, is_representative) =
-        _read_bus_dataset(reader, model_name, entry, data, sys, execution)
+        _read_bus_dataset(bus_axes, reader, model_name, entry, data, sys, execution)
     bus_type = get_bus_type(data)
     buffer = zeros(size(bus_type))
     first_label = zeros(Int, size(bus_type))
@@ -190,6 +307,7 @@ end
 
 function _push_bus_voltage!(
     voltages,
+    bus_axes::BusAxisCache,
     dest::Matrix{Float64},
     seeds::Function,
     entries,
@@ -205,7 +323,16 @@ function _push_bus_voltage!(
         return
     end
     (buffer, first_label) =
-        _read_bus_voltage(seeds, entries[i], reader, model_name, data, sys, execution)
+        _read_bus_voltage(
+            bus_axes,
+            seeds,
+            entries[i],
+            reader,
+            model_name,
+            data,
+            sys,
+            execution,
+        )
     push!(voltages, (dest, buffer, first_label))
     return
 end
@@ -280,6 +407,12 @@ voltage magnitudes (`PowerFlowVoltageMagnitude`, else `VoltageMagnitude`) go int
 Only the label of the representative bus of a reduced row sets its voltage. When the model has
 no voltage dataset, the voltages of `data` do not change.
 
+An AC `data` with LCCs also takes the LCC taps and thyristor angles (`PowerFlowLCCRectifierTap`,
+..., `PowerFlowLCCInverterThyristorAngle`), whatever `injections` is. They are the start state of
+the solve. The labels of these datasets must be the LCC names of `data`. The call leaves the LCC
+state of `data` unchanged when the model holds none of the four datasets, or `data` is DC or has no
+LCC. A model with only some of the four throws an error.
+
 The call reads values as stored (SU, CU, radians). A failed step has `PowerFlowConverged` false
 and can hold NaN. Throw an error for a NaN value, a missing input dataset, a missing row, a bus
 that no row covers, a `reactive_power_factor` outside (0, 1], a mismatch in the time steps, or
@@ -327,6 +460,7 @@ function load_outputs!(
     declared = Set(IS.list_datasets(reader, model_name))
     # Read and check everything before the first change to `data`, so that an error leaves
     # `data` as it was.
+    bus_axes = BusAxisCache()
     inputs = Pair{Matrix{Float64}, Matrix{Float64}}[]
     guess = false
     if injections
@@ -337,32 +471,30 @@ function load_outputs!(
             if !has_output(T, data)
                 continue
             end
-            if guess && _is_reactive_input(T)
+            if guess && _is_reactive(T)
                 buffer = _reactive_guess(T, active, data, tan_angle)
             else
-                buffer =
-                    _read_bus_input(T, declared, reader, model_name, data, sys, execution)
+                buffer = _read_bus_input(
+                    T, bus_axes, declared, reader, model_name, data, sys, execution)
                 active[T] = buffer
             end
-            push!(inputs, output_array(T, data) => buffer)
+            push!(inputs, output_array(T, data) => _loaded_bus_array!(T, buffer, data, sys))
         end
-        lcc_vsc_power = _lcc_vsc_fixed_power(data, sys)
     end
     voltages = Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Int}}[]
-    _push_bus_voltage!(voltages, get_bus_angles(data), _seeds_angle,
+    _push_bus_voltage!(voltages, bus_axes, get_bus_angles(data), _seeds_angle,
         VOLTAGE_ANGLE_ENTRIES, declared, reader, model_name, data, sys, execution)
     if has_output(PowerFlowVoltageMagnitude, data)
-        _push_bus_voltage!(voltages, get_bus_magnitude(data), _seeds_magnitude,
+        _push_bus_voltage!(voltages, bus_axes, get_bus_magnitude(data), _seeds_magnitude,
             VOLTAGE_MAGNITUDE_ENTRIES, declared, reader, model_name, data, sys, execution)
     end
+    lcc_states = _read_lcc_states(declared, reader, model_name, data, execution)
 
     if injections
         clear_injection_data!(data)
-        get_bus_hvdc_net_power(data) .= 0.0
         for (dest, buffer) in inputs
             copyto!(dest, buffer)
         end
-        get_bus_hvdc_net_power(data) .+= lcc_vsc_power
     end
     for (dest, buffer, first_label) in voltages
         for i in eachindex(dest, buffer, first_label)
@@ -370,6 +502,9 @@ function load_outputs!(
                 dest[i] = buffer[i]
             end
         end
+    end
+    for (dest, buffer) in lcc_states
+        copyto!(dest, buffer)
     end
     if injections && guess
         @warn "Model $model_name has no reactive power rows. The reactive values are a " *

@@ -4,16 +4,12 @@
 # `_get_*` device loops. Fold them in so those loops skip them like any other removed bus.
 function _removed_buses(data::PowerFlowData, sys::PSY.System)
     nrd = get_network_reduction_data(data)
-    reverse_bus_search_map = PNM.get_reverse_bus_search_map(nrd)
     bus_lookup = get_bus_lookup(data)
     return union(
         PNM.get_removed_buses(nrd),
         Set(
             PSY.get_number(b) for b in PSY.get_components(PSY.ACBus, sys) if
-            !haskey(
-                bus_lookup,
-                get(reverse_bus_search_map, PSY.get_number(b), PSY.get_number(b)),
-            )
+            !haskey(bus_lookup, PNM.get_mapped_bus_number(nrd, b))
         ),
     )
 end

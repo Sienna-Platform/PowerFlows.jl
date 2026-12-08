@@ -6,7 +6,7 @@ _flow_row_name(::Type{<:PSY.ThreeWindingTransformer}, name::String, circuit::Int
 function _test_rows_match_flow_results(rows, flow_results, base_power, time_step)
     by_name = Dict(r.flow_name => r for r in eachrow(flow_results))
     n_rows = 0
-    for ((U, circuit), group) in PF.get_groups(rows)
+    for ((U, circuit), group) in rows
         for (i, name) in enumerate(group.names)
             r = by_name[_flow_row_name(U, name, circuit)]
             @test isapprox(
@@ -67,7 +67,7 @@ end
     data = PowerFlowData(pf, sys)
     solve_power_flow!(data)
     rows = PF.branch_output_rows(data)
-    three_winding = [k for k in keys(PF.get_groups(rows)) if _is_three_winding(k[1])]
+    three_winding = [k for k in keys(rows) if _is_three_winding(k[1])]
     @test sort(last.(three_winding)) == [1, 2, 3]
     res = write_results(pf, sys, data, 1, PF.FlowReporting.BRANCH_FLOWS)
     _test_rows_match_flow_results(
@@ -83,7 +83,7 @@ end
         _test_rows_match_flow_results(
             rows_dc, res_dc["$t"]["flow_results"], PSY.get_base_power(sys, u"NU"), t)
     end
-    group = first(values(PF.get_groups(rows_dc)))
+    group = first(values(rows_dc))
     @test group.P_from_to[:, 2] != group.P_from_to[:, 1]
 end
 

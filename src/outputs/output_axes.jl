@@ -5,8 +5,18 @@ representative bus.
 function bus_axis_labels(data::PowerFlowData, sys::PSY.System)
     bus_lookup = get_bus_lookup(data)
     labels = Vector{String}(undef, length(bus_lookup))
-    for (number, row) in bus_lookup
-        labels[row] = PSY.get_name(PSY.get_bus(sys, number))
+    filled = falses(length(labels))
+    for bus in PSY.get_components(PSY.ACBus, sys)
+        row = get(bus_lookup, PSY.get_number(bus), 0)
+        if !iszero(row)
+            labels[row] = PSY.get_name(bus)
+            filled[row] = true
+        end
+    end
+    if !all(filled)
+        row = findfirst(!, filled)
+        number = findfirst(==(row), bus_lookup)
+        error("Row $row of the power flow data (bus $number) has no ACBus in the system.")
     end
     return labels
 end
@@ -21,15 +31,14 @@ bus_row_index(data::PowerFlowData, sys::PSY.System, labels::Vector{String}) =
 
 # The rows of `bus_row_index`, and per label whether the bus is the representative of its row.
 function _bus_rows(data::PowerFlowData, sys::PSY.System, labels::Vector{String})
-    (_, names) = IS.resolve_component_axis(sys, PSY.ACBus, labels)
+    (_, names) = IS.resolve_ids_and_names(sys, PSY.ACBus, labels)
     bus_lookup = get_bus_lookup(data)
-    reverse_bus_search_map =
-        PNM.get_reverse_bus_search_map(get_network_reduction_data(data))
+    nrd = get_network_reduction_data(data)
     rows = Vector{Int}(undef, length(names))
     is_representative = Vector{Bool}(undef, length(names))
     for (i, name) in enumerate(names)
         number = PSY.get_number(PSY.get_bus(sys, name))
-        row_number = get(reverse_bus_search_map, number, number)
+        row_number = PNM.get_mapped_bus_number(nrd, number)
         if !haskey(bus_lookup, row_number)
             error(
                 "Bus label \"$(labels[i])\" (bus $name, number $number) has no row in the " *
@@ -78,17 +87,6 @@ output_array(::Type{PowerFlowBranchReactivePowerFromTo}, rows::BranchFlowRows) =
     rows.Q_from_to
 output_array(::Type{PowerFlowBranchReactivePowerToFrom}, rows::BranchFlowRows) =
     rows.Q_to_from
-
-"""
-Per-branch flows grouped by `(component type, circuit index)`. A two-terminal branch has circuit
-index 1. A `ThreeWindingTransformer` has one group per circuit index 1..3, with rows named by
-the transformer.
-"""
-struct BranchOutputRows
-    groups::OrderedDict{Tuple{DataType, Int}, BranchFlowRows}
-end
-
-get_groups(rows::BranchOutputRows) = rows.groups
 
 _branch_output_key(segment::PSY.ACTransmission) =
     ((typeof(segment), 1), PSY.get_name(segment))
@@ -152,36 +150,52 @@ end
 
 """
 Per-branch flows of all time steps, from the same traversal as `write_results` with
-`FlowReporting.BRANCH_FLOWS`. Throw an error if an arc has no PSY branch.
+`FlowReporting.BRANCH_FLOWS`, grouped by `(component type, circuit index)`. A two-terminal
+branch has circuit index 1. A `ThreeWindingTransformer` has one group per circuit index 1..3,
+with rows named by the transformer. Throw an error if an arc has no PSY branch.
 """
 function branch_output_rows(data::PowerFlowData)
     _check_branch_arcs(data)
     n_time_steps = length(get_time_step_map(data))
-    entries = [_output_branch_flow_entries(data, t) for t in 1:n_time_steps]
+    first_entries = _output_branch_flow_entries(data, 1)
     names = OrderedDict{Tuple{DataType, Int}, Vector{String}}()
-    for (entry, _) in first(entries)
+    entry_keys = Vector{Tuple{DataType, Int}}(undef, length(first_entries))
+    entry_rows = Vector{Int}(undef, length(first_entries))
+    for (k, (entry, _)) in enumerate(first_entries)
         (key, name) = _branch_output_key(entry.segment)
-        push!(get!(Vector{String}, names, key), name)
+        group_names = get!(Vector{String}, names, key)
+        push!(group_names, name)
+        entry_keys[k] = key
+        entry_rows[k] = length(group_names)
     end
-    groups = OrderedDict{Tuple{DataType, Int}, BranchFlowRows}()
-    row_of = Dict{Tuple{DataType, Int}, Dict{String, Int}}()
-    for (key, group_names) in names
-        groups[key] = BranchFlowRows(group_names, n_time_steps)
-        row_of[key] = Dict(name => i for (i, name) in enumerate(group_names))
+    groups = OrderedDict{Tuple{DataType, Int}, BranchFlowRows}(
+        key => BranchFlowRows(group_names, n_time_steps) for (key, group_names) in names
+    )
+    # The traversal order of the PNM reduction maps is the same at every time step.
+    slots = Tuple{BranchFlowRows, Int}[
+        (groups[key], row) for (key, row) in zip(entry_keys, entry_rows)
+    ]
+    _write_branch_step!(slots, first_entries, 1)
+    for t in 2:n_time_steps
+        _write_branch_step!(slots, _output_branch_flow_entries(data, t), t)
     end
-    for (t, step_entries) in enumerate(entries)
-        for (entry, _) in step_entries
-            (key, name) = _branch_output_key(entry.segment)
-            group = groups[key]
-            i = row_of[key][name]
-            group.P_from_to[i, t] = entry.P_from_to
-            group.P_to_from[i, t] = entry.P_to_from
-            group.P_losses[i, t] = entry.P_losses
-            group.Q_from_to[i, t] = entry.Q_from_to
-            group.Q_to_from[i, t] = entry.Q_to_from
-        end
+    return groups
+end
+
+function _write_branch_step!(
+    slots::Vector{Tuple{BranchFlowRows, Int}},
+    entries,
+    time_step::Int,
+)
+    IS.@assert_op length(entries) == length(slots)
+    for ((group, i), (entry, _)) in zip(slots, entries)
+        group.P_from_to[i, time_step] = entry.P_from_to
+        group.P_to_from[i, time_step] = entry.P_to_from
+        group.P_losses[i, time_step] = entry.P_losses
+        group.Q_from_to[i, time_step] = entry.Q_from_to
+        group.Q_to_from[i, time_step] = entry.Q_to_from
     end
-    return BranchOutputRows(groups)
+    return
 end
 
 """

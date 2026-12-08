@@ -299,3 +299,124 @@ end
     solve_power_flow!(reduced)
     @test all(PF.get_converged(reduced))
 end
+
+function _lcc_state(data)
+    return [copy(PF.output_array(T, data)) for T in PF.LCC_OUTPUT_TYPES]
+end
+
+@testset "load_outputs! warm-starts the LCC state" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    source = PowerFlowData(pf, sys)
+    solve_power_flow!(source)
+    dir = write_outputs(mktempdir(), source, sys)
+
+    target = PowerFlowData(pf, sys)
+    @test _lcc_state(target) != _lcc_state(source)
+    load_outputs!(target, dir, sys)
+    @test _lcc_state(target) == _lcc_state(source)
+    @test PF.get_bus_angles(target) == PF.get_bus_angles(source)
+    @test PF.get_bus_magnitude(target) == PF.get_bus_magnitude(source)
+    solve_power_flow!(target)
+    @test all(iszero, PF.get_iterations(target))
+    @test isapprox(PF.get_bus_angles(target), PF.get_bus_angles(source); atol = 1e-10)
+
+    # injections = false still loads the LCC state.
+    target = PowerFlowData(pf, sys)
+    load_outputs!(target, dir, sys; injections = false)
+    @test _lcc_state(target) == _lcc_state(source)
+
+    # A DC artifact holds no LCC state: the System start values stay.
+    dc = PowerFlowData(DCPowerFlow(; time_steps = 2), sys)
+    solve_power_flow!(dc)
+    ac = PowerFlowData(pf, sys)
+    before = _lcc_state(ac)
+    @test_logs (:warn, r"guess") match_mode = :any load_outputs!(
+        ac, write_outputs(mktempdir(), dc, sys), sys)
+    @test _lcc_state(ac) == before
+
+    # The LCC datasets of an AC artifact do not change DC data: the load ends in the same state
+    # as a load of the artifact without them.
+    no_lcc = mktempdir()
+    cp(dir, no_lcc; force = true)
+    path = joinpath(no_lcc, "outputs.json")
+    document = JSON3.read(read(path, String), Dict{String, Any})
+    lcc_entries = PF.entry_name.(PF.LCC_OUTPUT_TYPES)
+    filter!(d -> !(d["entry_type"] in lcc_entries), document["models"][1]["datasets"])
+    write(path, JSON3.write(document))
+    dc_pf = DCPowerFlow(; time_steps = 2)
+    dc_full = PowerFlowData(dc_pf, sys)
+    dc_lcc_start = _lcc_state(dc_full)
+    load_outputs!(dc_full, dir, sys)
+    dc_stripped = PowerFlowData(dc_pf, sys)
+    load_outputs!(dc_stripped, no_lcc, sys)
+    @test isequal(_load_state(dc_full), _load_state(dc_stripped))
+    @test _lcc_state(dc_full) == dc_lcc_start
+end
+
+@testset "load_outputs! maps the LCC state by name" begin
+    sys = system_from_openapi(
+        PFP.PowerModelsData(joinpath(TEST_DATA_DIR, "case5_2_lcc.raw"));
+        runchecks = false,
+    )
+    pf = ACPowerFlow(; time_steps = 2)
+    source = PowerFlowData(pf, sys)
+    solve_power_flow!(source)
+    @test all(PF.get_converged(source))
+    @test PF.get_lcc_count(source) == 2
+    # The two LCCs differ, so a copy by position gives wrong values.
+    @test any(a -> a[1, :] != a[2, :], _lcc_state(source))
+
+    names = copy(PF.get_lcc_names(source))
+    expected = _lcc_state(source)
+
+    # An artifact with the LCC rows in reverse order. A copy of `data` is unsafe (it holds
+    # factorization handles), so reverse `source` in place.
+    reverse!(PF.get_lcc_names(source))
+    for T in PF.LCC_OUTPUT_TYPES
+        reverse!(PF.output_array(T, source); dims = 1)
+    end
+    dir = write_outputs(mktempdir(), source, sys)
+
+    target = PowerFlowData(pf, sys)
+    @test PF.get_lcc_names(target) == names
+    @test PF.get_lcc_names(source) == reverse(names)
+    load_outputs!(target, dir, sys)
+    @test _lcc_state(target) == expected
+    for (T, array) in zip(PF.LCC_OUTPUT_TYPES, expected), (i, name) in enumerate(names)
+        j = findfirst(==(name), PF.get_lcc_names(source))
+        @test PF.output_array(T, target)[i, :] == PF.output_array(T, source)[j, :]
+        @test PF.output_array(T, target)[i, :] == array[i, :]
+    end
+end
+
+@testset "load_outputs! LCC state errors" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    source = PowerFlowData(pf, sys)
+    solve_power_flow!(source)
+    dir = write_outputs(mktempdir(), source, sys)
+
+    # Names that differ from the target's LCC names.
+    target = PowerFlowData(pf, sys)
+    PF.get_lcc_names(target)[1] = "other_lcc"
+    before = (_lcc_state(target), _load_state(target))
+    @test_throws r"differ from the LCCs.*other_lcc" load_outputs!(target, dir, sys)
+    @test isequal((_lcc_state(target), _load_state(target)), before)
+
+    # A partial set of the four datasets.
+    partial = mktempdir()
+    cp(dir, partial; force = true)
+    path = joinpath(partial, "outputs.json")
+    document = JSON3.read(read(path, String), Dict{String, Any})
+    filter!(
+        d -> d["entry_type"] != "PowerFlowLCCRectifierTap",
+        document["models"][1]["datasets"],
+    )
+    write(path, JSON3.write(document))
+    target = PowerFlowData(pf, sys)
+    before = (_lcc_state(target), _load_state(target))
+    @test_throws r"some but not all LCC state rows.*PowerFlowLCCRectifierTap" load_outputs!(
+        target, partial, sys)
+    @test isequal((_lcc_state(target), _load_state(target)), before)
+end

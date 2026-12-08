@@ -11,7 +11,7 @@ end
 # Each branch dataset row, found by name on its axis, equals the `branch_output_rows` row.
 # A branch with no row in a circuit group must hold zero flow.
 function _test_branch_datasets(reader, data)
-    groups = PF.get_groups(PF.branch_output_rows(data))
+    groups = PF.branch_output_rows(data)
     n_datasets = 0
     for U in unique(first.(keys(groups)))
         component_type = string(nameof(U))
@@ -170,7 +170,7 @@ end
     data = PowerFlowData(pf, sys)
     solve_power_flow!(data)
     @test !haskey(
-        PF.get_groups(PF.branch_output_rows(data)),
+        PF.branch_output_rows(data),
         (PSY.ThreeWindingTransformer, 2),
     )
     @test_throws r"Circuit 2 of ThreeWindingTransformer \"HV-LV-MV-i_1\" is available.*network reduction" write_outputs(
@@ -224,7 +224,7 @@ end
     data_open = PowerFlowData(DCPowerFlow(), sys_open)
     solve_power_flow!(data_open)
     @test !haskey(
-        PF.get_groups(PF.branch_output_rows(data_open)),
+        PF.branch_output_rows(data_open),
         (PSY.ThreeWindingTransformer, 3),
     )
     reader_open = IS.open_outputs_reader(write_outputs(mktempdir(), data_open, sys_open))
@@ -264,4 +264,27 @@ end
     @test_throws IS.DataFormatError write_outputs(dir, data, sys)
     doc = IS.read_outputs_document(joinpath(dir, "outputs.json"))
     @test IS.get_status(doc) == IS.Simulation.RunStatus.FAILED
+end
+
+@testset "write_outputs writes the LCC state of AC data" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false)
+    data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
+    solve_power_flow!(data)
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+    labels = vec(IS.get_labels(IS.read_axis_data(reader, "model", "TwoTerminalLCCLine")))
+    @test labels == PF.get_lcc_names(data)
+    for T in PF.LCC_OUTPUT_TYPES
+        (values, _) = IS.read_dataset(
+            reader, "model", PF.entry_name(T), "TwoTerminalLCCLine")
+        @test values == PF.output_array(T, data)
+    end
+end
+
+@testset "write_outputs writes no LCC state for DC data" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false)
+    data = PowerFlowData(DCPowerFlow(), sys)
+    solve_power_flow!(data)
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+    @test !any(PF.has_output(T, data) for T in PF.LCC_OUTPUT_TYPES)
+    @test !any(k -> k[2] == "TwoTerminalLCCLine", IS.list_datasets(reader, "model"))
 end
