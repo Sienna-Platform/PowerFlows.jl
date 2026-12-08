@@ -1,0 +1,267 @@
+import PowerOutputSchemas
+
+_branch_datasets(reader) =
+    [k for k in IS.list_datasets(reader, "model") if startswith(k[1], "PowerFlowBranch")]
+
+function _check_power_convention(dir)
+    document = JSON3.read(read(joinpath(dir, "outputs.json"), String), Dict{String, Any})
+    return PowerOutputSchemas.check_power_convention(document)
+end
+
+# Each branch dataset row, found by name on its axis, equals the `branch_output_rows` row.
+# A branch with no row in a circuit group must hold zero flow.
+function _test_branch_datasets(reader, data)
+    groups = PF.get_groups(PF.branch_output_rows(data))
+    n_datasets = 0
+    for U in unique(first.(keys(groups)))
+        component_type = string(nameof(U))
+        labels = vec(IS.get_labels(IS.read_axis_data(reader, "model", component_type)))
+        @test issorted(labels)
+        for circuit in PF._branch_circuits(U), T in PF.BRANCH_OUTPUT_TYPES
+            if PF.has_output(T, data)
+                (values, _) = IS.read_dataset(
+                    reader, "model", PF.entry_name(T), component_type;
+                    meta = PF._branch_meta(U, circuit))
+                expected = zeros(size(values))
+                if haskey(groups, (U, circuit))
+                    group = groups[(U, circuit)]
+                    for (i, name) in enumerate(PF.get_names(group))
+                        expected[findfirst(==(name), labels), :] =
+                            PF.output_array(T, group)[i, :]
+                    end
+                end
+                @test values == expected
+                n_datasets += 1
+            end
+        end
+    end
+    @test n_datasets == length(_branch_datasets(reader))
+end
+
+function _divergent_step_data(sys)
+    data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
+    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 10.0
+    PF.get_bus_reactive_power_withdrawals(data)[:, 2] .*= 10.0
+    @test_logs(
+        (:error, r"did not converge in"),
+        match_mode = :any,
+        min_level = Logging.Error,
+        solve_power_flow!(data)
+    )
+    return data
+end
+
+@testset "write_outputs, AC polar, 2 steps on c_sys14" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
+    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.1
+    solve_power_flow!(data)
+    dir = write_outputs(mktempdir(), data, sys)
+
+    reader = IS.open_outputs_reader(dir)
+    @test isnothing(_check_power_convention(dir))
+    for T in PF.BUS_OUTPUT_TYPES
+        if PF.has_output(T, data)
+            (values, axis_names) =
+                IS.read_dataset(reader, "model", PF.entry_name(T), "ACBus")
+            @test values == PF.output_array(T, data)
+            @test axis_names == ["ACBus", "time_step"]
+        end
+    end
+    @test !any(
+        k -> k[1] in ("PowerFlowLossFactors", "PowerFlowVoltageStabilityFactors"),
+        IS.list_datasets(reader, "model"),
+    )
+    (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged", "")
+    @test converged == [true, true]
+    stats = IS.read_table(reader, "model", "solver_stats")
+    @test stats.iterations == PF.get_iterations(data)
+    @test stats.converged == [true, true]
+    @test stats.time_step == [PF.get_time_step_map(data)[t] for t in 1:2]
+    settings = IS.get_settings(IS.get_model(reader, "model"))
+    @test settings["base_power"] == PSY.get_base_power(sys, u"NU")
+    @test settings["network_resolution"] == "nodal"
+    @test settings["formulation"] == "ACPolarPowerFlow"
+    @test settings["solver"] == "NewtonRaphsonACPowerFlow"
+    @test settings["time_step_count"] == 2
+    @test IS.get_status(IS.get_document(reader)) ==
+          IS.Simulation.RunStatus.SUCCESSFULLY_FINALIZED
+    _test_branch_datasets(reader, data)
+
+    IS.validate_components(reader, "model", sys.data)
+    source_data_uuid = IS.get_source_data_uuid(IS.get_model(reader, "model"))
+    bundle = joinpath(dir, IS.system_bundle_dirname(source_data_uuid))
+    reloaded = PSY.from_file(bundle)
+    IS.validate_components(reader, "model", reloaded.data)
+    PSY.set_system_uuid!(reloaded, Base.UUID(source_data_uuid))
+    @test PSY.get_system_uuid(reloaded) == PSY.get_system_uuid(sys)
+
+    @test_throws ArgumentError write_outputs(dir, data, sys)
+end
+
+@testset "write_outputs with a time axis" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
+    solve_power_flow!(data)
+    start = DateTime(2024, 1, 1)
+    dir = write_outputs(mktempdir(), data, sys, start, Hour(1))
+    reader = IS.open_outputs_reader(dir)
+    (_, axis_names) =
+        IS.read_dataset(reader, "model", "PowerFlowVoltageAngle", "ACBus")
+    @test axis_names == ["ACBus", "time"]
+    @test IS.get_timestamps(IS.read_axis_data(reader, "model", "time")) ==
+          [start, start + Hour(1)]
+
+    dir_day = write_outputs(mktempdir(), data, sys, start, Day(1))
+    reader_day = IS.open_outputs_reader(dir_day)
+    @test IS.get_timestamps(IS.read_axis_data(reader_day, "model", "time")) ==
+          [start, start + Day(1)]
+    result = @test_throws MethodError write_outputs(mktempdir(), data, sys, start, Month(1))
+    @test result.value.f === write_outputs
+end
+
+@testset "write_outputs settings name the solver, tolerance and iteration cap" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPolarPowerFlow{TrustRegionACPowerFlow}(;
+        solution_parameters = SolutionParameters(; tol = 1e-7, maxIterations = 17),
+    )
+    data = PowerFlowData(pf, sys)
+    solve_power_flow!(data)
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+    settings = IS.get_settings(IS.get_model(reader, "model"))
+    @test settings["formulation"] == "ACPolarPowerFlow"
+    @test settings["solver"] == "TrustRegionACPowerFlow"
+    @test settings["tolerance"] == 1e-7
+    @test settings["max_iterations"] == 17
+
+    dc = PowerFlowData(PTDFDCPowerFlow(), sys)
+    solve_power_flow!(dc)
+    reader_dc = IS.open_outputs_reader(write_outputs(mktempdir(), dc, sys))
+    settings_dc = IS.get_settings(IS.get_model(reader_dc, "model"))
+    @test settings_dc["solver"] == "PTDFDCPowerFlow"
+    @test !haskey(settings_dc, "tolerance")
+    @test !haskey(settings_dc, "max_iterations")
+end
+
+@testset "write_outputs writes loss and voltage stability factors" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(
+        ACPowerFlow(;
+            time_steps = 2,
+            calculate_loss_factors = true,
+            calculate_voltage_stability_factors = true,
+        ),
+        sys,
+    )
+    solve_power_flow!(data)
+    dir = write_outputs(mktempdir(), data, sys)
+    @test isnothing(_check_power_convention(dir))
+    reader = IS.open_outputs_reader(dir)
+    (loss, _) = IS.read_dataset(reader, "model", "PowerFlowLossFactors", "ACBus")
+    @test loss == PF.get_loss_factors(data)
+    (stability, _) =
+        IS.read_dataset(reader, "model", "PowerFlowVoltageStabilityFactors", "ACBus")
+    @test stability == PF.get_voltage_stability_factors(data)
+end
+
+@testset "write_outputs errors for an available 3W circuit that a reduction removed" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "case10_radial_series_reductions")
+    pf = ACPowerFlow(; network_reductions = PNM.NetworkReduction[PNM.RadialReduction()])
+    data = PowerFlowData(pf, sys)
+    solve_power_flow!(data)
+    @test !haskey(
+        PF.get_groups(PF.branch_output_rows(data)),
+        (PSY.ThreeWindingTransformer, 2),
+    )
+    @test_throws r"Circuit 2 of ThreeWindingTransformer \"HV-LV-MV-i_1\" is available.*network reduction" write_outputs(
+        mktempdir(), data, sys)
+end
+
+@testset "write_outputs, DC with a three-winding transformer" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "case10_radial_series_reductions")
+    data = PowerFlowData(DCPowerFlow(; time_steps = 2), sys)
+    PF.get_bus_active_power_injections(data)[:, 2] .*= 0.5
+    solve_power_flow!(data)
+    dir = write_outputs(mktempdir(), data, sys)
+
+    reader = IS.open_outputs_reader(dir)
+    @test isnothing(_check_power_convention(dir))
+    entries = Set(first.(IS.list_datasets(reader, "model")))
+    for name in (
+        "PowerFlowVoltageMagnitude",
+        "PowerFlowReactivePowerInjection",
+        "PowerFlowReactivePowerWithdrawal",
+        "PowerFlowReactivePowerConstantCurrentWithdrawal",
+        "PowerFlowReactivePowerConstantImpedanceWithdrawal",
+        "PowerFlowBranchReactivePowerFromTo",
+        "PowerFlowBranchReactivePowerToFrom",
+    )
+        @test !(name in entries)
+    end
+    (angles, _) = IS.read_dataset(reader, "model", "PowerFlowVoltageAngle", "ACBus")
+    @test angles == PF.get_bus_angles(data)
+    (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged", "")
+    @test converged == [true, true]
+    metas = [k[3] for k in _branch_datasets(reader) if k[2] == "ThreeWindingTransformer"]
+    @test sort(unique(metas)) == ["circuit_1", "circuit_2", "circuit_3"]
+    _test_branch_datasets(reader, data)
+    IS.validate_components(reader, "model", sys.data)
+end
+
+@testset "write_outputs, DC, three-winding transformers on PSS/E systems" begin
+    sys = PSB.build_system(PSB.PSSEParsingTestSystems, "pti_case16_complete_sys")
+    @test length(PSY.get_components(PSY.ThreeWindingTransformer, sys)) == 2
+    data = PowerFlowData(DCPowerFlow(), sys)
+    solve_power_flow!(data)
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+    _test_branch_datasets(reader, data)
+    IS.validate_components(reader, "model", sys.data)
+
+    sys_open =
+        deepcopy(PSB.build_system(PSB.PSSEParsingTestSystems, "pti_frankenstein_20_sys"))
+    tx = first(PSY.get_components(PSY.ThreeWindingTransformer, sys_open))
+    PSY.set_available!(PSY.get_circuits(tx)[3], false)
+    data_open = PowerFlowData(DCPowerFlow(), sys_open)
+    solve_power_flow!(data_open)
+    @test !haskey(
+        PF.get_groups(PF.branch_output_rows(data_open)),
+        (PSY.ThreeWindingTransformer, 3),
+    )
+    reader_open = IS.open_outputs_reader(write_outputs(mktempdir(), data_open, sys_open))
+    metas = [
+        k[3] for k in _branch_datasets(reader_open) if k[2] == "ThreeWindingTransformer"
+    ]
+    @test sort(unique(metas)) == ["circuit_1", "circuit_2", "circuit_3"]
+    (flows, _) = IS.read_dataset(
+        reader_open, "model", "PowerFlowBranchActivePowerFromTo",
+        "ThreeWindingTransformer"; meta = "circuit_3")
+    @test all(iszero, flows)
+    _test_branch_datasets(reader_open, data_open)
+end
+
+@testset "write_outputs with a step that did not converge" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = _divergent_step_data(sys)
+    @test PF.get_converged(data) == [true, false]
+    dir = write_outputs(mktempdir(), data, sys)
+
+    reader = IS.open_outputs_reader(dir)
+    (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged", "")
+    @test converged == [true, false]
+    @test IS.read_table(reader, "model", "solver_stats").converged == [true, false]
+    @test IS.get_status(IS.get_document(reader)) ==
+          IS.Simulation.RunStatus.SUCCESSFULLY_FINALIZED
+end
+
+@testset "write_outputs marks the run FAILED when the bundle write throws" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    solve_power_flow!(data)
+    dir = mktempdir()
+    bundle = joinpath(dir, IS.system_bundle_dirname(string(PSY.get_system_uuid(sys))))
+    mkpath(bundle)
+    touch(joinpath(bundle, "system.json"))
+    @test_throws IS.DataFormatError write_outputs(dir, data, sys)
+    doc = IS.read_outputs_document(joinpath(dir, "outputs.json"))
+    @test IS.get_status(doc) == IS.Simulation.RunStatus.FAILED
+end

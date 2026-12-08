@@ -601,6 +601,7 @@ function _segment_flow_entry(
         imag(S_ft),
         imag(S_tf),
         imag(S_ft) + imag(S_tf),
+        segment,
     ))
 end
 
@@ -634,6 +635,7 @@ function _segment_flow_entry(
         imag(S_ft),
         imag(S_tf),
         imag(S_ft_series) + imag(S_tf_series),
+        segment,
     ))
 end
 
@@ -1787,7 +1789,7 @@ function _post_process_flows(
     for (arc_tuple, ix) in arc_lookup
         push!(
             result,
-            BranchFlowEntry((
+            ArcFlowEntry((
                 "$(arc_tuple[1])-$(arc_tuple[2])",
                 arc_tuple[1],
                 arc_tuple[2],
@@ -1817,7 +1819,6 @@ function _post_process_flows(
     time_step::Int = 1,
 )
     nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
-    arc_lookup = get_arc_lookup(data)
     # The direct maps carry each 3WT circuit on its star-point arc, so there is no separate
     # three-winding map to count or iterate.
     n_branches =
@@ -1825,6 +1826,42 @@ function _post_process_flows(
         length(keys(PNM.get_reverse_parallel_branch_map(nrd))) +
         length(keys(PNM.get_reverse_series_branch_map(nrd)))
     result = BranchFlowResults(n_branches)
+    for (flow_entry, ix_arc) in _all_branch_flow_entries(
+        data,
+        arc_P_from_to,
+        arc_Q_from_to,
+        arc_P_to_from,
+        arc_Q_to_from,
+        arc_P_losses,
+        time_step,
+    )
+        push!(result, flow_entry)
+        result.angle_diff[result.count] = arc_angle_diff[ix_arc]
+    end
+    @assert result.count == n_branches
+    return result
+end
+
+"""Per-branch flow entries for every arc in the direct, parallel and series branch maps, each
+paired with the row of its arc in `get_arc_lookup(data)`."""
+function _all_branch_flow_entries(
+    data::PowerFlowData,
+    arc_P_from_to::Vector{Float64},
+    arc_Q_from_to::Vector{Float64},
+    arc_P_to_from::Vector{Float64},
+    arc_Q_to_from::Vector{Float64},
+    arc_P_losses::Vector{Float64},
+    time_step::Int,
+)
+    nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
+    arc_lookup = get_arc_lookup(data)
+    out = Tuple{BranchFlowEntry, Int}[]
+    sizehint!(
+        out,
+        length(PNM.get_reverse_direct_branch_map(nrd)) +
+        length(PNM.get_reverse_parallel_branch_map(nrd)) +
+        length(PNM.get_reverse_series_branch_map(nrd)),
+    )
     # PERF: type instability.
     # if unrolled, inner call could be resolved at compile time in many cases.
     for map in [
@@ -1846,13 +1883,11 @@ function _post_process_flows(
                 arc_P_losses,
                 time_step,
             )
-                push!(result, flow_entry)
-                result.angle_diff[result.count] = arc_angle_diff[ix_arc]
+                push!(out, (flow_entry, ix_arc))
             end
         end
     end
-    @assert result.count == n_branches
-    return result
+    return out
 end
 
 """Non-AC: distribute pre-computed arc-level flows to individual branches.
@@ -1928,6 +1963,7 @@ function _distribute_arc_flows!(
             Q_from_to,
             Q_to_from,
             0.0,
+            arc_entry,
         )),
     )
     return entries
@@ -1956,6 +1992,7 @@ function _distribute_arc_flows!(
             Q_from_to,
             Q_to_from,
             0.0,
+            arc_entry,
         )),
     )
     return entries

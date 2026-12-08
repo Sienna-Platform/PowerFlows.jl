@@ -1,0 +1,208 @@
+"""
+Bus names in `PowerFlowData` row order. After a network reduction, each row holds its
+representative bus.
+"""
+function bus_axis_labels(data::PowerFlowData, sys::PSY.System)
+    bus_lookup = get_bus_lookup(data)
+    labels = Vector{String}(undef, length(bus_lookup))
+    for (number, row) in bus_lookup
+        labels[row] = PSY.get_name(PSY.get_bus(sys, number))
+    end
+    return labels
+end
+
+"""
+`PowerFlowData` rows of the buses that `labels` name (bus names or bus numbers). A bus that a
+network reduction merged into another bus maps to the row of that representative bus. Throw an
+error if a bus has no row, for example because a network reduction removed it.
+"""
+bus_row_index(data::PowerFlowData, sys::PSY.System, labels::Vector{String}) =
+    first(_bus_rows(data, sys, labels))
+
+# The rows of `bus_row_index`, and per label whether the bus is the representative of its row.
+function _bus_rows(data::PowerFlowData, sys::PSY.System, labels::Vector{String})
+    (_, names) = IS.resolve_component_axis(sys, PSY.ACBus, labels)
+    bus_lookup = get_bus_lookup(data)
+    reverse_bus_search_map =
+        PNM.get_reverse_bus_search_map(get_network_reduction_data(data))
+    rows = Vector{Int}(undef, length(names))
+    is_representative = Vector{Bool}(undef, length(names))
+    for (i, name) in enumerate(names)
+        number = PSY.get_number(PSY.get_bus(sys, name))
+        row_number = get(reverse_bus_search_map, number, number)
+        if !haskey(bus_lookup, row_number)
+            error(
+                "Bus label \"$(labels[i])\" (bus $name, number $number) has no row in the " *
+                "power flow data: a network reduction removed it.",
+            )
+        end
+        rows[i] = bus_lookup[row_number]
+        is_representative[i] = row_number == number
+    end
+    return (rows, is_representative)
+end
+
+"""
+Per-branch flows on the system base for one output group. Each matrix is
+`length(names) × n_time_steps`.
+"""
+struct BranchFlowRows
+    names::Vector{String}
+    P_from_to::Matrix{Float64}
+    P_to_from::Matrix{Float64}
+    P_losses::Matrix{Float64}
+    Q_from_to::Matrix{Float64}
+    Q_to_from::Matrix{Float64}
+end
+
+function BranchFlowRows(names::Vector{String}, n_time_steps::Int)
+    n = length(names)
+    return BranchFlowRows(
+        names,
+        zeros(n, n_time_steps),
+        zeros(n, n_time_steps),
+        zeros(n, n_time_steps),
+        zeros(n, n_time_steps),
+        zeros(n, n_time_steps),
+    )
+end
+
+get_names(rows::BranchFlowRows) = rows.names
+
+output_array(::Type{PowerFlowBranchActivePowerFromTo}, rows::BranchFlowRows) =
+    rows.P_from_to
+output_array(::Type{PowerFlowBranchActivePowerToFrom}, rows::BranchFlowRows) =
+    rows.P_to_from
+output_array(::Type{PowerFlowBranchActivePowerLoss}, rows::BranchFlowRows) = rows.P_losses
+output_array(::Type{PowerFlowBranchReactivePowerFromTo}, rows::BranchFlowRows) =
+    rows.Q_from_to
+output_array(::Type{PowerFlowBranchReactivePowerToFrom}, rows::BranchFlowRows) =
+    rows.Q_to_from
+
+"""
+Per-branch flows grouped by `(component type, circuit index)`. A two-terminal branch has circuit
+index 1. A `ThreeWindingTransformer` has one group per circuit index 1..3, with rows named by
+the transformer.
+"""
+struct BranchOutputRows
+    groups::OrderedDict{Tuple{DataType, Int}, BranchFlowRows}
+end
+
+get_groups(rows::BranchOutputRows) = rows.groups
+
+_branch_output_key(segment::PSY.ACTransmission) =
+    ((typeof(segment), 1), PSY.get_name(segment))
+
+function _branch_output_key(segment::PNM.ThreeWindingTransformerCircuit)
+    transformer = PNM.get_transformer(segment)
+    return (
+        (typeof(transformer), PNM.get_winding_number(segment)),
+        PSY.get_name(transformer),
+    )
+end
+
+_arc_active_power_losses(losses::Matrix{Float64}, ::PowerFlowData, time_step::Int) =
+    losses[:, time_step]
+
+# AC data stores no arc losses; the AC traversal recomputes them from voltages.
+function _arc_active_power_losses(::Nothing, data::PowerFlowData, time_step::Int)
+    return get_arc_active_power_flow_from_to(data)[:, time_step] .+
+           get_arc_active_power_flow_to_from(data)[:, time_step]
+end
+
+function _output_branch_flow_entries(data::PowerFlowData, time_step::Int)
+    return _all_branch_flow_entries(
+        data,
+        get_arc_active_power_flow_from_to(data)[:, time_step],
+        get_arc_reactive_power_flow_from_to(data)[:, time_step],
+        get_arc_active_power_flow_to_from(data)[:, time_step],
+        get_arc_reactive_power_flow_to_from(data)[:, time_step],
+        _arc_active_power_losses(get_arc_active_power_losses(data), data, time_step),
+        time_step,
+    )
+end
+
+# Reduction equivalents (e.g. Ward) have no PSY branch. Their arcs either stand alone or
+# share an arc with a real branch, whose row would then also carry the equivalent's flow.
+function _check_branch_arcs(data::PowerFlowData)
+    nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
+    arc_lookup = get_arc_lookup(data)
+    for arc in keys(PNM.get_added_arc_impedance_map(nrd))
+        if haskey(arc_lookup, arc) || haskey(arc_lookup, reverse(arc))
+            error(
+                "Arc $arc holds a network-reduction equivalent with no PSY branch. " *
+                "Branch outputs need a label axis for equivalents, which is not supported yet.",
+            )
+        end
+    end
+    for arc in keys(arc_lookup)
+        if !(
+            haskey(PNM.get_direct_branch_map(nrd), arc) ||
+            haskey(PNM.get_parallel_branch_map(nrd), arc) ||
+            haskey(PNM.get_series_branch_map(nrd), arc)
+        )
+            error(
+                "Arc $arc has no PSY branch: it is a network-reduction equivalent. " *
+                "Branch outputs need a label axis for equivalents, which is not supported yet.",
+            )
+        end
+    end
+    return
+end
+
+"""
+Per-branch flows of all time steps, from the same traversal as `write_results` with
+`FlowReporting.BRANCH_FLOWS`. Throw an error if an arc has no PSY branch.
+"""
+function branch_output_rows(data::PowerFlowData)
+    _check_branch_arcs(data)
+    n_time_steps = length(get_time_step_map(data))
+    entries = [_output_branch_flow_entries(data, t) for t in 1:n_time_steps]
+    names = OrderedDict{Tuple{DataType, Int}, Vector{String}}()
+    for (entry, _) in first(entries)
+        (key, name) = _branch_output_key(entry.segment)
+        push!(get!(Vector{String}, names, key), name)
+    end
+    groups = OrderedDict{Tuple{DataType, Int}, BranchFlowRows}()
+    row_of = Dict{Tuple{DataType, Int}, Dict{String, Int}}()
+    for (key, group_names) in names
+        groups[key] = BranchFlowRows(group_names, n_time_steps)
+        row_of[key] = Dict(name => i for (i, name) in enumerate(group_names))
+    end
+    for (t, step_entries) in enumerate(entries)
+        for (entry, _) in step_entries
+            (key, name) = _branch_output_key(entry.segment)
+            group = groups[key]
+            i = row_of[key][name]
+            group.P_from_to[i, t] = entry.P_from_to
+            group.P_to_from[i, t] = entry.P_to_from
+            group.P_losses[i, t] = entry.P_losses
+            group.Q_from_to[i, t] = entry.Q_from_to
+            group.Q_to_from[i, t] = entry.Q_to_from
+        end
+    end
+    return BranchOutputRows(groups)
+end
+
+"""
+Label axis `"time_step"` with the time step names of `data`, in step order.
+"""
+function time_axis(data::PowerFlowData)
+    time_step_map = get_time_step_map(data)
+    return IS.LabelAxis("time_step", [time_step_map[i] for i in 1:length(time_step_map)])
+end
+
+"""
+Time axis that starts at `initial_timestamp`, with one entry per time step of `data`.
+"""
+function time_axis(
+    data::PowerFlowData,
+    initial_timestamp::Dates.DateTime,
+    resolution::Dates.FixedPeriod,
+)
+    return IS.TimeAxis(
+        initial_timestamp,
+        Dates.Millisecond(resolution),
+        length(get_time_step_map(data)),
+    )
+end

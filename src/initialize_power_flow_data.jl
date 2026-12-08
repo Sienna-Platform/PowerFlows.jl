@@ -1,3 +1,23 @@
+# `removed_buses` from PNM covers merged/radial reductions. Topologically isolated buses are
+# also out of the power flow — excluded from `bus_lookup` with no merge representative — but
+# are not in that set, so a device (e.g. a load) still attached to one would KeyError in the
+# `_get_*` device loops. Fold them in so those loops skip them like any other removed bus.
+function _removed_buses(data::PowerFlowData, sys::PSY.System)
+    nrd = get_network_reduction_data(data)
+    reverse_bus_search_map = PNM.get_reverse_bus_search_map(nrd)
+    bus_lookup = get_bus_lookup(data)
+    return union(
+        PNM.get_removed_buses(nrd),
+        Set(
+            PSY.get_number(b) for b in PSY.get_components(PSY.ACBus, sys) if
+            !haskey(
+                bus_lookup,
+                get(reverse_bus_search_map, PSY.get_number(b), PSY.get_number(b)),
+            )
+        ),
+    )
+end
+
 """
 Sets the fields of a PowerFlowData struct to match the given System.
 """
@@ -13,20 +33,7 @@ function initialize_power_flow_data!(
     bus_reduction_map = PNM.get_bus_reduction_map(nrd)
     bus_lookup = get_bus_lookup(data)
     n_buses = length(bus_lookup)
-    # `removed_buses` from PNM covers merged/radial reductions. Topologically isolated buses are
-    # also out of the power flow — excluded from `bus_lookup` with no merge representative — but
-    # are not in that set, so a device (e.g. a load) still attached to one would KeyError in the
-    # `_get_*` device loops. Fold them in so those loops skip them like any other removed bus.
-    removed_buses = union(
-        PNM.get_removed_buses(nrd),
-        Set(
-            PSY.get_number(b) for b in PSY.get_components(PSY.ACBus, sys) if
-            !haskey(
-                bus_lookup,
-                get(reverse_bus_search_map, PSY.get_number(b), PSY.get_number(b)),
-            )
-        ),
-    )
+    removed_buses = _removed_buses(data, sys)
 
     # bus types, angles, magnitudes
     bus_type = Vector{PSY.ACBusTypes.Value}(undef, n_buses)
