@@ -495,6 +495,8 @@ function load_outputs!(
         for (dest, buffer) in inputs
             copyto!(dest, buffer)
         end
+        # The DC solve reads only constant power, so fold the ZIP rows as the data build does.
+        handle_zip_loads!(data, get_pf(data))
     end
     for (dest, buffer, first_label) in voltages
         for i in eachindex(dest, buffer, first_label)

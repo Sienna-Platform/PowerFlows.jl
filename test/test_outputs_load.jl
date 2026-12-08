@@ -92,6 +92,52 @@ end
     @test all(iszero, PF.get_bus_reactive_power_withdrawals(data2))
 end
 
+@testset "load_outputs! folds the ZIP rows of an AC artifact into DC data" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    load = first(PSY.get_components(PSY.PowerLoad, sys))
+    max_p = PSY.get_max_active_power(load, u"NU")
+    max_q = PSY.get_max_reactive_power(load, u"NU")
+    PSY.remove_component!(sys, load)
+    PSY.add_component!(
+        sys,
+        PSY.StandardLoad(;
+            name = PSY.get_name(load),
+            available = true,
+            bus = PSY.get_bus(load),
+            base_power = PSY.get_base_power(load, u"NU"),
+            constant_active_power = 0.0,
+            constant_reactive_power = 0.0,
+            impedance_active_power = 0.1,
+            impedance_reactive_power = 0.02,
+            current_active_power = 0.05,
+            current_reactive_power = 0.01,
+            max_constant_active_power = max_p,
+            max_constant_reactive_power = max_q,
+            max_impedance_active_power = max_p,
+            max_impedance_reactive_power = max_q,
+            max_current_active_power = max_p,
+            max_current_reactive_power = max_q,
+            input_basis = u"CU",
+        ),
+    )
+    ac = PowerFlowData(ACPowerFlow(), sys)
+    @test !iszero(sum(PF.get_bus_active_power_constant_impedance_withdrawals(ac)))
+    solve_power_flow!(ac)
+    dir = write_outputs(mktempdir(), ac, sys)
+
+    for pf in (DCPowerFlow(), PTDFDCPowerFlow(), vPTDFDCPowerFlow())
+        ref = PowerFlowData(pf, sys)
+        dc = PowerFlowData(pf, sys)
+        load_outputs!(dc, dir, sys)
+        @test isapprox(
+            PF.get_bus_active_power_withdrawals(dc),
+            PF.get_bus_active_power_withdrawals(ref),
+        )
+        @test all(iszero, PF.get_bus_active_power_constant_current_withdrawals(dc))
+        @test all(iszero, PF.get_bus_active_power_constant_impedance_withdrawals(dc))
+    end
+end
+
 function _load_state(data)
     arrays = [
         copy(PF.output_array(T, data)) for

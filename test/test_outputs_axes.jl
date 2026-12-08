@@ -7,30 +7,30 @@ function _test_rows_match_flow_results(rows, flow_results, base_power, time_step
     by_name = Dict(r.flow_name => r for r in eachrow(flow_results))
     n_rows = 0
     for ((U, circuit), group) in rows
-        for (i, name) in enumerate(group.names)
+        for (i, name) in enumerate(PF.get_names(group))
             r = by_name[_flow_row_name(U, name, circuit)]
             @test isapprox(
-                group.P_from_to[i, time_step],
+                PF.output_array(PF.PowerFlowBranchActivePowerFromTo, group)[i, time_step],
                 r.P_from_to / base_power;
                 atol = 1e-9,
             )
             @test isapprox(
-                group.P_to_from[i, time_step],
+                PF.output_array(PF.PowerFlowBranchActivePowerToFrom, group)[i, time_step],
                 r.P_to_from / base_power;
                 atol = 1e-9,
             )
             @test isapprox(
-                group.P_losses[i, time_step],
+                PF.output_array(PF.PowerFlowBranchActivePowerLoss, group)[i, time_step],
                 r.P_losses / base_power;
                 atol = 1e-9,
             )
             @test isapprox(
-                group.Q_from_to[i, time_step],
+                PF.output_array(PF.PowerFlowBranchReactivePowerFromTo, group)[i, time_step],
                 r.Q_from_to / base_power;
                 atol = 1e-9,
             )
             @test isapprox(
-                group.Q_to_from[i, time_step],
+                PF.output_array(PF.PowerFlowBranchReactivePowerToFrom, group)[i, time_step],
                 r.Q_to_from / base_power;
                 atol = 1e-9,
             )
@@ -84,7 +84,8 @@ end
             rows_dc, res_dc["$t"]["flow_results"], PSY.get_base_power(sys, u"NU"), t)
     end
     group = first(values(rows_dc))
-    @test group.P_from_to[:, 2] != group.P_from_to[:, 1]
+    @test PF.output_array(PF.PowerFlowBranchActivePowerFromTo, group)[:, 2] !=
+          PF.output_array(PF.PowerFlowBranchActivePowerFromTo, group)[:, 1]
 end
 
 @testset "bus axis after degree-two reduction" begin

@@ -242,12 +242,15 @@ function _dc_style_artifact(
     dc = PowerFlowData(DCPowerFlow(; time_steps = _POM_HORIZON), sys)
     solve_power_flow!(dc)
     (_, rows) = _pom_rows(data, sys)
-    value(k, e, t, i) =
-        if k == 0
-            nan_angle ? NaN : PF.get_bus_angles(dc)[rows[i], t]
-        else
-            (1 + 0.01e) * PF.output_array(_POM_INPUT_TYPES[k], data)[rows[i], t]
+    function value(k, e, t, i)
+        if !iszero(k)
+            return (1 + 0.01e) * PF.output_array(_POM_INPUT_TYPES[k], data)[rows[i], t]
         end
+        if nan_angle
+            return NaN
+        end
+        return PF.get_bus_angles(dc)[rows[i], t]
+    end
     return _write_pom_artifact(mktempdir(), sys; inputs = true, input_types, value)
 end
 
