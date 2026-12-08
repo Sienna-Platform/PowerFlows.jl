@@ -1,4 +1,4 @@
-# `irreducible_buses`: components whose buses every network reduction keeps.
+# `irreducible_components`: components whose buses every network reduction keeps.
 
 # c_sys14 with two additions the default reductions remove:
 # - bus 15, joined to Bus 3 by a closed zero-impedance switch and to Bus 5 by a line, so the
@@ -77,7 +77,7 @@ _flows_by_arc(data) = Dict(
     sys = _irreducible_test_system()
     for (merged, kept) in zip(
         _irreducible_models(),
-        _irreducible_models(; irreducible_buses = _SWITCH_SELECTOR),
+        _irreducible_models(; irreducible_components = _SWITCH_SELECTOR),
     )
         merged_data = PowerFlowData(merged, sys)
         @test !haskey(PF.get_bus_lookup(merged_data), 15)
@@ -91,15 +91,15 @@ end
 @testset "a kept switch leaves the flows on the other arcs unchanged" begin
     sys = _irreducible_test_system()
     for (merged, kept, tol) in (
-        (DCPowerFlow(), DCPowerFlow(; irreducible_buses = _SWITCH_SELECTOR), 1e-6),
+        (DCPowerFlow(), DCPowerFlow(; irreducible_components = _SWITCH_SELECTOR), 1e-6),
         (
             vPTDFDCPowerFlow(),
-            vPTDFDCPowerFlow(; irreducible_buses = _SWITCH_SELECTOR),
+            vPTDFDCPowerFlow(; irreducible_components = _SWITCH_SELECTOR),
             1e-6,
         ),
         (
             ACPolarPowerFlow(),
-            ACPolarPowerFlow(; irreducible_buses = _SWITCH_SELECTOR),
+            ACPolarPowerFlow(; irreducible_components = _SWITCH_SELECTOR),
             1e-5,
         ),
     )
@@ -126,11 +126,11 @@ end
         PSY.get_component(PSY.DiscreteControlledACBranch, sys, "switch_3_15"),
         false,
     )
-    data = PowerFlowData(DCPowerFlow(; irreducible_buses = _SWITCH_SELECTOR), sys)
+    data = PowerFlowData(DCPowerFlow(; irreducible_components = _SWITCH_SELECTOR), sys)
     @test !_has_arc(data, 3, 15)
 end
 
-@testset "irreducible_buses keeps a radial bus and its shunt" begin
+@testset "irreducible_components keeps a radial bus and its shunt" begin
     sys = _irreducible_test_system()
     reductions() = PNM.NetworkReduction[PNM.RadialReduction()]
     for (removed, kept) in (
@@ -138,14 +138,14 @@ end
             DCPowerFlow(; network_reductions = reductions()),
             DCPowerFlow(;
                 network_reductions = reductions(),
-                irreducible_buses = _SHUNT_SELECTOR,
+                irreducible_components = _SHUNT_SELECTOR,
             ),
         ),
         (
             ACPolarPowerFlow(; network_reductions = reductions()),
             ACPolarPowerFlow(;
                 network_reductions = reductions(),
-                irreducible_buses = _SHUNT_SELECTOR,
+                irreducible_components = _SHUNT_SELECTOR,
             ),
         ),
     )
@@ -163,17 +163,17 @@ end
     terminals = Set(PSY.get_number.((PSY.get_from(arc), PSY.get_to(arc))))
     load = first(PSY.get_components(PSY.PowerLoad, sys))
     pf = DCPowerFlow(;
-        irreducible_buses = PSY.make_selector(PSY.PowerLoad, PSY.get_name(load)),
+        irreducible_components = PSY.make_selector(PSY.PowerLoad, PSY.get_name(load)),
     )
-    protected = PNM.get_irreducible_bus_numbers(sys, PF._irreducible_bus_selector(pf))
+    protected = PNM.get_irreducible_bus_numbers(sys, PF._irreducible_component_selector(pf))
     @test terminals ⊆ protected
     @test PSY.get_number(PSY.get_bus(load)) in protected
 end
 
 @testset "the selector survives a rebuild from the model's fields" begin
-    for pf in _irreducible_models(; irreducible_buses = _SHUNT_SELECTOR)
+    for pf in _irreducible_models(; irreducible_components = _SHUNT_SELECTOR)
         T = typeof(pf)
         rebuilt = T(; (fn => getfield(pf, fn) for fn in fieldnames(T))...)
-        @test PF.get_irreducible_buses(rebuilt) == _SHUNT_SELECTOR
+        @test PF.get_irreducible_components(rebuilt) == _SHUNT_SELECTOR
     end
 end
