@@ -107,16 +107,6 @@ function _system_generation_power(
     return bus_power, gen_power
 end
 
-function _reset_gen_power!(
-    sys::System,
-    original_gen_power::Vector{Float64},
-)
-    for (g, og) in
-        zip(get_components(Union{Generator, Source}, sys), original_gen_power)
-        set_active_power!(g, og * u"MW")
-    end
-end
-
 function _check_distributed_slack_consistency(
     subnetworks::Dict{Int, Vector{Int}},
     result_bus_power::Vector{Float64},
@@ -164,17 +154,6 @@ function _check_ds_pf(
         bus_slack_participation_factors,
         original_bus_power,
     )
-
-    solve_and_store_power_flow!(pf, sys)
-    p_solve, _ = _system_generation_power(sys, bus_numbers)
-
-    @test isapprox(p_solve, res["bus_results"][:, :P_gen]; atol = 1e-6, rtol = 0)
-
-    _reset_gen_power!(sys, original_gen_power)
-    # to make sure the reset function is working properly:
-    p_bus_reset, p_gen_reset = _system_generation_power(sys, bus_numbers)
-    @test original_bus_power == p_bus_reset
-    @test original_gen_power == p_gen_reset
 
     @test data.bus_slack_participation_factors[:, 1] == bus_slack_participation_factors
     solve_power_flow!(data)
@@ -1060,7 +1039,7 @@ end
 not the parser's zeroed-status BINIT marker) at a weak PQ bus, tuned so the controlled solve
 snaps the shunt to a NONZERO, non-saturated block count (`block_n = [3]` of 4 available steps)
 while landing inside the [vswlo, vswhi] deadband — exercising the PRIMARY (realizable) branch
-of `write_device_settings!`, not the never-snapped or unrealizable fallback."""
+of `PowerFlows.write_device_settings!`, not the never-snapped or unrealizable fallback."""
 function _make_shunt_snap_system()
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)

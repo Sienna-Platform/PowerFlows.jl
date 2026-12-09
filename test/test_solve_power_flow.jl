@@ -49,31 +49,19 @@ _solved_value_matches(a, b) = isequal(a, b)
     x1 = _calc_x(data, 1)
     # this fails at 1e-6, likely due to the change of the B allocation
     @test LinearAlgebra.norm(result_14 - x1, Inf) <= 3e-6
-    # Test that solve_and_store_power_flow! succeeds
-    solved1 = deepcopy(sys)
-    @test solve_and_store_power_flow!(pf, solved1)
+    bus8_ix = PowerFlows.get_bus_lookup(data)[8]
+    q_max =
+        get_reactive_power_limits(get_component(ThermalStandard, sys, "Bus8"), u"SU").max
 
     # Test that passing check_reactive_power_limits=false is the default and violates limits
-    solved2 = deepcopy(sys)
-    @test solve_and_store_power_flow!(pf, solved2)
-    @test IS.compare_values(_solved_value_matches, solved1, solved2)
-    @test get_reactive_power(get_component(ThermalStandard, solved2, "Bus8"), u"SU") >
-          get_reactive_power_limits(
-        get_component(ThermalStandard, solved2, "Bus8"),
-        u"SU",
-    ).max
+    data2 = PowerFlows.PowerFlowData(pf, sys)
+    @test solve_power_flow!(data2)
+    @test PowerFlows.get_bus_reactive_power_injections(data2)[bus8_ix, 1] > q_max
 
     # Test that passing check_reactive_power_limits=true fixes that
-    solved3 = deepcopy(sys)
-    @test solve_and_store_power_flow!(pf_w_limits, solved3)
-    @test get_reactive_power(get_component(ThermalStandard, solved3, "Bus8"), u"SU") <=
-          get_reactive_power_limits(
-        get_component(ThermalStandard, solved3, "Bus8"),
-        u"SU",
-    ).max
-
-    # Test Newton method
-    @test solve_and_store_power_flow!(pf, deepcopy(sys))
+    data3 = PowerFlows.PowerFlowData(pf_w_limits, sys)
+    @test solve_power_flow!(data3)
+    @test PowerFlows.get_bus_reactive_power_injections(data3)[bus8_ix, 1] <= q_max
 
     # Test enforcing the reactive power limits in closer detail
     set_reactive_power!(get_component(PowerLoad, sys, "Bus4"), 0.0 * u"SU")
@@ -89,10 +77,16 @@ function test_ac_line_configurations(ACSolver)
     pf = ACPowerFlow{ACSolver}(; correct_bustypes = true)
     line = get_component(Line, sys, "Line4")
     PSY.set_available!(line, false)
-    solve_and_store_power_flow!(pf, sys)
-    @test PSY.get_active_power_flow(line, u"SU") == 0.0
+    data = PowerFlows.PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
     test_bus = get_component(PSY.ACBus, sys, "Bus 4")
-    @test isapprox(PSY.get_magnitude(test_bus, u"CU"), 1.002; atol = 1e-3, rtol = 0)
+    bus_ix = PowerFlows.get_bus_lookup(data)[PSY.get_number(test_bus)]
+    @test isapprox(
+        PowerFlows.get_bus_magnitude(data)[bus_ix, 1],
+        1.002;
+        atol = 1e-3,
+        rtol = 0,
+    )
 
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = ACPowerFlow{ACSolver}(; correct_bustypes = true)
@@ -148,7 +142,7 @@ function test_ac_convergence_fail(ACSolver)
     @test_logs(
         (:error, r"did not converge in 1 of 1"),
         match_mode = :any,
-        @test !solve_and_store_power_flow!(pf, pf_sys5_re)
+        @test !solve_power_flow!(PowerFlows.PowerFlowData(pf, pf_sys5_re))
     )
 end
 
@@ -206,28 +200,18 @@ end
     )
 
     pf_bus_result_file = joinpath(TEST_DATA_DIR, "pf_bus_results.csv")
-    pf_gen_result_file = joinpath(TEST_DATA_DIR, "pf_gen_results.csv")
 
-    # remove skip_redistribution once redistribution is working properly.
-    pf = ACPowerFlow(; skip_redistribution = true, correct_bustypes = true)
+    pf = ACPowerFlow(; correct_bustypes = true)
 
-    pf1 = solve_and_store_power_flow!(pf, system)
-    @test pf1
     pf_result_df = solve_power_flow(pf, system)
 
     v_diff, angle_diff, number = psse_bus_results_compare(pf_bus_result_file, pf_result_df)
-    p_diff, q_diff, names = psse_gen_results_compare(pf_gen_result_file, system)
 
     # FIXME temporarily commented out failing tests: see PowerNetworkMatrices.jl issue 215.
-    base_power = get_base_power(system, u"NU")
     # @test norm(v_diff, Inf) < DIFF_INF_TOLERANCE # fails badly
     @test norm(v_diff, 2) / length(v_diff) < DIFF_L2_TOLERANCE
     # @test norm(angle_diff, Inf) < DIFF_INF_TOLERANCE # fails badly.
     @test norm(angle_diff, 2) / length(angle_diff) < DIFF_L2_TOLERANCE
-    @test norm(p_diff, Inf) < DIFF_INF_TOLERANCE * base_power
-    @test norm(p_diff, 2) / length(p_diff) < DIFF_L2_TOLERANCE
-    @test sum(q_diff) < DIFF_INF_TOLERANCE * base_power
-    @test norm(q_diff, 2) / length(q_diff) < DIFF_L2_TOLERANCE
 end
 
 function test_ac_multiple_sources_at_ref(ACSolver)
@@ -239,13 +223,17 @@ function test_ac_multiple_sources_at_ref(ACSolver)
     s2 = _add_simple_source!(sys, b, -0.5, -0.1)
 
     pf = ACPowerFlow{ACSolver}(; correct_bustypes = true)
-    @test solve_and_store_power_flow!(pf, sys)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    PowerFlows.update_system!(sys, data)
 
     #Create power mismatch, test for error
     set_active_power!(s1, -0.4 * u"SU")
+    data = PowerFlowData(ACPowerFlow{ACSolver}(), sys)
+    @test solve_power_flow!(data)
     @test_throws ErrorException(
         "Sources do not match P and/or Q requirements for reference bus.",
-    ) solve_and_store_power_flow!(ACPowerFlow{ACSolver}(), sys)
+    ) PowerFlows.update_system!(sys, data)
 end
 
 @testset "AC Multiple sources at ref" begin
@@ -266,13 +254,17 @@ function test_ac_multiple_sources_at_pv(ACSolver)
 
     pf = ACPowerFlow{ACSolver}(; correct_bustypes = true)
 
-    @test solve_and_store_power_flow!(pf, sys)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    PowerFlows.update_system!(sys, data)
 
     #Create power mismatch, test for error
     set_reactive_power!(s3, -0.5 * u"SU")
-    @test_throws ErrorException("Sources do not match Q requirements for PV bus.") solve_and_store_power_flow!(
-        pf,
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    @test_throws ErrorException("Sources do not match Q requirements for PV bus.") PowerFlows.update_system!(
         sys,
+        data,
     )
 end
 
@@ -291,7 +283,9 @@ function test_ac_source_and_non_source_at_ref(ACSolver)
 
     pf = ACPowerFlow{ACSolver}()
 
-    @test solve_and_store_power_flow!(pf, sys)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    PowerFlows.update_system!(sys, data)
     @test isapprox(get_active_power(s1, u"SU"), 0.5; atol = 0.001)
     @test isapprox(get_reactive_power(s1, u"SU"), 0.1; atol = 0.001)
 end
@@ -314,7 +308,9 @@ function test_ac_source_and_non_source_at_pv(ACSolver)
 
     pf = ACPowerFlow{ACSolver}(; correct_bustypes = true)
 
-    @test solve_and_store_power_flow!(pf, sys)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    PowerFlows.update_system!(sys, data)
     @test isapprox(get_active_power(s2, u"SU"), 0.5; atol = 0.001)
     @test isapprox(get_reactive_power(s2, u"SU"), 1.1; atol = 0.001)
 end
@@ -735,7 +731,8 @@ end
 
 function check_lcc_consistency(
     lcc::PSY.TwoTerminalLCCLine,
-    lcc_results::DataFrame;
+    lcc_results::DataFrame,
+    data::PowerFlowData;
     base_power::Float64 = 100.0,
 )
     @assert nrow(lcc_results) == 1
@@ -745,13 +742,31 @@ function check_lcc_consistency(
     @test lcc_results[1, :bus_to] == lcc_arc[2]
     @test lcc_results[1, :line_name] == PSY.get_name(lcc)
 
-    @test lcc_results[1, :rectifier_delay_angle] ==
-          PSY.get_rectifier_delay_angle(lcc)
-    @test lcc_results[1, :inverter_extinction_angle] ==
-          PSY.get_inverter_extinction_angle(lcc)
-    @test lcc_results[1, :rectifier_tap] == PSY.get_rectifier_tap_setting(lcc)
-    @test lcc_results[1, :inverter_tap] == PSY.get_inverter_tap_setting(lcc)
-    @test lcc_results[1, :P_from_to] == base_power .* PSY.get_active_power_flow(lcc, u"SU")
+    @test isapprox(
+        lcc_results[1, :rectifier_delay_angle],
+        PowerFlows.get_lcc_rectifier_thyristor_angle(data)[1, 1];
+        atol = 1e-8,
+    )
+    @test isapprox(
+        lcc_results[1, :inverter_extinction_angle],
+        PowerFlows.get_lcc_inverter_thyristor_angle(data)[1, 1];
+        atol = 1e-8,
+    )
+    @test isapprox(
+        lcc_results[1, :rectifier_tap],
+        PowerFlows.get_lcc_rectifier_tap(data)[1, 1];
+        atol = 1e-8,
+    )
+    @test isapprox(
+        lcc_results[1, :inverter_tap],
+        PowerFlows.get_lcc_inverter_tap(data)[1, 1];
+        atol = 1e-8,
+    )
+    @test isapprox(
+        lcc_results[1, :P_from_to],
+        base_power * data.lcc.arc_active_power_flow_from_to[1, 1];
+        atol = 1e-6,
+    )
     return
 end
 
@@ -759,15 +774,17 @@ end
     sys, lcc = simple_lcc_system()
     pf = ACPowerFlow()
     lcc_results = solve_power_flow(pf, sys)["lcc_results"]
-    solve_and_store_power_flow!(pf, sys)
-    check_lcc_consistency(lcc, lcc_results)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    check_lcc_consistency(lcc, lcc_results, data)
 
     # repeat with a different setpoint
     sys, lcc = simple_lcc_system()
     PSY.set_power_transfer_setpoint!(lcc, -0.25 * u"CU")
     lcc_results = solve_power_flow(pf, sys)["lcc_results"]
-    solve_and_store_power_flow!(pf, sys)
-    check_lcc_consistency(lcc, lcc_results)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    check_lcc_consistency(lcc, lcc_results, data)
 
     # could add one with 2+ LCCs.
 end
@@ -817,22 +834,9 @@ function test_lcc_ac_solver(ACSolver)
         data.bus_reactive_power_injections[1];
         atol = 1e-5, rtol = 0,
     )
-    solve_and_store_power_flow!(pf, sys)
-
-    @test get_active_power_flow(lcc, u"SU") ==
-          data.lcc.arc_active_power_flow_from_to[1, 1]
 
     # The reverse-flow (p_set = -25) and zero-flow (p_set = 0) sub-cases
     # are skipped for RobustHomotopyPowerFlow.
-    #
-    # Reverse flow: after `solve_and_store_power_flow!` writes converged
-    # tap settings back to the PSY component, the next PowerFlowData
-    # inherits those taps. Starting RH from the previous solve's
-    # converged-but-now-stale taps with the residual reoriented
-    # (setpoint_at_rectifier flipped to false) puts the homotopy in a
-    # narrow basin that the second-order method can't navigate within
-    # the default iteration budget. NR/TR/LM solve directly from those
-    # same starting taps without trouble.
     #
     # Zero flow (p_set = 0): I_dc → 0 collapses the LCC's contribution
     # to the Jacobian — the (tap_r, tap_i) columns of J go to zero
@@ -856,11 +860,6 @@ function test_lcc_ac_solver(ACSolver)
         data.lcc.arc_active_power_flow_to_from[1, 1];
         atol = 1e-6, rtol = 0,
     )
-
-    solve_and_store_power_flow!(pf, sys)
-
-    @test get_active_power_flow(lcc, u"SU") ==
-          data.lcc.arc_active_power_flow_from_to[1, 1]
 
     PSY.set_power_transfer_setpoint!(lcc, 0.0 * u"CU")
     data = PowerFlowData(pf, sys)
@@ -981,7 +980,7 @@ end
         correct_bustypes = true,
         distribute_slack_proportional_to_headroom = true,
     )
-    @test solve_and_store_power_flow!(pf, sys)
+    @test solve_power_flow!(PowerFlowData(pf, sys))
     hybrid = PSY.get_component(PSY.HybridSystem, sys, "all_hybrid")
     PSY.set_output_active_power_limits!(hybrid, nothing)
     @test_throws r"all_hybrid" PowerFlowData(pf, sys)

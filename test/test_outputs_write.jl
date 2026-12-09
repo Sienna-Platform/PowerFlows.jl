@@ -347,5 +347,5 @@ end
     @test_throws r"\"tap_1_2\" sits in a parallel or series group.*time step" write_outputs(
         mktempdir(), data, sys)
     PF.write_device_settings!(sys, data)
-    @test write_outputs(mktempdir(), data, sys) isa String
+    @test isdir(write_outputs(mktempdir(), data, sys))
 end

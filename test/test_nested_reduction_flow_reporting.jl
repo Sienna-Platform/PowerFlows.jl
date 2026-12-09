@@ -154,17 +154,6 @@ _ac_pf(; kwargs...) = PF.ACPowerFlow(; network_reductions = _degree_two(), kwarg
         df = solve_power_flow(pf, sys, PF.FlowReporting.BRANCH_FLOWS)["1"]["flow_results"]
         @test Set(df.flow_name) == Set(["L13a", "L13b", "L32"])
     end
-
-    # The chain's interior bus voltage is recovered on write-back.
-    sys2 = _nested_reduction_system(:parallel_in_series)
-    solve_and_store_power_flow!(_ac_pf(), sys2)
-    b3 = PSY.get_component(PSY.ACBus, sys2, "b3")
-    full_b3 = filter(
-        row -> row.bus_number == 3,
-        solve_power_flow(PF.ACPowerFlow(), sys2)["bus_results"],
-    )
-    @test isapprox(PSY.get_magnitude(b3, u"CU"), full_b3[1, :Vm]; atol = 1e-6)
-    @test isapprox(PSY.get_angle(b3), full_b3[1, :θ]; atol = 1e-6)
 end
 
 # `:series_in_parallel` nests a chain inside a parallel group (two levels); `:nested` adds a
@@ -217,17 +206,6 @@ _NESTED_PARALLEL_SHAPES = (:series_in_parallel, :nested)
         for row in eachrow(joined)
             @test isapprox(row.P_from_to, row.P_from_to_1; atol = 1e-3)
         end
-    end
-
-    # The chain interiors' bus voltages are recovered on write-back.
-    sys2 = _nested_reduction_system(shape)
-    solve_and_store_power_flow!(_ac_pf(), sys2)
-    full_bus = solve_power_flow(PF.ACPowerFlow(), sys2)["bus_results"]
-    for name in ("b3", "b4")
-        bus = PSY.get_component(PSY.ACBus, sys2, name)
-        full_row = filter(row -> row.bus_number == PSY.get_number(bus), full_bus)
-        @test isapprox(PSY.get_magnitude(bus, u"CU"), full_row[1, :Vm]; atol = 1e-6)
-        @test isapprox(PSY.get_angle(bus), full_row[1, :θ]; atol = 1e-6)
     end
 
     # Arc-level reporting reports the equivalent arc by design: the whole nest collapses to

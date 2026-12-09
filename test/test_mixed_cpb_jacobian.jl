@@ -79,9 +79,11 @@ end
 
     function _build_mixed_x(sys)
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}()
-        @test PF.solve_and_store_power_flow!(pf_polar, sys)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_mixed = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}()
         data = PF.PowerFlowData(pf_mixed, sys)
+        _load_solved_state!(data, data_polar)
         R = PF.ACMixedCPBResidual(data, 1)
         x = Vector{Float64}(undef, length(R.Rv))
         PF.mixed_initial_state!(x, data, R.bus_state_offset, 1)
@@ -111,10 +113,12 @@ end
             impedance_pq = (1.5, 0.8),
         )
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}(; correct_bustypes = true)
-        @test PF.solve_and_store_power_flow!(pf_polar, sys)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_mixed = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(;
             correct_bustypes = true)
         data = PF.PowerFlowData(pf_mixed, sys)
+        _load_solved_state!(data, data_polar)
         R = PF.ACMixedCPBResidual(data, 1)
         x = Vector{Float64}(undef, length(R.Rv))
         PF.mixed_initial_state!(x, data, R.bus_state_offset, 1)
@@ -127,10 +131,12 @@ end
         settings = SolutionParameters(; validate_voltage_magnitudes = false)
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
             correct_bustypes = correct_bustypes, solution_parameters = settings)
-        @test PF.solve_and_store_power_flow!(pf_polar, sys)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_mixed = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(;
             correct_bustypes = correct_bustypes, solution_parameters = settings)
         data = PF.PowerFlowData(pf_mixed, sys)
+        _load_solved_state!(data, data_polar)
         R = PF.ACMixedCPBResidual(data, 1)
         x = Vector{Float64}(undef, length(R.Rv))
         PF.mixed_initial_state!(x, data, R.bus_state_offset, 1)

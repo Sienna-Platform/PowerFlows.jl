@@ -204,7 +204,7 @@ end
         );
         runchecks = false,
     )
-    pf = ACPowerFlow(; skip_redistribution = true, correct_bustypes = true)
+    pf = ACPowerFlow(; correct_bustypes = true)
     data = PowerFlowData(pf, system)
     Yb = ComplexF64.(Matrix(data.power_network_matrix.data))
     Yrec = Matrix(PF._restamp_ybus(PF._arc_params(data)))
@@ -376,8 +376,7 @@ end
     )
         sys = _zero_impedance_transformer_system()
         pf_kwargs = (;
-            network_reductions = reductions, skip_redistribution = true,
-            correct_bustypes = true,
+            network_reductions = reductions, correct_bustypes = true,
         )
         nr = ACPowerFlow(; pf_kwargs...)
         data_nr = PowerFlowData(nr, sys)
@@ -436,8 +435,7 @@ end
             reduce_reactive_power_injectors = false,
         )]
     pf_kwargs = (;
-        network_reductions = reductions, skip_redistribution = true,
-        correct_bustypes = true,
+        network_reductions = reductions, correct_bustypes = true,
     )
     nr = ACPowerFlow(; pf_kwargs...)
     data_nr = PowerFlowData(nr, sys)
@@ -1098,11 +1096,10 @@ end
 
     # Sanity: the limit actually binds (PV→PQ switch really happens) — Bus8 reactive output
     # lands at (or below) its upper reactive limit in the NR reference solve.
-    solved_nr = deepcopy(_build_sys14_qlim())
-    @test solve_and_store_power_flow!(pf_nr, solved_nr)
-    @test get_reactive_power(get_component(ThermalStandard, solved_nr, "Bus8"), u"SU") <=
-          get_reactive_power_limits(
-        get_component(ThermalStandard, solved_nr, "Bus8"), u"SU").max + 1e-6
+    bus8 = get_component(ThermalStandard, sys_nr, "Bus8")
+    q_max8 = get_reactive_power_limits(bus8, u"SU").max
+    ix8 = PF.get_bus_lookup(data_nr)[get_number(get_bus(bus8))]
+    @test PF.get_bus_reactive_power_injections(data_nr)[ix8, 1] <= q_max8 + 1e-6
 
     for variant in (:decoupled, :fixed_jacobian)
         @testset "$variant" begin
@@ -1122,13 +1119,7 @@ end
                 atol = TIGHT_TOLERANCE, rtol = 0)
             @test isapprox(x_fd, x_nr; atol = TIGHT_TOLERANCE, rtol = 0)
 
-            # Reactive limit at Bus8 is respected in the FD store-back too.
-            solved_fd = deepcopy(_build_sys14_qlim())
-            @test solve_and_store_power_flow!(pf_fd, solved_fd)
-            @test get_reactive_power(
-                get_component(ThermalStandard, solved_fd, "Bus8"), u"SU") <=
-                  get_reactive_power_limits(
-                get_component(ThermalStandard, solved_fd, "Bus8"), u"SU").max + 1e-6
+            @test PF.get_bus_reactive_power_injections(data_fd)[ix8, 1] <= q_max8 + 1e-6
         end
     end
 end

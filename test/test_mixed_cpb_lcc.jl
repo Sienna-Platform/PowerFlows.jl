@@ -2,7 +2,7 @@ function _mixed_lcc_settings()
     return SolutionParameters(; validate_voltage_magnitudes = false)
 end
 
-# Map the polar-converged solution stored in `sys` into the MCPB state vector
+# Map the polar-converged solution into the MCPB state vector
 # and assert the residual (bus current rows + 4 LCC tail rows) is ~0. Mirrors
 # `test_mixed_cpb_residual.jl`'s "zero at polar solution" pattern, but on an
 # LCC fixture so the LCC current accumulation (step 4) and tail residuals
@@ -15,12 +15,14 @@ function _mixed_lcc_residual_norm(
         correct_bustypes = correct_bustypes,
         solution_parameters = _mixed_lcc_settings(),
     )
-    @test PF.solve_and_store_power_flow!(pf_polar, sys)
+    data_polar = PF.PowerFlowData(pf_polar, sys)
+    @test PF.solve_power_flow!(data_polar)
     pf_mixed = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(;
         correct_bustypes = correct_bustypes,
         solution_parameters = _mixed_lcc_settings(),
     )
     data = PF.PowerFlowData(pf_mixed, sys)
+    _load_solved_state!(data, data_polar)
     R = PF.ACMixedCPBResidual(data, 1)
     x = Vector{Float64}(undef, length(R.Rv))
     PF.mixed_initial_state!(x, data, R.bus_state_offset, 1)

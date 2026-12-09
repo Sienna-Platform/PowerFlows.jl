@@ -10,8 +10,8 @@ considers_reactive_power(::AbstractDCPowerFlow) = false
 
 _contributes_active_power(::PowerFlowEvaluationModel, source::PSY.StaticInjection) =
     contributes_active_power(source)
-# A lowered DC network injects the converter's power itself; the stored `active_power` is that
-# solution (written back on store), so counting it again would double the converter's P.
+# A lowered DC network injects the converter power itself. The input `active_power` would
+# count the same power again, so the converter gives no active power to the bus injection.
 _contributes_active_power(pf::AbstractACPowerFlow, ::PSY.InterconnectingConverter) =
     !get_solution_parameters(pf).model_dc_network
 
@@ -491,23 +491,6 @@ function _normalize_slack_bustype(
     end
     _warn_slack_demoted_to_pq(pf, bus_name)
     return PSY.ACBusTypes.PQ
-end
-
-"""Whether a solved bus type should be written back onto the `PSY.ACBus`.
-
-`data.bus_type` holds the NORMALIZED type, so a SLACK bus legitimately solves as PV
-(`_normalize_slack_bustype`). Writing that back would erase the ISW designation, and
-`_area_slack_buses` reads it from the bus, so the area would silently de-enroll from
-interchange control on the next `PowerFlowData` build. A SLACK→PQ demotion is still
-written back: it mirrors the PV→PQ Q-limit flip and is already warned about."""
-function _bustype_write_back_needed(
-    bus_bt::PSY.ACBusTypes.Value,
-    solved_bt::PSY.ACBusTypes.Value,
-)
-    if bus_bt == PSY.ACBusTypes.SLACK && solved_bt == PSY.ACBusTypes.PV
-        return false
-    end
-    return bus_bt != solved_bt
 end
 
 function _initialize_bus_data!(

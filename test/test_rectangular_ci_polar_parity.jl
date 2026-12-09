@@ -136,19 +136,8 @@ end
 end
 
 @testset "Rectangular CI polar parity: generator reactive redistribution" begin
-    sys_p = PSB.build_system(PSB.PSITestSystems, "c_sys5")
-    sys_r = deepcopy(sys_p)
-    @test PF.solve_and_store_power_flow!(
-        ACPowerFlow{NewtonRaphsonACPowerFlow}(), sys_p)
-    @test PF.solve_and_store_power_flow!(
-        ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
-            solution_parameters = _rect_parity_settings()), sys_r)
-    for g_p in get_components(Generator, sys_p)
-        g_r = get_component(typeof(g_p), sys_r, get_name(g_p))
-        @test isapprox(
-            get_reactive_power(g_p, u"SU"), get_reactive_power(g_r, u"SU");
-            atol = RECT_PARITY_ATOL)
-    end
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
+    _rect_polar_parity(sys, sys)
 end
 
 @testset "Rectangular CI polar parity: multi-period (same network, no time-varying loads)" begin

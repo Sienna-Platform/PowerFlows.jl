@@ -1067,23 +1067,16 @@ end
     @test PowerFlows.get_control_inner_solve_count(data_off) == 0
 end
 
-@testset "discrete control: device-settings write-back" begin
-    # A controlled solve moves devices; solve_and_store writes the solved settings back
-    # into the system so the stored branch flows stay self-consistent with the device
-    # state (write_power_flow_solution! recomputes flows from the system components and
-    # asserts they match the stored moved-device flows). Write-back is therefore automatic
-    # when controls are active.
+@testset "discrete control: solved tap moves to a discrete level" begin
     sys = _make_solvable_tap_shunt_system()
-    tx0 = first(PSY.get_components(PSY.TwoWindingTransformer, sys))
-    tap_before = PSY.get_tap(PSY.get_circuit(tx0))
-    levels =
-        PowerFlowData(
-            ACPolarPowerFlow(; control_discrete_devices = true), sys,
-        ).controlled_devices.voltage_taps[1].levels
     pf = ACPolarPowerFlow(; control_discrete_devices = true)
-    @test solve_and_store_power_flow!(pf, sys)
-    @test PSY.get_tap(PSY.get_circuit(tx0)) != tap_before   # the fixture regulates away from tap = 1.0
-    @test PSY.get_tap(PSY.get_circuit(tx0)) in levels       # the written tap is a valid discrete level
+    data = PowerFlowData(pf, sys)
+    levels = data.controlled_devices.voltage_taps[1].levels
+    @test solve_power_flow!(data)
+    res = PowerFlows.get_controlled_device_results(data)
+    row = only(eachrow(res[res.family .== "TransformerCircuit", :]))
+    @test row.final != row.initial   # the fixture regulates away from tap = 1.0
+    @test row.final in levels
 end
 
 @testset "discrete control: write-back survives a Line sharing the transformer's name" begin
@@ -1105,7 +1098,9 @@ end
             angle_limits = (min = -pi / 2, max = pi / 2), input_basis = u"CU"),
     )
     pf = ACPolarPowerFlow(; control_discrete_devices = true)
-    @test solve_and_store_power_flow!(pf, sys)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    PowerFlows.write_device_settings!(sys, data)
 end
 
 @testset "write-back round-trips the API shunt convention" begin
@@ -1131,26 +1126,17 @@ end
     @test PowerFlows.current_parameter(d2) ≈ solved atol = 1e-9
 end
 
-@testset "write-back hits the primary API shunt branch on a genuine snap" begin
-    # _make_shunt_snap_system's weak bus needs 3 of 4 discrete steps to reach the
-    # deadband, so the controlled solve snaps block_n to a nonzero, non-saturated
-    # count. Unlike the never-snapped fixture above, this exercises the PRIMARY
-    # (realizable) branch of write_device_settings!, not the fallback.
+@testset "controlled solve snaps a switched shunt to a nonzero block count" begin
+    # _make_shunt_snap_system's weak bus needs 3 of 4 discrete steps to reach the deadband.
     sys = _make_shunt_snap_system()
-    sa0 = first(PSY.get_components(PSY.SwitchedAdmittance, sys))
-    @test isnothing(PSY.get_solved_admittance(sa0))   # API convention, not the BINIT marker
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; control_discrete_devices = true)
     data = PowerFlowData(pf, sys)
     @test PowerFlows.solve_power_flow!(data)
     d = first(PowerFlows.get_controlled_devices(data).shunts)
     @test !iszero(sum(d.block_n))
-    PowerFlows.write_device_settings!(sys, data)
-    sa = PSY.get_component(PSY.SwitchedAdmittance, sys, d.name)
-    @test isnothing(PSY.get_solved_admittance(sa))
-    @test PSY.get_number_engaged(sa) == d.block_n
-    data2 = PowerFlowData(pf, sys)
-    d2 = first(PowerFlows.get_controlled_devices(data2).shunts)
-    @test PowerFlows.current_parameter(d2) ≈ d.current atol = 1e-9
+    res = PowerFlows.get_controlled_device_results(data)
+    row = only(eachrow(res[res.family .== "SwitchedAdmittance", :]))
+    @test row.final ≈ d.current atol = 1e-9
 end
 
 @testset "sub-noise secant samples do not freeze devices" begin
@@ -1994,7 +1980,7 @@ end
     @test solve_power_flow!(data)
     d = only(data.controlled_devices.flow_taps)
     @test d.current != d.initial
-    @test solve_and_store_power_flow!(pf, sys)
+    PowerFlows.write_device_settings!(sys, data)
     @test PSY.get_tap(circuit) == d.current
     @test iszero(PSY.get_alpha(circuit))
 
@@ -2004,7 +1990,7 @@ end
     @test solve_power_flow!(data)
     d = only(data.controlled_devices.phase_shifters)
     @test !iszero(d.current)
-    @test solve_and_store_power_flow!(pf, sys)
+    PowerFlows.write_device_settings!(sys, data)
     @test PSY.get_alpha(circuit) == d.current
     @test PSY.get_tap(circuit) ≈ 1.05
     # Re-enrolling from the written-back system starts at the solved angle.
