@@ -288,3 +288,64 @@ end
     @test !any(PF.has_output(T, data) for T in PF.LCC_OUTPUT_TYPES)
     @test !any(k -> k[2] == "TwoTerminalLCCLine", IS.list_datasets(reader, "model"))
 end
+
+# The recompute of a direct-branch row from the PSY component, as before the solved arc flows.
+_recomputed_entries(data, time_step) =
+    PF._recomputed_branch_flow_entries(data, time_step)
+
+@testset "write_outputs, AC direct-branch rows hold the solved arc flows of a moved tap" begin
+    sys = _make_solvable_tap_shunt_system()
+    data = PowerFlowData(ACPolarPowerFlow(; control_discrete_devices = true), sys)
+    solve_power_flow!(data)
+    @test all(PF.get_converged(data))
+    results = PF.get_controlled_device_results(data)
+    tap_result = only(eachrow(results[results.family .== "TransformerCircuit", :]))
+    @test tap_result.final != tap_result.initial
+    dir = write_outputs(mktempdir(), data, sys)
+
+    reader = IS.open_outputs_reader(dir)
+    arc_lookup = PF.get_arc_lookup(data)
+    ix = arc_lookup[(1, 2)]
+    for (T, stored) in (
+        (PF.PowerFlowBranchActivePowerFromTo, PF.get_arc_active_power_flow_from_to(data)),
+        (PF.PowerFlowBranchActivePowerToFrom, PF.get_arc_active_power_flow_to_from(data)),
+        (PF.PowerFlowBranchReactivePowerFromTo,
+            PF.get_arc_reactive_power_flow_from_to(data)),
+        (PF.PowerFlowBranchReactivePowerToFrom,
+            PF.get_arc_reactive_power_flow_to_from(data)),
+    )
+        (values, _) = IS.read_dataset(
+            reader, "model", PF.entry_name(T), "TwoWindingTransformer")
+        labels =
+            vec(IS.get_labels(IS.read_axis_data(reader, "model", "TwoWindingTransformer")))
+        @test values[findfirst(==("tap_1_2"), labels), 1] == stored[ix, 1]
+    end
+    (losses, _) = IS.read_dataset(
+        reader, "model", "PowerFlowBranchActivePowerLoss", "TwoWindingTransformer")
+    @test only(losses) ==
+          PF.get_arc_active_power_flow_from_to(data)[ix, 1] +
+          PF.get_arc_active_power_flow_to_from(data)[ix, 1]
+
+    (entry, _) = only(
+        filter(
+            e -> PSY.get_name(e[1].segment) == "tap_1_2",
+            _recomputed_entries(data, 1),
+        ),
+    )
+    @test abs(entry.P_from_to - PF.get_arc_active_power_flow_from_to(data)[ix, 1]) > 1e-3
+end
+
+@testset "write_outputs errors for a moved tap in a parallel group" begin
+    sys = _make_solvable_tap_shunt_system()
+    b1 = PSY.get_component(PSY.ACBus, sys, "bus_1")
+    b2 = PSY.get_component(PSY.ACBus, sys, "bus_2")
+    _add_simple_line!(sys, b1, b2, 1e-2, 1e-1, 0.0)
+    data = PowerFlowData(ACPolarPowerFlow(; control_discrete_devices = true), sys)
+    solve_power_flow!(data)
+    @test all(PF.get_converged(data))
+    @test !isempty(PNM.get_parallel_branch_map(PF.get_network_reduction_data(data)))
+    @test_throws r"\"tap_1_2\" sits in a parallel or series group.*time step" write_outputs(
+        mktempdir(), data, sys)
+    PF.write_device_settings!(sys, data)
+    @test write_outputs(mktempdir(), data, sys) isa String
+end

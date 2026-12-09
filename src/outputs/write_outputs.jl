@@ -105,6 +105,13 @@ _written_bus_array(::Type{T}, data::PowerFlowData, ::PSY.System) where {T} =
     output_array(T, data)
 _written_bus_array(T::Type{PowerFlowHVDCNetPower}, data::PowerFlowData, sys::PSY.System) =
     output_array(T, data) .- _lcc_vsc_fixed_power(data, sys)
+# The artifact row `PowerFlowActivePowerInjection` excludes InterconnectingConverter power. The
+# data row holds it only when the model counts converters as injections.
+_written_bus_array(
+    T::Type{PowerFlowActivePowerInjection},
+    data::PowerFlowData,
+    sys::PSY.System,
+) = output_array(T, data) .- get_bus_converter_active_power(data)
 
 # The fixed LCC and VSC bus injections that DC `data` holds in `bus_hvdc_net_power`. Zero for
 # AC data, which models LCC and VSC in the solve.
@@ -194,7 +201,8 @@ voltages, the bus input rows, the branch flows per concrete branch type, the los
 stability factors when `data` holds them, the LCC taps and thyristor angles of AC data with
 LCCs, the per-step `PowerFlowConverged` flag, and the
 `solver_stats` table. Power values are on the system base. `PowerFlowHVDCNetPower` holds the
-generic two-terminal HVDC power only, without the LCC and VSC power. The model settings name
+generic two-terminal HVDC power only, without the LCC and VSC power. `PowerFlowActivePowerInjection`
+excludes the InterconnectingConverter power. The model settings name
 the formulation and the solver, and for AC data the tolerance and the iteration cap.
 
 Without `initial_timestamp` and `resolution`, the time axis is the label axis `"time_step"`
@@ -207,7 +215,9 @@ did not converge has `PowerFlowConverged` false and its values can be NaN. `load
 on NaN values. A reader of this artifact for injections needs the nine bus input rows.
 DC data has no reactive power and no voltage magnitude outputs. Throw an `ArgumentError` when
 `dir` already holds an artifact. Throw an error when a network reduction removed an available
-three-winding transformer circuit. Return `dir`.
+three-winding transformer circuit, or when a controlled device in a parallel or series group has a
+solved setting that differs from its PSY value. AC rows of direct branches hold the solved arc
+flows. Return `dir`.
 """
 function write_outputs(dir::AbstractString, data::PowerFlowData, sys::PSY.System)
     return _write_outputs(dir, data, sys, time_axis(data))
@@ -263,6 +273,7 @@ function _write_outputs(
         end
     end
 
+    _check_controls_in_groups(data, sys)
     groups = branch_output_rows(data)
     n_time_steps = length(get_time_step_map(data))
     for (U, names) in _branch_axis_names(groups)

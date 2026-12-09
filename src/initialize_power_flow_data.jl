@@ -68,6 +68,16 @@ function initialize_power_flow_data!(
     # Broadcast seeds every column from the snapshot; time-varying callers (PSI, prepare_ts_data!)
     # overwrite columns afterward. An unfilled column would solve as zero, not the snapshot.
     data.bus_active_power_injections .= bus_active_power_injections
+    converter_active_power = zeros(Float64, n_buses)
+    _get_converter_injections!(
+        pf,
+        converter_active_power,
+        bus_lookup,
+        reverse_bus_search_map,
+        removed_buses,
+        sys,
+    )
+    data.bus_converter_active_power .= converter_active_power
     data.bus_reactive_power_injections .= bus_reactive_power_injections
 
     # bus active power range and per-generator headroom for headroom-proportional

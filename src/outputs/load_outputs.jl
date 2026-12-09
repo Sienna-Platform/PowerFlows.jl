@@ -49,6 +49,39 @@ function _dataset_axis_names(
     return IS.get_axis_names(datasets[findfirst(d -> IS.dataset_key(d) == key, datasets)])
 end
 
+# The values are stored on the system base of the model, and the load does not convert them.
+function _check_base_power(reader::IS.OutputsReader, model_name::String, sys::PSY.System)
+    settings = IS.get_settings(IS.get_model(reader, model_name))
+    if !haskey(settings, "base_power")
+        error(
+            "Model $model_name of the artifact at $(IS.get_directory(reader)) has no " *
+            "base_power setting. The load cannot check the system base of its values.",
+        )
+    end
+    artifact_base = Float64(settings["base_power"])
+    system_base = PSY.get_base_power(sys, u"NU")
+    if !isapprox(artifact_base, system_base; rtol = 1e-12)
+        error(
+            "Model $model_name has base_power $artifact_base, but the system has " *
+            "base_power $system_base. The load does not convert values between bases.",
+        )
+    end
+    return
+end
+
+_check_no_off_area_loads(::PowerFlowData) = nothing
+function _check_no_off_area_loads(data::ACPowerFlowData)
+    loads = get_pristine_off_area_loads(get_area_interchange_data(data))
+    if !isempty(loads)
+        error(
+            "The power flow data has $(length(loads)) off-area load records " *
+            "(first: \"$(get_off_area_load_name(first(loads)))\"). Bus rows cannot rebuild per-load " *
+            "off-area records, so the call cannot load injections. Use `injections = false`.",
+        )
+    end
+    return
+end
+
 const BusAxisCache = Dict{String, Tuple{Vector{String}, Vector{Int}, Vector{Bool}}}
 
 # Values of `entry` on its one `U` axis as a `n_labels × n_time_steps` matrix, and the name of
@@ -183,7 +216,8 @@ function _read_bus_input(
 end
 
 # Inverse of `_written_bus_array`: DC `data` also holds the fixed LCC and VSC injections in
-# `bus_hvdc_net_power`, from its own model.
+# `bus_hvdc_net_power`, from its own model. Data that counts converters as injections also
+# holds their power in the active injection row.
 _loaded_bus_array!(::Type, buffer::Matrix{Float64}, ::PowerFlowData, ::PSY.System) = buffer
 function _loaded_bus_array!(
     ::Type{PowerFlowHVDCNetPower},
@@ -192,6 +226,16 @@ function _loaded_bus_array!(
     sys::PSY.System,
 )
     buffer .+= _lcc_vsc_fixed_power(data, sys)
+    return buffer
+end
+
+function _loaded_bus_array!(
+    ::Type{PowerFlowActivePowerInjection},
+    buffer::Matrix{Float64},
+    data::PowerFlowData,
+    sys::PSY.System,
+)
+    buffer .+= get_bus_converter_active_power(data)
     return buffer
 end
 
@@ -302,6 +346,16 @@ function _read_bus_voltage(
             )
         end
     end
+    for t in axes(first_label, 2), row in axes(first_label, 1)
+        if seeds(bus_type[row, t]) && iszero(first_label[row, t])
+            error(
+                "Dataset $entry of model $model_name has no value for bus " *
+                "\"$(bus_axis_labels(data, sys)[row])\" at time step " *
+                "\"$(get_time_step_map(data)[t])\". Every row that the dataset seeds " *
+                "needs one.",
+            )
+        end
+    end
     return (buffer, first_label)
 end
 
@@ -392,8 +446,11 @@ that `data` uses must be in the model and must give a value for every bus row of
 on buses that one reduced row represents add. A POM artifact needs the nine per-bus input rows
 for this. `PowerFlowHVDCNetPower` holds the generic two-terminal HVDC power only. The call adds
 the LCC and VSC power that `data` models as fixed injections (DC data) from `data` itself.
-With `injections = false`, the injection arrays do not change and the call loads
-voltages only.
+When `data` counts InterconnectingConverters as injections, the call also adds their power
+to `PowerFlowActivePowerInjection`, because the artifact row excludes it.
+With `injections = true`, voltage columns of `data` that hold NaN also reset to a flat start
+(angle 0, magnitude 1) before the voltage datasets load. With `injections = false`, the
+injection arrays do not change and the call loads voltages only.
 
 A DC model writes only the active rows. If `data` needs the reactive rows and the model has none
 of them, the call guesses them and logs a warning after the load. Each reactive withdrawal is
@@ -415,7 +472,8 @@ LCC. A model with only some of the four throws an error.
 
 The call reads values as stored (SU, CU, radians). A failed step has `PowerFlowConverged` false
 and can hold NaN. Throw an error for a NaN value, a missing input dataset, a missing row, a bus
-that no row covers, a `reactive_power_factor` outside (0, 1], a mismatch in the time steps, or
+that no row covers, a voltage dataset with no value for a row it seeds, a `base_power` that differs
+from `sys`, off-area load records in `data` with `injections = true`, a `reactive_power_factor` outside (0, 1], a mismatch in the time steps, or
 `execution != 1` for a model without an execution axis. An error leaves `data` unchanged. Return `data`.
 """
 function load_outputs!(
@@ -457,6 +515,7 @@ function load_outputs!(
     end
     model_name = _outputs_model_name(reader, model)
     IS.validate_components(reader, model_name, sys.data)
+    _check_base_power(reader, model_name, sys)
     declared = Set(IS.list_datasets(reader, model_name))
     # Read and check everything before the first change to `data`, so that an error leaves
     # `data` as it was.
@@ -464,6 +523,7 @@ function load_outputs!(
     inputs = Pair{Matrix{Float64}, Matrix{Float64}}[]
     guess = false
     if injections
+        _check_no_off_area_loads(data)
         guess = _guesses_reactive(declared, data, model_name)
         tan_angle = tan(acos(reactive_power_factor))
         active = Dict{DataType, Matrix{Float64}}()
@@ -491,7 +551,9 @@ function load_outputs!(
     lcc_states = _read_lcc_states(declared, reader, model_name, data, execution)
 
     if injections
+        converter_power = copy(get_bus_converter_active_power(data))
         clear_injection_data!(data)
+        copyto!(get_bus_converter_active_power(data), converter_power)
         for (dest, buffer) in inputs
             copyto!(dest, buffer)
         end

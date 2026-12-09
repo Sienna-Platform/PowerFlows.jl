@@ -218,6 +218,86 @@ end
         full, dir, sys)
 end
 
+@testset "load_outputs! errors when a voltage dataset misses a seeded row" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "case10_radial_series_reductions")
+    reduced = PowerFlowData(
+        ACPowerFlow(;
+            time_steps = 2,
+            network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
+                reduce_reactive_power_injectors = false,
+            )],
+        ),
+        sys,
+    )
+    solve_power_flow!(reduced)
+    dir = write_outputs(mktempdir(), reduced, sys)
+    full = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
+    @test length(PF.get_bus_lookup(reduced)) < length(PF.get_bus_lookup(full))
+    _test_failed_load_keeps_data(
+        r"PowerFlowVoltageAngle of model model has no value for bus .* at time step",
+        full, dir, sys; injections = false)
+end
+
+@testset "load_outputs! errors when the base power differs" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    data = _solved_two_step_data(pf, sys)
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+    settings = IS.get_settings(only(IS.get_models(IS.get_document(reader))))
+    base = PSY.get_base_power(sys, u"NU")
+    settings["base_power"] = 2 * base
+    _test_failed_load_keeps_data(
+        Regex("base_power $(2 * base), but the system has base_power $base"),
+        PowerFlowData(pf, sys), reader, sys)
+    delete!(settings, "base_power")
+    _test_failed_load_keeps_data(r"no base_power setting",
+        PowerFlowData(pf, sys), reader, sys)
+end
+
+function _converter_mtdc_system()
+    sys = _build_mtdc_system()
+    for (name, p) in (("ic2", 0.3), ("ic3", 0.2))
+        ic = PSY.get_component(PSY.InterconnectingConverter, sys, name)
+        PSY.set_active_power!(ic, p * u"SU")
+    end
+    return sys
+end
+
+@testset "load_outputs! keeps the converter power out of the injection row" begin
+    sys = _converter_mtdc_system()
+    pf_ac = ACPowerFlow(; time_steps = 2)
+    pf_dc = DCPowerFlow(; time_steps = 2)
+    row = PF.PowerFlowActivePowerInjection
+    ac_ref = PowerFlowData(pf_ac, sys)
+    dc_ref = PowerFlowData(pf_dc, sys)
+    converter_power = PF.output_array(row, dc_ref) .- PF.output_array(row, ac_ref)
+    @test !iszero(converter_power)
+
+    dc = PowerFlowData(pf_dc, sys)
+    solve_power_flow!(dc)
+    dir = write_outputs(mktempdir(), dc, sys)
+    ac = PowerFlowData(pf_ac, sys)
+    load_outputs!(ac, dir, sys)
+    # The DC solve rewrites the REF row, so compare the other rows.
+    non_ref = PF.get_bus_type(ac_ref)[:, 1] .!= PSY.ACBusTypes.REF
+    @test PF.output_array(row, ac)[non_ref, :] ≈ PF.output_array(row, ac_ref)[non_ref, :]
+    dc2 = PowerFlowData(pf_dc, sys)
+    load_outputs!(dc2, dir, sys)
+    @test PF.output_array(row, dc2)[non_ref, :] ≈ PF.output_array(row, dc_ref)[non_ref, :]
+
+    # Converter power that differs per time step stays out of the row.
+    stepped = PowerFlowData(pf_dc, sys)
+    ic = PSY.get_component(PSY.InterconnectingConverter, sys, "ic2")
+    PF.add_active_power!(stepped, ic, [0.1, 0.4])
+    @test PF.get_bus_converter_active_power(stepped) !=
+          PF.get_bus_converter_active_power(dc_ref)
+    dir_stepped = write_outputs(mktempdir(), stepped, sys)
+    ac_stepped = PowerFlowData(pf_ac, sys)
+    load_outputs!(ac_stepped, dir_stepped, sys)
+    @test PF.output_array(row, ac_stepped)[non_ref, :] ≈
+          PF.output_array(row, ac_ref)[non_ref, :]
+end
+
 @testset "load_outputs! with several models needs `model`" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = ACPowerFlow(; time_steps = 2)

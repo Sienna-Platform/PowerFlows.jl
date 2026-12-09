@@ -340,6 +340,9 @@ function get_control_numeric_refactor_count(data)
 end
 
 controlled_bus_ix(d::AbstractControlledDevice) = d.controlled_ix
+get_controlled_name(d::AbstractControlledDevice) = d.name
+get_transformer_name(d::ControlledBranch) = d.device_name
+get_circuit_index(d::ControlledBranch) = d.circuit_index
 
 # Results reporting reads the PERSISTED per-ts store, not the live device scalar (which
 # reflects only the solve loop's last-processed time step once time_steps>1). Dispatch, not
