@@ -1684,7 +1684,7 @@ end
     @test PF.n_controlled_areas(data_on) == 2
 
     # Check on the REDUCED network, not the raw `PSY.Arc`: VSC AC terminals are protected as
-    # `irreducible_buses`, but LCC terminals are NOT, so a raw-arc check would keep passing
+    # `irreducible_components`, but LCC terminals are NOT, so a raw-arc check would keep passing
     # even if a future reduction merged an LCC terminal across the boundary.
     bus_lookup = PF.get_bus_lookup(data_on)
     nrd = PF.get_network_reduction_data(data_on)

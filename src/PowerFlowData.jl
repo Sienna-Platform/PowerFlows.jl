@@ -682,8 +682,8 @@ end
 
 # The components whose buses every network reduction keeps for `pf`: those `pf` selects, and the
 # converter AC terminals whatever the solve mode.
-_irreducible_bus_selector(pf::PowerFlowEvaluationModel) =
-    PSY.make_selector(_dc_converter_selector(), get_irreducible_buses(pf))
+_irreducible_component_selector(pf::PowerFlowEvaluationModel) =
+    PSY.make_selector(_dc_converter_selector(), get_irreducible_components(pf))
 
 # `PNM.find_subnetworks(sys)` builds a second, default Ybus only to find the islands; the one
 # already built stores them, keyed by reference bus. A reduced Ybus has reduced bus axes, so
@@ -767,7 +767,7 @@ function PowerFlowData(
     power_network_matrix = PNM.Ybus(
         sys;
         network_reductions = network_reductions,
-        irreducible_buses = _irreducible_bus_selector(pf),
+        irreducible_components = _irreducible_component_selector(pf),
         make_arc_admittance_matrices = true,
         include_constant_impedance_loads = false,
     )
@@ -826,7 +826,7 @@ function PowerFlowData(
     ybus = PNM.Ybus(
         sys;
         network_reductions = network_reductions,
-        irreducible_buses = _irreducible_bus_selector(pf),
+        irreducible_components = _irreducible_component_selector(pf),
         make_arc_admittance_matrices = pf.lossy_flows,
     )
     power_network_matrix = PNM.ABA_Matrix(ybus)
@@ -896,7 +896,7 @@ function PowerFlowData(
     ybus = PNM.Ybus(
         sys;
         network_reductions = network_reductions,
-        irreducible_buses = _irreducible_bus_selector(pf),
+        irreducible_components = _irreducible_component_selector(pf),
     )
     power_network_matrix = PNM.PTDF(ybus)
     aux_network_matrix = PNM.ABA_Matrix(ybus)
@@ -950,7 +950,7 @@ function PowerFlowData(
     ybus = PNM.Ybus(
         sys;
         network_reductions = network_reductions,
-        irreducible_buses = _irreducible_bus_selector(pf),
+        irreducible_components = _irreducible_component_selector(pf),
     )
     # evaluates an empty virtual PTDF
     power_network_matrix = PNM.VirtualPTDF(ybus; linear_solver = get_linear_solver(pf))

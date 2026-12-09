@@ -767,7 +767,7 @@ end
 
 # R3: converter AC terminals must be marked irreducible so network reduction can never remove a
 # VSC/IC bus (a reduced-away terminal would silently drop the converter). The protection set comes
-# from `_dc_converter_selector`, passed to PNM as `irreducible_buses` for every PowerFlowData.
+# from `_dc_converter_selector`, passed to PNM as `irreducible_components` for every PowerFlowData.
 @testset "VSC: converter AC terminals are collected as irreducible buses" begin
     sys, from_no, to_no = _vsc_system(;
         g = 1 / 32.0,
