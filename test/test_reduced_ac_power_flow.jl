@@ -393,6 +393,31 @@ end
     end
 end
 
+@testset "PSS/E export of a solved system with a zero-impedance merged bus" begin
+    # Writing the node's solution back once per member bus is not supported yet (#564), so
+    # `update_system!` names the merge instead of failing on the bus lookup.
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 30, 10)
+    _add_simple_load!(sys, b3, 10, 5)
+    _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
+    _add_simple_line!(sys, b2, b3, 0.0, 0.0, 0.0)
+    pf = PF.ACPowerFlow{NewtonRaphsonACPowerFlow}()
+    exporter = PSSEExporter(sys, :v33, mktempdir())
+    data = PF.PowerFlowData(pf, sys)
+    @test PF.solve_power_flow!(data)
+    surviving = PNM.get_mapped_bus_number(PF.get_network_reduction_data(data), 3)
+    merged = only(setdiff((2, 3), surviving))
+    @test_throws "update_system! does not support bus bus_$merged ($merged), merged into " *
+                 "bus $surviving by a zero-impedance branch." update_exporter!(
+        exporter,
+        data,
+    )
+end
+
 # Two degree-two chains that share an endpoint pair are electrically parallel, so the
 # reduction groups them onto one arc: `parallel_branch_map` holds a group whose members are
 # `BranchesSeries` rather than physical branches. Per-branch reporting therefore has to

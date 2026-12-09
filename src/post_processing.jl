@@ -2229,9 +2229,18 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
     removed_buses = PNM.get_removed_buses(nrd)
     bus_lookup = get_bus_lookup(data)
     for bus in PSY.get_components(PSY.ACBus, sys)
-        # Same rule as `_with_bus_ix`: PNM records ISOLATED buses as removed.
+        # PNM records ISOLATED buses as removed. Unlike `_with_bus_ix`, merged buses are
+        # not mapped to their surviving bus: see #564.
         bus_number = PSY.get_number(bus)
         bus_number in removed_buses && continue
+        surviving_bus = PNM.get_mapped_bus_number(nrd, bus_number)
+        if surviving_bus != bus_number
+            error(
+                "update_system! does not support bus $(PSY.get_name(bus)) " *
+                "($(bus_number)), merged into bus $(surviving_bus) by a " *
+                "zero-impedance branch.",
+            )
+        end
         if !haskey(bus_lookup, bus_number)
             error("Bus $(PSY.get_name(bus)) ($(bus_number)) is not in the power flow.")
         end
