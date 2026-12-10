@@ -89,7 +89,7 @@ function _write_pom_artifact(
         tables = IS.OutputTable[],
     )
     doc = IS.OutputsDocument(
-        "decision",
+        "single",
         IS.ProducerInfo("POM", "test", "julia $(VERSION)"),
         Dict(uuid => bundle),
         [model],

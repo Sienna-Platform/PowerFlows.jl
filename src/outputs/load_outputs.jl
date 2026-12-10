@@ -462,7 +462,7 @@ all reactive rows, the call throws an error. If the model has all of them, the c
 The voltage angles (`PowerFlowVoltageAngle`, else `VoltageAngle`) go into the non-REF rows. The
 voltage magnitudes (`PowerFlowVoltageMagnitude`, else `VoltageMagnitude`) go into the PQ rows.
 Only the label of the representative bus of a reduced row sets its voltage. When the model has
-no voltage dataset, the voltages of `data` do not change.
+no voltage dataset, the voltages of `data` do not change, except for the NaN reset above.
 
 An AC `data` with LCCs also takes the LCC taps and thyristor angles (`PowerFlowLCCRectifierTap`,
 ..., `PowerFlowLCCInverterThyristorAngle`), whatever `injections` is. They are the start state of
@@ -487,7 +487,10 @@ function load_outputs!(
 )
     return load_outputs!(
         data,
-        IS.open_outputs_reader(source),
+        IS.open_outputs_reader(
+            source;
+            check = PowerOutputSchemas.check_power_convention,
+        ),
         sys;
         model = model,
         execution = execution,

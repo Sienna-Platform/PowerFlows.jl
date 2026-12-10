@@ -59,6 +59,7 @@ import LinearAlgebra: norm, normalize!, dot, ldiv!, mul!
 import JSON3
 import SparseArrays
 import InfrastructureSystems as IS
+import PowerOutputSchemas
 import PowerNetworkMatrices as PNM
 import PowerNetworkMatrices: YBUS_ELTYPE
 import KrylovKit

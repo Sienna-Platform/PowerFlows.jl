@@ -62,6 +62,18 @@ end
     _test_load_round_trip(pf, sys)
 end
 
+@testset "load_outputs! rejects a document that breaks the power convention" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = _solved_two_step_data(ACPowerFlow(; time_steps = 2), sys)
+    dir = write_outputs(mktempdir(), data, sys)
+    path = joinpath(dir, "outputs.json")
+    text = read(path, String)
+    @test occursin("\"nodal\"", text)
+    write(path, replace(text, "\"nodal\"" => "\"bogus\""))
+    target = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
+    @test_throws Exception load_outputs!(target, dir, sys)
+end
+
 @testset "load_outputs! with injections = false keeps the injection arrays" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = ACPowerFlow(; time_steps = 2)

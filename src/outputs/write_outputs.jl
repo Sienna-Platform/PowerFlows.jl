@@ -347,7 +347,12 @@ function _write_outputs(
         IS.ProducerInfo("PowerFlows", string(pkgversion(PowerFlows)), "julia $(VERSION)")
     doc = IS.OutputsDocument("power_flow", producer, Dict(uuid => bundle), [model])
 
-    writer = IS.open_outputs_writer(dir, doc; axis_data = axis_data)
+    writer = IS.open_outputs_writer(
+        dir,
+        doc;
+        axis_data = axis_data,
+        check = PowerOutputSchemas.check_power_convention,
+    )
     try
         for (key, array) in dataset_values
             IS.write_values!(writer, OUTPUTS_MODEL_NAME, key, array)

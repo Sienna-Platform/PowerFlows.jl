@@ -15,6 +15,7 @@ LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 PowerMatricesCore = "d468fdeb-a9d8-47d1-a5e6-1c14dd2e267b"
 PowerNetworkMatrices = "bed98974-b02a-5e2f-9fe0-a103f5c450dd"
+PowerOutputSchemas = "7500e09f-30c4-43c4-8caa-f20255187fa3"
 PowerSystems = "bcd98974-b02a-5e2f-9ee0-a103f5c450dd"
 Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
@@ -23,6 +24,7 @@ SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 InfrastructureSystems = {rev = "jd/outputs-network-factors", url = "https://github.com/Sienna-Platform/InfrastructureSystems.jl.git"}
 PowerNetworkMatrices = {rev = "psy6", url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", subdir = "PowerNetworkMatrices.jl"}
 PowerMatricesCore = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "psy6", subdir = "PowerMatricesCore.jl"}
+PowerOutputSchemas = {url = "https://github.com/Sienna-Platform/PowerAnalytics.jl.git", rev = "jd/outputs-network-factors", subdir = "PowerOutputSchemas.jl"}
 PowerSystems = {rev = "jd/outputs-network-factors", url = "https://github.com/Sienna-Platform/PowerSystems.jl.git"}
 
 [compat]
@@ -37,6 +39,7 @@ LinearAlgebra = "1"
 Logging = "1"
 PowerMatricesCore = "0.1"
 PowerNetworkMatrices = "^0.24"
+PowerOutputSchemas = "0.1"
 PowerSystems = "^5.10"
 Printf = "1"
 SparseArrays = "1"
