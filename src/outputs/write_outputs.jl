@@ -162,18 +162,18 @@ function _output_descriptor(
     )
 end
 
+# A type whose labels name no component, such as a three-winding transformer, resolves to no
+# ids, and its axis holds the labels only.
 function _component_axis(sys::PSY.System, ::Type{U}, labels::Vector{String}) where {U}
     (ids, _) = IS.resolve_ids_and_names(sys, U, labels)
-    if isempty(ids) && !isempty(labels)
-        error(
-            "The $U axis resolved to labels without component ids. PowerFlows writes only " *
-            "component names on a component axis, so each label must resolve to an id.",
-        )
-    end
+    has_ids = !isempty(ids)
     component_type = string(nameof(U))
-    axis = IS.ComponentAxis([IS.ComponentAxisColumn(component_type, true)], length(labels))
+    axis = IS.ComponentAxis(
+        [IS.ComponentAxisColumn(component_type, has_ids)],
+        length(labels),
+    )
     axis_data = IS.AxisData(
-        reshape(Vector{Int64}(ids), 1, :),
+        has_ids ? reshape(Vector{Int64}(ids), 1, :) : Matrix{Int64}(undef, 0, 0),
         reshape(copy(labels), 1, :),
     )
     return (axis, axis_data)
