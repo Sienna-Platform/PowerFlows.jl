@@ -83,46 +83,6 @@ function get_active_and_reactive_power_from_generator(gen, units = u"SU")
     return pg, qg
 end
 
-function set_power_flow!(br::PSY.ACTransmission, flow::Complex)
-    PSY.set_active_power_flow!(br, real(flow) * u"SU")
-    PSY.set_reactive_power_flow!(br, imag(flow) * u"SU")
-    return
-end
-
-function set_power_flow!(br::PNM.BranchesParallel, flow::Complex)
-    for segment in br
-        weight = PNM.compute_parallel_multiplier(br, PSY.get_name(segment))
-        set_power_flow!(segment, flow * weight)
-    end
-    return
-end
-
-function set_power_flow!(br::PSY.TwoTerminalLCCLine, flow::Complex)
-    PSY.set_active_power_flow!(br, real(flow) * u"SU")
-    # TwoTerminalLCCLine does not have reactive power flow attributes (even though PFD has Q results)
-    return
-end
-
-# Both transformer families store their flows on a `PSY.TransformerCircuit`; only the way to
-# reach the circuit differs.
-function _set_circuit_power_flow!(circuit::PSY.TransformerCircuit, flow::Complex)
-    PSY.set_active_power_flow!(circuit, real(flow) * u"SU")
-    PSY.set_reactive_power_flow!(circuit, imag(flow) * u"SU")
-    return
-end
-
-set_power_flow!(br::PSY.TwoWindingTransformer, flow::Complex) =
-    _set_circuit_power_flow!(PSY.get_circuit(br), flow)
-
-set_power_flow!(winding::PNM.ThreeWindingTransformerCircuit, flow::Complex) =
-    _set_circuit_power_flow!(PSY.get_circuit(winding), flow)
-
-function set_voltage!(bus::PSY.ACBus, V::Complex)
-    PSY.set_magnitude!(bus, abs(V) * u"CU")
-    PSY.set_angle!(bus, angle(V))
-    return
-end
-
 """Return set of all bus numbers that must be PV: i.e. have an available generator."""
 function must_be_PV(sys::System)
     gen_buses = Set{Int}()

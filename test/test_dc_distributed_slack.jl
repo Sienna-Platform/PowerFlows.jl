@@ -78,32 +78,6 @@ end
     @test isempty(PF.get_computed_gspf(data))
 end
 
-@testset "DC distributed slack: solve_and_store write-back ($T)" for T in
-                                                                     (DCPowerFlow,
-    PTDFDCPowerFlow, vPTDFDCPowerFlow)
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    generators = collect(get_components(ThermalStandard, sys))
-    gspf = Dict((ThermalStandard, get_name(g)) => 1.0 for g in generators)
-
-    pf = T(; generator_slack_participation_factors = gspf)
-    res = solve_power_flow(pf, sys)
-
-    solve_and_store_power_flow!(pf, sys)
-
-    # Stored generator set-points now match the reported bus P_gen.
-    for row in eachrow(res["1"]["bus_results"])
-        bus_gen = 0.0
-        for g in generators
-            if get_number(get_bus(g)) == row.bus_number
-                bus_gen += get_active_power(g, u"SU") * get_base_power(sys)
-            end
-        end
-        if !iszero(bus_gen)
-            @test isapprox(bus_gen, row.P_gen; atol = 1e-4)
-        end
-    end
-end
-
 @testset "DC distributed slack: headroom mode ($T)" for T in
                                                         (DCPowerFlow, PTDFDCPowerFlow,
     vPTDFDCPowerFlow)

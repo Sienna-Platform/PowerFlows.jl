@@ -1,82 +1,5 @@
-"""
-    solve_and_store_power_flow!(pf::AbstractACPowerFlow{<:ACPowerFlowSolverType}, system::PSY.System; kwargs...)
-
-Solves the power flow in the system and writes the solution into the relevant structs.
-Updates active and reactive power setpoints for generators and active and reactive
-power flows for branches (calculated in the From - To direction and in the To - From direction).
-
-Configuration options like `time_steps`, `time_step_names`, `network_reductions`, and
-`correct_bustypes` should be set on the `ACPowerFlow` object.
-
-The bus types can be changed from PV to PQ if the reactive power limits are violated.
-
-# Arguments
-- [`pf::AbstractACPowerFlow{<:ACPowerFlowSolverType}`](@ref AbstractACPowerFlow): the power flow struct,
-    which contains configuration options.
-- `system::PSY.System`: The power system model, a [`PowerSystems.System`](@extref) struct.
-- `kwargs...`: Additional keyword arguments passed to the solver.
-
-When the solve ran with `control_discrete_devices`, the solved tap ratios / shunt admittances /
-phase-shifter angles are written back into the system (see [`write_device_settings!`](@ref)): the
-stored branch flows are only self-consistent with the mutated device settings, so the input
-system's controlled devices are updated to the solved values. With no controls active this is a
-no-op. This write-back only happens for single-period solves; for multiperiod solves
-(`time_steps > 1`) it is skipped with a warning, since a PSY component holds one scalar per
-setting and cannot round-trip a per-time-step schedule — use
-[`get_controlled_device_results`](@ref) for the per-time-step schedule instead.
-
-## Keyword Arguments
-- `tol`: Infinite norm of residuals under which convergence is declared. Default is `1e-9`.
-- `maxIterations`: Maximum number of Newton-Raphson iterations. Default is
-  `$DEFAULT_NR_MAX_ITER`.
-
-# Returns
-- `converged::Bool`: Indicates whether the power flow solution converged.
-- The power flow results are written into the system struct.
-
-# Examples
-
-```julia
-solve_and_store_power_flow!(pf, sys)
-
-# With correct_bustypes enabled
-pf = ACPowerFlow(; correct_bustypes = true)
-solve_and_store_power_flow!(pf, sys)
-
-# Passing solver keyword arguments
-solve_and_store_power_flow!(pf, sys; maxIterations=100)
-```
-"""
-function solve_and_store_power_flow!(
-    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
-    system::PSY.System;
-    kwargs...,
-)
-    # converged must be defined in the outer scope to be visible for return
-    converged = false
-    data = PowerFlowData(pf, system)
-
-    converged = solve_power_flow!(data; kwargs...)
-
-    if converged
-        # Write moved device settings back BEFORE write_power_flow_solution! recomputes flows —
-        # its consistency assertion compares against the stored (moved) flows. Self-guards to a
-        # no-op when no discrete controls ran.
-        write_device_settings!(system, data)
-        write_power_flow_solution!(
-            system,
-            pf,
-            data,
-            get(kwargs, :maxIterations, DEFAULT_NR_MAX_ITER),
-        )
-        @info("PowerFlow solve converged, the results have been stored in the system")
-    end
-
-    return converged
-end
-
 # Re-resolve a branch device's owning transformer in `system` by name, rather than holding a reference,
-# so the write lands in the caller's system even when it is not the one enrollment read.
+# so the write lands in the PSS/E exporter's copy of the system, not the one enrollment read.
 # Looked up under the concrete arity types, never abstract `PSY.ACTransmission`: a `Line`
 # sharing the transformer's name would otherwise make the lookup ambiguous.
 function _lookup_tap_transformer(system::PSY.System, name::String)
@@ -119,15 +42,18 @@ _write_actuator!(circuit::PSY.TransformerCircuit, d::ControlledBranch{PhaseAngle
 """
     write_device_settings!(system::PSY.System, data)
 
-Write solved discrete-control device settings back onto the components of `system`: tap
-ratios and phase-shift angles onto the owning `PSY.TransformerCircuit` (of either transformer
-arity), and switched shunt and FACTS settings onto their devices. A no-op when `data` carries no controlled
-devices.
+Write solved discrete-control device settings onto the components of `system`. These are tap
+ratios and phase-shift angles on the owning `PSY.TransformerCircuit` (of either transformer
+arity), and switched shunt and FACTS settings on their devices. Do nothing when `data` has no
+controlled devices.
 
-Skips with a warning when `get_time_steps(data) > 1`: a PSY component holds a single scalar
-setting and cannot represent a per-time-step schedule, so writing back would silently
-discard every step but one. Use [`get_controlled_device_results`](@ref) for the full
-per-step settings.
+This function writes onto the private copy of the system that the PSS/E exporter holds. It is
+internal to the PSS/E export. Do not call it on a user system: the system is an input to
+PowerFlows. Use [`write_outputs`](@ref) to store results.
+
+Skip with a warning when `get_time_steps(data) > 1`. A PSY component holds one scalar
+setting and cannot represent a per-time-step schedule. Use
+[`get_controlled_device_results`](@ref) for the settings at each step.
 """
 function write_device_settings!(system::PSY.System, data)
     set = get_controlled_devices(data)
@@ -176,8 +102,8 @@ function write_device_settings!(system::PSY.System, data)
 end
 
 """
-Similar to [`solve_and_store_power_flow!`](@ref) but does not update the system struct with results.
-Returns the results in a dictionary of dataframes.
+Solve the power flow for `pf` and `system`. The function does not change `system`.
+Return the results in a dictionary of dataframes.
 
 ## Examples
 

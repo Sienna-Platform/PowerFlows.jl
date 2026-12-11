@@ -172,7 +172,7 @@ on a later re-solve of the same data.
 
 ## Results
 
-`solve_and_store_power_flow!` / `write_results` add an `"area_interchange_results"` DataFrame, one row
+`solve_power_flow` and `write_results` add an `"area_interchange_results"` DataFrame, one row
 per area enrolled at construction:
 
 | Column            | Meaning                                                                                  |

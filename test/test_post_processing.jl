@@ -74,7 +74,6 @@ end
     sys = build_system(MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
     pf_unreduced = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(; correct_bustypes = true)
     pf = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(;
-        skip_redistribution = true,
         correct_bustypes = true,
         network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
             reduce_reactive_power_injectors = false,
@@ -111,7 +110,6 @@ end
     sys = build_system(MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
     pf_unreduced = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(; correct_bustypes = true)
     pf = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(;
-        skip_redistribution = true,
         correct_bustypes = true,
         # Same rationale as the arc-reporting testset below: protect
         # reactive-injector hosts so the reduced network is physics-equivalent
@@ -127,80 +125,6 @@ end
         results_reduced["flow_results"];
         atol = 1e-2,
     )
-end
-
-@testset "AC power flow arc/branch flow reporting with degree-2 reduction" begin
-    # Both use DegreeTwoReduction so they have the same branch set.
-    # The "full" version solves with reduction (same as reduced) but we compare
-    # the BRANCH_FLOWS output from _compute_segment_flows against the system-update
-    # path (solve_and_store_power_flow!) to verify consistency.
-    sys = build_system(MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
-    pf = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(;
-        correct_bustypes = true,
-        skip_redistribution = true,
-        network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
-            reduce_reactive_power_injectors = false,
-        )],
-    )
-
-    # Get DataFrame results with BRANCH_FLOWS reporting
-    res = solve_power_flow(pf, sys, PF.FlowReporting.BRANCH_FLOWS)
-    flow_df = res["flow_results"]
-
-    # Also solve and store to system
-    sys2 = build_system(MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
-    pf2 = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(;
-        correct_bustypes = true,
-        skip_redistribution = true,
-        network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
-            reduce_reactive_power_injectors = false,
-        )],
-    )
-    solve_and_store_power_flow!(pf2, sys2)
-    base_power = PSY.get_base_power(sys2, u"NU")
-
-    # For every series branch segment, verify that DataFrame flow matches system object.
-    nrd = PNM.get_network_reduction_data(
-        PNM.Ybus(
-            sys2;
-            network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
-                reduce_reactive_power_injectors = false,
-            )],
-        ),
-    )
-    n_series_segments = 0
-    n_parallel_in_series = 0
-    for (equivalent_arc, segments) in PNM.get_series_branch_map(nrd)
-        for segment in segments
-            if segment isa PNM.BranchesParallel
-                # Test individual branches within parallel sub-segments of series chains.
-                for branch in segment
-                    n_parallel_in_series += 1
-                    name = PNM.get_name(branch)
-                    df_row = filter(row -> row.flow_name == name, flow_df)
-                    @test size(df_row, 1) == 1
-                    sys_branch = PSY.get_component(PSY.Branch, sys2, name)
-                    sys_P = PSY.get_active_power_flow(flow_holder(sys_branch), u"SU")
-                    sys_Q = PSY.get_reactive_power_flow(flow_holder(sys_branch), u"SU")
-                    @test isapprox(df_row[1, :P_from_to], sys_P * base_power; atol = 1e-3)
-                    @test isapprox(df_row[1, :Q_from_to], sys_Q * base_power; atol = 1e-3)
-                end
-            else
-                n_series_segments += 1
-                name = PSY.get_name(segment)
-                df_row = filter(row -> row.flow_name == name, flow_df)
-                @test size(df_row, 1) == 1
-                sys_branch = PSY.get_component(PSY.Branch, sys2, name)
-                sys_P = PSY.get_active_power_flow(flow_holder(sys_branch), u"SU")
-                sys_Q = PSY.get_reactive_power_flow(flow_holder(sys_branch), u"SU")
-                # DataFrame is in MW/MVAr, system is in p.u.
-                @test isapprox(df_row[1, :P_from_to], sys_P * base_power; atol = 1e-3)
-                @test isapprox(df_row[1, :Q_from_to], sys_Q * base_power; atol = 1e-3)
-            end
-        end
-    end
-    @test n_series_segments > 0
-    @test n_parallel_in_series > 0
 end
 
 @testset "_solve_series_interior_voltages: KCL at interior nodes" begin
@@ -343,27 +267,6 @@ end
     @test get_bustype(get_component(ACBus, sys, "bus_2")) == ACBusTypes.PV
 end
 
-@testset "REF redistribution errors loudly on zero-sum slack participation factors" begin
-    sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
-    _add_simple_load!(sys, b2, 10.0, 2.0)
-    g1 = _add_simple_thermal_standard!(sys, b1, 0.05, 0.01)
-    g2 = _add_simple_thermal_standard!(sys, b1, 0.05, 0.01)
-    gspf = Dict{Tuple{DataType, String}, Float64}(
-        (typeof(g1), get_name(g1)) => 0.0,
-        (typeof(g2), get_name(g2)) => 0.0,
-    )
-    @test_throws ErrorException PF._power_redistribution_ref(
-        sys, 0.12, 0.02, b1, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
-        PF._build_bus_injector_map(_TEST_INJECTOR_PF, sys), gspf,
-    )
-    # No generator's active power was corrupted to NaN before the error.
-    @test !isnan(get_active_power(g1, u"SU"))
-    @test !isnan(get_active_power(g2, u"SU"))
-end
-
 function _ref_bus_with_units(limits)
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
@@ -385,7 +288,7 @@ end
     P_gen = 1.0
     PF._power_redistribution_ref(
         sys, P_gen, 0.0, b1, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
-        PF._build_bus_injector_map(_TEST_INJECTOR_PF, sys); skip_reactive = true,
+        PF._build_bus_injector_map(_TEST_INJECTOR_PF, sys),
     )
     p = get_active_power.(gens, (u"SU",))
     @test isapprox(sum(p), P_gen; atol = 1e-9)
@@ -399,8 +302,7 @@ end
     sys, b1, gens = _ref_bus_with_units([(0.0, 1.0), (0.0, 2.0)])
     bus_injectors = PF._build_bus_injector_map(_TEST_INJECTOR_PF, sys)
     @test_logs (:warn, r"P residual .* exceeds") match_mode = :any PF._power_redistribution_ref(
-        sys, -0.3, 0.0, b1, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS, bus_injectors;
-        skip_reactive = true,
+        sys, -0.3, 0.0, b1, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS, bus_injectors,
     )
     @test isapprox(sum(get_active_power.(gens, (u"SU",))), -0.3; atol = 1e-9)
     # The widest-range unit takes the residual.
@@ -428,7 +330,7 @@ end
     sys, b1, gens = _ref_bus_with_units([(0.0, 0.0), (0.0, 0.0)])
     @test_throws ErrorException PF._power_redistribution_ref(
         sys, 0.1, 0.0, b1, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
-        PF._build_bus_injector_map(_TEST_INJECTOR_PF, sys); skip_reactive = true,
+        PF._build_bus_injector_map(_TEST_INJECTOR_PF, sys),
     )
 end
 
@@ -442,14 +344,6 @@ end
     )
     @test isapprox(get_active_power(gens[2], u"SU"), 0.3; atol = 1e-9)
     @test isapprox(get_active_power(gens[1], u"SU"), 0.95; atol = 1e-9)
-end
-
-@testset "solve_and_store_power_flow! when the REF bus must absorb below its units' P_min" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys5_dc"; add_forecasts = false)
-    @test PF.solve_and_store_power_flow!(
-        PF.ACPowerFlow{PF.NewtonRaphsonACPowerFlow}(; correct_bustypes = true),
-        sys,
-    )
 end
 
 @testset "AC write_results: Q_load includes switched-shunt withdrawal" begin

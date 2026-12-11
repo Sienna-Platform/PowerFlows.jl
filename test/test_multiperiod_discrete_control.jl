@@ -131,7 +131,8 @@ end
     _set_multiperiod_shunt_loads!(data, time_steps)
     @test solve_power_flow!(data)
     # multi-ts: PSY component is NOT mutated (per-ts results are in get_controlled_device_results)
-    PowerFlows.write_device_settings!(sys, data)
+    @test_logs (:warn, r"skipped") match_mode = :any PowerFlows.write_device_settings!(
+        sys, data)
     @test PSY.get_number_engaged(shunt) == engaged_before
     @test PSY.get_solved_admittance(shunt) == solved_before
     @test nrow(PowerFlows.get_controlled_device_results(data)) >= time_steps

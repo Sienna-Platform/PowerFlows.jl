@@ -547,27 +547,6 @@ function solve_power_flow(
 end
 
 """
-    solve_and_store_power_flow!(pf::AbstractDCPowerFlow, system; kwargs...)
-
-Solve the DC power flow for `pf` and store the solution back into `system`:
-bus angles, unit voltage magnitudes, and redistributed active generation at
-the slack/participating buses. Returns `true` (DC always converges). Only the
-first time step is written back.
-"""
-function solve_and_store_power_flow!(
-    pf::AbstractDCPowerFlow,
-    system::PSY.System;
-    linear_solver::Union{Nothing, AbstractString} = nothing,
-    max_iterations::Int = DEFAULT_NR_MAX_ITER,
-)
-    data = PowerFlowData(pf, system)
-    solve_power_flow!(data; linear_solver)
-    write_power_flow_solution!(system, pf, data, max_iterations)
-    @info("DC PowerFlow solve stored in the system.")
-    return true
-end
-
-"""
     _get_arc_resistances(data::Union{PTDFPowerFlowData, vPTDFPowerFlowData, ABAPowerFlowData}) -> Vector{Float64}
 
 Look up the equivalent resistance of each arc from the network reduction data via

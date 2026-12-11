@@ -220,8 +220,7 @@ function _check_controls_in_groups(data::ACPowerFlowData, sys::PSY.System)
                     "series group, whose flow rows come from the PSY component. Its solved " *
                     "$(control_actuator(d)) $final at time step " *
                     "\"$(get_time_step_map(data)[t])\" differs from the PSY value " *
-                    "$psy_value. Call `write_device_settings!` first (one time step only), " *
-                    "or write the outputs from data without that reduction.",
+                    "$psy_value. Write the outputs from data without that reduction.",
                 )
             end
         end

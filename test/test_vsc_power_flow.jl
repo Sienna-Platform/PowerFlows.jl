@@ -1273,12 +1273,19 @@ end
     )
     ic = PSY.get_component(PSY.InterconnectingConverter, sys, "ic2")
     PSY.set_bus!(ic, pv)
-    PSY.set_active_power!(ic, 0.3 * u"SU")
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
         solution_parameters = SolutionParameters(; model_dc_network = false),
     )
-    @test solve_and_store_power_flow!(pf, sys)
-    @test PSY.get_active_power(ic, u"SU") ≈ 0.3
+    PSY.set_active_power!(ic, 0.0 * u"SU")
+    data_off = PowerFlowData(pf, sys)
+    PSY.set_active_power!(ic, 0.3 * u"SU")
+    data = PowerFlowData(pf, sys)
+    ix = PF.get_bus_lookup(data)[PSY.get_number(pv)]
+    @test data.bus_active_power_injections[ix, 1] -
+          data_off.bus_active_power_injections[ix, 1] ≈ 0.3
+    @test data.bus_reactive_power_injections[ix, 1] ≈
+          data_off.bus_reactive_power_injections[ix, 1]
+    @test solve_power_flow!(data)
 end
 
 # Solver guards: RobustHomotopy has no DC-tail (VSC/MTDC) support (must reject at construction);

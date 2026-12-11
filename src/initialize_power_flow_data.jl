@@ -162,8 +162,7 @@ function initialize_power_flow_data!(
     # Headroom-proportional distributed slack: overwrite bus_slack_participation_factors
     # with R_k = P_max - P_setpoint values. This makes the standard distributed slack
     # machinery distribute slack proportional to headroom automatically.
-    # Also populate computed_generator_slack_participation_factors so that
-    # write_power_flow_solution! can redistribute among multiple generators at the same bus.
+    # Also populate computed_generator_slack_participation_factors.
     if get_distribute_slack_proportional_to_headroom(pf)
         n_time_steps = length(get_time_step_map(data))
         for ix in 1:n_buses

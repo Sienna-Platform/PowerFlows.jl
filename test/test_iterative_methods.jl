@@ -525,8 +525,12 @@ end
         @test isapprox(lm.bus_magnitude, nr.bus_magnitude; atol = 1e-8)
         @test isapprox(lm.bus_angles, nr.bus_angles; atol = 1e-8)
     end
-    @test solve_and_store_power_flow!(ACPolarPowerFlow(; correct_bustypes = true),
-        PSB.build_system(PSB.PSSEParsingTestSystems, name))
+    @test solve_power_flow!(
+        PowerFlowData(
+            ACPolarPowerFlow(; correct_bustypes = true),
+            PSB.build_system(PSB.PSSEParsingTestSystems, name),
+        ),
+    )
 end
 
 function _chord_solve(pf, sys, chord::Bool)

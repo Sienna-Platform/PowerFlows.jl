@@ -1,7 +1,6 @@
 module PowerFlows
 
 export solve_power_flow
-export solve_and_store_power_flow!
 export DCPowerFlow
 export NewtonRaphsonACPowerFlow
 export TrustRegionACPowerFlow
@@ -41,7 +40,6 @@ export FlowReporting
 export ControlledDeviceSet
 export get_controlled_device_results
 export get_hvdc_results
-export write_device_settings!
 export write_outputs
 export load_outputs!
 # "protected" (semi-stable because used in PSI) but not exported:

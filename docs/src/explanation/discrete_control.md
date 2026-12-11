@@ -79,9 +79,8 @@ flows reflect that step's actuator positions.
 
 Two multiperiod-specific behaviors:
 
-  - **No PSY write-back:** a PSY component holds a single scalar setting, so
-    [`write_device_settings!`](@ref) skips (with a warning) for
-    `time_steps > 1`. Per-step settings are reported by
+  - **No PSY write-back:** a PSY component holds a single scalar setting, so it
+    cannot hold a per-time-step schedule. Per-step settings are reported by
     [`get_controlled_device_results`](@ref), one row per device per time step
     (`time_step` column).
   - **Same-snapshot seeding:** time-invariant inputs (constant-power,

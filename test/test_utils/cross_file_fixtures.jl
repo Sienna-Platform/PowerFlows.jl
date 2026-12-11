@@ -567,3 +567,17 @@ function flat_start!(data)
     end
     return ref
 end
+
+"Copy the solved state of `solved` into `data`. Both hold the same system."
+function _load_solved_state!(data, solved)
+    copyto!(data.bus_type, solved.bus_type)
+    copyto!(data.bus_magnitude, solved.bus_magnitude)
+    copyto!(data.bus_angles, solved.bus_angles)
+    copyto!(data.bus_active_power_injections, solved.bus_active_power_injections)
+    copyto!(data.bus_reactive_power_injections, solved.bus_reactive_power_injections)
+    copyto!(data.lcc.rectifier.tap, solved.lcc.rectifier.tap)
+    copyto!(data.lcc.inverter.tap, solved.lcc.inverter.tap)
+    copyto!(data.lcc.rectifier.thyristor_angle, solved.lcc.rectifier.thyristor_angle)
+    copyto!(data.lcc.inverter.thyristor_angle, solved.lcc.inverter.thyristor_angle)
+    return
+end
