@@ -82,7 +82,8 @@ function _check_no_off_area_loads(data::ACPowerFlowData)
     return
 end
 
-const BusAxisCache = Dict{String, Tuple{Vector{String}, Vector{Int}, Vector{Bool}}}
+const BusAxisCache =
+    Dict{String, Tuple{Vector{String}, Vector{Int}, Vector{Bool}, Vector{Bool}}}
 
 # Values of `entry` on its one `U` axis as a `n_labels × n_time_steps` matrix, and the name of
 # that axis. `axis_labels(axis_name)` gives the labels of the axis; `noun` names a label in errors.
@@ -158,13 +159,14 @@ function _read_bus_dataset(
     ) do name
         (axis_labels, _, _) = get!(bus_axes, name) do
             labels_of_axis = vec(IS.get_labels(IS.read_axis_data(reader, model_name, name)))
-            (axis_rows, axis_is_representative) = _bus_rows(data, sys, labels_of_axis)
-            return (labels_of_axis, axis_rows, axis_is_representative)
+            (axis_rows, axis_is_representative, axis_has_row) =
+                _bus_rows(data, sys, labels_of_axis)
+            return (labels_of_axis, axis_rows, axis_is_representative, axis_has_row)
         end
         return axis_labels
     end
-    (labels, rows, is_representative) = bus_axes[axis_name]
-    return (matrix, labels, rows, is_representative)
+    (labels, rows, is_representative, has_row) = bus_axes[axis_name]
+    return (matrix, labels, rows, is_representative, has_row)
 end
 
 function _check_loaded_value(value::Float64, entry, model_name, data, t::Int, label)
@@ -195,13 +197,23 @@ function _read_bus_input(
             "has no $entry dataset on ACBus. The power flow data needs it.",
         )
     end
-    (values, labels, rows, _) =
+    (values, labels, rows, _, has_row) =
         _read_bus_dataset(bus_axes, reader, model_name, entry, data, sys, execution)
     buffer = zeros(size(output_array(T, data)))
     covered = falses(size(buffer, 1))
     for t in axes(values, 2), (i, row) in enumerate(rows)
         value = values[i, t]
         _check_loaded_value(value, entry, model_name, data, t, labels[i])
+        if !has_row[i]
+            if !iszero(value)
+                error(
+                    "Dataset $entry of model $model_name holds the nonzero value $value " *
+                    "at time step \"$(get_time_step_map(data)[t])\" for bus \"$(labels[i])\", " *
+                    "which has no row in the power flow data (a network reduction removed it).",
+                )
+            end
+            continue
+        end
         buffer[row, t] += value
         covered[row] = true
     end
@@ -323,13 +335,13 @@ function _read_bus_voltage(
     sys::PSY.System,
     execution::Int,
 )
-    (values, labels, rows, is_representative) =
+    (values, labels, rows, is_representative, has_row) =
         _read_bus_dataset(bus_axes, reader, model_name, entry, data, sys, execution)
     bus_type = get_bus_type(data)
     buffer = zeros(size(bus_type))
     first_label = zeros(Int, size(bus_type))
     for t in axes(values, 2), (i, row) in enumerate(rows)
-        if !is_representative[i] || !seeds(bus_type[row, t])
+        if !has_row[i] || !is_representative[i] || !seeds(bus_type[row, t])
             continue
         end
         value = values[i, t]
@@ -443,7 +455,8 @@ not keep the timestamps.
 With `injections = true`, the call clears the injection data of `data` and copies the bus input
 datasets (`PowerFlowActivePowerInjection`, ..., `PowerFlowHVDCNetPower`) into it. Every input
 that `data` uses must be in the model and must give a value for every bus row of `data`. Values
-on buses that one reduced row represents add. A POM artifact needs the nine per-bus input rows
+on buses that one reduced row represents add. A bus of the dataset that a network reduction removed
+has no row; its value must be zero. A POM artifact needs the nine per-bus input rows
 for this. `PowerFlowHVDCNetPower` holds the generic two-terminal HVDC power only. The call adds
 the LCC and VSC power that `data` models as fixed injections (DC data) from `data` itself.
 When `data` counts InterconnectingConverters as injections, the call also adds their power
@@ -461,7 +474,8 @@ all reactive rows, the call throws an error. If the model has all of them, the c
 
 The voltage angles (`PowerFlowVoltageAngle`, else `VoltageAngle`) go into the non-REF rows. The
 voltage magnitudes (`PowerFlowVoltageMagnitude`, else `VoltageMagnitude`) go into the PQ rows.
-Only the label of the representative bus of a reduced row sets its voltage. When the model has
+Only the label of the representative bus of a reduced row sets its voltage. A voltage label of a
+bus that a network reduction removed has no row and is skipped. When the model has
 no voltage dataset, the voltages of `data` do not change, except for the NaN reset above.
 
 An AC `data` with LCCs also takes the LCC taps and thyristor angles (`PowerFlowLCCRectifierTap`,

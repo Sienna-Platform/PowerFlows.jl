@@ -398,6 +398,68 @@ end
           PF.get_bus_hvdc_net_power(PowerFlowData(DCPowerFlow(), sys))
 end
 
+function _degree_two_pair()
+    sys = PSB.build_system(PSB.PSITestSystems, "case10_radial_series_reductions")
+    full = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
+    reduced = PowerFlowData(
+        ACPowerFlow(;
+            time_steps = 2,
+            network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
+                reduce_reactive_power_injectors = false,
+            )],
+        ),
+        sys,
+    )
+    full_lookup = PF.get_bus_lookup(full)
+    removed = [n for n in keys(full_lookup) if !haskey(PF.get_bus_lookup(reduced), n)]
+    @test !isempty(removed)
+    return (sys, full, reduced, full_lookup, removed)
+end
+
+function _zero_rows!(data, rows)
+    for T in _LOADED_INPUT_TYPES
+        PF.output_array(T, data)[rows, :] .= 0.0
+    end
+    return
+end
+
+@testset "load_outputs! voltages from a full network skip buses a reduction removed" begin
+    (sys, full, reduced, full_lookup, removed) = _degree_two_pair()
+    solve_power_flow!(full)
+    @test all(PF.get_converged(full))
+    dir = write_outputs(mktempdir(), full, sys)
+
+    @test load_outputs!(reduced, dir, sys; injections = false) === reduced
+    lookup = PF.get_bus_lookup(reduced)
+    bus_type = PF.get_bus_type(reduced)
+    for (number, row) in lookup, t in 1:2
+        full_row = full_lookup[number]
+        if bus_type[row, t] != PSY.ACBusTypes.REF
+            @test PF.get_bus_angles(reduced)[row, t] == PF.get_bus_angles(full)[full_row, t]
+        end
+        if bus_type[row, t] == PSY.ACBusTypes.PQ
+            @test PF.get_bus_magnitude(reduced)[row, t] ==
+                  PF.get_bus_magnitude(full)[full_row, t]
+        end
+    end
+end
+
+@testset "load_outputs! inputs at buses a reduction removed must be zero" begin
+    (sys, full, reduced, full_lookup, removed) = _degree_two_pair()
+    rows = [full_lookup[n] for n in removed]
+    _zero_rows!(full, rows)
+    solve_power_flow!(full)
+    dir = write_outputs(mktempdir(), full, sys)
+    @test load_outputs!(reduced, dir, sys) === reduced
+
+    PF.get_bus_active_power_withdrawals(full)[first(rows), 1] = 0.05
+    dir = write_outputs(mktempdir(), full, sys)
+    _test_failed_load_keeps_data(
+        r"PowerFlowActivePowerWithdrawal .*nonzero value .*no row",
+        reduced, dir, sys,
+    )
+end
+
 @testset "load_outputs! from a full network into radial-reduced data" begin
     sys = PSB.build_system(PSB.PSITestSystems, "case10_radial_series_reductions")
     full = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)

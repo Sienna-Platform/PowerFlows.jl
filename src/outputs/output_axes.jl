@@ -26,29 +26,39 @@ end
 network reduction merged into another bus maps to the row of that representative bus. Throw an
 error if a bus has no row, for example because a network reduction removed it.
 """
-bus_row_index(data::PowerFlowData, sys::PSY.System, labels::Vector{String}) =
-    first(_bus_rows(data, sys, labels))
+function bus_row_index(data::PowerFlowData, sys::PSY.System, labels::Vector{String})
+    (rows, _, has_row) = _bus_rows(data, sys, labels)
+    i = findfirst(!, has_row)
+    if !isnothing(i)
+        error(_no_row_message(data, sys, labels[i]))
+    end
+    return rows
+end
 
-# The rows of `bus_row_index`, and per label whether the bus is the representative of its row.
+function _no_row_message(data::PowerFlowData, sys::PSY.System, label::String)
+    (_, names) = IS.resolve_ids_and_names(sys, PSY.ACBus, [label])
+    number = PSY.get_number(PSY.get_bus(sys, only(names)))
+    return "Bus label \"$label\" (bus $(only(names)), number $number) has no row in the " *
+           "power flow data: a network reduction removed it."
+end
+
+# The rows of `bus_row_index`, per label whether the bus is the representative of its row, and
+# per label whether the bus has a row. The row of a bus without one is 0.
 function _bus_rows(data::PowerFlowData, sys::PSY.System, labels::Vector{String})
     (_, names) = IS.resolve_ids_and_names(sys, PSY.ACBus, labels)
     bus_lookup = get_bus_lookup(data)
     nrd = get_network_reduction_data(data)
     rows = Vector{Int}(undef, length(names))
     is_representative = Vector{Bool}(undef, length(names))
+    has_row = Vector{Bool}(undef, length(names))
     for (i, name) in enumerate(names)
         number = PSY.get_number(PSY.get_bus(sys, name))
         row_number = PNM.get_mapped_bus_number(nrd, number)
-        if !haskey(bus_lookup, row_number)
-            error(
-                "Bus label \"$(labels[i])\" (bus $name, number $number) has no row in the " *
-                "power flow data: a network reduction removed it.",
-            )
-        end
-        rows[i] = bus_lookup[row_number]
-        is_representative[i] = row_number == number
+        has_row[i] = haskey(bus_lookup, row_number)
+        rows[i] = has_row[i] ? bus_lookup[row_number] : 0
+        is_representative[i] = has_row[i] && row_number == number
     end
-    return (rows, is_representative)
+    return (rows, is_representative, has_row)
 end
 
 """
