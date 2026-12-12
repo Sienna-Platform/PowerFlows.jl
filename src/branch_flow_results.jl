@@ -1,4 +1,17 @@
 
+const ArcFlowEntry = @NamedTuple{
+    name::String,
+    bus_from::Int,
+    bus_to::Int,
+    P_from_to::Float64,
+    P_to_from::Float64,
+    P_losses::Float64,
+    Q_from_to::Float64,
+    Q_to_from::Float64,
+    Q_losses::Float64,
+}
+
+# `segment` is the physical branch (or 3W circuit) the flows belong to; outputs group rows by it.
 const BranchFlowEntry = @NamedTuple{
     name::String,
     bus_from::Int,
@@ -9,6 +22,7 @@ const BranchFlowEntry = @NamedTuple{
     Q_from_to::Float64,
     Q_to_from::Float64,
     Q_losses::Float64,
+    segment::PSY.ACTransmission,
 }
 
 const _COL_P_FROM_TO = 1
@@ -41,7 +55,7 @@ function BranchFlowResults(n::Int)
     )
 end
 
-function Base.push!(r::BranchFlowResults, e::BranchFlowEntry)
+function Base.push!(r::BranchFlowResults, e::Union{ArcFlowEntry, BranchFlowEntry})
     i = r.count += 1
     r.names[i] = e.name
     r.bus_from[i] = e.bus_from

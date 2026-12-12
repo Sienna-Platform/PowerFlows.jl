@@ -49,6 +49,26 @@ function _get_injections!(
     return
 end
 
+# The InterconnectingConverter power that `_get_injections!` adds to the active injections.
+function _get_converter_injections!(
+    pf::PowerFlowEvaluationModel,
+    converter_active_power::Vector{Float64},
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+    removed_buses::Set{Int},
+    sys::PSY.System,
+)
+    for ic in PSY.get_available_components(PSY.InterconnectingConverter, sys)
+        bus_number = PSY.get_number(PSY.get_bus(ic))
+        if bus_number in removed_buses || !_contributes_active_power(pf, ic)
+            continue
+        end
+        bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_number)
+        converter_active_power[bus_ix] += PSY.get_active_power(ic, u"SU")
+    end
+    return
+end
+
 function _has_finite_headroom(::PSY.Source, range_k::Float64)
     return isfinite(range_k)
 end

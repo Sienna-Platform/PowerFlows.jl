@@ -942,6 +942,24 @@ function hvdc_fixed_injections!(
     reverse_bus_search_map::Dict{Int, Int},
     removed_buses::Set{Int},
 )
+    return hvdc_fixed_injections!(
+        get_bus_hvdc_net_power(data),
+        hvdc_type,
+        sys,
+        bus_lookup,
+        reverse_bus_search_map,
+        removed_buses,
+    )
+end
+
+function hvdc_fixed_injections!(
+    dest::Matrix{Float64},
+    hvdc_type::Type{<:PSY.TwoTerminalHVDC},
+    sys::PSY.System,
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+    removed_buses::Set{Int},
+)
     for hvdc in PSY.get_available_components(hvdc_type, sys)
         arc = PSY.get_arc(hvdc)
         from_number = PSY.get_number(PSY.get_from(arc))
@@ -951,13 +969,22 @@ function hvdc_fixed_injections!(
         (P_net_from, P_net_to) = get_hvdc_injections(hvdc, sys)
         from_bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, from_number)
         to_bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, to_number)
-        data.bus_hvdc_net_power[from_bus_ix, :] .+= P_net_from
-        data.bus_hvdc_net_power[to_bus_ix, :] .+= P_net_to
+        dest[from_bus_ix, :] .+= P_net_from
+        dest[to_bus_ix, :] .+= P_net_to
     end
     return
 end
 
 lcc_vsc_fixed_injections!(
+    ::ACPowerFlowData,
+    ::PSY.System,
+    ::Dict{Int, Int},
+    ::Dict{Int, Int},
+    ::Set{Int},
+) = nothing
+
+lcc_vsc_fixed_injections!(
+    ::Matrix{Float64},
     ::ACPowerFlowData,
     ::PSY.System,
     ::Dict{Int, Int},
@@ -980,15 +1007,37 @@ function lcc_vsc_fixed_injections!(
               "networks are not modeled in DC power flow, and each converter's active_power is " *
               "applied as a fixed bus injection. Use an AC power flow for joint AC-DC results."
     end
+    lcc_vsc_fixed_injections!(
+        get_bus_hvdc_net_power(data),
+        data,
+        sys,
+        bus_lookup,
+        reverse_bus_search_map,
+        removed_buses,
+    )
+    return
+end
+
+"""
+Add the fixed LCC and two-terminal VSC bus injections of DC `data` into `dest`. AC data models
+LCC and VSC in the solve, so its method adds nothing.
+"""
+function lcc_vsc_fixed_injections!(
+    dest::Matrix{Float64},
+    data::Union{PTDFPowerFlowData, vPTDFPowerFlowData, ABAPowerFlowData},
+    sys::PSY.System,
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+    removed_buses::Set{Int},
+)
     lcc = data.lcc
     for i in eachindex(lcc.bus_indices)
         (from_ix, to_ix) = lcc.bus_indices[i]
-        @views data.bus_hvdc_net_power[from_ix, :] .-=
-            lcc.arc_active_power_flow_from_to[i, :]
-        @views data.bus_hvdc_net_power[to_ix, :] .-= lcc.arc_active_power_flow_to_from[i, :]
+        @views dest[from_ix, :] .-= lcc.arc_active_power_flow_from_to[i, :]
+        @views dest[to_ix, :] .-= lcc.arc_active_power_flow_to_from[i, :]
     end
     hvdc_fixed_injections!(
-        data,
+        dest,
         PSY.TwoTerminalVSCLine,
         sys,
         bus_lookup,

@@ -217,7 +217,7 @@ takes its power from the DC network, so the function writes nothing for it.
 
 Without a DC network, or when the DC network does not hold `ic`, the function adds `p[t]` to
 `bus_active_power_injections`. It does this only when the System build also counts the converter
-as an injection.
+as an injection. The function also adds `p[t]` to `bus_converter_active_power`.
 """
 function add_active_power!(
     data::PowerFlowData,
@@ -232,6 +232,7 @@ function add_active_power!(
             _set_converter_p_set!(dcn, only(findall(==(name), dcn.converter_name)), p)
         elseif _contributes_active_power(get_pf(data), ic)
             @views get_bus_active_power_injections(data)[bus_ix, :] .+= p
+            @views get_bus_converter_active_power(data)[bus_ix, :] .+= p
         end
     end
     return

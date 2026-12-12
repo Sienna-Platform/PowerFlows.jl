@@ -42,6 +42,8 @@ export ControlledDeviceSet
 export get_controlled_device_results
 export get_hvdc_results
 export write_device_settings!
+export write_outputs
+export load_outputs!
 # "protected" (semi-stable because used in PSI) but not exported:
 # PowerFlowData and related type aliases, solve_power_flow!, write_results
 
@@ -57,6 +59,7 @@ import LinearAlgebra: norm, normalize!, dot, ldiv!, mul!
 import JSON3
 import SparseArrays
 import InfrastructureSystems as IS
+import PowerOutputSchemas
 import PowerNetworkMatrices as PNM
 import PowerNetworkMatrices: YBUS_ELTYPE
 import KrylovKit
@@ -131,4 +134,8 @@ include("GeneralizedAdmittance/ga_lcc.jl")
 include("GeneralizedAdmittance/ga_dc.jl")
 include("GeneralizedAdmittance/ga_method.jl")
 include("post_processing.jl")
+include("outputs/output_types.jl")
+include("outputs/output_axes.jl")
+include("outputs/write_outputs.jl")
+include("outputs/load_outputs.jl")
 end

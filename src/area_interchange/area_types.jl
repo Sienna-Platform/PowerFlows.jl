@@ -201,6 +201,8 @@ mutable struct AreaInterchangeData
 end
 
 n_controlled_areas(aid::AreaInterchangeData) = length(aid.areas)
+get_pristine_off_area_loads(aid::AreaInterchangeData) = aid.pristine_off_area_loads
+get_off_area_load_name(load::OffAreaLoad) = load.name
 
 """Length of the area-interchange state/residual tail: one `ΔP_a` per enrolled area."""
 area_tail_length(aid::AreaInterchangeData) = length(aid.areas)
