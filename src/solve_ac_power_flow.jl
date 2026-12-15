@@ -398,7 +398,9 @@ function _solve_column!(
     if converged &&
        get(merged_kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
         _on_limit_violation(
-            get_q_limit_violation(pf), _q_limit_violations(data, time_step))
+            get(merged_kwargs, :q_limit_violation, get_q_limit_violation(pf)),
+            _q_limit_violations(data, time_step),
+        )
     end
     save_device_state!(cd, data, time_step)
     converged && _warn_vsc_limit_violations(data, time_step)
@@ -723,19 +725,23 @@ function _log_q_limit_flips(data::ACPowerFlowData, ts::Int)
     return
 end
 
-"""PV buses of column `ts` whose Q is outside its limits, as `(bus name, Q, Qmin, Qmax)`.
-Read-only."""
+"""Buses of column `ts` that break the Q-limit contract, as `(bus name, Q, Qmin, Qmax, reason)`.
+Two kinds count: a PV bus with Q outside its limits, and a bus held at a limit on the wrong
+side of its voltage setpoint, with Q inside its limits. Read-only."""
 function _q_limit_violations(data::ACPowerFlowData, ts::Int)
     bus_names = data.power_network_matrix.axes[1]
-    violations = Tuple{String, Float64, Float64, Float64}[]
+    violations = Tuple{String, Float64, Float64, Float64, String}[]
     for ix in axes(data.bus_type, 1)
         Q_gen = data.bus_reactive_power_injections[ix, ts]
         Q_min, Q_max = data.bus_reactive_power_bounds[ix, ts]
         outside = !(Q_min - BOUNDS_TOLERANCE <= Q_gen <= Q_max + BOUNDS_TOLERANCE)
-        pv_outside = data.bus_type[ix, ts] == PSY.ACBusTypes.PV && outside
-        # A held bus on the wrong side of its setpoint: the generator Q could restore |V|.
-        if pv_outside || _returns_to_pv(data, ix, ts)
-            push!(violations, (string(bus_names[ix]), Q_gen, Q_min, Q_max))
+        if data.bus_type[ix, ts] == PSY.ACBusTypes.PV && outside
+            push!(violations,
+                (string(bus_names[ix]), Q_gen, Q_min, Q_max, "Q outside limits"))
+        elseif _returns_to_pv(data, ix, ts)
+            push!(violations,
+                (string(bus_names[ix]), Q_gen, Q_min, Q_max,
+                    "held at a limit on the wrong side of its setpoint"))
         end
     end
     return violations
@@ -743,7 +749,10 @@ end
 
 function _format_q_limit_violations(violations)
     return join(
-        ("bus $(v[1]): Q = $(v[2]), limits [$(v[3]), $(v[4])]" for v in violations),
+        (
+            "bus $(v[1]): $(v[5]), Q = $(v[2]), limits [$(v[3]), $(v[4])]" for
+            v in violations
+        ),
         "; ",
     )
 end
@@ -752,7 +761,7 @@ _on_limit_violation(::IgnoreViolation, violations) = nothing
 
 function _on_limit_violation(::WarnViolation, violations)
     isempty(violations) && return
-    @warn "Generator Q outside its limits after the final solve: " *
+    @warn "Generator Q limit violation after the final solve: " *
           _format_q_limit_violations(violations)
     return
 end
@@ -760,7 +769,7 @@ end
 function _on_limit_violation(::StrictViolation, violations)
     isempty(violations) && return
     error(
-        "Generator Q outside its limits after the final solve: " *
+        "Generator Q limit violation after the final solve: " *
         _format_q_limit_violations(violations),
     )
 end

@@ -2246,3 +2246,102 @@ end
     cap6 = only(d for d in data.controlled_devices.shunts if d.name == "cap6")
     @test iszero(cap6.current)
 end
+
+@testset "a one-block shunt moves for a continuous step below half its block" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    add_component!(
+        sys,
+        SwitchedAdmittance(;
+            name = "s14",
+            available = true,
+            bus = get_bus(sys, 14),
+            number_engaged = [0],
+            number_of_steps = [1],
+            Y_increase = [0.4im],
+            voltage_limits = (min = 0.90, max = 1.10),
+            control_mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
+        ),
+    )
+    pf = ACPolarPowerFlow(;
+        control_discrete_devices = true, check_reactive_power_limits = true)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    d = only(data.controlled_devices.shunts)
+    @test d.current ≈ 0.4
+    @test 0.90 <= data.bus_magnitude[d.controlled_ix, 1] <= 1.10
+end
+
+@testset "joint continuous step releases a clamped device that can lower the error" begin
+    G = [1.0 0.9; 0.9 1.0]
+    e = [-0.65, -0.30]
+    p_now = [0.0, 0.0]
+    lo = [0.0, 0.0]
+    hi = [1.0, 1.0]
+    devs = Any[(; name = "a"), (; name = "b")]
+    p = PowerFlows._joint_continuous_targets(devs, 1, G, e, p_now, lo, hi)
+    # Reference: grid minimum of the box-constrained least-squares error.
+    grid = 0.0:0.01:1.0
+    best = argmin([sum(abs2, e + G * [x, y]) for x in grid, y in grid])
+    ref = [grid[best[1]], grid[best[2]]]
+    @test p ≈ ref atol = 0.01
+    # Exact: device 2 stays at 0; device 1 minimizes (p − 0.65)² + (0.9p − 0.3)².
+    @test p ≈ [0.92 / 1.81, 0.0] atol = 1e-9
+end
+
+@testset "a failed snap restores the shunt block counts" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    add_component!(
+        sys,
+        SwitchedAdmittance(;
+            name = "s14",
+            available = true,
+            bus = get_bus(sys, 14),
+            number_engaged = [0],
+            number_of_steps = [1],
+            Y_increase = [0.4im],
+            voltage_limits = (min = 0.90, max = 1.10),
+            control_mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
+        ),
+    )
+    pf = ACPowerFlow(; control_discrete_devices = true)
+    data = PowerFlowData(pf, sys)
+    set = data.controlled_devices
+    d = only(set.shunts)
+    PF.apply_parameter!(d, data, 0.1, 1)
+    d.block_n .= 1
+    snap = PF._snapshot_state(data, 1)
+    offs = PF.GroupOffsets(set)
+    # No solve can reach this tolerance, so every snap trial fails.
+    logs, ok = Test.collect_test_logs() do
+        PF.snap_and_restore!(
+            pf, data, set, 1, snap, zeros(offs.total), offs; maxIterations = 1,
+            tol = 1e-300)
+    end
+    @test !ok
+    @test d.current ≈ 0.1
+    @test d.block_n == [1]
+end
+
+@testset "a FACTS device over its bound at the snapped voltage is clamped" begin
+    sys = _make_svc_system(; max_shunt_current = 5.0)
+    pf = ACPolarPowerFlow(; control_discrete_devices = true)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    set = data.controlled_devices
+    f = only(set.facts)
+    PF.apply_parameter!(f, data, 0.2, 1)
+    @test PF._enforce_facts_limits!(pf, data, set, 1)
+    @test abs(f.current) <= f.b_lim + 1e-12
+    @test f.b_lim ≈ PF._facts_b_limit(f, data.bus_magnitude[f.bus_ix, 1])
+end
+
+@testset "a snap on a PV bus updates the generator Q for later shunts" begin
+    pf = PF.ACPolarPowerFlow(; control_discrete_devices = true)
+    data = PF.PowerFlowData(pf, _make_issue562_system())
+    d = first(data.controlled_devices.shunts)
+    ix = d.bus_ix
+    @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
+    q0 = data.bus_reactive_power_injections[ix, 1]
+    PF._track_generator_q!(d, data, 1, d.current + 0.1)
+    @test data.bus_reactive_power_injections[ix, 1] ≈ q0 + 0.1 * data.bus_magnitude[ix, 1]^2
+end

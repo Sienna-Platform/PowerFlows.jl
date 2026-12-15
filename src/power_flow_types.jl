@@ -451,7 +451,7 @@ with the specified solver type.
 - `check_reactive_power_limits::Bool`: Whether to check reactive power limits during the power flow solution.
     Default is `false`.
 - `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
-    after the final Q-limit solve. Default is [`WarnViolation`](@ref).
+    after the final Q-limit solve. Two kinds count: a PV bus with Q outside its limits, and a held bus on the wrong side of its voltage setpoint. The REF bus is not checked. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: An optional exporter for the power flow results.
     If not `nothing`, it should be a [`PSSEExportPowerFlow`](@ref). Default is `nothing`.
 - `calculate_loss_factors::Bool`: Whether to calculate loss factors during the power flow solution.
@@ -551,7 +551,7 @@ with the specified solver type.
 - `check_reactive_power_limits::Bool`: Whether to check reactive power limits during the power flow solution.
     Default is `false`.
 - `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
-    after the final Q-limit solve. Default is [`WarnViolation`](@ref).
+    after the final Q-limit solve. Two kinds count: a PV bus with Q outside its limits, and a held bus on the wrong side of its voltage setpoint. The REF bus is not checked. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: An optional exporter for the power flow results. 
     If not `nothing`, it should be a [`PSSEExportPowerFlow`](@ref).
 - `calculate_loss_factors::Bool`: Whether to calculate loss factors during the power flow solution.
@@ -731,7 +731,7 @@ rectangular equivalent.
 # Arguments
 - `check_reactive_power_limits::Bool`: Default `false`.
 - `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
-    after the final Q-limit solve. Default is [`WarnViolation`](@ref).
+    after the final Q-limit solve. Two kinds count: a PV bus with Q outside its limits, and a held bus on the wrong side of its voltage setpoint. The REF bus is not checked. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: Default `nothing`.
 - `generator_slack_participation_factors`: Same semantics as
     [`ACPolarPowerFlow`](@ref). Default `nothing`.
@@ -885,7 +885,7 @@ mixed current-power equivalent.
 # Arguments
 - `check_reactive_power_limits::Bool`: Default `false`.
 - `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
-    after the final Q-limit solve. Default is [`WarnViolation`](@ref).
+    after the final Q-limit solve. Two kinds count: a PV bus with Q outside its limits, and a held bus on the wrong side of its voltage setpoint. The REF bus is not checked. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: Default `nothing`.
 - `generator_slack_participation_factors`: Same semantics as
     [`ACPolarPowerFlow`](@ref). Default `nothing`.

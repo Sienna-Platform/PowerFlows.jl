@@ -132,9 +132,12 @@ function _is_voltage_mode(fd::PSY.FACTSControlDevice)
     return !isnothing(mode) && mode != PSY.FACTSOperationModes.OOS
 end
 
-_is_local_regulation(device) = _is_local_regulation(PSY.get_remote_regulated_bus(device))
-_is_local_regulation(::Nothing) = true
-_is_local_regulation(::PSY.ACBus) = false
+_is_local_regulation(device) =
+    _is_local_regulation(device, PSY.get_remote_regulated_bus(device))
+_is_local_regulation(device, ::Nothing) = true
+function _is_local_regulation(device, remote::PSY.ACBus)
+    return PSY.get_number(remote) == PSY.get_number(PSY.get_bus(device))
+end
 
 _target_matches(sa::PSY.SwitchedAdmittance, bus_vset::Float64) =
     _voltage_band_contains(PSY.get_voltage_limits(sa), bus_vset)

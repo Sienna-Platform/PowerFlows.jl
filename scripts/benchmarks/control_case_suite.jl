@@ -111,6 +111,7 @@ function tighten_q_limits!(sys::PSY.System, α::Float64)
     for T in Q_LIMIT_GENERATOR_TYPES
         for g in PSY.get_components(PSY.get_available, T, sys)
             lim = PSY.get_reactive_power_limits(g, u"SU")
+            isnothing(lim) && continue
             (isfinite(lim.min) && isfinite(lim.max)) || continue
             m = (lim.min + lim.max) / 2
             PSY.set_reactive_power_limits!(g,
@@ -206,6 +207,7 @@ function q_ranges(sys::PSY.System)
     for T in Q_LIMIT_GENERATOR_TYPES
         for g in PSY.get_components(PSY.get_available, T, sys)
             lim = PSY.get_reactive_power_limits(g, u"SU")
+            isnothing(lim) && continue
             (isfinite(lim.min) && isfinite(lim.max)) || continue
             out[PSY.get_name(g)] = lim
         end

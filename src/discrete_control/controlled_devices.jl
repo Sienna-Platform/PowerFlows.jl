@@ -749,6 +749,16 @@ function _pick_level_in_q_limits(d::ControlledSwitchedShunt, data, ts::Int, b::F
     return best
 end
 
+# After a snap moves a shunt on its own PV bus, the generator Q moves by `(b_old − b_new)·|V|²`.
+# Later shunts on the same bus then pick levels against the updated Q.
+_track_generator_q!(d, data, ts::Int, b_old::Float64) = nothing
+function _track_generator_q!(d::ControlledSwitchedShunt, data, ts::Int, b_old::Float64)
+    _regulates_own_pv_bus(d, data, ts) || return
+    data.bus_reactive_power_injections[d.bus_ix, ts] +=
+        (b_old - d.current) * data.bus_magnitude[d.bus_ix, ts]^2
+    return
+end
+
 # Snap with the bus state. A shunt on its own PV bus picks by the generator Q limits.
 function snap_to_discrete(d, data, ts::Int, p::Float64, y_now::Float64, g::Float64)
     return snap_to_discrete(d, p, y_now, g)

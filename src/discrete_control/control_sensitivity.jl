@@ -89,7 +89,8 @@ end
 # that was singular at an earlier converged state may factor cleanly at a later one, and
 # without a retry a single singular stage locks the continuation into sequential passes
 # forever. A live context is already promoted; no-op.
-_maybe_repromote(ctx::AbstractSensitivityContext, pf, data, ts::Int; kwargs...) = ctx
+_maybe_repromote(ctx::AbstractSensitivityContext, pf, data, ts::Int; kwargs...) =
+    _usable_context(ctx, pf, data, ts; kwargs...)
 _maybe_repromote(::FiniteDifferenceProbes, pf, data, ts::Int; kwargs...) =
     _sensitivity_context(pf, data, ts; kwargs...)
 
@@ -132,6 +133,21 @@ function _refresh_newton_context(
     ctx::_NewtonSensitivityContext, cache::AbstractNRCache, data, ts::Int,
 )
     return _wraps_newton_cache(ctx, cache) && _newton_factor_usable(cache, data, ts)
+end
+
+# A borrowed Newton factor dies when a solve fails or a rollback restores the state. An own
+# context keeps its factor.
+_context_alive(::_SensitivityContext, data, ts::Int) = true
+function _context_alive(ctx::_NewtonSensitivityContext, data, ts::Int)
+    return _refresh_newton_context(ctx, data.polar_nr_cache[], data, ts)
+end
+
+# The context to use now: the same one while its factor is alive, else a fresh one.
+_usable_context(ctx::_SensitivityContext, pf, data, ts::Int; kwargs...) = ctx
+_usable_context(ctx::FiniteDifferenceProbes, pf, data, ts::Int; kwargs...) = ctx
+function _usable_context(ctx::_NewtonSensitivityContext, pf, data, ts::Int; kwargs...)
+    _context_alive(ctx, data, ts) && return ctx
+    return _newton_sensitivity_context(pf, data, ts; kwargs...)
 end
 
 # `_refresh_sensitivity_context!` refuses in-place reuse across a PV/PQ Q-limit flip (its
@@ -218,6 +234,7 @@ _dVm_from_sol(::ACPowerFlowResidual, sol::Vector{Float64}, cbus::Int, data, ts::
     -sol[2 * cbus - 1]
 
 function _linear_plant_sign(d, data, ts::Int, ctx::AbstractSensitivityContext)
+    _context_alive(ctx, data, ts) || return 0.0, false
     _dF_dp!(ctx.rhs, d, ctx.residual, data, ts) || return 0.0, false
     return _quantity_sensitivity(regulated_quantity(d), d, ctx, data, ts)
 end

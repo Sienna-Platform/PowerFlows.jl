@@ -17,6 +17,7 @@ const CONTROL_GAIN_FLOOR = 1e-4
 # Inner-solve tolerance for intermediate steepness stages (full accuracy only matters at
 # the final stage and in snap/restore); a tighter user tolerance is respected there.
 const CONTROL_STAGE_TOL = 1e-6
+const CONTROL_RELEASE_TOL = 1e-9
 # |Δy| below this is solver noise (intermediate stages converge only to
 # CONTROL_STAGE_TOL=1e-6): skip the secant gain refresh — a noise-signed sample must not
 # trip the reverse-action freeze.

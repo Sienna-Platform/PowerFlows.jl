@@ -12,7 +12,10 @@ struct LinesOnly <: TieDefinition end
 struct LinesAndLoads <: TieDefinition end
 
 """
-What a Q-limit solve does when a generator Q is outside its limits after the final solve.
+What a Q-limit solve does after the final solve when a generator breaks its Q limits.
+Two kinds count: a PV bus with Q outside its limits, and a bus the Q-limit loop holds at a
+limit on the wrong side of its voltage setpoint (Q inside its limits). The REF bus is not
+checked.
 Subtypes: [`IgnoreViolation`](@ref), [`WarnViolation`](@ref), [`StrictViolation`](@ref).
 """
 abstract type QLimitViolationPolicy end
@@ -74,9 +77,10 @@ take effect.
 # Network controls
 - `check_reactive_power_limits::Bool`: enforce generator reactive limits by switching PV
   buses to PQ between solves.
-- `q_limit_violation::QLimitViolationPolicy`: what to do when a generator Q is outside its
+- `q_limit_violation::QLimitViolationPolicy`: what to do when a generator breaks its Q
   limits after the final Q-limit solve. [`IgnoreViolation`](@ref) returns the result,
   [`WarnViolation`](@ref) (the default) also logs a warning, and [`StrictViolation`](@ref)
+  throws an error that names the buses and the reason. Two kinds count: a PV bus with Q outside its limits, and a held bus on the wrong side of its voltage setpoint. The REF bus is not checked.
   throws an error that names the buses.
   logs an error and reports the solve as not converged.
 - `dc_warm_start::Bool`: factor the DC ABA matrix when `PowerFlowData` is built. A bad start

@@ -22,6 +22,7 @@ struct ControlStateSnapshot
     lcc_rectifier_angle::Vector{Float64}
     lcc_inverter_angle::Vector{Float64}
     lcc_i_dc::Vector{Float64}
+    area_dp::Vector{Float64}
 end
 
 @inline function _dc_state_cols(data, ts::Int)
@@ -53,6 +54,7 @@ end
         data.bus_reactive_power_injections[:, ts],
         dc_p, dc_q, dc_v,
         lcc_rt, lcc_it, lcc_ra, lcc_ia, lcc_idc,
+        data.area_interchange.delta_p[:, ts],
     )
 end
 @inline function _capture_state!(snap::ControlStateSnapshot, data, ts::Int)
@@ -63,6 +65,7 @@ end
     snap.q_vset .= view(data.q_limit_vset, :, ts)
     snap.pinj .= view(data.bus_active_power_injections, :, ts)
     snap.qinj .= view(data.bus_reactive_power_injections, :, ts)
+    snap.area_dp .= view(data.area_interchange.delta_p, :, ts)
     if !isempty(snap.dc_v)
         dcn = get_dc_network(data)
         snap.dc_p .= view(dcn.p_c, :, ts)
@@ -88,6 +91,7 @@ end
     data.bus_active_power_injections[:, ts] .= snap.pinj
     data.bus_reactive_power_injections[:, ts] .= snap.qinj
     _invalidate_newton_factor!(data.polar_nr_cache[])
+    data.area_interchange.delta_p[:, ts] .= snap.area_dp
     if !isempty(snap.dc_v)
         dcn = get_dc_network(data)
         dcn.p_c[:, ts] .= snap.dc_p
@@ -164,6 +168,8 @@ end
 # Settle tolerance of a device. A switched shunt settles within half its smallest block step,
 # so a shunt that moves less than half a step is not left off the grid. Other devices use
 # `_param_tol`: a half-step tolerance for taps stops the loop one tap step from the setpoint.
+# Only the settle test uses it. A move applies down to `_param_tol`, so a small continuous move
+# can still lead the snap to the next level.
 _settle_tol(d) = _param_tol(d)
 function _settle_tol(d::ControlledSwitchedShunt)
     if d.continuous
@@ -301,7 +307,7 @@ function _continuation_to!(
     d, data, ts::Int, target::Float64, pf, snap::ControlStateSnapshot; kwargs...,
 )
     start = current_parameter(d)
-    abs(target - start) < _settle_tol(d) && return start, true
+    abs(target - start) < _param_tol(d) && return start, true
     lo, hi = parameter_limits(d)
     _capture_state!(snap, data, ts)  # last converged state, restored on a failed trial
     clamped = clamp(target, lo, hi)  # no-op here (damped target is pre-clamped)
@@ -502,7 +508,7 @@ function _step_device!(
         _damped_target!(d, idx, data, ts, S, frozen, dVdp, osc, prev_sign, n_shared)
     ok || return 0.0
     p_now = current_parameter(d)
-    tol_d = _settle_tol(d)
+    tol_d = _param_tol(d)
     dv = dVdp[idx]
     reached, moved = _continuation_to!(d, data, ts, p_new, pf, scratch_snap; kwargs...)
     if !moved && abs(p_new - p_now) >= tol_d
@@ -617,51 +623,100 @@ function _collect_continuous!(
     return
 end
 
-# Solve `G·Δp = −e` over the active devices. A device whose step leaves its limits is clamped and
-# leaves the active set; the rest are solved again with the clamped move folded into `e`.
+# Joint-step device states: free, clamped at a bound, or dropped for a non-finite step.
+const JOINT_FREE = 0
+const JOINT_AT_HI = 1
+const JOINT_AT_LO = -1
+const JOINT_DROPPED = 2
+
+# Solve `G·Δp = −e` over the free devices; once a device is clamped, the least-squares
+# solution `min ‖e + G·Δp‖²` over the free ones. A device whose step leaves its limits is
+# clamped and leaves the free set; the rest are solved again with the clamped move folded
+# into the right-hand side.
+function _solve_free_joint!(
+    p_tgt::Vector{Float64}, state::Vector{Int}, devs::Vector{Any}, ts::Int,
+    G::Matrix{Float64}, e::Vector{Float64},
+    p_now::Vector{Float64}, lo::Vector{Float64}, hi::Vector{Float64},
+)
+    while true
+        ix = findall(==(JOINT_FREE), state)
+        isempty(ix) && return
+        p_tgt[ix] .= p_now[ix]
+        rhs = e + G * (p_tgt - p_now)
+        if length(ix) < length(e)
+            # Clamped devices leave fewer unknowns than rows: least squares over all rows.
+            Gs = G[:, ix]
+            if all(isfinite, Gs)
+                Δ = -(LinearAlgebra.pinv(Gs) * rhs)
+            else
+                Δ = fill(NaN, length(ix))
+            end
+        else
+            F = LinearAlgebra.lu(G; check = false)
+            if LinearAlgebra.issuccess(F)
+                Δ = -(F \ rhs)
+            elseif all(isfinite, G)
+                # Singular joint system, for example devices on one controlled bus (equal
+                # rows of G). The minimum-norm step splits the correction between them.
+                Δ = -(LinearAlgebra.pinv(G) * rhs)
+            else
+                Δ = [-rhs[i] / G[i, i] for i in ix]
+            end
+        end
+        clamped = false
+        for (k, i) in enumerate(ix)
+            p = p_now[i] + Δ[k]
+            if !isfinite(p)
+                @debug "discrete control: non-finite joint step, device dropped from the active set" device =
+                    devs[i].name time_step = ts
+                state[i] = JOINT_DROPPED
+            elseif p > hi[i]
+                p_tgt[i] = hi[i]
+                state[i] = JOINT_AT_HI
+                clamped = true
+            elseif p < lo[i]
+                p_tgt[i] = lo[i]
+                state[i] = JOINT_AT_LO
+                clamped = true
+            else
+                p_tgt[i] = p
+            end
+        end
+        clamped || return
+    end
+end
+
+# Whether a clamped device lowers the error ‖e + G·Δp‖² by moving inside its range: the
+# gradient `Gᵀ(e + G·Δp)` points into the bound it sits on.
+function _release_clamped!(
+    state::Vector{Int}, G::Matrix{Float64}, e::Vector{Float64},
+    p_tgt::Vector{Float64}, p_now::Vector{Float64},
+)::Bool
+    grad = G' * (e + G * (p_tgt - p_now))
+    released = false
+    for i in eachindex(state)
+        at_hi = state[i] == JOINT_AT_HI && grad[i] > CONTROL_RELEASE_TOL
+        at_lo = state[i] == JOINT_AT_LO && grad[i] < -CONTROL_RELEASE_TOL
+        if at_hi || at_lo
+            state[i] = JOINT_FREE
+            released = true
+        end
+    end
+    return released
+end
+
+# Box-constrained least squares `min ‖e + G·Δp‖²` with `lo ≤ p_now + Δp ≤ hi`, by an active set:
+# solve the free devices, then release each clamped device that can lower the error.
 function _joint_continuous_targets(
     devs::Vector{Any}, ts::Int, G::Matrix{Float64}, e::Vector{Float64},
     p_now::Vector{Float64}, lo::Vector{Float64}, hi::Vector{Float64},
 )::Vector{Float64}
     n = length(e)
     p_tgt = copy(p_now)
-    rhs = copy(e)
-    active = fill(true, n)
-    while true
-        ix = findall(active)
-        isempty(ix) && break
-        F = LinearAlgebra.lu(G[ix, ix]; check = false)
-        if LinearAlgebra.issuccess(F)
-            Δ = -(F \ rhs[ix])
-        else
-            # Singular joint system, for example devices on one controlled bus (equal rows
-            # of G). The minimum-norm step splits the correction between them.
-            Gs = G[ix, ix]
-            if all(isfinite, Gs)
-                Δ = -(LinearAlgebra.pinv(Gs) * rhs[ix])
-            else
-                Δ = [-rhs[i] / G[i, i] for i in ix]
-            end
-        end
-        newly_clamped = Int[]
-        for (k, i) in enumerate(ix)
-            p = p_now[i] + Δ[k]
-            if !isfinite(p)
-                @debug "discrete control: non-finite joint step, device dropped from the active set" device =
-                    devs[i].name time_step = ts
-                active[i] = false
-            elseif p < lo[i] || p > hi[i]
-                p_tgt[i] = clamp(p, lo[i], hi[i])
-                active[i] = false
-                push!(newly_clamped, i)
-            else
-                p_tgt[i] = p
-            end
-        end
-        isempty(newly_clamped) && break
-        for i in findall(active), c in newly_clamped
-            rhs[i] += G[i, c] * (p_tgt[c] - p_now[c])
-        end
+    state = fill(JOINT_FREE, n)
+    for _ in 1:(n + 1)
+        _solve_free_joint!(p_tgt, state, devs, ts, G, e, p_now, lo, hi)
+        _release_clamped!(state, G, e, p_tgt, p_now) || break
     end
     return p_tgt
 end
@@ -710,7 +765,7 @@ function _apply_targets_group!(
         p_now = current_parameter(d)
         p_new, _, ok =
             _damped_target!(d, idx, data, ts, S, frozen, dVdp, osc, prev_sign, n_shared)
-        (ok && abs(p_new - p_now) >= _settle_tol(d)) || continue
+        (ok && abs(p_new - p_now) >= _param_tol(d)) || continue
         p_prev[idx] = p_now
         apply_parameter!(d, data, p_new, ts)
         did_move[idx] = true
@@ -1104,6 +1159,7 @@ function _regulate_devices!(
         for _ in 1:MAX_CONTROL_PASSES_PER_STAGE
             # Recomputed every pass, not hoisted: `ctx` can be rebuilt within a stage, so a
             # stale `use_batched` could skip an available batched pass.
+            ctx = _usable_context(ctx, pf, data, ts; kwargs...)
             use_batched = _supports_batched_refresh(ctx)
             settled, ctx = _control_pass!(
                 set, offs, use_batched, data, ts, S, pf,
@@ -1153,8 +1209,10 @@ function _snap_device_group!(
             continue
         end
         y_now = measured_value(d, data, ts)
+        b_old = d.current
         apply_parameter!(
             d, data, snap_to_discrete(d, data, ts, d.current, y_now, dVdp[offset + i]), ts)
+        _track_generator_q!(d, data, ts, b_old)
     end
     return cont
 end
@@ -1217,6 +1275,43 @@ function _solve_flipped!(pf, data, moves, j::Int, ts::Int, pre; kwargs...)::Bool
     return _ctrl_solve!(pf, data, ts; kwargs...)
 end
 
+# A snap can move the terminal voltage, which moves the FACTS bound. Refresh each bound at the
+# snapped voltage. A device over its new bound is clamped and the network is solved again with
+# the discrete devices held. If that solve fails, the snapped state stays and a warning names
+# the devices. Returns `true`: the snapped solve converged.
+function _enforce_facts_limits!(
+    pf,
+    data,
+    set::ControlledDeviceSet,
+    ts::Int;
+    kwargs...,
+)::Bool
+    over = String[]
+    for d in set.facts
+        _refresh_facts_limit!(d, data, ts, false)
+        abs(d.current) > d.b_lim && push!(over, d.name)
+    end
+    isempty(over) && return true
+    pre = _snapshot_state(data, ts)
+    held = [d.current for d in set.facts]
+    for d in set.facts
+        apply_parameter!(d, data, snap_to_discrete(d, d.current), ts)
+    end
+    if _ctrl_solve!(pf, data, ts; kwargs...)
+        for d in set.facts
+            _refresh_facts_limit!(d, data, ts, false)
+        end
+        return true
+    end
+    for (d, b) in zip(set.facts, held)
+        apply_parameter!(d, data, b, ts)
+    end
+    _restore_state!(data, ts, pre)
+    @warn "discrete control: FACTS device(s) $(join(over, ", ")) exceed the bound at the \
+        snapped voltage and the solve with the clamped devices failed (time step $ts)"
+    return true
+end
+
 # Snap every discrete device onto its grid and solve. If that solve fails, flip the devices
 # with the largest snap gap, one more per trial, to their other bracketing level (at most
 # `CONTROL_SNAP_MAX_TRIALS` trials). The order depends on device data and names only. If no
@@ -1232,13 +1327,15 @@ function snap_and_restore!(
     kwargs...,
 )::Bool
     pre = _snapshot_state(data, ts)
+    pre_block_n = [copy(d.block_n) for d in set.shunts]
     cont_taps = _snap_device_group!(set.voltage_taps, data, ts, dVdp, 0)
     cont_flow_taps = _snap_device_group!(set.flow_taps, data, ts, dVdp, offs.flow_taps)
     cont_phase_shifters =
         _snap_device_group!(set.phase_shifters, data, ts, dVdp, offs.phase_shifters)
     cont_shunts = _snap_device_group!(set.shunts, data, ts, dVdp, offs.shunts)
     cont_facts = _snap_device_group!(set.facts, data, ts, dVdp, offs.facts)
-    _ctrl_solve!(pf, data, ts; kwargs...) && return true
+    _ctrl_solve!(pf, data, ts; kwargs...) &&
+        return _enforce_facts_limits!(pf, data, set, ts; kwargs...)
     moves = _SnapMove[]
     _collect_snap_moves!(moves, set.voltage_taps, cont_taps)
     _collect_snap_moves!(moves, set.flow_taps, cont_flow_taps)
@@ -1246,13 +1343,17 @@ function snap_and_restore!(
     _collect_snap_moves!(moves, set.shunts, cont_shunts)
     sort!(moves; by = m -> (-_snap_gap(m), m.device.name))
     for j in 1:min(length(moves), CONTROL_SNAP_MAX_TRIALS)
-        _solve_flipped!(pf, data, moves, j, ts, pre; kwargs...) && return true
+        _solve_flipped!(pf, data, moves, j, ts, pre; kwargs...) &&
+            return _enforce_facts_limits!(pf, data, set, ts; kwargs...)
     end
     _restore_state!(data, ts, pre)
     _reset_group!(set.voltage_taps, cont_taps, data, ts)
     _reset_group!(set.flow_taps, cont_flow_taps, data, ts)
     _reset_group!(set.phase_shifters, cont_phase_shifters, data, ts)
     _reset_group!(set.shunts, cont_shunts, data, ts)
+    for (d, n) in zip(set.shunts, pre_block_n)
+        d.block_n .= n
+    end
     _reset_group!(set.facts, cont_facts, data, ts)
     names = join(
         vcat(

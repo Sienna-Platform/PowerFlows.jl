@@ -332,6 +332,15 @@ end
     )
     @test iszero(data.bus_reactive_power_injections[ix2, 1])
 
+    # A remote regulated bus that is the shunt's own bus is local regulation.
+    sys_self = _shunt_only_pv_system(; band = band_ok, mode = DV)
+    PSY.set_remote_regulated_bus!(
+        PSY.get_component(PSY.SwitchedAdmittance, sys_self, "sa2"),
+        PSY.get_component(PSY.ACBus, sys_self, "b2"),
+    )
+    data_self = PF.PowerFlowData(pf_on, sys_self)
+    @test data_self.bus_type[PF.get_bus_lookup(data_self)[2], 1] == PSY.ACBusTypes.PQ
+
     sys_fixed = _shunt_only_pv_system(;
         band = nothing, mode = PSY.SwitchedAdmittanceControlMode.FIXED,
     )

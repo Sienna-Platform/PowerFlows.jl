@@ -342,16 +342,19 @@ end
 end
 
 @testset "reactive limit policy" begin
-    v = [("bus 3", 0.6, -0.1, 0.5)]
+    v = [
+        ("bus 3", 0.6, -0.1, 0.5, "Q outside limits"),
+        ("bus 4", 0.5, -0.1, 0.5, "held at a limit on the wrong side of its setpoint"),
+    ]
     @test_logs PF._on_limit_violation(PF.IgnoreViolation(), v)
     @test_logs (:warn, r"bus 3") PF._on_limit_violation(PF.WarnViolation(), v)
     @test_throws ErrorException(
-        "Generator Q outside its limits after the final solve: bus bus 3: Q = 0.6, limits [-0.1, 0.5]",
+        "Generator Q limit violation after the final solve: bus bus 3: Q outside limits, Q = 0.6, limits [-0.1, 0.5]; bus bus 4: held at a limit on the wrong side of its setpoint, Q = 0.5, limits [-0.1, 0.5]",
     ) PF._on_limit_violation(PF.StrictViolation(), v)
     for policy in (PF.IgnoreViolation(), PF.WarnViolation(), PF.StrictViolation())
         @test_logs PF._on_limit_violation(
             policy,
-            Tuple{String, Float64, Float64, Float64}[],
+            Tuple{String, Float64, Float64, Float64, String}[],
         )
     end
 end
@@ -433,4 +436,9 @@ end
     # Strict throws and names the buses; it does not fill the column with NaN.
     @test_throws Regex(first(names)) solve_power_flow!(d_strict)
     @test !any(isnan, d_strict.bus_magnitude)
+
+    # A per-call policy overrides the stored one.
+    d_override = make(PF.WarnViolation())
+    @test_throws Regex(first(names)) solve_power_flow!(
+        d_override; q_limit_violation = PF.StrictViolation())
 end
