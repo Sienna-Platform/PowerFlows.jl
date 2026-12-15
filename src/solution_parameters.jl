@@ -20,10 +20,12 @@ abstract type QLimitViolationPolicy end
 """Return the result with no check."""
 struct IgnoreViolation <: QLimitViolationPolicy end
 
-"""Return the result and log one `@warn` that names the buses."""
+"""Return the result and log one `@warn` that names the buses. The check runs once per time
+step, after the solve converges."""
 struct WarnViolation <: QLimitViolationPolicy end
 
-"""Log one `@error` that names the buses and report the solve as not converged."""
+"""Throw an error that names the buses. The check runs once per time step, after the solve
+converges."""
 struct StrictViolation <: QLimitViolationPolicy end
 
 """Default [`SolutionParameters`](@ref) `handoff_solver`: the staged solver (fast decoupled or
@@ -75,6 +77,7 @@ take effect.
 - `q_limit_violation::QLimitViolationPolicy`: what to do when a generator Q is outside its
   limits after the final Q-limit solve. [`IgnoreViolation`](@ref) returns the result,
   [`WarnViolation`](@ref) (the default) also logs a warning, and [`StrictViolation`](@ref)
+  throws an error that names the buses.
   logs an error and reports the solve as not converged.
 - `dc_warm_start::Bool`: factor the DC ABA matrix when `PowerFlowData` is built. A bad start
   always runs the DC stage, with this setting or not: a cold start (no converged earlier time

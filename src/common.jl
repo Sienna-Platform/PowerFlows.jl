@@ -554,6 +554,7 @@ function _initialize_bus_data!(
     possible_PV = can_be_PV(sys)
     regulated_PV, unmatched_regulators =
         _find_voltage_regulators(sys, get_control_discrete_devices(pf))
+    shunt_notes = _switched_shunt_notes(sys)
     bus_numbers = PSY.get_bus_numbers(sys)
     temp_bus_types = Dict{Int, PSY.ACBusTypes.Value}()
     sizehint!(temp_bus_types, length(bus_numbers))
@@ -582,7 +583,10 @@ function _initialize_bus_data!(
             bt = PSY.ACBusTypes.PQ
         elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
                !(bus_no in possible_PV)
-            unmatched = get(unmatched_regulators, bus_no, "")
+            unmatched = join(
+                (get(unmatched_regulators, bus_no, ""), get(shunt_notes, bus_no, "")),
+                " ",
+            )
             if correct_bustypes
                 _considers_bustype(pf, bt) &&
                     @warn "No available sources at bus $bus_name of " *

@@ -395,6 +395,11 @@ function _solve_column!(
     data.q_limit_rounds[time_step] = 0
     converged = _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)
     converged = converged && _voltages_in_band(pf, data, time_step, merged_kwargs)
+    if converged &&
+       get(merged_kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
+        _on_limit_violation(
+            get_q_limit_violation(pf), _q_limit_violations(data, time_step))
+    end
     save_device_state!(cd, data, time_step)
     converged && _warn_vsc_limit_violations(data, time_step)
 
@@ -708,8 +713,7 @@ function _solve_with_q_limits!(
     _count_q_limit_round!(data, time_step)
     converged = _newton_power_flow(pf, data, time_step; kwargs...)
     _log_q_limit_flips(data, time_step)
-    violations = _q_limit_violations(data, time_step)
-    return converged && _on_limit_violation(get_q_limit_violation(pf), violations)
+    return converged
 end
 
 """Log the number of buses of column `ts` that the Q-limit loop holds at a limit."""
@@ -744,20 +748,21 @@ function _format_q_limit_violations(violations)
     )
 end
 
-_on_limit_violation(::IgnoreViolation, violations) = true
+_on_limit_violation(::IgnoreViolation, violations) = nothing
 
 function _on_limit_violation(::WarnViolation, violations)
-    isempty(violations) && return true
+    isempty(violations) && return
     @warn "Generator Q outside its limits after the final solve: " *
           _format_q_limit_violations(violations)
-    return true
+    return
 end
 
 function _on_limit_violation(::StrictViolation, violations)
-    isempty(violations) && return true
-    @error "Generator Q outside its limits after the final solve: " *
-           _format_q_limit_violations(violations)
-    return false
+    isempty(violations) && return
+    error(
+        "Generator Q outside its limits after the final solve: " *
+        _format_q_limit_violations(violations),
+    )
 end
 
 """Dispatch on `data.controlled_devices` so the discrete-control continuation is compiled only

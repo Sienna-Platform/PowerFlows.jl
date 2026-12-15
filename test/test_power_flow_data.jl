@@ -327,7 +327,7 @@ end
     ix2 = PF.get_bus_lookup(data)[2]
     @test data.bus_type[ix2, 1] == PSY.ACBusTypes.PQ
     # The shunt saturates below the band, and the solve says so.
-    @test @test_logs (:warn, r"switched shunt .* at its limit") match_mode = :any PF.solve_power_flow!(
+    @test @test_logs (:warn, r"switched shunt sa2 .* outside") match_mode = :any PF.solve_power_flow!(
         data,
     )
     @test iszero(data.bus_reactive_power_injections[ix2, 1])
@@ -337,7 +337,9 @@ end
     )
     @test_throws ArgumentError PF.PowerFlowData(pf_on, sys_fixed)
     # device control off
-    @test_throws ArgumentError PF.PowerFlowData(PF.ACPolarPowerFlow(), sys)
+    @test_throws "no enabled voltage control device. Switched shunt(s) sa2 regulate only when control_discrete_devices = true" PF.PowerFlowData(
+        PF.ACPolarPowerFlow(), sys,
+    )
     # band excludes the bus setpoint 1.02
     sys_band = _shunt_only_pv_system(; band = (min = 1.03, max = 1.05), mode = DV)
     err = try

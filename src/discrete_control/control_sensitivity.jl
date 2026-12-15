@@ -80,7 +80,8 @@ end
 function _newton_sensitivity_context(
     cache::AbstractNRCache, pf::ACPolarPowerFlow, data, ts::Int; kwargs...,
 )
-    _newton_factor_usable(cache) || return _sensitivity_context(pf, data, ts; kwargs...)
+    _newton_factor_usable(cache, data, ts) ||
+        return _sensitivity_context(pf, data, ts; kwargs...)
     return _wrap_newton_cache(cache)
 end
 
@@ -122,13 +123,15 @@ end
 function _refresh_sensitivity_context!(
     ctx::_NewtonSensitivityContext, data, ts::Int,
 )::Bool
-    return _refresh_newton_context(ctx, data.polar_nr_cache[])
+    return _refresh_newton_context(ctx, data.polar_nr_cache[], data, ts)
 end
 
-_refresh_newton_context(::_NewtonSensitivityContext, ::Nothing) = false
+_refresh_newton_context(::_NewtonSensitivityContext, ::Nothing, data, ts::Int) = false
 
-function _refresh_newton_context(ctx::_NewtonSensitivityContext, cache::AbstractNRCache)
-    return _wraps_newton_cache(ctx, cache) && _newton_factor_usable(cache)
+function _refresh_newton_context(
+    ctx::_NewtonSensitivityContext, cache::AbstractNRCache, data, ts::Int,
+)
+    return _wraps_newton_cache(ctx, cache) && _newton_factor_usable(cache, data, ts)
 end
 
 # `_refresh_sensitivity_context!` refuses in-place reuse across a PV/PQ Q-limit flip (its

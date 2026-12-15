@@ -699,6 +699,70 @@ function snap_to_discrete(
     return snap_to_discrete(d, _pick_level(d, b, y_now, g))
 end
 
+# A shunt that regulates its own PV bus has no voltage gain: the bus holds |V|. Its only
+# effect is the generator Q, Q(level) = q + (b_now − level)·|V|².
+function _regulates_own_pv_bus(d::ControlledSwitchedShunt, data, ts::Int)
+    return d.bus_ix == d.controlled_ix &&
+           data.bus_type[d.bus_ix, ts] == PSY.ACBusTypes.PV
+end
+
+function _grid_levels(d::ControlledSwitchedShunt)
+    levels = [0.0]
+    for positive in (true, false)
+        total = 0.0
+        for k in eachindex(d.block_steps, d.block_dB)
+            dB = d.block_dB[k]
+            (dB > 0.0) == positive && !iszero(dB) || continue
+            for _ in 1:d.block_steps[k]
+                total += dB
+                push!(levels, total)
+            end
+        end
+    end
+    return filter(lv -> d.b_min <= lv <= d.b_max, levels)
+end
+
+# The level nearest `b` among the levels that keep the generator Q inside its limits. If no
+# level does, the level with the smallest Q excess.
+function _pick_level_in_q_limits(d::ControlledSwitchedShunt, data, ts::Int, b::Float64)
+    ix = d.bus_ix
+    q = data.bus_reactive_power_injections[ix, ts]
+    q_min, q_max = data.bus_reactive_power_bounds[ix, ts]
+    v2 = data.bus_magnitude[ix, ts]^2
+    target = clamp(b, d.b_min, d.b_max)
+    best = target
+    best_excess = Inf
+    best_dist = Inf
+    for lv in _grid_levels(d)
+        q_lv = q + (d.current - lv) * v2
+        excess = max(q_min - q_lv, q_lv - q_max, 0.0)
+        if excess <= BOUNDS_TOLERANCE
+            excess = 0.0
+        end
+        dist = abs(lv - target)
+        if excess < best_excess || (excess == best_excess && dist < best_dist)
+            best = lv
+            best_excess = excess
+            best_dist = dist
+        end
+    end
+    return best
+end
+
+# Snap with the bus state. A shunt on its own PV bus picks by the generator Q limits.
+function snap_to_discrete(d, data, ts::Int, p::Float64, y_now::Float64, g::Float64)
+    return snap_to_discrete(d, p, y_now, g)
+end
+
+function snap_to_discrete(
+    d::ControlledSwitchedShunt, data, ts::Int, b::Float64, y_now::Float64, g::Float64,
+)
+    if d.continuous || !_regulates_own_pv_bus(d, data, ts)
+        return snap_to_discrete(d, b, y_now, g)
+    end
+    return snap_to_discrete(d, _pick_level_in_q_limits(d, data, ts, b))
+end
+
 # Effective |b| bound at the measured controlled-bus voltage (Q = b·V²). SVC is
 # susceptance-bounded at `rating`, with an independent MVA ceiling `q_cap` that tightens the
 # bound as |Q|=b·V² approaches q_cap. STATCOM is current-limited (|Q|<=V·I_max => b<=I_max/V),

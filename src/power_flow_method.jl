@@ -271,9 +271,18 @@ function _restore_partition!(entry::PolarNRCache, snap::PartitionSnapshot)
     return
 end
 
-# The Newton factor is reusable when the last step was accepted and the numeric factor is alive.
-function _newton_factor_usable(cache::PolarNRCache)
-    return cache.stateVector.last_step_ok[] && PNM.is_factored(cache.linSolveCache)
+# The Newton factor is reusable when the last solve converged on the current bus types and the
+# numeric factor is alive.
+function _newton_factor_usable(cache::PolarNRCache, data, ts::Int)
+    return cache.stateVector.last_step_ok[] &&
+           PNM.is_factored(cache.linSolveCache) &&
+           cache.bus_type_snapshot == view(data.bus_type, :, ts)
+end
+
+_invalidate_newton_factor!(::Nothing) = nothing
+function _invalidate_newton_factor!(cache::PolarNRCache)
+    cache.stateVector.last_step_ok[] = false
+    return
 end
 
 function _wrap_newton_cache(cache::PolarNRCache)
@@ -2402,6 +2411,8 @@ function _newton_power_flow(
             converged, i_cold = run_method()
             i += i_cold
         end
+        # A solve that fails after accepted steps leaves a factor of a diverged iterate.
+        converged || (stateVector.last_step_ok[] = false)
         x_final = stateVector.x
         _finalize_formulation!(pf, data, x_final, residual, time_step)
         return _finalize_power_flow(

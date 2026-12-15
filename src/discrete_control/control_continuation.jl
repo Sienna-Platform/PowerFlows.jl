@@ -87,6 +87,7 @@ end
     data.q_limit_vset[:, ts] .= snap.q_vset
     data.bus_active_power_injections[:, ts] .= snap.pinj
     data.bus_reactive_power_injections[:, ts] .= snap.qinj
+    _invalidate_newton_factor!(data.polar_nr_cache[])
     if !isempty(snap.dc_v)
         dcn = get_dc_network(data)
         dcn.p_c[:, ts] .= snap.dc_p
@@ -168,7 +169,15 @@ function _settle_tol(d::ControlledSwitchedShunt)
     if d.continuous
         return _param_tol(d)
     end
-    return max(CONTROL_PARAM_TOL, 0.5 * minimum(abs, d.block_dB))
+    smallest = Inf
+    for (n, dB) in zip(d.block_steps, d.block_dB)
+        (n > 0 && !iszero(dB)) || continue
+        smallest = min(smallest, abs(dB))
+    end
+    if isinf(smallest)
+        return CONTROL_PARAM_TOL
+    end
+    return max(CONTROL_PARAM_TOL, 0.5 * smallest)
 end
 
 # Measure dy/dp (sensitivity of the regulated quantity to the parameter) by a small
@@ -625,8 +634,14 @@ function _joint_continuous_targets(
         if LinearAlgebra.issuccess(F)
             Δ = -(F \ rhs[ix])
         else
-            # singular joint system (zero-gain rows): fall back to the per-device law
-            Δ = [-rhs[i] / G[i, i] for i in ix]
+            # Singular joint system, for example devices on one controlled bus (equal rows
+            # of G). The minimum-norm step splits the correction between them.
+            Gs = G[ix, ix]
+            if all(isfinite, Gs)
+                Δ = -(LinearAlgebra.pinv(Gs) * rhs[ix])
+            else
+                Δ = [-rhs[i] / G[i, i] for i in ix]
+            end
         end
         newly_clamped = Int[]
         for (k, i) in enumerate(ix)
@@ -932,7 +947,7 @@ function _control_continuation!(
     for d in set.facts
         d.saturated = ok && classify_facts_saturation!(d, measured_value(d, data, ts))
     end
-    ok && _warn_saturated_shunts(set, data, ts)
+    ok && _warn_out_of_band_shunts(set, data, ts)
     # Reported branch flows are computed from the arc-admittance matrices right after
     # this time step in `solve_power_flow!`; bring the moved branch devices' rows in
     # line with their final parameters so flows match the solved network.
@@ -940,18 +955,13 @@ function _control_continuation!(
     return ok
 end
 
-"""Warn for each switched shunt at a range limit whose regulated voltage is outside its band."""
-function _warn_saturated_shunts(set::ControlledDeviceSet, data, ts::Int)
+"""Warn for each switched shunt whose regulated voltage is outside its band."""
+function _warn_out_of_band_shunts(set::ControlledDeviceSet, data, ts::Int)
     for d in set.shunts
         y = measured_value(d, data, ts)
         _in_deadband(d, y) && continue
-        b_lo, b_hi = parameter_limits(d)
-        at_limit =
-            isapprox(d.current, b_lo; atol = 1e-9) ||
-            isapprox(d.current, b_hi; atol = 1e-9)
-        at_limit || continue
-        @warn "switched shunt $(d.name) is at its limit b = $(d.current) and the regulated \
-            voltage $y is outside [$(d.vset_lo), $(d.vset_hi)] at time step $ts"
+        @warn "switched shunt $(d.name) at b = $(d.current) leaves the regulated voltage \
+            $y outside [$(d.vset_lo), $(d.vset_hi)] at time step $ts"
     end
     return
 end
@@ -1144,7 +1154,7 @@ function _snap_device_group!(
         end
         y_now = measured_value(d, data, ts)
         apply_parameter!(
-            d, data, snap_to_discrete(d, d.current, y_now, dVdp[offset + i]), ts)
+            d, data, snap_to_discrete(d, data, ts, d.current, y_now, dVdp[offset + i]), ts)
     end
     return cont
 end

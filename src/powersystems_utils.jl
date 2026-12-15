@@ -194,6 +194,21 @@ function _find_voltage_regulators(sys::System, control_on::Bool)
     return regulated, unmatched
 end
 
+"""Return, for each bus with an available switched shunt, a note that names the shunts and
+the rule under which they count as a voltage control device. Used in the no-source bus type messages."""
+function _switched_shunt_notes(sys::System)
+    names = Dict{Int, Vector{String}}()
+    for sa in PSY.get_available_components(PSY.SwitchedAdmittance, sys)
+        push!(get!(names, PSY.get_number(PSY.get_bus(sa)), String[]), PSY.get_name(sa))
+    end
+    return Dict(
+        bus_no =>
+            "The bus has no enabled voltage control device. Switched shunt(s) $(join(shunts, ", ")) " *
+            "regulate only when control_discrete_devices = true and the shunt regulates voltage."
+        for (bus_no, shunts) in names
+    )
+end
+
 """Return set of all bus numbers that can be PV: i.e. have an available generator,
 or certain voltage regulation devices."""
 function can_be_PV(sys::System)

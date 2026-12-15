@@ -343,11 +343,16 @@ end
 
 @testset "reactive limit policy" begin
     v = [("bus 3", 0.6, -0.1, 0.5)]
-    @test @test_logs PF._on_limit_violation(PF.IgnoreViolation(), v)
-    @test @test_logs (:warn, r"bus 3") PF._on_limit_violation(PF.WarnViolation(), v)
-    @test !(@test_logs (:error, r"bus 3") PF._on_limit_violation(PF.StrictViolation(), v))
+    @test_logs PF._on_limit_violation(PF.IgnoreViolation(), v)
+    @test_logs (:warn, r"bus 3") PF._on_limit_violation(PF.WarnViolation(), v)
+    @test_throws ErrorException(
+        "Generator Q outside its limits after the final solve: bus bus 3: Q = 0.6, limits [-0.1, 0.5]",
+    ) PF._on_limit_violation(PF.StrictViolation(), v)
     for policy in (PF.IgnoreViolation(), PF.WarnViolation(), PF.StrictViolation())
-        @test PF._on_limit_violation(policy, Tuple{String, Float64, Float64, Float64}[])
+        @test_logs PF._on_limit_violation(
+            policy,
+            Tuple{String, Float64, Float64, Float64}[],
+        )
     end
 end
 
@@ -425,7 +430,7 @@ end
     @test any(l -> l.level == Logging.Warn && occursin(first(names), l.message), logs)
 
     d_strict = make(PF.StrictViolation())
-    logs, ok = Test.collect_test_logs(() -> solve_power_flow!(d_strict))
-    @test !ok
-    @test any(l -> l.level == Logging.Error && occursin(first(names), l.message), logs)
+    # Strict throws and names the buses; it does not fill the column with NaN.
+    @test_throws Regex(first(names)) solve_power_flow!(d_strict)
+    @test !any(isnan, d_strict.bus_magnitude)
 end

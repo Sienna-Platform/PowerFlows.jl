@@ -810,6 +810,23 @@ end
     @test -f.b_lim < f.current < f.b_lim
 end
 
+@testset "discrete control: co-located SVCs split the correction" begin
+    sys = _make_svc_system(; max_shunt_current = 100.0)
+    bus = only(b for b in get_components(ACBus, sys) if get_number(b) == 2)
+    svc = FACTSControlDevice(; name = "svc_2b", available = true, bus = bus,
+        control_mode = PSY.FACTSOperationModes.NML,
+        reactive_power_required = 100.0, input_basis = u"CU")
+    set_max_shunt_current!(svc, 100.0 * u"MVA")
+    add_component!(sys, svc)
+    pf = ACPolarPowerFlow(; control_discrete_devices = true)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    fs = data.controlled_devices.facts
+    @test length(fs) == 2
+    @test fs[1].current ≈ fs[2].current rtol = 1e-3
+    @test abs(data.bus_magnitude[fs[1].controlled_ix, 1] - fs[1].vset) <= 5e-3
+end
+
 @testset "discrete control: SVC clamps at reactive limit (NR)" begin
     # Tight reactive capability (5 MVA ⇒ b_lim = 0.05 p.u.) cannot supply the
     # bus's reactive deficit: the SVC saturates at b_lim and the bus stays below
@@ -1055,6 +1072,10 @@ end
     d = PowerFlows.ControlledSwitchedShunt("s", 3, 3, 1.0, 0.95, 1.05,
         [4], [0.05], 0.0, 0.2, zeros(Int, 1), false, 0.0, 0.0, false)
     @test PowerFlows._settle_tol(d) ≈ 0.025
+    # Zero-dB and zero-step blocks do not set the tolerance.
+    placeholder = PowerFlows.ControlledSwitchedShunt("z", 3, 3, 1.0, 0.95, 1.05,
+        [4, 3, 0], [0.05, 0.0, 0.01], 0.0, 0.2, zeros(Int, 3), false, 0.0, 0.0, false)
+    @test PowerFlows._settle_tol(placeholder) ≈ 0.025
     tap = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 0.98, 1.02, 1.0 + 0im,
         0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 5)),
         (1, 2, 3, 4), 1.0, 1.0, "t", 1)
@@ -2191,4 +2212,37 @@ end
         @test q_min - PF.BOUNDS_TOLERANCE <= data.bus_reactive_power_injections[ix, 1] <=
               q_max + PF.BOUNDS_TOLERANCE
     end
+end
+
+@testset "issue 562 discrete: the snap keeps a co-located shunt generator inside its Q limits" begin
+    sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
+    for b in (2, 3, 6)
+        add_component!(
+            sys,
+            SwitchedAdmittance(;
+                name = "cap$b",
+                available = true,
+                bus = get_bus(sys, b),
+                number_engaged = [5],
+                number_of_steps = [5],
+                Y_increase = [0.3im],
+                voltage_limits = (min = 0.95, max = 1.10),
+                control_mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
+            ),
+        )
+    end
+    pf = PF.ACPolarPowerFlow(;
+        control_discrete_devices = true, check_reactive_power_limits = true)
+    data = PF.PowerFlowData(pf, sys)
+    @test PF.solve_power_flow!(data)
+    for d in data.controlled_devices.shunts
+        ix = d.bus_ix
+        q_min, q_max = data.bus_reactive_power_bounds[ix, 1]
+        @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
+        @test q_min - PF.BOUNDS_TOLERANCE <= data.bus_reactive_power_injections[ix, 1] <=
+              q_max + PF.BOUNDS_TOLERANCE
+        @test 0.95 <= data.bus_magnitude[ix, 1] <= 1.10
+    end
+    cap6 = only(d for d in data.controlled_devices.shunts if d.name == "cap6")
+    @test iszero(cap6.current)
 end
