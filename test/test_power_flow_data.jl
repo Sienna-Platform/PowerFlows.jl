@@ -351,15 +351,8 @@ end
     )
     # band excludes the bus setpoint 1.02
     sys_band = _shunt_only_pv_system(; band = (min = 1.03, max = 1.05), mode = DV)
-    err = try
-        PF.PowerFlowData(pf_on, sys_band)
-        nothing
-    catch e
-        e
-    end
-    @test err isa ArgumentError
-    @test occursin("voltage band", err.msg)
-    @test occursin("1.02", err.msg)
+    @test_throws ArgumentError PF.PowerFlowData(pf_on, sys_band)
+    @test_throws r"voltage band.*1\.02" PF.PowerFlowData(pf_on, sys_band)
 
     # a shunt on a PQ bus raises no "Active generators found" warning
     sys_pq = _shunt_only_pv_system(; band = band_ok, mode = DV)

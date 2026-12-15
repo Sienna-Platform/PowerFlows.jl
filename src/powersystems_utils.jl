@@ -181,20 +181,30 @@ mode with control on but does not match its bus."""
 function _find_voltage_regulators(sys::System, control_on::Bool)
     regulated = Dict{Int, String}()
     unmatched = Dict{Int, String}()
-    for T in (PSY.SwitchedAdmittance, PSY.FACTSControlDevice)
-        for device in PSY.get_available_components(T, sys)
-            bus = PSY.get_bus(device)
-            bus_vset = _bus_voltage_setpoint(bus)
-            if _regulates_own_bus(device, bus_vset, control_on)
-                regulated[PSY.get_number(bus)] = "$(typeof(device)) $(PSY.get_name(device))"
-            elseif control_on && _is_voltage_mode(device) && _is_local_regulation(device)
-                unmatched[PSY.get_number(bus)] =
-                    "$(typeof(device)) $(PSY.get_name(device)) has $(_target_description(device)), " *
-                    "but the bus voltage setpoint is $bus_vset, or the device has no reactive range."
-            end
+    _scan_voltage_regulators!(regulated, unmatched, PSY.SwitchedAdmittance, sys, control_on)
+    _scan_voltage_regulators!(regulated, unmatched, PSY.FACTSControlDevice, sys, control_on)
+    return regulated, unmatched
+end
+
+function _scan_voltage_regulators!(
+    regulated::Dict{Int, String},
+    unmatched::Dict{Int, String},
+    ::Type{T},
+    sys::System,
+    control_on::Bool,
+) where {T}
+    for device in PSY.get_available_components(T, sys)
+        bus = PSY.get_bus(device)
+        bus_vset = _bus_voltage_setpoint(bus)
+        if _regulates_own_bus(device, bus_vset, control_on)
+            regulated[PSY.get_number(bus)] = "$(typeof(device)) $(PSY.get_name(device))"
+        elseif control_on && _is_voltage_mode(device) && _is_local_regulation(device)
+            unmatched[PSY.get_number(bus)] =
+                "$(typeof(device)) $(PSY.get_name(device)) has $(_target_description(device)), " *
+                "but the bus voltage setpoint is $bus_vset, or the device has no reactive range."
         end
     end
-    return regulated, unmatched
+    return
 end
 
 """Return, for each bus with an available switched shunt, a note that names the shunts and

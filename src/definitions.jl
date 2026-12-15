@@ -3,6 +3,10 @@ const BOUNDS_TOLERANCE = 1e-6
 const INFINITE_BOUND = 1e6 # used as default when a branch has rating 0.0, as implied by the PSSE Manual
 const MAX_REACTIVE_POWER_ITERATIONS = 10
 
+# (bus number, Q, Qmin, Qmax, reason)
+const QLimitViolation = Tuple{Int, Float64, Float64, Float64, String}
+const NO_Q_LIMIT_VIOLATIONS = QLimitViolation[]
+
 # Discrete control device λ-continuation outer loop.
 # Pass budget PER STEEPNESS STAGE (each of the ~7 stages settles independently; one
 # global budget let a slow early stage starve the stiff later ones).
@@ -18,6 +22,8 @@ const CONTROL_GAIN_FLOOR = 1e-4
 # the final stage and in snap/restore); a tighter user tolerance is respected there.
 const CONTROL_STAGE_TOL = 1e-6
 const CONTROL_RELEASE_TOL = 1e-9
+# Relative singular-value cutoff of the joint-step pseudo-inverse.
+const JOINT_PINV_RTOL = 1e-8
 # |Δy| below this is solver noise (intermediate stages converge only to
 # CONTROL_STAGE_TOL=1e-6): skip the secant gain refresh — a noise-signed sample must not
 # trip the reverse-action freeze.

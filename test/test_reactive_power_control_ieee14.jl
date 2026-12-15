@@ -342,20 +342,16 @@ end
 end
 
 @testset "reactive limit policy" begin
-    v = [
-        ("bus 3", 0.6, -0.1, 0.5, "Q outside limits"),
-        ("bus 4", 0.5, -0.1, 0.5, "held at a limit on the wrong side of its setpoint"),
+    v = PF.QLimitViolation[
+        (3, 0.6, -0.1, 0.5, "Q outside limits"),
+        (4, 0.5, -0.1, 0.5, "held at a limit on the wrong side of its setpoint"),
     ]
-    @test_logs PF._on_limit_violation(PF.IgnoreViolation(), v)
+    @test_logs @test isempty(PF._on_limit_violation(PF.IgnoreViolation(), v))
     @test_logs (:warn, r"bus 3") PF._on_limit_violation(PF.WarnViolation(), v)
-    @test_throws ErrorException(
-        "Generator Q limit violation after the final solve: bus bus 3: Q outside limits, Q = 0.6, limits [-0.1, 0.5]; bus bus 4: held at a limit on the wrong side of its setpoint, Q = 0.5, limits [-0.1, 0.5]",
-    ) PF._on_limit_violation(PF.StrictViolation(), v)
+    @test isempty(PF._on_limit_violation(PF.WarnViolation(), PF.QLimitViolation[]))
+    @test PF._on_limit_violation(PF.StrictViolation(), v) === v
     for policy in (PF.IgnoreViolation(), PF.WarnViolation(), PF.StrictViolation())
-        @test_logs PF._on_limit_violation(
-            policy,
-            Tuple{String, Float64, Float64, Float64, String}[],
-        )
+        @test_logs @test isempty(PF._on_limit_violation(policy, PF.QLimitViolation[]))
     end
 end
 
@@ -364,9 +360,7 @@ function _make_ieee14_collapsed_q_system()
     sys = deepcopy(PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys"))
     for gen in get_components(get_available, ThermalStandard, sys)
         lim = get_reactive_power_limits(gen, u"SU")
-        mid =
-            (PowerSystems.Unitful.ustrip(lim.min) + PowerSystems.Unitful.ustrip(lim.max)) /
-            2
+        mid = (lim.min + lim.max) / 2
         set_reactive_power_limits!(gen, (min = mid * u"SU", max = mid * u"SU"))
     end
     return sys
@@ -428,14 +422,26 @@ end
     d_warn = make(PF.WarnViolation())
     logs, ok = Test.collect_test_logs(() -> solve_power_flow!(d_warn))
     @test ok
-    names = [v[1] for v in PF._q_limit_violations(d_warn, 1)]
+    names = [string(v[1]) for v in PF._q_limit_violations(d_warn, 1)]
     @test !isempty(names)
     @test any(l -> l.level == Logging.Warn && occursin(first(names), l.message), logs)
 
     d_strict = make(PF.StrictViolation())
-    # Strict throws and names the buses; it does not fill the column with NaN.
-    @test_throws Regex(first(names)) solve_power_flow!(d_strict)
+    d_strict.converged[1] = true
+    # Strict throws and names the buses and the step; it marks the step not converged and
+    # does not fill the column with NaN.
+    @test_throws Regex("time step 1: bus $(first(names))") solve_power_flow!(d_strict)
+    @test !d_strict.converged[1]
     @test !any(isnan, d_strict.bus_magnitude)
+
+    # Only the violating steps lose `converged`; the other steps keep their state.
+    v = PF.QLimitViolation[(3, 0.6, -0.1, 0.5, "Q outside limits")]
+    d_steps = PowerFlowData(
+        ACPolarPowerFlow(; time_steps = 2, check_reactive_power_limits = true), sys)
+    d_steps.converged .= true
+    @test_throws Regex("time step 2: bus 3") PF._raise_strict_violations!(
+        d_steps, [1, 2], [PF.NO_Q_LIMIT_VIOLATIONS, v])
+    @test d_steps.converged == [true, false]
 
     # A per-call policy overrides the stored one.
     d_override = make(PF.WarnViolation())

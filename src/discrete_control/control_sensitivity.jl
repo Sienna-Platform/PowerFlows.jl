@@ -92,7 +92,7 @@ end
 _maybe_repromote(ctx::AbstractSensitivityContext, pf, data, ts::Int; kwargs...) =
     _usable_context(ctx, pf, data, ts; kwargs...)
 _maybe_repromote(::FiniteDifferenceProbes, pf, data, ts::Int; kwargs...) =
-    _sensitivity_context(pf, data, ts; kwargs...)
+    _newton_sensitivity_context(pf, data, ts; kwargs...)
 
 _sensitivity_x0(::ACPowerFlowResidual, data, ts::Int) = calculate_x0(data, ts)
 
@@ -275,10 +275,11 @@ end
 # every device's regulated voltage read from that one solution (dx/dp = −J⁻¹·∂F/∂p). A device on a
 # non-PQ bus has no free voltage there, so its row is zero.
 function _continuous_sensitivity_matrix(
-    ctx::AbstractSensitivityContext, devs::Vector{Any}, data, ts::Int,
+    ctx::AbstractSensitivityContext, devs::Vector{AbstractShuntControl}, data, ts::Int,
 )::Matrix{Float64}
     n = length(devs)
     G = zeros(n, n)
+    cbuses = [controlled_bus_ix(d) for d in devs]
     for j in 1:n
         _dF_dp!(ctx.rhs, devs[j], ctx.residual, data, ts) ||
             error("no analytic ∂F/∂p for continuous device \"$(devs[j].name)\"")
@@ -286,7 +287,7 @@ function _continuous_sensitivity_matrix(
         _count_sensitivity_solve!(data, ts)
         solve!(ctx.lin_cache, ctx.sol)
         for i in 1:n
-            cbus = controlled_bus_ix(devs[i])
+            cbus = cbuses[i]
             if data.bus_type[cbus, ts] == PSY.ACBusTypes.PQ
                 G[i, j] = _dVm_from_sol(ctx.residual, ctx.sol, cbus, data, ts)
             end

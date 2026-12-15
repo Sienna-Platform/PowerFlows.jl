@@ -556,7 +556,7 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
     best_steps = 0
     best_positive = true
     @inbounds for positive in (true, false)
-        total = 0.0
+        prefix = 0.0
         steps_taken = 0
         for k in eachindex(d.block_steps, d.block_dB)
             dB = d.block_dB[k]
@@ -566,8 +566,8 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
                 dB < 0.0
             end
             on_side || continue
-            for _ in 1:d.block_steps[k]
-                total += dB
+            for s in 1:d.block_steps[k]
+                total = _block_level(prefix, s, dB)
                 steps_taken += 1
                 if abs(total - target) < abs(best - target)
                     best = total
@@ -575,6 +575,7 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
                     best_positive = positive
                 end
             end
+            prefix += d.block_steps[k] * dB
         end
     end
     # Record the winning side's prefix in block_n; the other side's blocks are 0.
@@ -595,6 +596,11 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
     end
     return best
 end
+
+# Level after `s` steps of a block of step `dB`, when the earlier blocks of the chain total
+# `prefix`. The last level of a chain equals `b_max` (or `b_min`) bit for bit: enrollment sums
+# `steps .* dB` in the same order.
+_block_level(prefix::Float64, s::Int, dB::Float64) = prefix + s * dB
 
 # The two adjacent grid levels around `p`: `lo <= p <= hi`, `lo == hi` when `p` is on the
 # grid. Outside the grid both ends are the nearest level.
@@ -618,7 +624,7 @@ function _bracketing_levels(d::ControlledSwitchedShunt, b::Float64)
     lo = -Inf
     hi = Inf
     @inbounds for positive in (true, false)
-        total = 0.0
+        prefix = 0.0
         for k in eachindex(d.block_steps, d.block_dB)
             dB = d.block_dB[k]
             on_side = if positive
@@ -627,8 +633,8 @@ function _bracketing_levels(d::ControlledSwitchedShunt, b::Float64)
                 dB < 0.0
             end
             on_side || continue
-            for _ in 1:d.block_steps[k]
-                total += dB
+            for s in 1:d.block_steps[k]
+                total = _block_level(prefix, s, dB)
                 if total <= target && total > lo
                     lo = total
                 end
@@ -636,6 +642,7 @@ function _bracketing_levels(d::ControlledSwitchedShunt, b::Float64)
                     hi = total
                 end
             end
+            prefix += d.block_steps[k] * dB
         end
     end
     # The all-off level 0 is always realizable.
@@ -709,17 +716,17 @@ end
 function _grid_levels(d::ControlledSwitchedShunt)
     levels = [0.0]
     for positive in (true, false)
-        total = 0.0
+        prefix = 0.0
         for k in eachindex(d.block_steps, d.block_dB)
             dB = d.block_dB[k]
             (dB > 0.0) == positive && !iszero(dB) || continue
-            for _ in 1:d.block_steps[k]
-                total += dB
-                push!(levels, total)
+            for s in 1:d.block_steps[k]
+                push!(levels, _block_level(prefix, s, dB))
             end
+            prefix += d.block_steps[k] * dB
         end
     end
-    return filter(lv -> d.b_min <= lv <= d.b_max, levels)
+    return levels
 end
 
 # The level nearest `b` among the levels that keep the generator Q inside its limits. If no

@@ -2133,11 +2133,10 @@ function _snap_failure_run(; culprit_first::Bool)
     @test with_logger(NullLogger()) do
         PowerFlows._solve_with_q_limits!(pf, data, 1)
     end
-    scratch = PowerFlows._snapshot_state(data, 1)
     offs = PowerFlows.GroupOffsets(set)
     ok = with_logger(NullLogger()) do
         PowerFlows.snap_and_restore!(
-            pf, data, set, 1, scratch, zeros(offs.total), offs;
+            pf, data, set, 1, zeros(offs.total), offs;
             check_reactive_power_limits = true)
     end
     return ok, set, data
@@ -2271,13 +2270,23 @@ end
     @test 0.90 <= data.bus_magnitude[d.controlled_ix, 1] <= 1.10
 end
 
+# Shunts with no solve behind them, for the joint-step kernels that read only `name`.
+function _placeholder_shunts(n::Int)
+    return PowerFlows.AbstractShuntControl[
+        PowerFlows.ControlledSwitchedShunt(
+            "p$i", 3, 3, 1.0, 0.95, 1.05, [1], [0.5], 0.0, 0.5,
+            zeros(Int, 1), true, 0.0, 0.0, false)
+        for i in 1:n
+    ]
+end
+
 @testset "joint continuous step releases a clamped device that can lower the error" begin
     G = [1.0 0.9; 0.9 1.0]
     e = [-0.65, -0.30]
     p_now = [0.0, 0.0]
     lo = [0.0, 0.0]
     hi = [1.0, 1.0]
-    devs = Any[(; name = "a"), (; name = "b")]
+    devs = _placeholder_shunts(2)
     p = PowerFlows._joint_continuous_targets(devs, 1, G, e, p_now, lo, hi)
     # Reference: grid minimum of the box-constrained least-squares error.
     grid = 0.0:0.01:1.0
@@ -2309,12 +2318,11 @@ end
     d = only(set.shunts)
     PF.apply_parameter!(d, data, 0.1, 1)
     d.block_n .= 1
-    snap = PF._snapshot_state(data, 1)
     offs = PF.GroupOffsets(set)
     # No solve can reach this tolerance, so every snap trial fails.
     logs, ok = Test.collect_test_logs() do
         PF.snap_and_restore!(
-            pf, data, set, 1, snap, zeros(offs.total), offs; maxIterations = 1,
+            pf, data, set, 1, zeros(offs.total), offs; maxIterations = 1,
             tol = 1e-300)
     end
     @test !ok
@@ -2344,4 +2352,74 @@ end
     q0 = data.bus_reactive_power_injections[ix, 1]
     PF._track_generator_q!(d, data, 1, d.current + 0.1)
     @test data.bus_reactive_power_injections[ix, 1] ≈ q0 + 0.1 * data.bus_magnitude[ix, 1]^2
+end
+
+@testset "joint continuous step splits a correction between devices on one bus" begin
+    # Devices 1 and 2 share a controlled bus: equal rows and columns of G.
+    e = [-0.1, -0.1, -0.05]
+    p_now = zeros(3)
+    lo = fill(-10.0, 3)
+    hi = fill(10.0, 3)
+    devs = _placeholder_shunts(3)
+    for ε in (0.0, 1e-15)
+        G = [0.5 0.5 0.1; 0.5 0.5 0.1; 0.1 0.1 0.3]
+        G[1, 2] += ε
+        p = PowerFlows._joint_continuous_targets(devs, 1, G, e, p_now, lo, hi)
+        @test p[1] ≈ p[2] atol = 1e-6
+        @test G * p ≈ -e atol = 1e-6
+    end
+end
+
+@testset "discrete shunt grid keeps its top level" begin
+    for (steps, dB) in ((6, 0.3), (20, 0.05))
+        b_max = sum(max.([steps] .* [dB], 0.0); init = 0.0)
+        d = PowerFlows.ControlledSwitchedShunt(
+            "s", 3, 3, 1.0, 0.95, 1.05, [steps], [dB], 0.0, b_max,
+            zeros(Int, 1), false, 0.0, 0.0, false)
+        @test PowerFlows._bracketing_levels(d, b_max) == (b_max, b_max)
+        @test PowerFlows.snap_to_discrete(d, b_max) == b_max
+        @test d.block_n == [steps]
+        @test maximum(PowerFlows._grid_levels(d)) == b_max
+    end
+end
+
+@testset "a small back-off leaves a discrete shunt on its grid" begin
+    sys = _make_tap_shunt_system()
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; control_discrete_devices = true)
+    data = PowerFlowData(pf, sys)
+    d = first(data.controlled_devices.shunts)
+    level = PowerFlows._grid_levels(d)[2]
+    d.initial = level
+    PowerFlows.apply_parameter!(d, data, level - 1e-6, 1)
+    @test abs(d.current - d.initial) < PowerFlows._param_tol(d)
+    PowerFlows._snap_device_group!([d], data, 1, zeros(1), 0)
+    @test d.current == level
+end
+
+@testset "the snap flip list leaves out a shunt on its own PV bus" begin
+    sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
+    add_component!(
+        sys,
+        SwitchedAdmittance(;
+            name = "cap2",
+            available = true,
+            bus = get_bus(sys, 2),
+            number_engaged = [5],
+            number_of_steps = [5],
+            Y_increase = [0.3im],
+            voltage_limits = (min = 0.95, max = 1.10),
+            control_mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
+        ),
+    )
+    pf = PF.ACPolarPowerFlow(; control_discrete_devices = true)
+    data = PF.PowerFlowData(pf, sys)
+    d = only(data.controlled_devices.shunts)
+    @test data.bus_type[d.bus_ix, 1] == PSY.ACBusTypes.PV
+    cont = [d.current - 0.15]
+    moves = PF._SnapMove[]
+    PF._collect_snap_moves!(moves, [d], cont, data, 1)
+    @test isempty(moves)
+    data.bus_type[d.bus_ix, 1] = PSY.ACBusTypes.PQ
+    PF._collect_snap_moves!(moves, [d], cont, data, 1)
+    @test length(moves) == 1
 end

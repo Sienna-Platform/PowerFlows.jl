@@ -583,21 +583,19 @@ function _initialize_bus_data!(
             bt = PSY.ACBusTypes.PQ
         elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
                !(bus_no in possible_PV)
-            unmatched = join(
-                (get(unmatched_regulators, bus_no, ""), get(shunt_notes, bus_no, "")),
-                " ",
-            )
+            note = get(unmatched_regulators, bus_no, get(shunt_notes, bus_no, ""))
+            isempty(note) || (note = " " * note)
             if correct_bustypes
                 _considers_bustype(pf, bt) &&
                     @warn "No available sources at bus $bus_name of " *
                           "bus type 2 (PV) or 3 (REF). Treating that bus as PQ for purposes of " *
-                          "the power flow. $unmatched" maxlog = PF_MAX_LOG
+                          "the power flow.$note" maxlog = PF_MAX_LOG
                 bt = PSY.ACBusTypes.PQ
             elseif _considers_bustype(pf, bt)
                 throw(
                     ArgumentError(
                         "No available sources at bus $bus_name of bus type 2 (PV) " *
-                        " or 3 (REF). Please change the bus type to PQ. $unmatched",
+                        " or 3 (REF). Please change the bus type to PQ.$note",
                     ),
                 )
             end

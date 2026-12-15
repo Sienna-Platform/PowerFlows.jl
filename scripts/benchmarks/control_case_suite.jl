@@ -6,7 +6,7 @@ Usage, from the repository root:
     julia --project=test scripts/benchmarks/control_case_suite.jl
     SELF_CHECK=1 julia --project=test -e 'include("scripts/benchmarks/control_case_suite.jl"); run_suite(; cases = ["ieee14_controlled"], reps = 1)'
 
-`q_binding` counts the PV buses that the Q-limit loop turned to PQ in the last rep.
+`q_binding` counts the PV buses that the Q-limit loop turned to PQ. Each count is the median over the reps.
 """
 
 using PowerFlows, PowerSystems, PowerSystemCaseBuilder
@@ -22,6 +22,11 @@ const SUITE_CONFIGS = (
     ("qlim", (; check_reactive_power_limits = true)),
     ("ctrl", (; control_discrete_devices = true)),
     ("ctrl+qlim", (; control_discrete_devices = true, check_reactive_power_limits = true)),
+)
+
+const SUITE_COUNT_FIELDS = (
+    :q_binding, :inner_solves, :nr_iterations, :numeric_refactors, :sensitivity_refactors,
+    :factorizations, :sensitivity_solves, :repivots,
 )
 
 const QUIET = ConsoleLogger(devnull, Logging.Info)
@@ -155,8 +160,8 @@ end
 Run each case under each config and each Q-limit tightening `α`. Return one `NamedTuple` per
 row with the fields `case, config, alpha, ok, q_binding, wall_ms, inner_solves, nr_iterations,
 numeric_refactors, sensitivity_refactors, factorizations, sensitivity_solves, repivots`. Counts
-come from the last rep; `wall_ms` is the median over `reps`. Each rep scales the loads by
-±1% so a warm start does not converge in 0 iterations.
+and `wall_ms` are medians over `reps`; `ok` is `true` when every rep converged. Each rep scales
+the loads by ±1% so a warm start does not converge in 0 iterations.
 """
 function run_suite(; cases = CASE_KEYS, configs = first.(SUITE_CONFIGS), alphas = (1.0,), reps = 5)
     rows = NamedTuple[]
@@ -175,19 +180,24 @@ function run_suite(; cases = CASE_KEYS, configs = first.(SUITE_CONFIGS), alphas 
             for (label, kw0) in SUITE_CONFIGS
                 label in configs || continue
                 kw = merge(kw0, extra)
-                Random.seed!(1234)
+                rng = Random.MersenneTwister(1234)
                 runs = with_logger(QUIET) do
                     scale_loads!(sys, base, 1.0)
                     one_run(sys, kw)
                     [begin
-                        scale_loads!(sys, base, 1 + 0.01 * (2 * rand() - 1))
+                        scale_loads!(sys, base, 1 + 0.01 * (2 * rand(rng) - 1))
                         one_run(sys, kw)
                     end for _ in 1:reps]
                 end
-                last_run = last(runs)
+                median_counts = NamedTuple(
+                    k => round(Int, median([getfield(r, k) for r in runs])) for
+                    k in SUITE_COUNT_FIELDS
+                )
                 row = merge(
                     (; case = String(key), config = label, alpha = Float64(α)),
-                    merge(last_run, (; wall_ms = median([r.wall_ms for r in runs]))),
+                    (; ok = all(r.ok for r in runs)),
+                    median_counts,
+                    (; wall_ms = median([r.wall_ms for r in runs])),
                 )
                 push!(rows, row)
                 @printf("%-34s %-10s a=%.2f ok=%-5s qbind=%5d wall=%10.2f ms NRit=%6d num=%6d sens=%6d fact=%6d sols=%6d repiv=%4d\n",

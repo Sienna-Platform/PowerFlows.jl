@@ -127,6 +127,7 @@ function _copy_for_task(
     substitutes = IdDict{Any, Any}(
         sv.fallback_cache => typeof(sv.fallback_cache)(nothing),
         sv.fallback_matrix => typeof(sv.fallback_matrix)(nothing),
+        sv.last_step_ok => Ref(false),
     )
     for a in (J.od_ptr, J.od_to, J.od_ybus_nz, J.od_jnz, J.diag_jnz, J.diag_ybus_nz,
         af.arcs, af.fb_ix, af.tb_ix)
