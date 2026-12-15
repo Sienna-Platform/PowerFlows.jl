@@ -127,3 +127,13 @@ end
         handoff_solver = NewtonRaphsonACPowerFlow) == PF.DEFAULT_NR_TOL
     @test _tol(ACPolarPowerFlow, PF.FastDecoupledXB; tol = 1e-8) == 1e-8
 end
+
+@testset "q_limit_violation reaches the field for every formulation" begin
+    @test PF.get_q_limit_violation(PF.ACPolarPowerFlow()) === PF.WarnViolation()
+    @test !haskey(PF.solver_kwargs(SolutionParameters()), :q_limit_violation)
+    for F in (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
+        pf = F(; q_limit_violation = PF.StrictViolation())
+        @test PF.get_q_limit_violation(pf) === PF.StrictViolation()
+        @test PF.get_solution_parameters(pf).q_limit_violation === PF.StrictViolation()
+    end
+end

@@ -113,14 +113,85 @@ function must_be_PV(sys::System)
     for gen in PSY.get_available_components(PSY.Generator, sys)
         push!(gen_buses, PSY.get_number(PSY.get_bus(gen)))
     end
-    # PSSe counts buses with switched shunts as PV, so we do the same here.
-    for gen in PSY.get_available_components(PSY.SwitchedAdmittance, sys)
-        push!(gen_buses, PSY.get_number(PSY.get_bus(gen)))
-    end
     for gen in PSY.get_available_components(PSY.SynchronousCondenser, sys)
         push!(gen_buses, PSY.get_number(PSY.get_bus(gen)))
     end
     return gen_buses
+end
+
+_voltage_band_contains(::Nothing, ::Float64) = false
+_voltage_band_contains(band, v::Float64) = band.min <= v <= band.max
+
+_is_voltage_mode(sa::PSY.SwitchedAdmittance) =
+    PSY.get_control_mode(sa) in (
+        PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
+        PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE,
+    )
+function _is_voltage_mode(fd::PSY.FACTSControlDevice)
+    mode = PSY.get_control_mode(fd)
+    return !isnothing(mode) && mode != PSY.FACTSOperationModes.OOS
+end
+
+_is_local_regulation(device) = _is_local_regulation(PSY.get_remote_regulated_bus(device))
+_is_local_regulation(::Nothing) = true
+_is_local_regulation(::PSY.ACBus) = false
+
+_target_matches(sa::PSY.SwitchedAdmittance, bus_vset::Float64) =
+    _voltage_band_contains(PSY.get_voltage_limits(sa), bus_vset)
+# A FACTS device has no setpoint of its own: its target is the voltage setpoint of its bus.
+_target_matches(::PSY.FACTSControlDevice, ::Float64) = true
+
+_can_move_reactive_power(sa::PSY.SwitchedAdmittance) =
+    any(!iszero, imag.(PSY.get_Y_increase(sa)) .* PSY.get_number_of_steps(sa))
+_can_move_reactive_power(fd::PSY.FACTSControlDevice) =
+    PSY.get_max_shunt_current(fd, u"SU") > 0.0 &&
+    PSY.get_max_reactive_power(fd, u"SU") > 0.0
+
+_target_description(sa::PSY.SwitchedAdmittance) =
+    "voltage band $(PSY.get_voltage_limits(sa))"
+_target_description(::PSY.FACTSControlDevice) = "the bus voltage setpoint as its target"
+
+"""Return `true` if `device` is the voltage regulator of its own bus: voltage control mode,
+device control on, local regulation, a target that matches `bus_vset`, and a reactive range
+that is not zero."""
+function _regulates_own_bus(
+    device::PSY.StaticInjection,
+    bus_vset::Float64,
+    control_on::Bool,
+)
+    return control_on &&
+           _is_voltage_mode(device) &&
+           _is_local_regulation(device) &&
+           _target_matches(device, bus_vset) &&
+           _can_move_reactive_power(device)
+end
+
+function _bus_voltage_setpoint(bus::PSY.ACBus)
+    return _bus_voltage_setpoint(bus, PSY.get_voltage_setpoint(bus))
+end
+_bus_voltage_setpoint(bus::PSY.ACBus, ::Nothing) = PSY.get_magnitude(bus, u"CU")
+_bus_voltage_setpoint(::PSY.ACBus, vset::Float64) = vset
+
+"""Return the buses that have a voltage regulator (`_regulates_own_bus`) among the switched
+shunts and FACTS devices, each with its device, and a description of each device that is in voltage
+mode with control on but does not match its bus."""
+function _find_voltage_regulators(sys::System, control_on::Bool)
+    regulated = Dict{Int, String}()
+    unmatched = Dict{Int, String}()
+    for T in (PSY.SwitchedAdmittance, PSY.FACTSControlDevice)
+        for device in PSY.get_available_components(T, sys)
+            bus = PSY.get_bus(device)
+            bus_vset = _bus_voltage_setpoint(bus)
+            if _regulates_own_bus(device, bus_vset, control_on)
+                regulated[PSY.get_number(bus)] = "$(typeof(device)) $(PSY.get_name(device))"
+            elseif control_on && _is_voltage_mode(device) && _is_local_regulation(device)
+                unmatched[PSY.get_number(bus)] =
+                    "$(typeof(device)) $(PSY.get_name(device)) has $(_target_description(device)), " *
+                    "but the bus voltage setpoint is $bus_vset, or the device has no reactive range."
+            end
+        end
+    end
+    return regulated, unmatched
 end
 
 """Return set of all bus numbers that can be PV: i.e. have an available generator,

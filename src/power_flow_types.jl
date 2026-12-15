@@ -450,6 +450,8 @@ with the specified solver type.
     If not specified, defaults to [`NewtonRaphsonACPowerFlow`](@ref).
 - `check_reactive_power_limits::Bool`: Whether to check reactive power limits during the power flow solution.
     Default is `false`.
+- `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
+    after the final Q-limit solve. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: An optional exporter for the power flow results.
     If not `nothing`, it should be a [`PSSEExportPowerFlow`](@ref). Default is `nothing`.
 - `calculate_loss_factors::Bool`: Whether to calculate loss factors during the power flow solution.
@@ -548,6 +550,8 @@ with the specified solver type.
     Default is [`NewtonRaphsonACPowerFlow`](@ref).
 - `check_reactive_power_limits::Bool`: Whether to check reactive power limits during the power flow solution.
     Default is `false`.
+- `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
+    after the final Q-limit solve. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: An optional exporter for the power flow results. 
     If not `nothing`, it should be a [`PSSEExportPowerFlow`](@ref).
 - `calculate_loss_factors::Bool`: Whether to calculate loss factors during the power flow solution.
@@ -560,6 +564,7 @@ with the specified solver type.
 """
 function ACPolarPowerFlow{ACSolver}(;
     check_reactive_power_limits::Union{Nothing, Bool} = nothing,
+    q_limit_violation::Union{Nothing, QLimitViolationPolicy} = nothing,
     exporter::Union{Nothing, PowerFlowEvaluationModel} = nothing,
     calculate_loss_factors::Bool = false,
     calculate_voltage_stability_factors::Bool = false,
@@ -590,6 +595,7 @@ function ACPolarPowerFlow{ACSolver}(;
     params = _apply_legacy_kwargs(
         solution_parameters;
         check_reactive_power_limits,
+        q_limit_violation,
         dc_warm_start,
         control_discrete_devices,
         net_interchange_control,
@@ -652,6 +658,8 @@ get_solution_parameters(::PowerFlowEvaluationModel) = SolutionParameters()
 
 get_check_reactive_power_limits(pf::PowerFlowEvaluationModel) =
     get_solution_parameters(pf).check_reactive_power_limits
+get_q_limit_violation(pf::AbstractACPowerFlow) =
+    get_solution_parameters(pf).q_limit_violation
 get_dc_warm_start(pf::AbstractACPowerFlow) =
     get_solution_parameters(pf).dc_warm_start || get_ga_flat_start(pf)
 get_distribute_slack_proportional_to_headroom(::PowerFlowEvaluationModel) = false
@@ -722,6 +730,8 @@ rectangular equivalent.
 
 # Arguments
 - `check_reactive_power_limits::Bool`: Default `false`.
+- `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
+    after the final Q-limit solve. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: Default `nothing`.
 - `generator_slack_participation_factors`: Same semantics as
     [`ACPolarPowerFlow`](@ref). Default `nothing`.
@@ -767,6 +777,7 @@ end
 
 function ACRectangularPowerFlow{ACSolver}(;
     check_reactive_power_limits::Union{Nothing, Bool} = nothing,
+    q_limit_violation::Union{Nothing, QLimitViolationPolicy} = nothing,
     exporter::Union{Nothing, PowerFlowEvaluationModel} = nothing,
     generator_slack_participation_factors::Union{
         Nothing,
@@ -807,6 +818,7 @@ function ACRectangularPowerFlow{ACSolver}(;
     params = _apply_legacy_kwargs(
         solution_parameters;
         check_reactive_power_limits,
+        q_limit_violation,
         dc_warm_start,
         control_discrete_devices,
         net_interchange_control,
@@ -872,6 +884,8 @@ mixed current-power equivalent.
 
 # Arguments
 - `check_reactive_power_limits::Bool`: Default `false`.
+- `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
+    after the final Q-limit solve. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: Default `nothing`.
 - `generator_slack_participation_factors`: Same semantics as
     [`ACPolarPowerFlow`](@ref). Default `nothing`.
@@ -917,6 +931,7 @@ end
 
 function ACMixedPowerFlow{ACSolver}(;
     check_reactive_power_limits::Union{Nothing, Bool} = nothing,
+    q_limit_violation::Union{Nothing, QLimitViolationPolicy} = nothing,
     exporter::Union{Nothing, PowerFlowEvaluationModel} = nothing,
     generator_slack_participation_factors::Union{
         Nothing,
@@ -958,6 +973,7 @@ function ACMixedPowerFlow{ACSolver}(;
     params = _apply_legacy_kwargs(
         solution_parameters;
         check_reactive_power_limits,
+        q_limit_violation,
         dc_warm_start,
         control_discrete_devices,
         net_interchange_control,

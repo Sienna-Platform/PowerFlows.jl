@@ -286,11 +286,13 @@ end
         @test PF.get_controlled_device_results(thr).final ==
               PF.get_controlled_device_results(serial).final
         # A single-step solve runs serially on the base Y-bus and moves its tap entries. The
-        # re-solve then copies a moved base Y-bus into the workers.
+        # re-solve then copies a moved base Y-bus into the workers. It warm-starts, and the
+        # sensitivities reuse the factor one Newton step before convergence, so the match is
+        # to a tolerance, not bitwise.
         @test solve_power_flow!(thr; time_steps = [T])
         _set_multiperiod_tap_loads!(thr, T)
         @test solve_power_flow!(thr)
-        @test thr.bus_magnitude == serial.bus_magnitude
+        @test isapprox(thr.bus_magnitude, serial.bus_magnitude; atol = THREADED_PARITY_ATOL)
     end
 end
 

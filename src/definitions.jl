@@ -27,6 +27,9 @@ const CONTROL_STEP_GROWTH = 1.5
 const INITIAL_CONTROL_STEEPNESS = 1.0e2   # paper eq.10: start (S−λ_S)≈100
 const MAX_CONTROL_STEEPNESS = 5.0e3       # paper: full S≈5000
 const CONTROL_STEEPNESS_GROWTH = 2.0
+const CONTROL_SNAP_MAX_TRIALS = 4
+# Iteration cap of a trial solve inside the regulation passes.
+const CONTROL_TRIAL_MAX_ITERATIONS = 10
 const CONTROL_OSCILLATION_LIMIT = 3
 # Post-solve saturation classification band for a continuous FACTS device: |V−vset| within
 # this is "at setpoint". A device pinned at its V-dependent susceptance bound with |V−vset|

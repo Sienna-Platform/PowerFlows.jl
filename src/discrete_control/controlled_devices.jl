@@ -135,11 +135,6 @@ struct ControlledDeviceSet
     ybus_entries::TapEntries
     ft_entries::TapEntries
     tf_entries::TapEntries
-    # Perf counters for the last `_control_continuation!` (counts, not wall-clock; the regression
-    # harness). symbolic_factors stays O(1) per continuation with PolarNRCache reuse. See getters.
-    inner_solves::Base.RefValue{Int}
-    symbolic_factors::Base.RefValue{Int}
-    numeric_refactors::Base.RefValue{Int}
 end
 function ControlledDeviceSet(
     voltage_taps::Vector{ControlledVoltageTap},
@@ -176,9 +171,6 @@ function ControlledDeviceSet(
         TapEntries(),
         TapEntries(),
         TapEntries(),
-        Ref(0),
-        Ref(0),
-        Ref(0),
     )
 end
 function Base.isempty(s::ControlledDeviceSet)
@@ -304,41 +296,6 @@ function validate_device_store_width(set::ControlledDeviceSet, n_time_steps::Int
     return
 end
 validate_device_store_width(::Nothing, ::Int) = nothing
-
-"""Number of inner `_solve_with_q_limits!` calls the last discrete-control continuation
-performed (0 when the data was built without discrete control)."""
-function get_control_inner_solve_count(data)
-    isnothing(data.controlled_devices) && return 0
-    return data.controlled_devices.inner_solves[]
-end
-
-"""Number of KLU/AA SYMBOLIC factorizations performed inside the last discrete-control
-continuation. With `PolarNRCache` symbolic reuse this stays O(1) per continuation even as
-`inner_solves` grows; without it, it tracks `inner_solves`. 0 when built without control."""
-function get_control_symbolic_factor_count(data)
-    isnothing(data.controlled_devices) && return 0
-    return data.controlled_devices.symbolic_factors[]
-end
-
-# Hot-path instrumentation. The `nothing` (non-control) case — every ordinary AC solve — is a
-# single branch and early return, mirroring `_ctrl_solve!`. Only the continuation path counts.
-@inline function _count_symbolic_factor!(data)
-    cd = data.controlled_devices
-    isnothing(cd) || (cd.symbolic_factors[] += 1)
-    return
-end
-@inline function _count_numeric_refactor!(data)
-    cd = data.controlled_devices
-    isnothing(cd) || (cd.numeric_refactors[] += 1)
-    return
-end
-
-"""Number of per-NR-iteration NUMERIC refactorizations performed inside the last
-discrete-control continuation. 0 when the data was built without discrete control."""
-function get_control_numeric_refactor_count(data)
-    isnothing(data.controlled_devices) && return 0
-    return data.controlled_devices.numeric_refactors[]
-end
 
 controlled_bus_ix(d::AbstractControlledDevice) = d.controlled_ix
 get_controlled_name(d::AbstractControlledDevice) = d.name
@@ -639,6 +596,109 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
     return best
 end
 
+# The two adjacent grid levels around `p`: `lo <= p <= hi`, `lo == hi` when `p` is on the
+# grid. Outside the grid both ends are the nearest level.
+function _bracketing_levels(d::ControlledBranch, p::Float64)
+    pc = clamp(p, d.p_min, d.p_max)
+    lo = -Inf
+    hi = Inf
+    @inbounds for lv in d.levels
+        if lv <= pc && lv > lo
+            lo = lv
+        end
+        if lv >= pc && lv < hi
+            hi = lv
+        end
+    end
+    return _close_bracket(lo, hi)
+end
+
+function _bracketing_levels(d::ControlledSwitchedShunt, b::Float64)
+    target = clamp(b, d.b_min, d.b_max)
+    lo = -Inf
+    hi = Inf
+    @inbounds for positive in (true, false)
+        total = 0.0
+        for k in eachindex(d.block_steps, d.block_dB)
+            dB = d.block_dB[k]
+            on_side = if positive
+                dB > 0.0
+            else
+                dB < 0.0
+            end
+            on_side || continue
+            for _ in 1:d.block_steps[k]
+                total += dB
+                if total <= target && total > lo
+                    lo = total
+                end
+                if total >= target && total < hi
+                    hi = total
+                end
+            end
+        end
+    end
+    # The all-off level 0 is always realizable.
+    if 0.0 <= target && 0.0 > lo
+        lo = 0.0
+    end
+    if 0.0 >= target && 0.0 < hi
+        hi = 0.0
+    end
+    return _close_bracket(lo, hi)
+end
+
+function _close_bracket(lo::Float64, hi::Float64)
+    if isinf(lo)
+        lo = hi
+    end
+    if isinf(hi)
+        hi = lo
+    end
+    return lo, hi
+end
+
+_band_bounds(d::ControlledBranch) = (d.band_lo, d.band_hi)
+_band_bounds(d::ControlledSwitchedShunt) = (d.vset_lo, d.vset_hi)
+
+function _band_violation(d, y::Float64)
+    lo, hi = _band_bounds(d)
+    return max(lo - y, y - hi, 0.0)
+end
+
+# Choose between the two levels around `p` by the band violation of the predicted
+# regulated quantity `y_now + g·(level − p)`. In-band beats out-of-band; ties go to the
+# nearer level.
+function _pick_level(d, p::Float64, y_now::Float64, g::Float64)
+    lo, hi = _bracketing_levels(d, p)
+    lo == hi && return lo
+    p_lo, p_hi = parameter_limits(d)
+    pc = clamp(p, p_lo, p_hi)
+    v_lo = _band_violation(d, y_now + g * (lo - pc))
+    v_hi = _band_violation(d, y_now + g * (hi - pc))
+    if v_lo < v_hi
+        return lo
+    elseif v_hi < v_lo
+        return hi
+    end
+    if abs(lo - pc) <= abs(hi - pc)
+        return lo
+    end
+    return hi
+end
+
+function snap_to_discrete(d::ControlledBranch, p::Float64, y_now::Float64, g::Float64)
+    return _pick_level(d, p, y_now, g)
+end
+
+function snap_to_discrete(
+    d::ControlledSwitchedShunt, b::Float64, y_now::Float64, g::Float64,
+)
+    d.continuous && return clamp(b, d.b_min, d.b_max)
+    # The two-argument method sets `block_n` for the chosen level, which is on the grid.
+    return snap_to_discrete(d, _pick_level(d, b, y_now, g))
+end
+
 # Effective |b| bound at the measured controlled-bus voltage (Q = b·V²). SVC is
 # susceptance-bounded at `rating`, with an independent MVA ceiling `q_cap` that tightens the
 # bound as |Q|=b·V² approaches q_cap. STATCOM is current-limited (|Q|<=V·I_max => b<=I_max/V),
@@ -654,6 +714,8 @@ end
 
 # Continuous devices: no discrete grid, just clamp into the refreshed voltage-dependent band.
 snap_to_discrete(d::ControlledFACTS, b::Float64) = clamp(b, -d.b_lim, d.b_lim)
+snap_to_discrete(d::ControlledFACTS, b::Float64, ::Float64, ::Float64) =
+    snap_to_discrete(d, b)
 
 # Delivered reactive power Q = b·|V|² in MVA, evaluated at the device's own (sending) bus
 # voltage `vmag` — the susceptance sits there, not at the regulated bus (which may be remote).

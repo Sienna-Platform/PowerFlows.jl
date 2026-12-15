@@ -267,3 +267,94 @@ end
         @test vset == PF.get_bus_magnitude(data)
     end
 end
+
+# A generator-free PV bus is classified by what its voltage regulating devices are set to do.
+function _shunt_only_pv_system(; band, mode)
+    sys = PSY.System(100.0)
+    mk_bus(num, name, bt, vm) = PSY.ACBus(;
+        input_basis = u"CU", number = num, name = name, available = true,
+        bustype = bt, angle = 0.0, magnitude = vm,
+        voltage_limits = (min = 0.5, max = 1.5), base_voltage = 230.0,
+    )
+    b1 = mk_bus(1, "b1", PSY.ACBusTypes.REF, 1.0)
+    b2 = mk_bus(2, "b2", PSY.ACBusTypes.PV, 1.02)
+    PSY.set_voltage_setpoint!(b2, 1.02)
+    PSY.add_component!(sys, b1)
+    PSY.add_component!(sys, b2)
+    PSY.add_component!(
+        sys,
+        PSY.Source(;
+            input_basis = u"CU", name = "s1", available = true, bus = b1,
+            active_power = 0.0, reactive_power = 0.0, R_th = 0.0, X_th = 1e-5,
+        ),
+    )
+    PSY.add_component!(
+        sys,
+        PSY.Line(;
+            input_basis = u"CU", name = "l12", available = true,
+            active_power_flow = 0.0, reactive_power_flow = 0.0,
+            arc = PSY.Arc(; from = b1, to = b2), r = 0.01, x = 0.10,
+            b = (from = 0.0, to = 0.0), rating = 10.0,
+            angle_limits = (min = -1.5, max = 1.5),
+        ),
+    )
+    PSY.add_component!(
+        sys,
+        PSY.PowerLoad(;
+            input_basis = u"CU", name = "ld2", available = true, bus = b2,
+            active_power = 0.5, reactive_power = 0.3, base_power = 100.0,
+            max_active_power = 10.0, max_reactive_power = 10.0,
+        ),
+    )
+    PSY.add_component!(
+        sys,
+        PSY.SwitchedAdmittance(;
+            name = "sa2", available = true, bus = b2,
+            number_engaged = [1], number_of_steps = [4],
+            Y_increase = [0.0 + 0.05im], voltage_limits = band, control_mode = mode,
+        ),
+    )
+    return sys
+end
+
+@testset "bus type of a generator-free PV bus follows its voltage regulator" begin
+    DV = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE
+    band_ok = (min = 1.0, max = 1.04)
+    pf_on = PF.ACPolarPowerFlow(; control_discrete_devices = true)
+
+    sys = _shunt_only_pv_system(; band = band_ok, mode = DV)
+    data = @test_logs (:info,) match_mode = :any PF.PowerFlowData(pf_on, sys)
+    ix2 = PF.get_bus_lookup(data)[2]
+    @test data.bus_type[ix2, 1] == PSY.ACBusTypes.PQ
+    # The shunt saturates below the band, and the solve says so.
+    @test @test_logs (:warn, r"switched shunt .* at its limit") match_mode = :any PF.solve_power_flow!(
+        data,
+    )
+    @test iszero(data.bus_reactive_power_injections[ix2, 1])
+
+    sys_fixed = _shunt_only_pv_system(;
+        band = nothing, mode = PSY.SwitchedAdmittanceControlMode.FIXED,
+    )
+    @test_throws ArgumentError PF.PowerFlowData(pf_on, sys_fixed)
+    # device control off
+    @test_throws ArgumentError PF.PowerFlowData(PF.ACPolarPowerFlow(), sys)
+    # band excludes the bus setpoint 1.02
+    sys_band = _shunt_only_pv_system(; band = (min = 1.03, max = 1.05), mode = DV)
+    err = try
+        PF.PowerFlowData(pf_on, sys_band)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("voltage band", err.msg)
+    @test occursin("1.02", err.msg)
+
+    # a shunt on a PQ bus raises no "Active generators found" warning
+    sys_pq = _shunt_only_pv_system(; band = band_ok, mode = DV)
+    PSY.set_bustype!(PSY.get_component(PSY.ACBus, sys_pq, "b2"), PSY.ACBusTypes.PQ)
+    logs, _ = Test.collect_test_logs() do
+        PF.PowerFlowData(pf_on, sys_pq)
+    end
+    @test !any(l -> occursin("Active generators found", l.message), logs)
+end

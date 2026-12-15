@@ -211,12 +211,13 @@ end
 end
 
 @testset "Discrete-control symbolic factorization count is honest" begin
-    # Each real symbolic factorization in the continuation is counted exactly once.
+    # Each real symbolic factorization is counted once. The polar sensitivity context reuses the
+    # Newton factor, so only the first `_ctrl_solve!` counts.
     sys = _make_solvable_tap_shunt_system()
     pf = ACPolarPowerFlow(; control_discrete_devices = true)
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
-    @test PowerFlows.get_control_symbolic_factor_count(data) == 2
+    @test PowerFlows.get_control_symbolic_factor_count(data) == 1
 end
 
 @testset "NR cache reuse: rectangular/mixed formulations reuse the linear-solver cache" begin

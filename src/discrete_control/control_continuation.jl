@@ -10,6 +10,8 @@ struct ControlStateSnapshot
     vmag::Vector{Float64}
     vang::Vector{Float64}
     btype::Vector{PSY.ACBusTypes.Value}
+    q_flipped::Vector{Bool}
+    q_vset::Vector{Float64}
     pinj::Vector{Float64}
     qinj::Vector{Float64}
     dc_p::Vector{Float64}
@@ -45,6 +47,8 @@ end
         data.bus_magnitude[:, ts],
         data.bus_angles[:, ts],
         data.bus_type[:, ts],
+        data.q_limit_flipped[:, ts],
+        data.q_limit_vset[:, ts],
         data.bus_active_power_injections[:, ts],
         data.bus_reactive_power_injections[:, ts],
         dc_p, dc_q, dc_v,
@@ -55,6 +59,8 @@ end
     snap.vmag .= view(data.bus_magnitude, :, ts)
     snap.vang .= view(data.bus_angles, :, ts)
     snap.btype .= view(data.bus_type, :, ts)
+    snap.q_flipped .= view(data.q_limit_flipped, :, ts)
+    snap.q_vset .= view(data.q_limit_vset, :, ts)
     snap.pinj .= view(data.bus_active_power_injections, :, ts)
     snap.qinj .= view(data.bus_reactive_power_injections, :, ts)
     if !isempty(snap.dc_v)
@@ -77,6 +83,8 @@ end
     data.bus_magnitude[:, ts] .= snap.vmag
     data.bus_angles[:, ts] .= snap.vang
     data.bus_type[:, ts] .= snap.btype
+    data.q_limit_flipped[:, ts] .= snap.q_flipped
+    data.q_limit_vset[:, ts] .= snap.q_vset
     data.bus_active_power_injections[:, ts] .= snap.pinj
     data.bus_reactive_power_injections[:, ts] .= snap.qinj
     if !isempty(snap.dc_v)
@@ -101,9 +109,18 @@ end
 # Counting wrapper around the inner solve: iteration counts are the repo's robust
 # performance metric, and the continuation's cost IS its inner-solve count.
 @inline function _ctrl_solve!(pf, data, ts::Int; kwargs...)
-    cd = data.controlled_devices
-    isnothing(cd) || (cd.inner_solves[] += 1)
+    _count_inner_solve!(data, ts)
     return _solve_with_q_limits!(pf, data, ts; kwargs...)
+end
+
+# Trial solves inside the regulation passes get a short iteration budget. The initial solve
+# and the snap solves use the user's `maxIterations`.
+@inline function _ctrl_trial_solve!(pf, data, ts::Int; kwargs...)
+    max_iter = min(
+        Int(get(kwargs, :maxIterations, DEFAULT_NR_MAX_ITER)),
+        CONTROL_TRIAL_MAX_ITERATIONS,
+    )
+    return _ctrl_solve!(pf, data, ts; kwargs..., maxIterations = max_iter)
 end
 
 # Sign-corrected sigmoid law: orientation comes from the MEASURED dy/dp (not the
@@ -143,6 +160,17 @@ end
     return max(CONTROL_PARAM_TOL, CONTROL_PARAM_RTOL * (hi - lo))
 end
 
+# Settle tolerance of a device. A switched shunt settles within half its smallest block step,
+# so a shunt that moves less than half a step is not left off the grid. Other devices use
+# `_param_tol`: a half-step tolerance for taps stops the loop one tap step from the setpoint.
+_settle_tol(d) = _param_tol(d)
+function _settle_tol(d::ControlledSwitchedShunt)
+    if d.continuous
+        return _param_tol(d)
+    end
+    return max(CONTROL_PARAM_TOL, 0.5 * minimum(abs, d.block_dB))
+end
+
 # Measure dy/dp (sensitivity of the regulated quantity to the parameter) by a small
 # parameter perturbation. The probe is definitionally a temporary excursion: the full
 # pre-probe state (incl. any Q-limit flips the probe solve caused) is restored afterward,
@@ -164,7 +192,7 @@ function _plant_sign(
     p1 == p0 && (p1 = clamp(p0 - δ, lo, hi))
     h = p1 - p0
     apply_parameter!(d, data, p1, ts)
-    ok = _ctrl_solve!(pf, data, ts; kwargs...)
+    ok = _ctrl_trial_solve!(pf, data, ts; kwargs...)
     y1 = measured_value(d, data, ts)
     apply_parameter!(d, data, p0, ts)
     _restore_state!(data, ts, snap)
@@ -185,7 +213,9 @@ end
 # `_SensitivityContext` rather than testing for absence.
 struct FiniteDifferenceProbes end
 
-struct _SensitivityContext{C, R, JT, P}
+abstract type AbstractSensitivityContext end
+
+struct _SensitivityContext{C, R, JT, P} <: AbstractSensitivityContext
     lin_cache::C
     residual::R             # persisted; re-evaluated in place by _refresh_sensitivity_context!
     J::JT                   # persisted; re-evaluated in place by _refresh_sensitivity_context!
@@ -196,6 +226,16 @@ struct _SensitivityContext{C, R, JT, P}
     # checks this snapshot and forces a rebuild instead of reusing stale structure.
     bus_type::Vector{PSY.ACBusTypes.Value}
     probe::P                # StateVectorCache scratch for `_singular_base_solve!`
+end
+
+# Wraps the polar Newton cache of the latest solve: `lin_cache` is its factor, one step before the
+# converged state, and is never refactored here.
+struct _NewtonSensitivityContext{C, R, JT} <: AbstractSensitivityContext
+    lin_cache::C
+    residual::R
+    J::JT
+    rhs::Vector{Float64}
+    sol::Vector{Float64}
 end
 
 # Values-only refresh at a new converged base state: sparsity is topology-invariant, so a
@@ -210,7 +250,7 @@ end
 # `apply_parameter!` also writes shunt/FACTS moves directly into `data`, so the constant-I/Z
 # vectors need the same re-sync.
 # Shared bisection sub-step walk for the robust continuation applicators
-# (`_continuation_to!` and `_restore_one!`). The full move having failed, step from `start`
+# (`_continuation_to!`). The full move having failed, step from `start`
 # toward `target` (each interpolated point clamped to `[lo, hi]`), growing the step on NR
 # success and halving it on failure; give up below `MIN_LAMBDA_STEP`. On entry `snap` holds
 # the converged state at `start` and the device/data sit at `start`. Leaves the system at the
@@ -225,7 +265,7 @@ function _bisection_walk!(d, data, ts::Int, start::Float64, target::Float64,
         trial = min(1.0, done + step)
         p = clamp(start + trial * (target - start), lo, hi)
         apply_parameter!(d, data, p, ts)
-        if _ctrl_solve!(pf, data, ts; kwargs...)
+        if _ctrl_trial_solve!(pf, data, ts; kwargs...)
             done = trial
             reached = p
             _capture_state!(snap, data, ts)
@@ -252,14 +292,14 @@ function _continuation_to!(
     d, data, ts::Int, target::Float64, pf, snap::ControlStateSnapshot; kwargs...,
 )
     start = current_parameter(d)
-    abs(target - start) < _param_tol(d) && return start, true
+    abs(target - start) < _settle_tol(d) && return start, true
     lo, hi = parameter_limits(d)
     _capture_state!(snap, data, ts)  # last converged state, restored on a failed trial
     clamped = clamp(target, lo, hi)  # no-op here (damped target is pre-clamped)
     # Full move first: the damped target is usually within the warm-started solver's
     # reach, so the common case costs ONE inner solve instead of a multi-sub-step walk.
     apply_parameter!(d, data, clamped, ts)
-    _ctrl_solve!(pf, data, ts; kwargs...) && return clamped, true
+    _ctrl_trial_solve!(pf, data, ts; kwargs...) && return clamped, true
     apply_parameter!(d, data, start, ts)
     _restore_state!(data, ts, snap)
     # Bisection fallback: the full step failed, so retry from half the interval.
@@ -268,7 +308,7 @@ function _continuation_to!(
     completed && return reached, true
     if reached != start
         # Re-solve from the restored converged state (partial move applied).
-        _ctrl_solve!(pf, data, ts; kwargs...)
+        _ctrl_trial_solve!(pf, data, ts; kwargs...)
     end
     return reached, reached != start
 end
@@ -315,14 +355,14 @@ function _freeze_device!(frozen::Vector{Bool}, idx::Int, d, ts::Int, reason::Str
     return
 end
 
-# Refresh one ControlledFACTS's voltage-dependent susceptance bound (`_facts_b_limit`) from its
-# measured controlled-bus voltage, once per continuation pass, BEFORE this pass's damped
+# Refresh one ControlledFACTS's voltage-dependent susceptance bound (`_facts_b_limit`) from the
+# voltage at its terminal bus (the device current limit acts there), once per continuation pass, BEFORE this pass's damped
 # target/clamp reads `parameter_limits`. A `frozen` device holds `b_lim` at its last refreshed
 # value: it is never stepped again, so re-tracking voltage would only chatter the bound with no
 # corresponding parameter move.
 function _refresh_facts_limit!(d::ControlledFACTS, data, ts::Int, frozen::Bool)
     frozen && return d.b_lim
-    d.b_lim = _facts_b_limit(d, measured_value(d, data, ts))
+    d.b_lim = _facts_b_limit(d, data.bus_magnitude[d.bus_ix, ts])
     return d.b_lim
 end
 
@@ -335,6 +375,27 @@ function _refresh_facts_limits!(
         _refresh_facts_limit!(d, data, ts, frozen[offset + i])
     end
     return
+end
+
+_is_continuous(::ControlledBranch) = false
+_is_continuous(d::ControlledSwitchedShunt) = d.continuous
+_is_continuous(::ControlledFACTS) = true
+
+# A continuous device takes the projected Newton target and no steepness ladder. A discrete
+# device takes the sigmoid target with the steepness `S`.
+function _target_and_relaxation(d, yc::Float64, p_now::Float64, S::Float64,
+    dv::Float64, n_shared::Int)
+    if _is_continuous(d)
+        lo, hi = parameter_limits(d)
+        p_tgt = clamp(p_now - (yc - control_setpoint(d)) / dv, lo, hi)
+        return p_tgt, 1.0 / n_shared
+    end
+    Se = _effective_steepness(d, S, dv)
+    p_tgt = _control_target(d, yc, Se, dv)
+    ω =
+        max(_local_relaxation(d, Se, dv, yc, p_now, p_tgt), _relaxation(d, Se, dv)) /
+        n_shared
+    return p_tgt, ω
 end
 
 # Compute the damped, sign-corrected target parameter for one device and advance its
@@ -354,16 +415,12 @@ function _damped_target!(
         return p_now, yc, false
     end
     lo, hi = parameter_limits(d)
-    tol_d = _param_tol(d)
+    tol_d = _settle_tol(d)
     dv = dVdp[idx]
     # Devices sharing a controlled bus split the correction: the per-device contraction
     # bound does not see the cross-coupling, and N co-located controllers stepping the
     # full error together have an in-phase gain ≈ N× the measured self-gain.
-    Se = _effective_steepness(d, S, dv)
-    p_tgt = _control_target(d, yc, Se, dv)
-    ω =
-        max(_local_relaxation(d, Se, dv, yc, p_now, p_tgt), _relaxation(d, Se, dv)) /
-        n_shared[idx]
+    p_tgt, ω = _target_and_relaxation(d, yc, p_now, S, dv, n_shared[idx])
     # Track sign reversals to detect within-stage oscillation. Sub-tolerance target
     # moves carry no direction information (grid/tolerance dither, not instability).
     s = 0
@@ -436,7 +493,7 @@ function _step_device!(
         _damped_target!(d, idx, data, ts, S, frozen, dVdp, osc, prev_sign, n_shared)
     ok || return 0.0
     p_now = current_parameter(d)
-    tol_d = _param_tol(d)
+    tol_d = _settle_tol(d)
     dv = dVdp[idx]
     reached, moved = _continuation_to!(d, data, ts, p_new, pf, scratch_snap; kwargs...)
     if !moved && abs(p_new - p_now) >= tol_d
@@ -462,7 +519,7 @@ _probe_one_sign(
 ) = _plant_sign(d, data, ts, pf, scratch_snap; kwargs...)
 function _probe_one_sign(
     d, data, ts::Int, pf, scratch_snap::ControlStateSnapshot,
-    ctx::_SensitivityContext; kwargs...,
+    ctx::AbstractSensitivityContext; kwargs...,
 )
     dydp, ok = _linear_plant_sign(d, data, ts, ctx)
     ok && return dydp, true
@@ -474,7 +531,8 @@ end
 # effect is below the gain floor (e.g. a PV-pinned bus, sensitivity 0) — stepping them would rail.
 function _probe_device_signs!(
     devices, offset::Int, dVdp::Vector{Float64}, frozen::Vector{Bool},
-    ctx::Union{_SensitivityContext, FiniteDifferenceProbes}, data, ts::Int, pf,
+    insensitive::Vector{Bool},
+    ctx::Union{AbstractSensitivityContext, FiniteDifferenceProbes}, data, ts::Int, pf,
     scratch_snap::ControlStateSnapshot; kwargs...,
 )
     for (i, d) in enumerate(devices)
@@ -484,6 +542,28 @@ function _probe_device_signs!(
             dVdp[offset + i] = s
         else
             frozen[offset + i] = true
+            insensitive[offset + i] = reliable
+        end
+    end
+    return
+end
+
+# Probe again the devices that an earlier probe froze as insensitive (for example a PV-pinned bus
+# whose generator has since hit a Q limit), and unfreeze those whose gain now clears the floor.
+function _reprobe_insensitive!(
+    devices, offset::Int, dVdp::Vector{Float64}, frozen::Vector{Bool},
+    insensitive::Vector{Bool},
+    ctx::Union{AbstractSensitivityContext, FiniteDifferenceProbes}, data, ts::Int, pf,
+    scratch_snap::ControlStateSnapshot; kwargs...,
+)
+    for (i, d) in enumerate(devices)
+        insensitive[offset + i] || continue
+        s, reliable = _probe_one_sign(d, data, ts, pf, scratch_snap, ctx; kwargs...)
+        lo, hi = parameter_limits(d)
+        if reliable && abs(s) * (hi - lo) >= CONTROL_GAIN_FLOOR
+            dVdp[offset + i] = s
+            frozen[offset + i] = false
+            insensitive[offset + i] = false
         end
     end
     return
@@ -503,7 +583,7 @@ function _step_device_group!(
         g = _step_device!(
             d, offset + i, data, ts, S, pf, scratch_snap, frozen, dVdp, osc, prev_sign,
             n_shared; kwargs...)
-        g >= _param_tol(d) && (settled = false)
+        g >= _settle_tol(d) && (settled = false)
     end
     return settled
 end
@@ -513,6 +593,92 @@ end
 # relaxation theory already models a pass as one damped joint update). Gains are refreshed
 # analytically (a joint move corrupts the secant gain at co-located buses); a non-converged joint
 # solve rolls the whole pass back and the caller falls to the sequential path.
+
+# Continuous voltage devices that are free to move this pass, in `GroupOffsets` order.
+function _collect_continuous!(
+    devs::Vector{Any}, idxs::Vector{Int}, devices, offset::Int, data, ts::Int,
+    frozen::Vector{Bool},
+)
+    for (i, d) in enumerate(devices)
+        (_is_continuous(d) && !frozen[offset + i]) || continue
+        _in_deadband(d, measured_value(d, data, ts)) && continue
+        push!(devs, d)
+        push!(idxs, offset + i)
+    end
+    return
+end
+
+# Solve `G·Δp = −e` over the active devices. A device whose step leaves its limits is clamped and
+# leaves the active set; the rest are solved again with the clamped move folded into `e`.
+function _joint_continuous_targets(
+    devs::Vector{Any}, ts::Int, G::Matrix{Float64}, e::Vector{Float64},
+    p_now::Vector{Float64}, lo::Vector{Float64}, hi::Vector{Float64},
+)::Vector{Float64}
+    n = length(e)
+    p_tgt = copy(p_now)
+    rhs = copy(e)
+    active = fill(true, n)
+    while true
+        ix = findall(active)
+        isempty(ix) && break
+        F = LinearAlgebra.lu(G[ix, ix]; check = false)
+        if LinearAlgebra.issuccess(F)
+            Δ = -(F \ rhs[ix])
+        else
+            # singular joint system (zero-gain rows): fall back to the per-device law
+            Δ = [-rhs[i] / G[i, i] for i in ix]
+        end
+        newly_clamped = Int[]
+        for (k, i) in enumerate(ix)
+            p = p_now[i] + Δ[k]
+            if !isfinite(p)
+                @debug "discrete control: non-finite joint step, device dropped from the active set" device =
+                    devs[i].name time_step = ts
+                active[i] = false
+            elseif p < lo[i] || p > hi[i]
+                p_tgt[i] = clamp(p, lo[i], hi[i])
+                active[i] = false
+                push!(newly_clamped, i)
+            else
+                p_tgt[i] = p
+            end
+        end
+        isempty(newly_clamped) && break
+        for i in findall(active), c in newly_clamped
+            rhs[i] += G[i, c] * (p_tgt[c] - p_now[c])
+        end
+    end
+    return p_tgt
+end
+
+# Joint step of every continuous voltage device (`G·Δp = −e`), applied without solving. Records
+# pre-move parameters like `_apply_targets_group!`. Returns whether any device moved.
+function _apply_continuous_joint!(
+    set::ControlledDeviceSet, offs::GroupOffsets, data, ts::Int, frozen::Vector{Bool},
+    ctx::AbstractSensitivityContext, p_prev::Vector{Float64}, did_move::Vector{Bool},
+)
+    devs = Any[]
+    idxs = Int[]
+    _collect_continuous!(devs, idxs, set.shunts, offs.shunts, data, ts, frozen)
+    _collect_continuous!(devs, idxs, set.facts, offs.facts, data, ts, frozen)
+    isempty(devs) && return false
+    G = _continuous_sensitivity_matrix(ctx, devs, data, ts)
+    e = [measured_value(d, data, ts) - control_setpoint(d) for d in devs]
+    p_now = [current_parameter(d) for d in devs]
+    lo = [parameter_limits(d)[1] for d in devs]
+    hi = [parameter_limits(d)[2] for d in devs]
+    maximum(abs, e) <= CONTROL_STAGE_TOL && return false
+    p_tgt = _joint_continuous_targets(devs, ts, G, e, p_now, lo, hi)
+    any_moved = false
+    for (k, d) in enumerate(devs)
+        iszero(p_tgt[k] - p_now[k]) && continue
+        p_prev[idxs[k]] = p_now[k]
+        apply_parameter!(d, data, p_tgt[k], ts)
+        did_move[idxs[k]] = true
+        any_moved = true
+    end
+    return any_moved
+end
 
 # Apply every non-frozen device's damped target WITHOUT solving; record pre-move parameters in
 # `p_prev`/`did_move` (indexed globally) for rollback and the post-solve gain refresh. Returns
@@ -525,11 +691,11 @@ function _apply_targets_group!(
     any_moved = false
     for (i, d) in enumerate(devices)
         idx = offset + i
-        frozen[idx] && continue
+        (frozen[idx] || _is_continuous(d)) && continue
         p_now = current_parameter(d)
         p_new, _, ok =
             _damped_target!(d, idx, data, ts, S, frozen, dVdp, osc, prev_sign, n_shared)
-        (ok && abs(p_new - p_now) >= _param_tol(d)) || continue
+        (ok && abs(p_new - p_now) >= _settle_tol(d)) || continue
         p_prev[idx] = p_now
         apply_parameter!(d, data, p_new, ts)
         did_move[idx] = true
@@ -555,7 +721,7 @@ end
 # the post-solve state. Same sign-reversal / gain-floor freeze policy as the secant refresh.
 function _refresh_gains_group!(
     devices, offset::Int, data, ts::Int, frozen::Vector{Bool}, dVdp::Vector{Float64},
-    did_move::Vector{Bool}, ctx::_SensitivityContext,
+    did_move::Vector{Bool}, ctx::AbstractSensitivityContext,
 )
     for (i, d) in enumerate(devices)
         idx = offset + i
@@ -570,7 +736,7 @@ end
 # Post-solve gain refresh on the rebuilt context. A live context refreshes every moved device's
 # gain and accepts; a singular fallback accepts nothing, so the caller rolls the pass back.
 function _accept_refreshed_context!(
-    ctx::_SensitivityContext, set::ControlledDeviceSet, offs::GroupOffsets,
+    ctx::AbstractSensitivityContext, set::ControlledDeviceSet, offs::GroupOffsets,
     data, ts::Int, frozen::Vector{Bool}, dVdp::Vector{Float64}, did_move::Vector{Bool},
 )
     _refresh_gains_group!(set.voltage_taps, 0, data, ts, frozen, dVdp, did_move, ctx)
@@ -594,8 +760,8 @@ function _batched_pass!(
     snap::ControlStateSnapshot, frozen::Vector{Bool}, dVdp::Vector{Float64},
     osc::Vector{Int}, prev_sign::Vector{Int}, n_shared::Vector{Int},
     p_prev::Vector{Float64}, did_move::Vector{Bool},
-    ctx::_SensitivityContext; kwargs...,
-)::Tuple{Bool, Bool, Union{_SensitivityContext, FiniteDifferenceProbes}}
+    ctx::AbstractSensitivityContext; kwargs...,
+)::Tuple{Bool, Bool, Union{AbstractSensitivityContext, FiniteDifferenceProbes}}
     fill!(did_move, false)
     _capture_state!(snap, data, ts)
     # A failed+rolled-back batched attempt must leave NO trace, so the sequential fallback is the
@@ -614,10 +780,9 @@ function _batched_pass!(
     # FACTS branch: refresh each device's |V|-dependent susceptance bound from the voltage at
     # the start of this pass (no solve has run yet within this batched pass) before it moves.
     _refresh_facts_limits!(set.facts, offs.facts, data, ts, frozen)
-    moved |= _apply_targets_group!(set.facts, offs.facts, data, ts, S, frozen, dVdp, osc,
-        prev_sign, n_shared, p_prev, did_move)
+    moved |= _apply_continuous_joint!(set, offs, data, ts, frozen, ctx, p_prev, did_move)
     moved || return true, true, ctx       # nothing wanted to move ⇒ settled, no solve needed
-    if _ctrl_solve!(pf, data, ts; kwargs...)
+    if _ctrl_trial_solve!(pf, data, ts; kwargs...)
         refreshed = _refresh_or_rebuild_context(ctx, pf, data, ts; kwargs...)
         if _accept_refreshed_context!(
             refreshed, set, offs, data, ts, frozen, dVdp, did_move)
@@ -696,8 +861,8 @@ function _control_pass!(
     frozen::Vector{Bool}, dVdp::Vector{Float64},
     osc::Vector{Int}, prev_sign::Vector{Int}, n_shared::Vector{Int},
     p_prev::Vector{Float64}, did_move::Vector{Bool},
-    ctx::_SensitivityContext; kwargs...,
-)::Tuple{Bool, Union{_SensitivityContext, FiniteDifferenceProbes}}
+    ctx::AbstractSensitivityContext; kwargs...,
+)::Tuple{Bool, Union{AbstractSensitivityContext, FiniteDifferenceProbes}}
     if use_batched
         s, converged, ctx =
             _batched_pass!(set, offs, data, ts, S, pf, scratch_snap, frozen,
@@ -715,7 +880,7 @@ function _control_pass!(
     osc::Vector{Int}, prev_sign::Vector{Int}, n_shared::Vector{Int},
     p_prev::Vector{Float64}, did_move::Vector{Bool},
     ctx::FiniteDifferenceProbes; kwargs...,
-)::Tuple{Bool, Union{_SensitivityContext, FiniteDifferenceProbes}}
+)::Tuple{Bool, Union{AbstractSensitivityContext, FiniteDifferenceProbes}}
     settled = _step_device_groups!(set, offs, data, ts, S, pf, scratch_snap,
         frozen, dVdp, osc, prev_sign, n_shared; kwargs...)
     return settled, ctx
@@ -728,30 +893,33 @@ function _control_continuation!(
     kwargs...,
 )::Bool
     set = data.controlled_devices::ControlledDeviceSet
-    set.inner_solves[] = 0
-    set.symbolic_factors[] = 0
-    set.numeric_refactors[] = 0
     # Same kwargs keys on every call, so the retry reuses the compiled regulation call tree.
     q_limits =
         get(kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
     with_q = (; kwargs..., check_reactive_power_limits = q_limits)
     without_q = (; kwargs..., check_reactive_power_limits = false)
     pre = _snapshot_state(data, ts)
-    if _ctrl_solve!(pf, data, ts; with_q...)
+    first_ok = _ctrl_solve!(pf, data, ts; with_q...)
+    if first_ok && !_colocated_shunt_flipped(data, set, ts)
         ok = _regulate_devices!(pf, data, set, ts, pre; with_q...)
     elseif q_limits
         # Bad starting device settings can make the Q-limited solve fail, and regulation
         # needs a converged start. Regulate without Q limits to get one. The Q limits then
-        # move voltage, so regulate again with them.
-        @warn "discrete control: the initial solve with reactive power limits did not \
-            converge at time step $ts; regulating devices without the limits, then \
+        # move voltage, so regulate again with them. A shunt at a bus that the Q limits
+        # flipped takes the same path, so that it backs off and its generator holds |V|.
+        first_ok || @warn "discrete control: the initial solve with reactive power limits \
+            did not converge at time step $ts; regulating devices without the limits, then \
             again with them"
         _restore_state!(data, ts, pre)
         ok =
             _ctrl_solve!(pf, data, ts; without_q...) &&
-            _regulate_devices!(pf, data, set, ts, pre; without_q...) &&
-            _ctrl_solve!(pf, data, ts; with_q...) &&
-            _regulate_devices!(pf, data, set, ts, pre; with_q...)
+            _regulate_devices!(pf, data, set, ts, pre; without_q...)
+        if ok
+            _back_off_colocated_shunts!(data, set, ts)
+            ok =
+                _ctrl_solve!(pf, data, ts; with_q...) &&
+                _regulate_devices!(pf, data, set, ts, pre; with_q...)
+        end
     else
         return false
     end
@@ -764,11 +932,57 @@ function _control_continuation!(
     for d in set.facts
         d.saturated = ok && classify_facts_saturation!(d, measured_value(d, data, ts))
     end
+    ok && _warn_saturated_shunts(set, data, ts)
     # Reported branch flows are computed from the arc-admittance matrices right after
     # this time step in `solve_power_flow!`; bring the moved branch devices' rows in
     # line with their final parameters so flows match the solved network.
     _sync_arc_admittances!(data, set)
     return ok
+end
+
+"""Warn for each switched shunt at a range limit whose regulated voltage is outside its band."""
+function _warn_saturated_shunts(set::ControlledDeviceSet, data, ts::Int)
+    for d in set.shunts
+        y = measured_value(d, data, ts)
+        _in_deadband(d, y) && continue
+        b_lo, b_hi = parameter_limits(d)
+        at_limit =
+            isapprox(d.current, b_lo; atol = 1e-9) ||
+            isapprox(d.current, b_hi; atol = 1e-9)
+        at_limit || continue
+        @warn "switched shunt $(d.name) is at its limit b = $(d.current) and the regulated \
+            voltage $y is outside [$(d.vset_lo), $(d.vset_hi)] at time step $ts"
+    end
+    return
+end
+
+"""Whether the Q limits flipped a bus to PQ whose own switched shunt regulates it."""
+function _colocated_shunt_flipped(data, set::ControlledDeviceSet, ts::Int)
+    return any(
+        d -> d.bus_ix == d.controlled_ix && data.q_limit_flipped[d.bus_ix, ts], set.shunts)
+end
+
+"""Move each switched shunt that regulates its own PV bus until the generator Q of the bus is
+inside its limits, clamped to the shunt range. A PV bus holds its voltage, so the move is
+exact: the generator Q changes by `(b_old − b_new)·|V|²` and no other bus changes. Without
+this, a capacitor that pushes its generator below Qmin flips the bus to PQ, and the
+Q-limited solve can diverge."""
+function _back_off_colocated_shunts!(data, set::ControlledDeviceSet, ts::Int)
+    for d in set.shunts
+        ix = d.bus_ix
+        (ix == d.controlled_ix && data.bus_type[ix, ts] == PSY.ACBusTypes.PV) || continue
+        q = data.bus_reactive_power_injections[ix, ts]
+        q_min, q_max = data.bus_reactive_power_bounds[ix, ts]
+        excess = q - clamp(q, q_min, q_max)
+        abs(excess) <= BOUNDS_TOLERANCE && continue
+        v2 = data.bus_magnitude[ix, ts]^2
+        b_old = current_parameter(d)
+        b_lo, b_hi = parameter_limits(d)
+        b_new = clamp(b_old + excess / v2, b_lo, b_hi)
+        apply_parameter!(d, data, b_new, ts)
+        data.bus_reactive_power_injections[ix, ts] = q + (b_old - b_new) * v2
+    end
+    return
 end
 
 """Run the steepness continuation and the snap/restore from a converged state. Returns
@@ -789,6 +1003,7 @@ function _regulate_devices!(
     # devices are held, not stepped.
     dVdp = zeros(n_dev)
     frozen = fill(false, n_dev)
+    insensitive = fill(false, n_dev)
     osc = zeros(Int, n_dev)
     prev_sign = zeros(Int, n_dev)
     # Voltage devices sharing a controlled bus split the correction (ω / n_shared).
@@ -810,19 +1025,24 @@ function _regulate_devices!(
     # exception is `snap_and_restore!`'s `pre`, which allocates its own.
 
     # Built once; every device probe below is a triangular solve against it.
-    ctx = _sensitivity_context(pf, data, ts; kwargs...)
+    ctx = _newton_sensitivity_context(pf, data, ts; kwargs...)
     _probe_device_signs!(
-        set.voltage_taps, 0, dVdp, frozen, ctx, data, ts, pf, scratch_snap; kwargs...)
-    _probe_device_signs!(
-        set.flow_taps, offs.flow_taps, dVdp, frozen, ctx, data, ts, pf, scratch_snap;
+        set.voltage_taps, 0, dVdp, frozen, insensitive, ctx, data, ts, pf, scratch_snap;
         kwargs...)
     _probe_device_signs!(
-        set.phase_shifters, offs.phase_shifters, dVdp, frozen, ctx, data, ts, pf,
+        set.flow_taps, offs.flow_taps, dVdp, frozen, insensitive, ctx, data, ts, pf,
+        scratch_snap;
+        kwargs...)
+    _probe_device_signs!(
+        set.phase_shifters, offs.phase_shifters, dVdp, frozen, insensitive, ctx, data, ts,
+        pf,
         scratch_snap; kwargs...)
     _probe_device_signs!(
-        set.shunts, offs.shunts, dVdp, frozen, ctx, data, ts, pf, scratch_snap; kwargs...)
+        set.shunts, offs.shunts, dVdp, frozen, insensitive, ctx, data, ts, pf, scratch_snap;
+        kwargs...)
     _probe_device_signs!(
-        set.facts, offs.facts, dVdp, frozen, ctx, data, ts, pf, scratch_snap; kwargs...)
+        set.facts, offs.facts, dVdp, frozen, insensitive, ctx, data, ts, pf, scratch_snap;
+        kwargs...)
     if any(frozen)
         frozen_names = join(
             vcat(
@@ -846,12 +1066,26 @@ function _regulate_devices!(
     p_prev = zeros(n_dev)
     did_move = fill(false, n_dev)
     S = INITIAL_CONTROL_STEEPNESS
+    if !_has_discrete_device(set)
+        S = MAX_CONTROL_STEEPNESS
+    end
     regulation_complete = false
     while true
         # Retry promotion out of the FD-probe fallback once per stage: a singular base
         # Jacobian at an earlier converged state may factor cleanly at this one. No-op on
         # an already-live context.
         ctx = _maybe_repromote(ctx, pf, data, ts; kwargs...)
+        if any(insensitive)
+            for (devices, offset) in (
+                (set.voltage_taps, 0), (set.flow_taps, offs.flow_taps),
+                (set.phase_shifters, offs.phase_shifters), (set.shunts, offs.shunts),
+                (set.facts, offs.facts),
+            )
+                _reprobe_insensitive!(
+                    devices, offset, dVdp, frozen, insensitive, ctx, data, ts, pf,
+                    scratch_snap; kwargs...)
+            end
+        end
         stage_tol = user_tol
         if S < MAX_CONTROL_STEEPNESS
             stage_tol = max(user_tol, CONTROL_STAGE_TOL)
@@ -881,43 +1115,24 @@ function _regulate_devices!(
             MAX_CONTROL_PASSES_PER_STAGE=$(MAX_CONTROL_PASSES_PER_STAGE) passes \
             (S=$S); regulation may be loose at time step $ts"
     end
-    return snap_and_restore!(pf, data, set, ts, scratch_snap; kwargs...)
+    return snap_and_restore!(pf, data, set, ts, scratch_snap, dVdp, offs; kwargs...)
 end
 
-# Incremental λ-restore of one device from its snapped value toward the
-# continuous value (used only if snapping made the system infeasible).  First
-# probe is a SMALL step, matching `_continuation_to!`.
-function _restore_one!(
-    d, data, ts::Int, continuous::Float64, pf, snap::ControlStateSnapshot; kwargs...,
-)::Bool
-    snapped = current_parameter(d)
-    if abs(continuous - snapped) < _param_tol(d)
-        # No parameter to walk, but the solve can still fail (another device's snap
-        # made the network infeasible): protect it like every other solve path so a
-        # diverged iterate never leaks into the next device's "last converged" snapshot.
-        _capture_state!(snap, data, ts)
-        ok = _ctrl_solve!(pf, data, ts; kwargs...)
-        ok || _restore_state!(data, ts, snap)
-        return ok
-    end
-    lo, hi = parameter_limits(d)
-    _capture_state!(snap, data, ts)  # last converged state, restored on a failed trial
-    # Full move first, matching `_continuation_to!`.
-    apply_parameter!(d, data, clamp(continuous, lo, hi), ts)
-    _ctrl_solve!(pf, data, ts; kwargs...) && return true
-    apply_parameter!(d, data, snapped, ts)
-    _restore_state!(data, ts, snap)
-    _, completed =
-        _bisection_walk!(d, data, ts, snapped, continuous, lo, hi, pf, snap; kwargs...)
-    completed || return false
-    return _ctrl_solve!(pf, data, ts; kwargs...)
+function _has_discrete_device(set::ControlledDeviceSet)
+    return any(!_is_continuous, set.voltage_taps) ||
+           any(!_is_continuous, set.flow_taps) ||
+           any(!_is_continuous, set.phase_shifters) ||
+           any(!_is_continuous, set.shunts) ||
+           any(!_is_continuous, set.facts)
 end
 
 # Snap a concrete device vector onto its discrete grid (continuous devices clamp),
 # returning the pre-snap continuous values index-aligned with `devices` for the restore
 # path. (Index alignment, not name keying: device names are only unique per concrete
 # type, and a cross-family collision must not cross the stashed values.)
-function _snap_device_group!(devices, data, ts::Int)
+function _snap_device_group!(
+    devices, data, ts::Int, dVdp::Vector{Float64}, offset::Int,
+)
     cont = Vector{Float64}(undef, length(devices))
     for (i, d) in enumerate(devices)
         cont[i] = d.current
@@ -927,78 +1142,122 @@ function _snap_device_group!(devices, data, ts::Int)
             # tap at its parsed ratio even when that value is off the discrete grid.
             continue
         end
-        apply_parameter!(d, data, snap_to_discrete(d, d.current), ts)
+        y_now = measured_value(d, data, ts)
+        apply_parameter!(
+            d, data, snap_to_discrete(d, d.current, y_now, dVdp[offset + i]), ts)
     end
     return cont
 end
 
-# λ-restore a concrete device vector toward its stashed continuous value; returns `true`
-# iff all restored to a converged state.
-function _restore_device_group!(
-    devices, data, ts::Int, cont::Vector{Float64}, pf,
-    scratch_snap::ControlStateSnapshot; kwargs...,
-)::Bool
-    ok = true
-    for (i, d) in enumerate(devices)
-        ok &= _restore_one!(d, data, ts, cont[i], pf, scratch_snap; kwargs...)
-    end
-    return ok
+_is_gridded(::ControlledBranch) = true
+_is_gridded(d::ControlledSwitchedShunt) = !d.continuous
+_is_gridded(::ControlledFACTS) = false
+
+# One snapped device whose level differs from its continuous value `p`.
+struct _SnapMove{D}
+    device::D
+    p::Float64
+    snapped::Float64
 end
 
+_snap_gap(m::_SnapMove) = abs(m.p - m.snapped)
+
+# The other level around the continuous value `p` of a snapped gridded device.
+function _other_level(m::_SnapMove)
+    lo, hi = _bracketing_levels(m.device, m.p)
+    if m.snapped == lo
+        return hi
+    end
+    return lo
+end
+
+function _collect_snap_moves!(moves::Vector{_SnapMove}, devices, cont::Vector{Float64})
+    for (i, d) in enumerate(devices)
+        _is_gridded(d) || continue
+        m = _SnapMove(d, cont[i], d.current)
+        if _snap_gap(m) >= _param_tol(d) && !iszero(_other_level(m) - m.snapped)
+            push!(moves, m)
+        end
+    end
+    return
+end
+
+function _reset_group!(devices, cont::Vector{Float64}, data, ts::Int)
+    for (i, d) in enumerate(devices)
+        apply_parameter!(d, data, cont[i], ts)
+    end
+    return
+end
+
+function _name_value_pairs(devices, cont::Vector{Float64})
+    return ["$(d.name)=$(cont[i])" for (i, d) in enumerate(devices)]
+end
+
+# Solve with the first `j` moves on their other level. Every other device keeps its snapped
+# level. The solve restarts from the pre-snap state.
+function _solve_flipped!(pf, data, moves, j::Int, ts::Int, pre; kwargs...)::Bool
+    _restore_state!(data, ts, pre)
+    for (i, m) in enumerate(moves)
+        level = m.snapped
+        if i <= j
+            level = _other_level(m)
+        end
+        apply_parameter!(m.device, data, snap_to_discrete(m.device, level), ts)
+    end
+    return _ctrl_solve!(pf, data, ts; kwargs...)
+end
+
+# Snap every discrete device onto its grid and solve. If that solve fails, flip the devices
+# with the largest snap gap, one more per trial, to their other bracketing level (at most
+# `CONTROL_SNAP_MAX_TRIALS` trials). The order depends on device data and names only. If no
+# trial converges, restore the pre-snap continuous state and return `false`.
 function snap_and_restore!(
     pf,
     data,
     set::ControlledDeviceSet,
     ts::Int,
-    scratch_snap::ControlStateSnapshot;
+    scratch_snap::ControlStateSnapshot,
+    dVdp::Vector{Float64},
+    offs::GroupOffsets;
     kwargs...,
 )::Bool
-    # Last continuous converged state: the restore path must start from here, not from
-    # whatever diverged iterate a failed post-snap solve leaves in `data`. Needs its OWN
-    # buffer because it stays live across the `_restore_one!` calls below, which reuse
-    # `scratch_snap`.
     pre = _snapshot_state(data, ts)
-    cont_taps = _snap_device_group!(set.voltage_taps, data, ts)
-    cont_flow_taps = _snap_device_group!(set.flow_taps, data, ts)
-    cont_phase_shifters = _snap_device_group!(set.phase_shifters, data, ts)
-    cont_shunts = _snap_device_group!(set.shunts, data, ts)
-    cont_facts = _snap_device_group!(set.facts, data, ts)
+    cont_taps = _snap_device_group!(set.voltage_taps, data, ts, dVdp, 0)
+    cont_flow_taps = _snap_device_group!(set.flow_taps, data, ts, dVdp, offs.flow_taps)
+    cont_phase_shifters =
+        _snap_device_group!(set.phase_shifters, data, ts, dVdp, offs.phase_shifters)
+    cont_shunts = _snap_device_group!(set.shunts, data, ts, dVdp, offs.shunts)
+    cont_facts = _snap_device_group!(set.facts, data, ts, dVdp, offs.facts)
     _ctrl_solve!(pf, data, ts; kwargs...) && return true
-    _restore_state!(data, ts, pre)
-    ok = _restore_device_group!(
-        set.voltage_taps,
-        data,
-        ts,
-        cont_taps,
-        pf,
-        scratch_snap;
-        kwargs...,
-    )
-    ok &= _restore_device_group!(
-        set.flow_taps, data, ts, cont_flow_taps, pf, scratch_snap; kwargs...)
-    ok &= _restore_device_group!(
-        set.phase_shifters, data, ts, cont_phase_shifters, pf, scratch_snap; kwargs...)
-    ok &= _restore_device_group!(
-        set.shunts, data, ts, cont_shunts, pf, scratch_snap; kwargs...)
-    ok &= _restore_device_group!(
-        set.facts, data, ts, cont_facts, pf, scratch_snap; kwargs...)
-    if !ok
-        names = join(
-            vcat(
-                [d.name for d in set.voltage_taps],
-                [d.name for d in set.flow_taps],
-                [d.name for d in set.phase_shifters],
-                [d.name for d in set.shunts],
-                [d.name for d in set.facts],
-            ),
-            ", ",
-        )
-        @error "discrete control could not restore feasibility after \
-            snapping; devices: $names (time step $ts)"
-        data.converged[ts] = false
-        return false
+    moves = _SnapMove[]
+    _collect_snap_moves!(moves, set.voltage_taps, cont_taps)
+    _collect_snap_moves!(moves, set.flow_taps, cont_flow_taps)
+    _collect_snap_moves!(moves, set.phase_shifters, cont_phase_shifters)
+    _collect_snap_moves!(moves, set.shunts, cont_shunts)
+    sort!(moves; by = m -> (-_snap_gap(m), m.device.name))
+    for j in 1:min(length(moves), CONTROL_SNAP_MAX_TRIALS)
+        _solve_flipped!(pf, data, moves, j, ts, pre; kwargs...) && return true
     end
-    return true
+    _restore_state!(data, ts, pre)
+    _reset_group!(set.voltage_taps, cont_taps, data, ts)
+    _reset_group!(set.flow_taps, cont_flow_taps, data, ts)
+    _reset_group!(set.phase_shifters, cont_phase_shifters, data, ts)
+    _reset_group!(set.shunts, cont_shunts, data, ts)
+    _reset_group!(set.facts, cont_facts, data, ts)
+    names = join(
+        vcat(
+            _name_value_pairs(set.voltage_taps, cont_taps),
+            _name_value_pairs(set.flow_taps, cont_flow_taps),
+            _name_value_pairs(set.phase_shifters, cont_phase_shifters),
+            _name_value_pairs(set.shunts, cont_shunts),
+            _name_value_pairs(set.facts, cont_facts),
+        ),
+        ", ",
+    )
+    @error "discrete control could not find an on-grid snap that converges; \
+        restored the continuous state; devices (continuous value): $names \
+        (time step $ts)"
+    return false
 end
 
 """Reporting family of a controlled device. Branch devices report the PSY object that actually

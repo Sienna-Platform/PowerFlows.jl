@@ -552,6 +552,8 @@ function _initialize_bus_data!(
     # correct/validate the bus types.
     forced_PV = must_be_PV(sys)
     possible_PV = can_be_PV(sys)
+    regulated_PV, unmatched_regulators =
+        _find_voltage_regulators(sys, get_control_discrete_devices(pf))
     bus_numbers = PSY.get_bus_numbers(sys)
     temp_bus_types = Dict{Int, PSY.ACBusTypes.Value}()
     sizehint!(temp_bus_types, length(bus_numbers))
@@ -571,19 +573,27 @@ function _initialize_bus_data!(
                     "Treating $(summary(bus)) as REF bus for its subnetwork " *
                     "for the power flow.", maxlog = PF_MAX_LOG
                 )
+        elseif bt == PSY.ACBusTypes.PV && haskey(regulated_PV, bus_no) &&
+               !(bus_no in possible_PV)
+            _considers_bustype(pf, bt) &&
+                @info "No available sources at bus $bus_name of bus type 2 (PV). " *
+                      "$(regulated_PV[bus_no]) regulates it, so it is solved as PQ." maxlog =
+                    PF_MAX_LOG
+            bt = PSY.ACBusTypes.PQ
         elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
                !(bus_no in possible_PV)
+            unmatched = get(unmatched_regulators, bus_no, "")
             if correct_bustypes
                 _considers_bustype(pf, bt) &&
                     @warn "No available sources at bus $bus_name of " *
                           "bus type 2 (PV) or 3 (REF). Treating that bus as PQ for purposes of " *
-                          "the power flow." maxlog = PF_MAX_LOG
+                          "the power flow. $unmatched" maxlog = PF_MAX_LOG
                 bt = PSY.ACBusTypes.PQ
             elseif _considers_bustype(pf, bt)
                 throw(
                     ArgumentError(
                         "No available sources at bus $bus_name of bus type 2 (PV) " *
-                        " or 3 (REF). Please change the bus type to PQ.",
+                        " or 3 (REF). Please change the bus type to PQ. $unmatched",
                     ),
                 )
             end

@@ -11,6 +11,21 @@ struct LinesOnly <: TieDefinition end
 `AREAIN = 2`)."""
 struct LinesAndLoads <: TieDefinition end
 
+"""
+What a Q-limit solve does when a generator Q is outside its limits after the final solve.
+Subtypes: [`IgnoreViolation`](@ref), [`WarnViolation`](@ref), [`StrictViolation`](@ref).
+"""
+abstract type QLimitViolationPolicy end
+
+"""Return the result with no check."""
+struct IgnoreViolation <: QLimitViolationPolicy end
+
+"""Return the result and log one `@warn` that names the buses."""
+struct WarnViolation <: QLimitViolationPolicy end
+
+"""Log one `@error` that names the buses and report the solve as not converged."""
+struct StrictViolation <: QLimitViolationPolicy end
+
 """Default [`SolutionParameters`](@ref) `handoff_solver`: the staged solver (fast decoupled or
 generalized admittance) runs without a handoff. A singleton type, not `nothing`, keeps the
 field concrete."""
@@ -57,6 +72,10 @@ take effect.
 # Network controls
 - `check_reactive_power_limits::Bool`: enforce generator reactive limits by switching PV
   buses to PQ between solves.
+- `q_limit_violation::QLimitViolationPolicy`: what to do when a generator Q is outside its
+  limits after the final Q-limit solve. [`IgnoreViolation`](@ref) returns the result,
+  [`WarnViolation`](@ref) (the default) also logs a warning, and [`StrictViolation`](@ref)
+  logs an error and reports the solve as not converged.
 - `dc_warm_start::Bool`: factor the DC ABA matrix when `PowerFlowData` is built. A bad start
   always runs the DC stage, with this setting or not: a cold start (no converged earlier time
   step) takes the flat-start magnitudes (PV and REF at their setpoints, PQ at the mean setpoint
@@ -120,6 +139,7 @@ Base.@kwdef struct SolutionParameters
 
     # Read through the `get_*` accessors — never splatted into a solver call.
     check_reactive_power_limits::Bool = false
+    q_limit_violation::QLimitViolationPolicy = WarnViolation()
     dc_warm_start::Bool = true
     control_discrete_devices::Bool = false
     net_interchange_control::Bool = false
@@ -174,6 +194,7 @@ end
 # when these were separate struct fields on the evaluation model.
 const _SOLUTION_PARAMETER_CONTROL_FIELDS = (
     :check_reactive_power_limits,
+    :q_limit_violation,
     :dc_warm_start,
     :control_discrete_devices,
     :net_interchange_control,
@@ -231,6 +252,7 @@ a `nothing` value means "not passed", so the stored parameter is kept.
 function _apply_legacy_kwargs(
     params::SolutionParameters;
     check_reactive_power_limits::Union{Nothing, Bool} = nothing,
+    q_limit_violation::Union{Nothing, QLimitViolationPolicy} = nothing,
     dc_warm_start::Union{Nothing, Bool} = nothing,
     control_discrete_devices::Union{Nothing, Bool} = nothing,
     net_interchange_control::Union{Nothing, Bool} = nothing,
@@ -239,6 +261,7 @@ function _apply_legacy_kwargs(
 )
     legacy = (;
         check_reactive_power_limits,
+        q_limit_violation,
         dc_warm_start,
         control_discrete_devices,
         net_interchange_control,
