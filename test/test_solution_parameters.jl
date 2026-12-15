@@ -12,7 +12,8 @@
     for field in (
         :check_reactive_power_limits,
         :dc_warm_start,
-        :control_discrete_devices,
+        :device_control,
+        :control_kernel,
         :net_interchange_control,
         :interchange_tolerance,
         :tie_definition,
@@ -29,7 +30,7 @@ end
         tol = 1e-7,
         maxIterations = 12,
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
         dc_warm_start = false,
     )
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; solution_parameters = params)
@@ -39,26 +40,26 @@ end
 
     # DC models carry no parameters of their own, so the accessors fall back to defaults.
     @test PF.get_solution_parameters(DCPowerFlow()) == SolutionParameters()
-    @test !PF.get_control_discrete_devices(DCPowerFlow())
+    @test PF.get_device_control(DCPowerFlow()) === PF.LockedControl()
 end
 
 @testset "Legacy keywords still configure a model" begin
     # The named keywords remain a supported spelling and fold into the stored parameters.
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
         dc_warm_start = false,
+    @test !PF.get_dc_warm_start(pf)
     )
     @test PF.get_check_reactive_power_limits(pf)
-    @test PF.get_control_discrete_devices(pf)
-    @test !PF.get_dc_warm_start(pf)
+    @test PF.get_device_control(pf) === PF.DiscreteControl()
 
     # An explicit keyword wins over `solution_parameters`.
     pf_mixed = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
-        solution_parameters = SolutionParameters(; control_discrete_devices = true),
-        control_discrete_devices = false,
+        solution_parameters = SolutionParameters(; device_control = PF.DiscreteControl()),
+        device_control = PF.LockedControl(),
     )
-    @test !PF.get_control_discrete_devices(pf_mixed)
+    @test PF.get_device_control(pf_mixed) === PF.LockedControl()
 end
 
 @testset "check_reactive_power_limits overrides per call" begin
@@ -82,7 +83,7 @@ end
 @testset "Parameter validation still runs against the solver type" begin
     # Discrete control is NR/TR only.
     @test_throws ArgumentError ACPolarPowerFlow{LevenbergMarquardtACPowerFlow}(;
-        solution_parameters = SolutionParameters(; control_discrete_devices = true),
+        solution_parameters = SolutionParameters(; device_control = PF.DiscreteControl()),
     )
     # Area interchange is polar only.
     @test_throws ArgumentError ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;

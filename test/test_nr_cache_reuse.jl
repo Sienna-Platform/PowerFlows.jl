@@ -214,7 +214,7 @@ end
     # Each real symbolic factorization is counted once. The polar sensitivity context reuses the
     # Newton factor, so only the first `_ctrl_solve!` counts.
     sys = _make_solvable_tap_shunt_system()
-    pf = ACPolarPowerFlow(; control_discrete_devices = true)
+    pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
     @test PowerFlows.get_control_symbolic_factor_count(data) == 1

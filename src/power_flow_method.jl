@@ -54,6 +54,10 @@ function StateVectorCache(x0::Vector{Float64}, f0::Vector{Float64})
     )
 end
 
+"""`true` when `linSolveCache` holds an accepted factor of the last step."""
+_control_step_ok(stateVector::StateVectorCache, linSolveCache) =
+    stateVector.last_step_ok[] && PNM.is_factored(linSolveCache)
+
 # Reset the buffers a fresh StateVectorCache starts with, so a reused solve is bit-identical:
 # `d` (TR autoscale recomputes it; NR leaves it untouched) and the singular-Jacobian fallback.
 function _reset_for_reuse!(stateVector::StateVectorCache)
@@ -113,6 +117,7 @@ struct PolarNRCache{C <: PNM.LinearSolverCache} <: AbstractNRCache
     lean::LeanPlanSlot
     x0::Vector{Float64}
     partition::SubnetworkScratch
+    selected::SelectedSolveCache
 end
 
 """Copy of a polar NR cache for another worker. Shares the read-only Jacobian index maps, arc
@@ -147,6 +152,7 @@ function _copy_for_task(
         entry.lean,
         copy(entry.x0),
         Base.deepcopy_internal(entry.partition, substitutes),
+        SelectedSolveCache(),
     )
     _seed_lean_plan!(lin, dup.J.Jv, slot, data, time_step)
     return dup
@@ -285,6 +291,17 @@ function _invalidate_newton_factor!(cache::PolarNRCache)
     cache.stateVector.last_step_ok[] = false
     return
 end
+
+# The selected-solve buffers of the cache that `c` belongs to. A local factor (`c` is not the
+# Newton cache) gets an empty set and never takes the selected path.
+_selected_cache(data::ACPowerFlowData, c) = _selected_cache(data.polar_nr_cache[], c)
+function _selected_cache(entry::PolarNRCache, c)
+    if entry.linSolveCache === c
+        return entry.selected
+    end
+    return SelectedSolveCache()
+end
+_selected_cache(::Any, c) = SelectedSolveCache()
 
 function _wrap_newton_cache(cache::PolarNRCache)
     n = length(cache.residual.Rv)
@@ -946,7 +963,8 @@ end
 """Does a single iteration of the `TrustRegionNRMethod`:
 updates the `x` and `r` fields of the `stateVector` and computes
 the value of the Jacobian at the new `x`, if needed. Unlike
-`_simple_step`, this has a return value, the updated value of `delta``."""
+`_simple_step`, this returns `(delta, accepted)`: the updated trust region radius, and whether
+the ρ test or the Iwamoto fallback accepted a step."""
 function _trust_region_step(time_step::Int,
     stateVector::StateVectorCache,
     linSolveCache::PNM.LinearSolverCache,
@@ -958,7 +976,7 @@ function _trust_region_step(time_step::Int,
     eta::Float64,
     autoscale::Bool,
     iwamoto_fallback::Bool,
-)
+)::Tuple{Float64, Bool}
     old_delta = delta
     _set_Δx_nr!(
         time_step,
@@ -1034,7 +1052,7 @@ function _trust_region_step(time_step::Int,
                 # expansion logic because rho corresponds to the rejected full step.
                 delta = min(delta / 2, delta_cap)
                 @debug "Trust region decreased (Iwamoto fallback accepted): δ $(siground(old_delta)) → $(siground(delta))"
-                return delta
+                return delta, true
             end
         else
             stateVector.x .-= stateVector.Δx_proposed
@@ -1063,7 +1081,7 @@ function _trust_region_step(time_step::Int,
         @debug "Trust region unchanged: δ = $(siground(delta))"
     end
     delta = min(delta, delta_cap)
-    return delta
+    return delta, step_accepted
 end
 
 """Inner products for the quadratic model `F(x+μΔx) = f₀ + μ·b + μ²·a` with
@@ -1448,6 +1466,7 @@ function _run_power_flow_method(time_step::Int,
     # The diagnostics refactor J at every iterate, so they run without chord steps.
     chord = _USE_CHORD[] && !iwamoto && isnothing(diag_state)
     factored = false
+    n_accepted = 0
     residual_norm = norm(residual.Rv, Inf)
     while i < maxIterations && !converged
         i += 1
@@ -1458,6 +1477,15 @@ function _run_power_flow_method(time_step::Int,
             )
             if accepted
                 Threads.atomic_add!(_CHORD_STEPS, 1)
+                n_accepted += 1
+                if _after_accepted_step!(
+                    data, residual, linSolveCache, stateVector, stateVector.x, time_step,
+                    n_accepted, tol,
+                )
+                    _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
+                        J(data, time_step)
+                    factored = false
+                end
                 converged = norm(residual.Rv, Inf) < tol
                 converged && keep_converged_J && J(data, time_step)
                 validate_vms && _validate_state_magnitudes(
@@ -1511,6 +1539,20 @@ function _run_power_flow_method(time_step::Int,
         # A reverted Iwamoto step leaves J at the restored x.
         if made_progress && !J_filled && (!converged || keep_converged_J)
             J(data, time_step)
+        end
+        if made_progress
+            n_accepted += 1
+            if _after_accepted_step!(
+                data, residual, linSolveCache, stateVector, stateVector.x, time_step,
+                n_accepted, tol,
+            )
+                _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
+                    J(data, time_step)
+                factored = false
+                residual_norm = norm(residual.Rv, Inf)
+                converged = residual_norm < tol
+                isfinite(residual_norm) || break
+            end
         end
         validate_vms && _validate_state_magnitudes(
             residual,
@@ -1583,8 +1625,9 @@ function _run_power_flow_method(time_step::Int,
     @debug "initially: sum of squares $(siground(residualSize)), L ∞ norm $(siground(linf)), Δ $(siground(delta))"
 
     monitor, diag_state = setup_solver_diagnostics(J, data, stop_at_fold)
+    n_accepted = 0
     while i < maxIterations && !converged
-        delta = _trust_region_step(
+        delta, step_accepted = _trust_region_step(
             time_step,
             stateVector,
             linSolveCache,
@@ -1597,6 +1640,19 @@ function _run_power_flow_method(time_step::Int,
             autoscale,
             iwamoto_fallback,
         )
+        if step_accepted
+            n_accepted += 1
+            ε_before = _control_eps(data, time_step)
+            changed = _after_accepted_step!(
+                data, residual, linSolveCache, stateVector, stateVector.x, time_step,
+                n_accepted, tol,
+            )
+            if changed || _control_eps(data, time_step) != ε_before
+                _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
+                    J(data, time_step)
+                _accept_trust_region_step!(stateVector, residual, J.Jv, autoscale)
+            end
+        end
         validate_vms && _validate_state_magnitudes(
             residual,
             stateVector.x,
@@ -2210,7 +2266,8 @@ function _polar_newton_workspace!(
             _lean_slot(data.ac_jacobian_structure_cache[]),
             # A copy: `x0_init` may be the caller's `x0`.
             copy(x0_init),
-            SubnetworkScratch(size(data.bus_type, 1)))
+            SubnetworkScratch(size(data.bus_type, 1)),
+            SelectedSolveCache())
     end
     return residual, J, x0_init, linSolveCache, stateVector, converged
 end
@@ -2402,12 +2459,14 @@ function _newton_power_flow(
         reused = _reuses_pivot_order(linSolveCache)
         reused && _save_solve_start!(residual)
         counts = _retry_start(linSolveCache)
+        _save_inner_control_start!(data, time_step)
         converged, i = run_method()
         if !converged && reused && !_pivoted_fresh_at_start(linSolveCache, counts)
             # Rerun once from x0 as a fresh KLU solve would, so a reused pivot order never
             # changes a solve's status.
             @debug "solve failed on a reused pivot order; retrying on a fresh factorization" time_step
             PNM.KLUWrapper.cold_restart!(linSolveCache)
+            _rearm_inner_control!(data, x0_init, time_step)
             _restart_from!(stateVector, residual, J, data, x0_init, time_step)
             converged, i_cold = run_method()
             i += i_cold

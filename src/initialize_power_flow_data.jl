@@ -116,6 +116,7 @@ function initialize_power_flow_data!(
         reverse_bus_search_map,
         removed_buses,
         sys,
+        get_controlled_devices(data),
     )
     data.bus_active_power_withdrawals .= bus_active_power_withdrawals
     data.bus_reactive_power_withdrawals .= bus_reactive_power_withdrawals

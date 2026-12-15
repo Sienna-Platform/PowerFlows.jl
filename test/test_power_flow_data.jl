@@ -345,7 +345,7 @@ end
 @testset "bus type of a generator-free PV bus follows its voltage regulator" begin
     DV = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE
     band_ok = (min = 1.0, max = 1.04)
-    pf_on = PF.ACPolarPowerFlow(; control_discrete_devices = true)
+    pf_on = PF.ACPolarPowerFlow(; device_control = PF.DiscreteControl())
 
     sys = _shunt_only_pv_system(; band = band_ok, mode = DV)
     data = @test_logs (:info,) match_mode = :any PF.PowerFlowData(pf_on, sys)
@@ -371,7 +371,7 @@ end
     )
     @test_throws ArgumentError PF.PowerFlowData(pf_on, sys_fixed)
     # device control off
-    @test_throws "no enabled voltage control device. Switched shunt(s) sa2 regulate only when control_discrete_devices = true" PF.PowerFlowData(
+    @test_throws "no enabled voltage control device. Switched shunt(s) sa2 regulate only when device_control is not LockedControl()" PF.PowerFlowData(
         PF.ACPolarPowerFlow(), sys,
     )
     # band excludes the bus setpoint 1.02
@@ -386,4 +386,80 @@ end
         PF.PowerFlowData(pf_on, sys_pq)
     end
     @test !any(l -> occursin("Active generators found", l.message), logs)
+end
+
+function _c_sys14_with_facts(q_required::Float64, bus_number::Int = 13)
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    PSY.set_voltage_setpoint!(PSY.get_bus(sys, bus_number), 1.0)
+    facts = PSY.FACTSControlDevice(;
+        name = "facts_$(bus_number)",
+        available = true,
+        bus = PSY.get_bus(sys, bus_number),
+        control_mode = PSY.FACTSOperationModes.NML,
+        reactive_power_required = q_required,
+        input_basis = u"CU",
+    )
+    PSY.add_component!(sys, facts)
+    return sys
+end
+
+_facts_q_diff(data, data0, ix) = (
+    data.bus_reactive_power_injections[ix, 1] - data0.bus_reactive_power_injections[ix, 1],
+    data.bus_reactive_power_withdrawals[ix, 1] -
+    data0.bus_reactive_power_withdrawals[ix, 1],
+)
+
+@testset "locked FACTS withdraws reactive_power_required" begin
+    sys0 = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    sys = _c_sys14_with_facts(50.0)
+    data0 = PowerFlowData(ACPowerFlow(), sys0)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    ix = PF.get_bus_lookup(data)[13]
+    # A negative withdrawal, never generator Q in the injection array.
+    d_inj, d_wd = _facts_q_diff(data, data0, ix)
+    @test d_inj ≈ 0.0 atol = 1e-12
+    @test d_wd ≈ -0.5 atol = 1e-12
+
+    # DiscreteControl: the control set owns the FACTS.
+    data_dc = PowerFlowData(ACPowerFlow(; device_control = DiscreteControl()), sys)
+    @test all(_facts_q_diff(data_dc, data0, ix) .≈ 0.0)
+
+    # A FACTS in the device set given to the constructor is not counted again under LockedControl.
+    set = PF.get_controlled_devices(data_dc)
+    @test !isnothing(set)
+    data_set = PF.make_and_initialize_power_flow_data(
+        ACPowerFlow(),
+        sys,
+        PNM.Ybus(sys; make_arc_admittance_matrices = true),
+        nothing;
+        controlled_devices = set,
+    )
+    @test all(_facts_q_diff(data_set, data0, ix) .≈ 0.0)
+
+    # The update path gives the same result as the build.
+    PF.clear_injection_data!(data)
+    PF.add_reactive_power!(
+        data,
+        PSY.get_component(PSY.FACTSControlDevice, sys, "facts_13"),
+        [0.5],
+    )
+    @test data.bus_reactive_power_withdrawals[ix, 1] ≈ -0.5 atol = 1e-12
+    @test iszero(data.bus_reactive_power_injections[ix, 1])
+end
+
+@testset "locked FACTS at a PV bus stays out of generator Q" begin
+    sys0 = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    sys = _c_sys14_with_facts(50.0, 6)
+    PSY.set_voltage_setpoint!(PSY.get_bus(sys0, 6), 1.0)
+    data0 = PowerFlowData(ACPowerFlow(), sys0)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    ix = PF.get_bus_lookup(data)[6]
+    d_inj, d_wd = _facts_q_diff(data, data0, ix)
+    @test d_inj ≈ 0.0 atol = 1e-12
+    @test d_wd ≈ -0.5 atol = 1e-12
+    @test solve_power_flow!(data)
+    @test solve_power_flow!(data0)
+    ix0 = PF.get_bus_lookup(data0)[6]
+    @test data.bus_reactive_power_injections[ix, 1] ≈
+          data0.bus_reactive_power_injections[ix0, 1] - 0.5 atol = 1e-4
 end

@@ -115,6 +115,18 @@ function _rect_fill_state!(
     for k in 1:n_dc_nodes(dcn)
         x[vsc_off + 2 * nconv + k] = dcn.node_vdc[k, value_time_step]
     end
+    # Control tail: the setting of each inner-engine row, or `ξ` for a group slot. It is read at
+    # `type_time_step`: a time step never inherits the device settings of another step.
+    set = data.inner_control
+    for row in eachindex(set.rows)
+        g = set.row_group[row]
+        slot = set.tail_offset + set.tail_slot[row]
+        if iszero(g)
+            x[slot] = set.u[row, type_time_step]
+        elseif row == first(set.groups[g].members)
+            x[slot] = set.ξ[g, type_time_step]
+        end
+    end
     return
 end
 

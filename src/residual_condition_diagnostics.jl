@@ -113,7 +113,7 @@ function _describe_vsc_residual_entry(
 end
 
 """Describe a residual entry in the non-bus tail, `tail_ix` being 1-based within the tail.
-Bands are `[LCC][VSC][area]`, sized from the same terms as
+Bands are `[LCC][VSC][control][area]`, sized from the same terms as
 [`state_tail_length`](@ref); every index in `1:state_tail_length(...)` lands in exactly one."""
 function _describe_tail_residual_entry(data::ACPowerFlowData, tail_ix::Int)
     n_lcc_rows = 4 * size(data.lcc.p_set, 1)
@@ -122,7 +122,13 @@ function _describe_tail_residual_entry(data::ACPowerFlowData, tail_ix::Int)
     n_vsc_rows = vsc_tail_length(dcn)
     tail_ix <= n_lcc_rows + n_vsc_rows &&
         return _describe_vsc_residual_entry(data, dcn, tail_ix - n_lcc_rows)
-    return _describe_area_residual_entry(data, tail_ix - n_lcc_rows - n_vsc_rows)
+    n_control_rows = control_tail_length(data)
+    tail_ix <= n_lcc_rows + n_vsc_rows + n_control_rows &&
+        return "control row $(tail_ix - n_lcc_rows - n_vsc_rows)"
+    return _describe_area_residual_entry(
+        data,
+        tail_ix - n_lcc_rows - n_vsc_rows - n_control_rows,
+    )
 end
 
 """Describe a residual entry that falls in the area-interchange tail (1 row per

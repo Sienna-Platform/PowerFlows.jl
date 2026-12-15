@@ -703,7 +703,7 @@ function _solve_with_q_limits!(
     converged = false
 
     for round in 1:MAX_REACTIVE_POWER_ITERATIONS
-        converged = _newton_power_flow(pf, data, time_step; kwargs...)
+        converged = _inner_solve!(pf, data, time_step; kwargs...)
         check_reactive_power_limits && _count_q_limit_round!(data, time_step)
         # The last round only flips, so a bus that chatters ends PQ at a limit, not PV outside it.
         allow_return = round < MAX_REACTIVE_POWER_ITERATIONS
@@ -725,7 +725,7 @@ function _solve_with_q_limits!(
         iterations; pinning the final PV/PQ assignment and solving once more"
     )
     _count_q_limit_round!(data, time_step)
-    converged = _newton_power_flow(pf, data, time_step; kwargs...)
+    converged = _inner_solve!(pf, data, time_step; kwargs...)
     _log_q_limit_flips(data, time_step)
     return converged
 end
@@ -836,8 +836,10 @@ function _ac_power_flow(
     time_step::Int64;
     kwargs...,
 )
-    isempty(cd) && return _solve_with_q_limits!(pf, data, time_step; kwargs...)
-    return _control_continuation!(pf, data, time_step; kwargs...)
+    if _engine_active(pf, data) || isempty(cd)
+        return _solve_with_q_limits!(pf, data, time_step; kwargs...)
+    end
+    return _run_device_control!(get_device_control(pf), pf, data, time_step; kwargs...)
 end
 
 """

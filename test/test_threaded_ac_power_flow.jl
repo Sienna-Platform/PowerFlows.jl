@@ -255,7 +255,7 @@ end
 @testset "threaded parity: switched shunts" begin
     seq, thr = _solve_sequential_and_threaded(
         _make_multiperiod_shunt_system, _set_multiperiod_shunt_loads!;
-        time_steps = 6, control_discrete_devices = true,
+        time_steps = 6, device_control = PF.DiscreteControl(),
     )
     @test all(seq.converged)
     _test_threaded_parity(seq, thr)
@@ -270,7 +270,7 @@ end
 @testset "threaded taps equal the serial solve bitwise" begin
     T = 6
     function tap_data(n)
-        pf = ACPolarPowerFlow(; time_steps = T, control_discrete_devices = true,
+        pf = ACPolarPowerFlow(; time_steps = T, device_control = PF.DiscreteControl(),
             solution_parameters = _threaded_params(n))
         data = PowerFlowData(pf, _make_multiperiod_tap_system())
         _set_multiperiod_tap_loads!(data, T)
@@ -303,7 +303,7 @@ end
     seq, thr = _solve_sequential_and_threaded(
         build_lcc_control_system,
         _replicate_col1_to_all_steps!;
-        time_steps = 4, control_discrete_devices = true,
+        time_steps = 4, device_control = PF.DiscreteControl(),
     )
     @test all(seq.converged)
     _test_threaded_parity(seq, thr)
@@ -492,7 +492,7 @@ end
     other = PF.PolarNRCache(
         seed.residual, seed.J, seed.linSolveCache, seed.stateVector, seed.backend,
         seed.bus_type_snapshot, seed.arc_flows, PF.LeanPlanSlot(), seed.x0,
-        seed.partition,
+        seed.partition, PF.SelectedSolveCache(),
     )
     d.polar_nr_cache[] = nothing
     PF._seed_worker!(d, nothing, other, memo, 1)
@@ -565,7 +565,7 @@ end
         (
             "controlled taps",
             _make_multiperiod_tap_system,
-            (; control_discrete_devices = true),
+            (; device_control = PF.DiscreteControl()),
             _set_multiperiod_tap_loads!,
         ),
     )

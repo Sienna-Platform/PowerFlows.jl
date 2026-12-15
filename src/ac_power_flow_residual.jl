@@ -537,6 +537,11 @@ function _finish_residual!(
         area_off = area_tail_offset(data, dcn)
         _set_area_tail_residuals!(F, x, data, area_off, time_step)
     end
+    if _has_control_rows(data)
+        _add_control_injections!(F, R, data, x, time_step)
+        _add_branch_control_injections!(F, R, data, x, time_step)
+        _add_control_rows!(F, R, data, x, time_step)
+    end
     return
 end
 

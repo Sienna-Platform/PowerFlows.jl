@@ -2,7 +2,7 @@
     sys = _make_multiperiod_shunt_system()
     time_steps = 3
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true, time_steps = time_steps)
+        device_control = PF.DiscreteControl(), time_steps = time_steps)
     data = PowerFlowData(pf, sys)
     _set_multiperiod_shunt_loads!(data, time_steps)
     @test solve_power_flow!(data)
@@ -22,7 +22,7 @@ end
     time_steps = 3
     sys = _make_multiperiod_shunt_system_with_baseline()
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true, time_steps = time_steps)
+        device_control = PF.DiscreteControl(), time_steps = time_steps)
     data = PowerFlowData(pf, sys)
     _set_multiperiod_shunt_loads!(data, time_steps)
     @test solve_power_flow!(data)
@@ -77,7 +77,7 @@ end
     sys = _make_multiperiod_facts_system()
     time_steps = 3
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true, time_steps = time_steps)
+        device_control = PF.DiscreteControl(), time_steps = time_steps)
     data = PowerFlowData(pf, sys)
     _set_multiperiod_facts_loads!(data, time_steps)
     @test solve_power_flow!(data)
@@ -94,7 +94,7 @@ end
 end
 
 @testset "FACTS state restarts after clear_injection_data!" begin
-    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(; control_discrete_devices = true)
+    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl())
     fresh = PowerFlowData(pf, _make_multiperiod_facts_system())
     @test solve_power_flow!(fresh)
     data = PowerFlowData(pf, _make_multiperiod_facts_system())
@@ -126,7 +126,7 @@ end
     solved_before = PSY.get_admittance_setting(shunt)
     time_steps = 3
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true, time_steps = time_steps)
+        device_control = PF.DiscreteControl(), time_steps = time_steps)
     data = PowerFlowData(pf, sys)
     _set_multiperiod_shunt_loads!(data, time_steps)
     @test solve_power_flow!(data)
@@ -143,7 +143,7 @@ end
     shunt = only(collect(PSY.get_components(PSY.SwitchedAdmittance, sys)))
     engaged_before = copy(PSY.get_number_engaged(shunt))
     solved_before = PSY.get_admittance_setting(shunt)
-    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(; control_discrete_devices = true)
+    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
     PowerFlows.write_device_settings!(sys, data)
@@ -193,7 +193,7 @@ end
     time_steps = 3
     sys = _make_multiperiod_tap_system()
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true, time_steps = time_steps)
+        device_control = PF.DiscreteControl(), time_steps = time_steps)
     data = PowerFlowData(pf, sys)
     _set_multiperiod_tap_loads!(data, time_steps)
     @test solve_power_flow!(data)
@@ -203,7 +203,7 @@ end
     for t in 1:time_steps
         sys_t = _make_multiperiod_tap_system()
         pf1 = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-            control_discrete_devices = true, time_steps = 1)
+            device_control = PF.DiscreteControl(), time_steps = 1)
         data1 = PowerFlowData(pf1, sys_t)
         _set_single_tap_load!(data1, t)
         @test solve_power_flow!(data1)
@@ -253,7 +253,7 @@ end
     time_steps = 3
     sys = _make_multiperiod_qlimit_shunt_system()
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
         check_reactive_power_limits = true,
         time_steps = time_steps,
     )

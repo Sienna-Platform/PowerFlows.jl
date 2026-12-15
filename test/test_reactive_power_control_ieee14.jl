@@ -145,7 +145,7 @@ end
     _add_facts_shunt!(sys, 14; voltage_setpoint = 1.0)
     pf = ACPolarPowerFlow(;
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
     )
     data, converged = _ieee14_solve(sys, pf)
     @test converged
@@ -172,7 +172,7 @@ end
     _add_switched_shunt!(sys, 14; voltage_setpoint = 1.0)
     pf = ACPolarPowerFlow(;
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
     )
     data, converged = _ieee14_solve(sys, pf)
     @test converged
@@ -198,7 +198,7 @@ end
     _add_facts_shunt!(sys, 13; voltage_setpoint = 1.0)
     pf = ACPolarPowerFlow(;
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
     )
     data, converged = _ieee14_solve(sys, pf)
     @test converged
@@ -232,7 +232,7 @@ end
     _add_switched_shunt!(sys, 13; voltage_setpoint = 1.0)
     pf = ACPolarPowerFlow(;
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
     )
     data, converged = _ieee14_solve(sys, pf)
     @test converged

@@ -62,6 +62,45 @@ function _get_converter_injections!(
     return
 end
 
+_enrolled_facts_names(::Nothing) = Set{String}()
+_enrolled_facts_names(set::ControlledDeviceSet) = Set{String}(d.name for d in set.facts)
+
+# Other modes: the control set owns the FACTS.
+function _add_locked_facts_withdrawals!(
+    ::DeviceControlMode,
+    bus_reactive_power_withdrawals,
+    bus_lookup,
+    reverse_bus_search_map,
+    removed_buses,
+    sys,
+    enrolled_facts,
+)
+    return
+end
+
+# A locked FACTS is a constant negative Q withdrawal, not generator Q. A FACTS in the device set
+# is a withdrawal there; counting it here too would double it.
+function _add_locked_facts_withdrawals!(
+    ::LockedControl,
+    bus_reactive_power_withdrawals::Vector{Float64},
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+    removed_buses::Set{Int},
+    sys::PSY.System,
+    enrolled_facts::Set{String},
+)
+    base_power = PSY.get_base_power(sys, u"NU")
+    for facts in PSY.get_available_components(PSY.FACTSControlDevice, sys)
+        number = PSY.get_number(PSY.get_bus(facts))
+        number in removed_buses && continue
+        PSY.get_name(facts) in enrolled_facts && continue
+        bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, number)
+        bus_reactive_power_withdrawals[bus_ix] -=
+            PSY.get_reactive_power_required(facts) / base_power
+    end
+    return
+end
+
 function _has_finite_headroom(::PSY.Source, range_k::Float64)
     return isfinite(range_k)
 end
@@ -261,6 +300,7 @@ function _get_withdrawals!(
     reverse_bus_search_map::Dict{Int, Int},
     removed_buses::Set{Int},
     sys::PSY.System,
+    controlled_devices::Union{Nothing, ControlledDeviceSet} = nothing,
 )
     # constant power withdrawals
     for l in PSY.get_available_components(PSY.StaticInjection, sys)
@@ -313,6 +353,17 @@ function _get_withdrawals!(
         (p_sa, q_sa) = _switched_admittance_withdrawal(sa)
         bus_active_power_constant_impedance_withdrawals[bus_ix] += p_sa
         bus_reactive_power_constant_impedance_withdrawals[bus_ix] += q_sa
+    end
+    if considers_reactive_power(pf)
+        _add_locked_facts_withdrawals!(
+            get_device_control(pf),
+            bus_reactive_power_withdrawals,
+            bus_lookup,
+            reverse_bus_search_map,
+            removed_buses,
+            sys,
+            _enrolled_facts_names(controlled_devices),
+        )
     end
     for sc in PSY.get_available_components(PSY.SynchronousCondenser, sys)
         bus = PSY.get_bus(sc)
@@ -553,7 +604,7 @@ function _initialize_bus_data!(
     forced_PV = must_be_PV(sys)
     possible_PV = can_be_PV(sys)
     regulated_PV, unmatched_regulators =
-        _find_voltage_regulators(sys, get_control_discrete_devices(pf))
+        _find_voltage_regulators(sys, _controls_devices(get_device_control(pf)))
     shunt_notes = _switched_shunt_notes(sys)
     bus_numbers = PSY.get_bus_numbers(sys)
     temp_bus_types = Dict{Int, PSY.ACBusTypes.Value}()

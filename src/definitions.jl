@@ -255,3 +255,12 @@ const FOLD_N_BORDERINGS = 2
 # Stride of the deterministic bordering vectors: v[i] = sin(i * k * stride). Irrational
 # so the samples never fall into a short cycle, whatever the state size.
 const FOLD_BORDER_STRIDE = 0.7390851332151607
+
+# Floor on `|∂y/∂u|` in the control-row gain κ.
+const CONTROL_KAPPA_FLOOR = 1e-3
+# Smoothing of the control rows at the start of an engine solve.
+const CONTROL_EPS0 = 1e-5
+# Two control rows on one bus conflict when their bands match within this tolerance.
+const CONTROL_GROUP_BAND_TOL = 1e-9
+# Plain `solve!` wins only for k <= ~3 rows; see `perf/selected_solve_microbench.md`.
+const SELECTED_SOLVE_MIN_ROWS = 4

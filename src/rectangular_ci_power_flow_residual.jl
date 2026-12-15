@@ -304,5 +304,10 @@ function _update_rect_ci_residual_values!(
         _apply_vsc_bus_injections_rect!(F, dcn, bus_state_offset, bus_types, time_step)
         _set_vsc_tail_residuals_rect!(F, dcn, e_state, f_state, vsc_off, time_step)
     end
+
+    # 7) Inner control engine: actuator injections and the control rows.
+    if _has_control_rows(data)
+        _add_control_terms_rect!(F, R, data, x, time_step)
+    end
     return
 end

@@ -40,12 +40,12 @@ convergence safeguards are original to PowerFlows.jl):
 
 The dispatch point is `_ac_power_flow` in `solve_ac_power_flow.jl`: when
 `data.controlled_devices` is non-empty it delegates to
-`_control_continuation!`; otherwise the existing path is taken unchanged
+`_legacy_continuous_solve!`; otherwise the existing path is taken unchanged
 (regression invariant).
 
 ## [Scope and guards](@id discrete-control-guards)
 
-`control_discrete_devices = true` is validated at construction and rejected
+`device_control = PF.DiscreteControl()` is validated at construction and rejected
 with an `ArgumentError` for combinations that are not yet supported:
 
   - **Solvers:** only `NewtonRaphsonACPowerFlow` and `TrustRegionACPowerFlow`
@@ -198,7 +198,7 @@ measured self-gain.
 
 ## The continuation engine
 
-The outer loop `_control_continuation!` runs a steepness ladder of ~7 stages,
+The outer loop `_legacy_continuous_solve!` runs a steepness ladder of ~7 stages,
 each with its own budget of `MAX_CONTROL_PASSES_PER_STAGE = 20` passes. Each
 pass:
 

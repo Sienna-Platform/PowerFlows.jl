@@ -1,0 +1,362 @@
+function _form_fixture(; facts_bus = 14, shunt_bus = 9)
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_facts_shunt!(sys, facts_bus)
+    sa = _add_switched_shunt!(sys, shunt_bus; voltage_setpoint = 1.03, deadband = 0.0)
+    PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+    return sys
+end
+
+function _form_two_facts_system()
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_facts_shunt!(sys, 13; max_shunt_current = 100.0, name = "facts_a")
+    _add_facts_shunt!(sys, 13; max_shunt_current = 50.0, name = "facts_b")
+    return sys
+end
+
+# A shunt at bus 10 regulates bus 13, which is not adjacent: the group rows share a coordinator
+# and the terminals of its members have no Y-bus entry.
+function _form_split_group_system()
+    sys = _make_ieee14_scaled_load_system(1.4)
+    f = _add_facts_shunt!(sys, 13)
+    PSY.set_max_reactive_power!(f, 30.0u"MVA")
+    sa = _add_switched_shunt!(sys, 10; voltage_setpoint = 1.0, deadband = 0.0)
+    PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+    PSY.set_remote_regulated_bus!(sa, PSY.get_bus(sys, 13))
+    return sys
+end
+
+function _form_generator_tap_system()
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_control_tap!(sys, PSY.get_bus(sys, 6), PSY.get_bus(sys, 12))
+    return sys
+end
+
+function _form_bus13_tap_system()
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_control_tap!(sys, PSY.get_bus(sys, 13), PSY.get_bus(sys, 14))
+    return sys
+end
+
+function _form_issue562_system()
+    sys = _make_issue562_system()
+    for b in (2, 3, 6)
+        set_Y_increase!(get_component(SwitchedAdmittance, sys, "cap$b"), [1.0im])
+    end
+    return sys
+end
+
+function _form_psse14_tap_system()
+    sys = deepcopy(
+        PSB.build_system(PSB.PSSEParsingTestSystems, "psse_14_tap_correction_test_system"),
+    )
+    data = PF.PowerFlowData(
+        PF.ACPolarPowerFlow(;
+            device_control = PF.ContinuousControl(),
+            correct_bustypes = true,
+        ),
+        sys,
+    )
+    for d in data.controlled_devices.voltage_taps
+        m = (d.band_lo + d.band_hi) / 2
+        PSY.set_controlled_voltage_limits!(PF._tap_circuit(sys, d), (min = m, max = m))
+    end
+    return sys
+end
+
+function _form_pf(
+    F;
+    solver = PF.NewtonRaphsonACPowerFlow,
+    kernel = PF.SmoothedBoxMCP(),
+    check = false,
+    kwargs...,
+)
+    return F{solver}(;
+        device_control = PF.ContinuousControl(),
+        solution_parameters = PF.SolutionParameters(;
+            control_kernel = kernel,
+            check_reactive_power_limits = check,
+        ),
+        kwargs...,
+    )
+end
+
+# Residual, Jacobian and a central-difference Jacobian at `x0`; returns the scaled maximum error.
+function _form_fd_error(data, x0, ts, ::Type{R}, ::Type{J}) where {R, J}
+    residual = R(data, ts)
+    jac = J(data, residual, ts)
+    n = length(x0)
+    h = 1e-6
+    Jfd = zeros(n, n)
+    for j in 1:n
+        xp = copy(x0)
+        xm = copy(x0)
+        xp[j] += h
+        xm[j] -= h
+        residual(data, xp, ts)
+        Rp = copy(residual.Rv)
+        residual(data, xm, ts)
+        Rm = copy(residual.Rv)
+        Jfd[:, j] = (Rp - Rm) / (2h)
+    end
+    residual(data, x0, ts)
+    jac(data, ts)
+    return maximum(abs.(Matrix(jac.Jv) - Jfd)) / max(1.0, maximum(abs.(Jfd)))
+end
+
+@testset "inner control rectangular Jacobian" begin
+    @testset "engine: rect and mixed Jacobian match finite differences" begin
+        cases = (
+            ("FACTS and shunt", _form_fixture),
+            ("two FACTS group", _form_two_facts_system),
+            ("non-adjacent group", _form_split_group_system),
+            ("voltage tap", _make_multiperiod_tap_system),
+            ("tap at a generator bus", _form_bus13_tap_system),
+            ("flow tap", _make_flow_tap_system),
+            ("phase shifter", _make_phase_shifter_system),
+        )
+        formulations = (
+            (
+                PF.ACRectangularPowerFlow,
+                PF.ACRectangularCIResidual,
+                PF.ACRectangularCIJacobian,
+            ),
+            (PF.ACMixedPowerFlow, PF.ACMixedCPBResidual, PF.ACMixedCPBJacobian),
+        )
+        for (label, make_sys) in cases,
+            kernel in (PF.SmoothedBoxMCP(), PF.SemismoothBoxMCP()),
+            (F, R, J) in formulations
+
+            data = PF.PowerFlowData(_form_pf(F; kernel = kernel), make_sys())
+            set = PF.get_inner_control(data)
+            @test !isempty(set.rows)
+            set.ε[1] = 1e-4
+            Random.seed!(11)
+            x0 = PF.calculate_x0(data, 1)
+            x0 .+= 1e-3 .* randn(length(x0))
+            if label == "two FACTS group" || label == "non-adjacent group"
+                x0[set.tail_offset + 1] = 0.7
+            end
+            @testset "$label, $(nameof(F)), $(typeof(kernel))" begin
+                @test _form_fd_error(data, x0, 1, R, J) <= 1e-6
+                set.held[:, 1] .= true
+                @test _form_fd_error(data, x0, 1, R, J) <= 1e-6
+            end
+        end
+    end
+
+    @testset "engine: group Jacobian repeats on non-adjacent terminals" begin
+        data = PF.PowerFlowData(
+            _form_pf(PF.ACRectangularPowerFlow), _form_split_group_system(),
+        )
+        set = data.inner_control
+        set.held[:, 1] .= false
+        set.ε[1] = 1e-3
+        lookup = PF.get_bus_lookup(data)
+        @test !(lookup[13] in data.neighbors[lookup[10]])
+        x0 = PF.calculate_x0(data, 1)
+        x0[set.tail_offset + 1] = 0.9
+        residual = PF.ACRectangularCIResidual(data, 1)
+        J = PF.ACRectangularCIJacobian(data, residual, 1)
+        residual(data, x0, 1)
+        J(data, 1)
+        first_values = copy(J.Jv.nzval)
+        for _ in 1:3
+            J(data, 1)
+            @test J.Jv.nzval == first_values
+        end
+    end
+
+    @testset "engine: the engine off leaves the control entries empty" begin
+        data = PF.PowerFlowData(
+            PF.ACRectangularPowerFlow(; device_control = PF.LockedControl()),
+            _form_fixture(),
+        )
+        residual = PF.ACRectangularCIResidual(data, 1)
+        J = PF.ACRectangularCIJacobian(data, residual, 1)
+        @test isempty(J.control_nz)
+        @test PF.control_tail_length(data) == 0
+        mixed = PF.PowerFlowData(
+            PF.ACMixedPowerFlow(; device_control = PF.LockedControl()), _form_fixture(),
+        )
+        mresidual = PF.ACMixedCPBResidual(mixed, 1)
+        @test isempty(PF.ACMixedCPBJacobian(mixed, mresidual, 1).control_nz)
+    end
+end
+
+@testset "inner control rectangular engine solve" begin
+    cases = (
+        ("FACTS and shunt", _form_fixture, PF.NewtonRaphsonACPowerFlow, false),
+        ("two FACTS group", _form_two_facts_system, PF.NewtonRaphsonACPowerFlow, false),
+        ("issue 562", _form_issue562_system, PF.NewtonRaphsonACPowerFlow, true),
+        ("PSS/E 14 taps", _form_psse14_tap_system, PF.TrustRegionACPowerFlow, false),
+        (
+            "tap at a generator bus",
+            _form_generator_tap_system,
+            PF.NewtonRaphsonACPowerFlow,
+            true,
+        ),
+        (
+            "flow tap",
+            () -> _make_flow_tap_system(; q_band = (min = 0.30, max = 0.30)),
+            PF.NewtonRaphsonACPowerFlow,
+            false,
+        ),
+        (
+            "phase shifter",
+            () -> _make_phase_shifter_system(; p_band = (min = 1.0, max = 1.0)),
+            PF.NewtonRaphsonACPowerFlow,
+            false,
+        ),
+    )
+    @testset "engine parity: rect and mixed vs polar" begin
+        for (label, make_sys, solver, check) in cases,
+            F in (PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
+
+            @testset "$label, $(nameof(F)), $(nameof(solver))" begin
+                kw = (; correct_bustypes = true)
+                polar = PF.PowerFlowData(
+                    _form_pf(PF.ACPolarPowerFlow; solver, check, kw...), make_sys(),
+                )
+                rect = PF.PowerFlowData(
+                    _form_pf(F; solver, check, kw...),
+                    make_sys(),
+                )
+                @test PF.control_tail_length(rect) == PF.control_tail_length(polar) > 0
+                @test PF.solve_power_flow!(polar)
+                @test PF.solve_power_flow!(rect)
+                Vm_polar = polar.bus_magnitude[:, 1]
+                Vm_rect = rect.bus_magnitude[:, 1]
+                @test maximum(abs, Vm_rect .- Vm_polar) <= 1e-6
+                u_polar = polar.inner_control.u[:, 1]
+                u_rect = rect.inner_control.u[:, 1]
+                @test maximum(abs, u_rect .- u_polar) <= 1e-6
+            end
+        end
+    end
+
+    @testset "engine: TR matches NR on the rectangular formulation" begin
+        nr = PF.PowerFlowData(_form_pf(PF.ACRectangularPowerFlow), _form_fixture())
+        tr = PF.PowerFlowData(
+            _form_pf(PF.ACRectangularPowerFlow; solver = PF.TrustRegionACPowerFlow),
+            _form_fixture(),
+        )
+        @test PF.solve_power_flow!(nr)
+        @test PF.solve_power_flow!(tr)
+        @test maximum(abs, nr.bus_magnitude[:, 1] .- tr.bus_magnitude[:, 1]) <= 1e-6
+    end
+
+    @testset "engine: TR matches NR on the mixed formulation" begin
+        nr = PF.PowerFlowData(_form_pf(PF.ACMixedPowerFlow), _form_fixture())
+        tr = PF.PowerFlowData(
+            _form_pf(PF.ACMixedPowerFlow; solver = PF.TrustRegionACPowerFlow),
+            _form_fixture(),
+        )
+        @test PF.solve_power_flow!(nr)
+        @test PF.solve_power_flow!(tr)
+        @test maximum(abs, nr.bus_magnitude[:, 1] .- tr.bus_magnitude[:, 1]) <= 1e-6
+    end
+
+    @testset "engine: a time step starts from its own settings in mixed" begin
+        data = PF.PowerFlowData(
+            _form_pf(PF.ACMixedPowerFlow), _make_multiperiod_tap_system(),
+        )
+        set = data.inner_control
+        offsets = PF.ACMixedCPBResidual(data, 1).bus_state_offset
+        x = zeros(length(PF.ACMixedCPBResidual(data, 1).Rv))
+        set.u[:, 1] .= set.u0[:, 1] .+ 0.01
+        PF.mixed_initial_state!(x, data, offsets, 1)
+        @test x[set.tail_offset .+ set.tail_slot] ≈ set.u[:, 1]
+    end
+
+    @testset "engine: a time step starts from its own settings in rect" begin
+        data = PF.PowerFlowData(
+            _form_pf(PF.ACRectangularPowerFlow), _make_multiperiod_tap_system(),
+        )
+        set = data.inner_control
+        x = zeros(length(PF.ACRectangularCIResidual(data, 1).Rv))
+        set.u[:, 1] .= set.u0[:, 1] .+ 0.01
+        PF.rect_initial_state!(
+            x, data, PF.ACRectangularCIResidual(data, 1).bus_state_offset, 1,
+        )
+        @test x[set.tail_offset .+ set.tail_slot] ≈ set.u[:, 1]
+    end
+end
+
+function _form_dydu(data, pf, row)
+    set = data.inner_control
+    set.held[:, 1] .= true
+    residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
+    F = lu(SparseMatrixCSC{Float64, Int}(J.Jv))
+    e = zeros(size(J.Jv, 1))
+    e[set.tail_offset + set.tail_slot[row]] = 1.0
+    return PF._row_dydu(residual, data, set, row, F \ e, 1)
+end
+
+@testset "inner control rectangular dydu" begin
+    @testset "engine: rect and mixed dydu match polar dydu" begin
+        for F in (PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow),
+            (label, make_sys) in (
+                ("flow tap", _make_flow_tap_system),
+                ("phase shifter", _make_phase_shifter_system),
+                ("FACTS and shunt", _form_fixture),
+            )
+
+            @testset "$label, $(nameof(F))" begin
+                pf_polar = _form_pf(PF.ACPolarPowerFlow)
+                pf_rect = _form_pf(F)
+                polar = PF.PowerFlowData(pf_polar, make_sys())
+                rect = PF.PowerFlowData(pf_rect, make_sys())
+                @test PF.solve_power_flow!(polar)
+                @test PF.solve_power_flow!(rect)
+                for row in eachindex(polar.inner_control.rows)
+                    dp = _form_dydu(polar, pf_polar, row)
+                    dr = _form_dydu(rect, pf_rect, row)
+                    if iszero(dp)
+                        @test iszero(dr)
+                    else
+                        @test isapprox(dr, dp; rtol = 1e-6)
+                    end
+                end
+            end
+        end
+    end
+end
+
+@testset "inner control Levenberg-Marquardt" begin
+    @testset "engine: NR, TR and LM agree" begin
+        for (label, make_sys) in (
+            ("FACTS and shunt", _form_fixture),
+            ("issue 562", _form_issue562_system),
+        )
+            @testset "$label" begin
+                solvers = (
+                    PF.NewtonRaphsonACPowerFlow,
+                    PF.TrustRegionACPowerFlow,
+                    PF.LevenbergMarquardtACPowerFlow,
+                )
+                datas = [
+                    PF.PowerFlowData(
+                        _form_pf(PF.ACPolarPowerFlow; solver, check = true),
+                        make_sys(),
+                    ) for solver in solvers
+                ]
+                oks = [PF.solve_power_flow!(data) for data in datas]
+                data_nr, data_tr, data_lm = datas
+                Vm_nr = data_nr.bus_magnitude[:, 1]
+                Vm_tr = data_tr.bus_magnitude[:, 1]
+                Vm_lm = data_lm.bus_magnitude[:, 1]
+                @test all(oks)
+                @test maximum(abs, Vm_lm .- Vm_nr) <= 1e-6
+                @test maximum(abs, Vm_tr .- Vm_nr) <= 1e-6
+                @test sign.(data_lm.inner_control.κ[:, 1]) ==
+                      sign.(data_nr.inner_control.κ[:, 1])
+            end
+        end
+    end
+
+    @testset "LM with discrete control is rejected" begin
+        @test_throws ArgumentError PF.ACPolarPowerFlow{PF.LevenbergMarquardtACPowerFlow}(;
+            device_control = PF.DiscreteControl(),
+        )
+    end
+end
