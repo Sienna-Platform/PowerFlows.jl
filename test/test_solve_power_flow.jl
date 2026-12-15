@@ -942,8 +942,9 @@ end
     foreach(test_ac_arc_angle_differences, AC_SOLVERS_TO_TEST)
 end
 
-# c_sys5_hybrid: every source is a HybridSystem, and REF bus 4 (nodeD) hosts one.
-@testset "HybridSystem buses solve as PV/REF" begin
+# c_sys5_hybrid: every source is a member of a HybridPowerPlant, and REF bus 4 (nodeD)
+# hosts one plant. The members inject as the ordinary components they are.
+@testset "HybridPowerPlant member buses solve as PV/REF" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys5_hybrid"; add_forecasts = false)
     ybus = PNM.Ybus(sys)
     ybus_lookup = PNM.get_bus_lookup(ybus)
@@ -982,9 +983,6 @@ end
         distribute_slack_proportional_to_headroom = true,
     )
     @test solve_and_store_power_flow!(pf, sys)
-    hybrid = PSY.get_component(PSY.HybridSystem, sys, "all_hybrid")
-    PSY.set_output_active_power_limits!(hybrid, nothing)
-    @test_throws r"all_hybrid" PowerFlowData(pf, sys)
 end
 
 @testset "polar enhanced flat start: multiple islands, PV-less island" begin
