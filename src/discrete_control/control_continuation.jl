@@ -710,7 +710,7 @@ function _joint_continuous_targets(
 end
 
 # Joint step of every continuous voltage device (`G·Δp = −e`), applied without solving. Records
-# pre-move parameters like `_apply_targets_group!`. Returns whether any device moved.
+# pre-move parameters like `_apply_targets_group!`. Returns `(moved, unsettled)`.
 function _apply_continuous_joint!(
     set::ControlledDeviceSet, offs::GroupOffsets, data, ts::Int, frozen::Vector{Bool},
     ctx::AbstractSensitivityContext, p_prev::Vector{Float64}, did_move::Vector{Bool},
@@ -719,34 +719,38 @@ function _apply_continuous_joint!(
     idxs = Int[]
     _collect_continuous!(devs, idxs, set.shunts, offs.shunts, data, ts, frozen)
     _collect_continuous!(devs, idxs, set.facts, offs.facts, data, ts, frozen)
-    isempty(devs) && return false
+    isempty(devs) && return false, false
     e = [measured_value(d, data, ts) - control_setpoint(d) for d in devs]
-    maximum(abs, e) <= CONTROL_STAGE_TOL && return false
+    maximum(abs, e) <= CONTROL_STAGE_TOL && return false, false
     G = _continuous_sensitivity_matrix(ctx, devs, data, ts)
     p_now = [current_parameter(d) for d in devs]
     lo = [parameter_limits(d)[1] for d in devs]
     hi = [parameter_limits(d)[2] for d in devs]
     p_tgt = _joint_continuous_targets(devs, ts, G, e, p_now, lo, hi)
     any_moved = false
+    unsettled = false
     for (k, d) in enumerate(devs)
         iszero(p_tgt[k] - p_now[k]) && continue
         p_prev[idxs[k]] = p_now[k]
         apply_parameter!(d, data, p_tgt[k], ts)
         did_move[idxs[k]] = true
         any_moved = true
+        abs(p_tgt[k] - p_now[k]) >= _settle_tol(d) && (unsettled = true)
     end
-    return any_moved
+    return any_moved, unsettled
 end
 
 # Apply every non-frozen device's damped target WITHOUT solving; record pre-move parameters in
 # `p_prev`/`did_move` (indexed globally) for rollback and the post-solve gain refresh. Returns
-# whether any device moved. Function-barrier per concrete device vector (no dynamic dispatch).
+# `(moved, unsettled)`: a move applies above `_param_tol`; a device is unsettled when its step
+# reaches `_settle_tol`, as in `_step_device_group!`. Function-barrier per concrete device vector (no dynamic dispatch).
 function _apply_targets_group!(
     devices, offset::Int, data, ts::Int, S::Float64, frozen::Vector{Bool},
     dVdp::Vector{Float64}, osc::Vector{Int}, prev_sign::Vector{Int}, n_shared::Vector{Int},
     p_prev::Vector{Float64}, did_move::Vector{Bool},
 )
     any_moved = false
+    unsettled = false
     for (i, d) in enumerate(devices)
         idx = offset + i
         (frozen[idx] || _is_continuous(d)) && continue
@@ -758,8 +762,9 @@ function _apply_targets_group!(
         apply_parameter!(d, data, p_new, ts)
         did_move[idx] = true
         any_moved = true
+        abs(p_new - p_now) >= _settle_tol(d) && (unsettled = true)
     end
-    return any_moved
+    return any_moved, unsettled
 end
 
 # Undo an applied batched pass: restore each moved device's parameter (delta-based apply reverses
@@ -826,25 +831,32 @@ function _batched_pass!(
     # authoritative pass: snapshot the per-device bookkeeping `_damped_target!` mutates
     # (oscillation counter, direction, freezes) and restore it on rollback.
     osc0, prev0, frozen0 = copy(osc), copy(prev_sign), copy(frozen)
-    moved = _apply_targets_group!(set.voltage_taps, 0, data, ts, S, frozen, dVdp, osc,
-        prev_sign, n_shared, p_prev, did_move)
-    moved |=
-        _apply_targets_group!(set.flow_taps, offs.flow_taps, data, ts, S, frozen, dVdp,
-            osc, prev_sign, n_shared, p_prev, did_move)
-    moved |= _apply_targets_group!(set.phase_shifters, offs.phase_shifters, data, ts, S,
+    moved, unsettled = _apply_targets_group!(set.voltage_taps, 0, data, ts, S, frozen,
+        dVdp, osc, prev_sign, n_shared, p_prev, did_move)
+    m, u = _apply_targets_group!(set.flow_taps, offs.flow_taps, data, ts, S, frozen, dVdp,
+        osc, prev_sign, n_shared, p_prev, did_move)
+    moved |= m
+    unsettled |= u
+    m, u = _apply_targets_group!(set.phase_shifters, offs.phase_shifters, data, ts, S,
         frozen, dVdp, osc, prev_sign, n_shared, p_prev, did_move)
-    moved |= _apply_targets_group!(set.shunts, offs.shunts, data, ts, S, frozen, dVdp, osc,
+    moved |= m
+    unsettled |= u
+    m, u = _apply_targets_group!(set.shunts, offs.shunts, data, ts, S, frozen, dVdp, osc,
         prev_sign, n_shared, p_prev, did_move)
+    moved |= m
+    unsettled |= u
     # FACTS branch: refresh each device's |V|-dependent susceptance bound from the voltage at
     # the start of this pass (no solve has run yet within this batched pass) before it moves.
     _refresh_facts_limits!(set.facts, offs.facts, data, ts, frozen)
-    moved |= _apply_continuous_joint!(set, offs, data, ts, frozen, ctx, p_prev, did_move)
+    m, u = _apply_continuous_joint!(set, offs, data, ts, frozen, ctx, p_prev, did_move)
+    moved |= m
+    unsettled |= u
     moved || return true, true, ctx       # nothing wanted to move ⇒ settled, no solve needed
     if _ctrl_trial_solve!(pf, data, ts; kwargs...)
         refreshed = _refresh_or_rebuild_context(ctx, pf, data, ts; kwargs...)
         if _accept_refreshed_context!(
             refreshed, set, offs, data, ts, frozen, dVdp, did_move)
-            return false, true, refreshed # moved + converged ⇒ not settled
+            return !unsettled, true, refreshed
         end
     end
     _rollback_targets_group!(set.voltage_taps, 0, data, ts, p_prev, did_move)
@@ -944,6 +956,55 @@ function _control_pass!(
     return settled, ctx
 end
 
+# Device parameters at one instant. `_restore_state!` does not restore them: a delta-based
+# `apply_parameter!` also reverts the Y-bus and the shunt withdrawals.
+struct DeviceSnapshot
+    branch::Vector{Float64}
+    shunt_b::Vector{Float64}
+    shunt_n::Vector{Vector{Int}}
+    facts_b::Vector{Float64}
+    facts_lim::Vector{Float64}
+end
+
+function _snapshot_devices(set::ControlledDeviceSet)
+    return DeviceSnapshot(
+        vcat(
+            [d.current for d in set.voltage_taps],
+            [d.current for d in set.flow_taps],
+            [d.current for d in set.phase_shifters],
+        ),
+        [d.current for d in set.shunts],
+        [copy(d.block_n) for d in set.shunts],
+        [d.current for d in set.facts],
+        [d.b_lim for d in set.facts],
+    )
+end
+
+function _restore_branches!(devices, vals::Vector{Float64}, k::Int, data, ts::Int)
+    for d in devices
+        k += 1
+        apply_parameter!(d, data, vals[k], ts)
+    end
+    return k
+end
+
+function _restore_devices!(
+    set::ControlledDeviceSet, data, ts::Int, snap::DeviceSnapshot,
+)
+    k = _restore_branches!(set.voltage_taps, snap.branch, 0, data, ts)
+    k = _restore_branches!(set.flow_taps, snap.branch, k, data, ts)
+    _restore_branches!(set.phase_shifters, snap.branch, k, data, ts)
+    for (i, d) in enumerate(set.shunts)
+        apply_parameter!(d, data, snap.shunt_b[i], ts)
+        d.block_n .= snap.shunt_n[i]
+    end
+    for (i, d) in enumerate(set.facts)
+        apply_parameter!(d, data, snap.facts_b[i], ts)
+        d.b_lim = snap.facts_lim[i]
+    end
+    return
+end
+
 function _control_continuation!(
     pf,
     data,
@@ -965,8 +1026,17 @@ function _control_continuation!(
         # A move of a remote device can flip a shunt's PV bus during regulation. Run the
         # back-off sequence once.
         if ok && _colocated_shunt_flipped(data, set, ts)
+            kept = _snapshot_state(data, ts)
+            kept_devices = _snapshot_devices(set)
             ok = _regulate_with_back_off!(
                 pf, data, set, ts, pre, scratch, with_q, without_q)
+            if !ok
+                @warn "discrete control: the back-off retry failed at time step $ts; \
+                    keeping the first converged regulation"
+                _restore_devices!(set, data, ts, kept_devices)
+                _restore_state!(data, ts, kept)
+                ok = true
+            end
         end
     elseif q_limits
         # Bad starting device settings can make the Q-limited solve fail, and regulation

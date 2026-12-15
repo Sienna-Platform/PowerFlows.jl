@@ -183,6 +183,7 @@ It preallocates memory for the results and iterates over the sorted time steps.
     Every other field of that time step is undefined: flows, LCC, VSC and area-interchange state, and the controlled-device store.
     To re-solve, reset the start point and load the inputs again (for example, `clear_injection_data!`, then fill the injections and withdrawals).
     This does not reset the controlled-device store. A time step with controlled shunts or FACTS cannot be re-solved this way.
+    Under `StrictViolation`, a time step with a violation keeps its solved values and has `converged = false`. The call throws after all time steps finish.
 
 # Notes
 - If the grid topology changes (e.g., tap positions of transformers or in-service status of branches), the admittance matrices `Yft` and `Ytf` must be updated before that time step's branch flows are computed.
@@ -231,7 +232,7 @@ function solve_power_flow!(
     end
     # preallocate results
     ts_converged = fill(false, length(sorted_time_steps))
-    strict_violations = fill(NO_Q_LIMIT_VIOLATIONS, length(sorted_time_steps))
+    strict_violations = [QLimitViolation[] for _ in sorted_time_steps]
     validate_device_store_width(get_controlled_devices(data), get_time_steps(data))
     _check_no_lcc_vsc_power(data)
     n_work = min(get_n_threads(pf), length(sorted_time_steps))
@@ -401,7 +402,7 @@ function _solve_column!(
     data.q_limit_rounds[time_step] = 0
     converged = _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)
     converged = converged && _voltages_in_band(pf, data, time_step, merged_kwargs)
-    violations = NO_Q_LIMIT_VIOLATIONS
+    violations = QLimitViolation[]
     if converged &&
        get(merged_kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
         violations = _on_limit_violation(
@@ -765,13 +766,13 @@ function _format_q_limit_violations(violations)
     )
 end
 
-_on_limit_violation(::IgnoreViolation, violations) = NO_Q_LIMIT_VIOLATIONS
+_on_limit_violation(::IgnoreViolation, violations) = QLimitViolation[]
 
 function _on_limit_violation(::WarnViolation, violations)
-    isempty(violations) && return NO_Q_LIMIT_VIOLATIONS
+    isempty(violations) && return QLimitViolation[]
     @warn "Generator Q limit violation after the final solve: " *
           _format_q_limit_violations(violations)
-    return NO_Q_LIMIT_VIOLATIONS
+    return QLimitViolation[]
 end
 
 _on_limit_violation(::StrictViolation, violations) = violations

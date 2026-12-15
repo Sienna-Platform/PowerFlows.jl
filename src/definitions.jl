@@ -5,7 +5,6 @@ const MAX_REACTIVE_POWER_ITERATIONS = 10
 
 # (bus number, Q, Qmin, Qmax, reason)
 const QLimitViolation = Tuple{Int, Float64, Float64, Float64, String}
-const NO_Q_LIMIT_VIOLATIONS = QLimitViolation[]
 
 # Discrete control device λ-continuation outer loop.
 # Pass budget PER STEEPNESS STAGE (each of the ~7 stages settles independently; one

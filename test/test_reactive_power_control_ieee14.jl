@@ -440,7 +440,7 @@ end
         ACPolarPowerFlow(; time_steps = 2, check_reactive_power_limits = true), sys)
     d_steps.converged .= true
     @test_throws Regex("time step 2: bus 3") PF._raise_strict_violations!(
-        d_steps, [1, 2], [PF.NO_Q_LIMIT_VIOLATIONS, v])
+        d_steps, [1, 2], [PF.QLimitViolation[], v])
     @test d_steps.converged == [true, false]
 
     # A per-call policy overrides the stored one.
