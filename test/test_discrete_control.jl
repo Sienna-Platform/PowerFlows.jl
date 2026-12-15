@@ -92,7 +92,7 @@ end
               PF.DiscreteControl()
     end
     @test PF.get_device_control(DCPowerFlow()) === PF.LockedControl()
-    @test PF.get_control_kernel(PF.ACPolarPowerFlow()) === PF.SmoothedBoxMCP()
+    @test PF.get_control_kernel(PF.ACPolarPowerFlow()) === PF.SemismoothBoxMCP()
     @test_throws ArgumentError PF.ACPolarPowerFlow{PF.GradientDescentACPowerFlow}(;
         device_control = PF.ContinuousControl(),
     )

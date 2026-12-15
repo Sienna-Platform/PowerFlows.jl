@@ -222,8 +222,9 @@ end
                     make_sys(),
                 )
                 @test PF.control_tail_length(rect) == PF.control_tail_length(polar) > 0
-                @test PF.solve_power_flow!(polar)
-                @test PF.solve_power_flow!(rect)
+                # TR with the control rows needs 35 to 94 iterations here; the default cap is 50.
+                @test PF.solve_power_flow!(polar; maxIterations = 200)
+                @test PF.solve_power_flow!(rect; maxIterations = 200)
                 Vm_polar = polar.bus_magnitude[:, 1]
                 Vm_rect = rect.bus_magnitude[:, 1]
                 @test maximum(abs, Vm_rect .- Vm_polar) <= 1e-6
@@ -358,5 +359,48 @@ end
         @test_throws ArgumentError PF.ACPolarPowerFlow{PF.LevenbergMarquardtACPowerFlow}(;
             device_control = PF.DiscreteControl(),
         )
+    end
+end
+
+function _band_target_system(setpoint::Float64, deadband::Float64)
+    sys = _make_ieee14_scaled_load_system(1.4)
+    sa = _add_switched_shunt!(sys, 9; voltage_setpoint = setpoint, deadband = deadband)
+    PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+    return sys
+end
+
+function _band_target_solve(F, target, sys)
+    pf = F{PF.NewtonRaphsonACPowerFlow}(;
+        device_control = PF.ContinuousControl(),
+        solution_parameters = PF.SolutionParameters(; band_target = target),
+    )
+    data = PF.PowerFlowData(pf, sys)
+    @test PF.get_band_target(pf) === target
+    @test data.inner_control.band_target === target
+    @test PF.solve_power_flow!(data)
+    return data, data.bus_magnitude[PF.get_bus_lookup(data)[9], 1]
+end
+
+@testset "deadband target option" begin
+    for F in (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
+        @testset "$(nameof(F))" begin
+            # The voltage starts at 1.0145, below the band [1.03, 1.07].
+            _, v_edge =
+                _band_target_solve(F, PF.BandEdge(), _band_target_system(1.05, 0.02))
+            data_mid, v_mid =
+                _band_target_solve(F, PF.BandMidpoint(), _band_target_system(1.05, 0.02))
+            @test abs(v_edge - 1.03) <= 1e-6
+            @test abs(v_mid - 1.05) <= 1e-6
+            @test all(data_mid.inner_control.latched[:, 1])
+
+            # The voltage starts in the band [0.95, 1.05]: both targets hold `u0`.
+            for target in (PF.BandEdge(), PF.BandMidpoint())
+                data, v = _band_target_solve(F, target, _band_target_system(1.0, 0.05))
+                set = data.inner_control
+                @test set.u[:, 1] == set.u0[:, 1]
+                @test !any(set.latched[:, 1])
+                @test 0.95 <= v <= 1.05
+            end
+        end
     end
 end

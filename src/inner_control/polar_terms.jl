@@ -342,13 +342,14 @@ function _add_member_row!(F, bs, set, x, ts, kernel, ε, d, k::Int, g::Int)
     if k != first(grp.members)
         return
     end
+    y_lo, y_hi = _row_band(set, k, ts)
     if _group_held(set, grp, ts)
         F[slot] = ξ - 0.5
         set.dr[1, k, ts] = 1.0
         set.dr[2, k, ts] = 0.0
     else
         r, dr_du, dr_dy, _, _ = eval_control_row(
-            kernel, set.mode[k, ts], ξ, y, row.y_lo, row.y_hi, 0.0, 1.0, 0.5,
+            kernel, ξ, y, y_lo, y_hi, 0.0, 1.0, 0.5,
             set.κ[k, ts], ε,
         )
         F[slot] = r
@@ -385,10 +386,11 @@ function _add_group_rows!(F, bs, set, x, ts, kernel, ε, devs, off)
             set.dr[4, k, ts] = 0.0
         else
             u_lo, u_hi, _, _ = _effective_rails(d, row, _terminal_vm(d, row, bs.Vm))
+            y_lo, y_hi = _row_band(set, k, ts)
             set.rails[1, k, ts] = u_lo
             set.rails[2, k, ts] = u_hi
             r, du, dy, dlo, dhi = eval_control_row(
-                kernel, set.mode[k, ts], u, y, row.y_lo, row.y_hi, u_lo, u_hi, u0,
+                kernel, u, y, y_lo, y_hi, u_lo, u_hi, u0,
                 set.κ[k, ts], ε,
             )
             F[slot] = r
@@ -996,7 +998,7 @@ function _fresh_control_kappa!(pf, data, ts::Int; kwargs...)::Bool
 end
 
 """Hook that the Newton loops call after each accepted step. Return `true` when the rows were
-released, a mode changed, or `ε` went from a positive value to 0: the residual at `x` is then
+released or `ε` went from a positive value to 0: the residual at `x` is then
 stale. `stateVector` has no type annotation because LM passes its workspace."""
 function _after_accepted_step!(
     data,
@@ -1023,6 +1025,9 @@ function _after_accepted_step!(
             changed = true
         end
     end
+    if !set.release_pending[ts]
+        changed |= _update_latches!(set.band_target, set, ts)
+    end
     _write_control_tail!(set, x, ts)
     if !set.ε_fixed[ts] && set.ε[ts] > 0.0
         f = norm(residual.Rv, Inf)
@@ -1033,7 +1038,6 @@ function _after_accepted_step!(
             set.ε[ts] = max(1e-14, min(set.ε[ts], 1e-2 * f * f))
         end
     end
-    changed |= update_control_modes!(set, _row_kernel(set, ts), x, ts)
     return changed
 end
 
@@ -1043,9 +1047,7 @@ function _save_inner_control_start!(data, ts::Int)
         return
     end
     set = data.inner_control
-    for k in eachindex(set.rows)
-        set.mode_start[k, ts] = set.mode[k, ts]
-    end
+    set.latched_start[:, ts] .= view(set.latched, :, ts)
     set.ε_start[ts] = set.ε[ts]
     set.release_start[ts] = set.release_pending[ts]
     return
@@ -1064,9 +1066,7 @@ function _rearm_inner_control!(data, x0::Vector{Float64}, ts::Int)
         end
     end
     set.release_pending[ts] = set.release_start[ts]
-    for k in eachindex(set.rows)
-        set.mode[k, ts] = set.mode_start[k, ts]
-    end
+    set.latched[:, ts] .= view(set.latched_start, :, ts)
     set.ε[ts] = set.ε_start[ts]
     _write_control_tail!(set, x0, ts)
     return
@@ -1106,13 +1106,6 @@ function _write_device_actuators!(cd::ControlledDeviceSet, data, ok::Bool, ts::I
     return
 end
 
-"""Update the control modes at the state in `data`. Return `true` when a mode changed. Only
-`ActiveSetControl` has modes."""
-function _modes_changed_at_state!(data, ts::Int)::Bool
-    set = data.inner_control
-    return update_control_modes!(set, _row_kernel(set, ts), calculate_x0(data, ts), ts)
-end
-
 """Solve one time step with the inner control engine. All rows start held at `u0`. The Newton
 hook releases them once a usable factor gives `κ`."""
 function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
@@ -1125,6 +1118,7 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
         set.held[k, ts] = true
     end
     set.ξ[:, ts] .= 0.5
+    set.latched[:, ts] .= false
     set.release_pending[ts] = true
     set.ε[ts] = CONTROL_EPS0
     pre = _snapshot_state(data, ts)
@@ -1140,19 +1134,10 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
         if !set.ε_fixed[ts]
             set.ε[ts] = 0.0
         end
+        _update_latches!(set.band_target, set, ts)
         @debug "engine: rows not released; rerun with released rows" ts
         _count_inner_solve!(data, ts)
         ok = _newton_power_flow(pf, data, ts; kwargs...)
-        # A rerun with no accepted step never ran `next_mode`: update the modes here.
-        for _ in 1:(2 * length(set.rows) + 2)
-            ok && _modes_changed_at_state!(data, ts) || break
-            _count_inner_solve!(data, ts)
-            ok = _newton_power_flow(pf, data, ts; kwargs...)
-        end
-        if ok && _modes_changed_at_state!(data, ts)
-            @error "engine: control modes did not settle:\n$(_control_table(data, ts))" ts
-            ok = false
-        end
     end
     if !ok
         ok = _control_epsilon_continuation!(pf, data, ts, pre; kwargs...)

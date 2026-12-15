@@ -55,9 +55,9 @@ function _kkt_row(data, k::Int, u::Float64, u0::Float64, grouped::Bool, ts::Int)
         u_lo, u_hi, _, _ = _effective_rails(d, row, _terminal_vm(d, row, Vm))
     end
     y = _final_y(regulated_quantity(d), d, row, data, ts, u)
+    y_lo, y_hi = _row_band(set, k, ts)
     return KKTRow(
-        d.name, _control_family_name(d), u, u0, u_lo, u_hi, y, row.y_lo, row.y_hi,
-        set.κ[k, ts],
+        d.name, _control_family_name(d), u, u0, u_lo, u_hi, y, y_lo, y_hi, set.κ[k, ts],
     )
 end
 

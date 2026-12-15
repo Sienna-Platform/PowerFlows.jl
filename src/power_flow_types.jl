@@ -696,6 +696,7 @@ get_log_solver_diagnostics(pf::AbstractACPowerFlow) = pf.log_solver_diagnostics
 get_device_control(pf::AbstractACPowerFlow) = get_solution_parameters(pf).device_control
 get_device_control(::PowerFlowEvaluationModel) = LockedControl()
 get_control_kernel(pf::AbstractACPowerFlow) = get_solution_parameters(pf).control_kernel
+get_band_target(pf::AbstractACPowerFlow) = get_solution_parameters(pf).band_target
 
 get_net_interchange_control(pf::AbstractACPowerFlow) =
     get_solution_parameters(pf).net_interchange_control

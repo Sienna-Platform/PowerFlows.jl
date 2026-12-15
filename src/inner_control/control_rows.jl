@@ -30,14 +30,16 @@ evaluation, which the Jacobian reads. `rails[:, row, ts]` holds the effective `(
 that evaluation. `ε[ts]` is the smoothing of the kernel. `scratch` is the
 solve column of the κ computation. `pv_held` marks the rows that the PV-bus rule holds.
 `ε_fixed[ts]` stops the hook from changing `ε[ts]`. `release_pending[ts]` is true until the hook
-releases the rows. `mode_start`, `ε_start` and `release_start` save the engine state at the start
+releases the rows. `ε_start` and `release_start` save the engine state at the start
 of a Newton call, for the cold restart. `groups[g]` is a set of co-located rows (see
 `ControlGroup`) and `ξ[g, ts]` is its coordinator. `row_group[row]` is the group of `row`, or 0.
 `tap_held[row]` marks a voltage tap that a conflict holds at `u0`. `u_slope[row, ts]` is
 `∂u/∂ξ` of a group member at the last residual evaluation. `member_rails[:, row, ts]` holds
 `(u_lo, u_hi, ∂u_lo/∂Vt, ∂u_hi/∂Vt)` of a group member at that evaluation, and `ξ_eval[g, ts]`
 holds the `ξ` of that evaluation. `epsilon_continuations[ts]` counts the ε-continuation
-fallbacks of the solve. `tail_slot`, `groups`, `row_group` and `tap_held` are fixed at
+fallbacks of the solve. `band_target` is fixed at build time. `latched[row, ts]` marks a row that
+`BandMidpoint` moved to the band midpoint, and `latched_start` saves it for the cold restart.
+`tail_slot`, `groups`, `row_group` and `tap_held` are fixed at
 build time."""
 mutable struct InnerControlSet
     rows::Vector{ControlRow}
@@ -47,7 +49,6 @@ mutable struct InnerControlSet
     κ::Matrix{Float64}
     u::Matrix{Float64}
     y::Matrix{Float64}
-    mode::Matrix{ControlRowMode}
     tail_offset::Int
     kernel::InnerControlKernel
     held::Matrix{Bool}
@@ -59,7 +60,6 @@ mutable struct InnerControlSet
     pv_held::Matrix{Bool}
     ε_fixed::Vector{Bool}
     release_pending::Vector{Bool}
-    mode_start::Matrix{ControlRowMode}
     ε_start::Vector{Float64}
     release_start::Vector{Bool}
     groups::Vector{ControlGroup}
@@ -70,6 +70,9 @@ mutable struct InnerControlSet
     member_rails::Array{Float64, 3}
     ξ_eval::Matrix{Float64}
     epsilon_continuations::Vector{Int}
+    band_target::BandTarget
+    latched::Matrix{Bool}
+    latched_start::Matrix{Bool}
 end
 
 """An empty set: the engine is off."""
@@ -82,7 +85,6 @@ function InnerControlSet()
         zeros(0, 0),
         zeros(0, 0),
         zeros(0, 0),
-        Matrix{ControlRowMode}(undef, 0, 0),
         0,
         SmoothedBoxMCP(),
         zeros(Bool, 0, 0),
@@ -94,7 +96,6 @@ function InnerControlSet()
         zeros(Bool, 0, 0),
         Bool[],
         Bool[],
-        Matrix{ControlRowMode}(undef, 0, 0),
         Float64[],
         Bool[],
         ControlGroup[],
@@ -105,6 +106,9 @@ function InnerControlSet()
         zeros(4, 0, 0),
         zeros(0, 0),
         Int[],
+        BandEdge(),
+        zeros(Bool, 0, 0),
+        zeros(Bool, 0, 0),
     )
 end
 
@@ -171,6 +175,32 @@ function _refresh_u0!(set::InnerControlSet, cd::ControlledDeviceSet, ts::Int)
     return
 end
 
+"""Band `(y_lo, y_hi)` that row `k` regulates to at time step `ts`: the midpoint for a latched row."""
+function _row_band(set::InnerControlSet, k::Int, ts::Int)::Tuple{Float64, Float64}
+    row = set.rows[k]
+    if set.latched[k, ts]
+        mid = (row.y_lo + row.y_hi) / 2
+        return mid, mid
+    end
+    return row.y_lo, row.y_hi
+end
+
+"""Latch each unlatched row whose regulated value is out of band. Return `true` when a row latched.
+`BandEdge` never latches."""
+_update_latches!(::BandEdge, ::InnerControlSet, ::Int) = false
+
+function _update_latches!(::BandMidpoint, set::InnerControlSet, ts::Int)::Bool
+    changed = false
+    for (k, row) in enumerate(set.rows)
+        y = set.y[k, ts]
+        if !set.latched[k, ts] && (y < row.y_lo || y > row.y_hi)
+            set.latched[k, ts] = true
+            changed = true
+        end
+    end
+    return changed
+end
+
 function _size_inner_control_set!(
     set::InnerControlSet,
     data,
@@ -187,7 +217,6 @@ function _size_inner_control_set!(
     set.κ = ones(n_rows, n_ts)
     set.u = zeros(n_rows, n_ts)
     set.y = zeros(n_rows, n_ts)
-    set.mode = fill(HOLD_DB, n_rows, n_ts)
     set.tail_offset = control_tail_offset(data, get_dc_network(data))
     set.kernel = kernel
     set.held = zeros(Bool, n_rows, n_ts)
@@ -199,7 +228,6 @@ function _size_inner_control_set!(
     set.pv_held = zeros(Bool, n_rows, n_ts)
     set.ε_fixed = zeros(Bool, n_ts)
     set.release_pending = zeros(Bool, n_ts)
-    set.mode_start = fill(HOLD_DB, n_rows, n_ts)
     set.ε_start = zeros(n_ts)
     set.release_start = zeros(Bool, n_ts)
     set.groups = ControlGroup[]
@@ -214,6 +242,8 @@ function _size_inner_control_set!(
     end
     set.ξ_eval = zeros(0, n_ts)
     set.epsilon_continuations = zeros(Int, n_ts)
+    set.latched = zeros(Bool, n_rows, n_ts)
+    set.latched_start = zeros(Bool, n_rows, n_ts)
     return
 end
 
@@ -354,6 +384,7 @@ function build_inner_control_set!(data, pf)
             _engine_device_set(get_device_control(pf), data.controlled_devices),
             get_control_kernel(pf),
         )
+        data.inner_control.band_target = get_band_target(pf)
     end
     return
 end

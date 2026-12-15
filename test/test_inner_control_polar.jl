@@ -176,7 +176,7 @@ end
             ("NR", _engine_pf()),
             ("TR", _engine_pf(; solver = PF.TrustRegionACPowerFlow)),
             ("NR iwamoto", _engine_pf(; iwamoto = true)),
-            ("active set", _engine_pf(; kernel = PF.ActiveSetControl())),
+            ("semismooth", _engine_pf(; kernel = PF.SemismoothBoxMCP())),
         )
             data = PF.PowerFlowData(pf, _engine_fixture())
             ok_engine = PF.solve_power_flow!(data)
@@ -424,14 +424,13 @@ end
         set.release_pending[1] = true
         set.ε[1] = PF.CONTROL_EPS0
         x0 = PF.calculate_x0(data, 1)
-        held, u, mode = copy(set.held[:, 1]), copy(set.u[:, 1]), copy(set.mode[:, 1])
+        held, u = copy(set.held[:, 1]), copy(set.u[:, 1])
         ε, pending = set.ε[1], set.release_pending[1]
         PF._save_inner_control_start!(data, 1)
         @test PF._newton_power_flow(pf, data, 1)
         PF._rearm_inner_control!(data, x0, 1)
         @test set.held[:, 1] == held
         @test set.u[:, 1] == u
-        @test set.mode[:, 1] == mode
         @test set.ε[1] == ε
         @test set.release_pending[1] == pending
         @test PF._newton_power_flow(pf, data, 1)
@@ -627,7 +626,7 @@ function _two_facts_system()
 end
 
 @testset "inner control polar groups" begin
-    for kernel in (PF.SmoothedBoxMCP(), PF.ActiveSetControl())
+    for kernel in (PF.SmoothedBoxMCP(), PF.SemismoothBoxMCP())
         @testset "engine: two FACTS on one bus share one coordinator ($(nameof(typeof(kernel))))" begin
             data = PF.PowerFlowData(_engine_pf(; kernel = kernel), _two_facts_system())
             set = data.inner_control
@@ -642,7 +641,6 @@ end
             @test set.u[r1, 1] / set.u[r2, 1] ≈ rating1 / rating2 rtol = 1e-6
             @test 0.0 <= set.ξ[1, 1] <= 1.0
             @test !iszero(set.u[r1, 1])
-            @test set.mode[r1, 1] == set.mode[r2, 1]
         end
     end
 
@@ -893,47 +891,5 @@ end
         set.ξ[:, 1] .= 7.0
         PF._reset_control_start!(data, 1, pre)
         @test all(==(0.5), view(set.ξ, :, 1))
-    end
-
-    @testset "engine: ActiveSetControl updates its modes after a 0-iteration rerun" begin
-        function solve_from_held_state(kernel, S)
-            sys = _make_ieee14_scaled_load_system(1.4)
-            _add_facts_shunt!(sys, 14)
-            sa = _add_switched_shunt!(sys, 9; voltage_setpoint = 1.03, deadband = 0.0)
-            PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
-            pf = PF.ACPolarPowerFlow{S}(;
-                device_control = PF.ContinuousControl(),
-                solution_parameters = PF.SolutionParameters(; control_kernel = kernel),
-            )
-            data = PF.PowerFlowData(pf, sys)
-            set = data.inner_control
-            # Solve the held system only, so the engine starts at a state that solves it.
-            set.held[:, 1] .= true
-            set.release_pending[1] = false
-            set.u[:, 1] .= set.u0[:, 1]
-            @test PF._newton_power_flow(pf, data, 1; tol = 1e-12)
-            fill!(set.mode, PF.HOLD_DB)
-            ok = PF._solve_with_inner_control!(pf, data, 1)
-            return ok, data
-        end
-        for S in (PF.NewtonRaphsonACPowerFlow, PF.TrustRegionACPowerFlow)
-            ok_ref, data_ref = solve_from_held_state(PF.SemismoothBoxMCP(), S)
-            ok, data = solve_from_held_state(PF.ActiveSetControl(), S)
-            @test ok_ref
-            @test ok
-            set = data.inner_control
-            for r in eachindex(set.rows)
-                row = set.rows[r]
-                y = data.bus_magnitude[row.regulated_ix, 1]
-                y_ref = data_ref.bus_magnitude[row.regulated_ix, 1]
-                res = PF.eval_control_row(
-                    PF.SemismoothBoxMCP(), PF.HOLD_DB, set.u[r, 1], y, row.y_lo,
-                    row.y_hi, set.rails[1, r, 1], set.rails[2, r, 1], set.u0[r, 1],
-                    set.κ[r, 1], 0.0,
-                )[1]
-                @test abs(res) < 1e-9
-                @test isapprox(y, y_ref; atol = 1e-6)
-            end
-        end
     end
 end

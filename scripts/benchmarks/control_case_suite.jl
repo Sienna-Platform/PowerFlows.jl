@@ -420,7 +420,6 @@ const BAKEOFF_CASES = (
 const BAKEOFF_KERNELS = (
     ("smoothed", PF.SmoothedBoxMCP()),
     ("semismooth", PF.SemismoothBoxMCP()),
-    ("active_set", PF.ActiveSetControl()),
 )
 const BAKEOFF_SOLVERS = (
     ("NR", PF.NewtonRaphsonACPowerFlow),
@@ -435,138 +434,14 @@ const BAKEOFF_FORMULATIONS = (
 const BAKEOFF_COLUMNS = (
     :case, :kernel, :solver, :formulation, :ok, :nr_iterations, :numeric_refactors,
     :sensitivity_refactors, :factorizations, :repivots, :lean_rejects, :kkt_violations,
-    :fallback_ran, :bounces, :tr_lm_rejects, :wall_ms,
+    :fallback_ran, :wall_ms,
 )
-
-"""Counts of the mode flips and of the step rejections that follow a flip. The wrappers below
-fill it while `active` is true, so only the first run of a row is traced."""
-mutable struct BakeoffTrace
-    active::Bool
-    mode_changes::Vector{Int}
-    flipped::Bool
-    tr_lm_rejects::Int
-end
-
-const TRACE = BakeoffTrace(false, Int[], false, 0)
-
-function start_trace!(n_rows::Int)
-    TRACE.mode_changes = zeros(Int, n_rows)
-    TRACE.flipped = false
-    TRACE.tr_lm_rejects = 0
-    TRACE.active = true
-    return
-end
-
-function stop_trace!()
-    TRACE.active = false
-    return
-end
-
-function note_flips!(before, after)
-    TRACE.flipped = before != after
-    for k in eachindex(before)
-        TRACE.mode_changes[k] += Int(before[k] != after[k])
-    end
-    return
-end
-
-function note_rejection!()
-    if TRACE.flipped
-        TRACE.tr_lm_rejects += 1
-        TRACE.flipped = false
-    end
-    return
-end
-
-# More specific methods than the ones in `src/`: they record, then call the original method.
-function PF._after_accepted_step!(
-    data::PF.ACPowerFlowData,
-    residual,
-    linSolveCache,
-    stateVector,
-    x::Vector{Float64},
-    ts::Int,
-    iteration::Int,
-    tol::Float64,
-)::Bool
-    original = Tuple{Any, Any, Any, Any, Vector{Float64}, Int, Int, Float64}
-    if !TRACE.active || !PF._has_control_rows(data)
-        return invoke(PF._after_accepted_step!, original, data, residual, linSolveCache,
-            stateVector, x, ts, iteration, tol)
-    end
-    before = data.inner_control.mode[:, ts]
-    changed = invoke(PF._after_accepted_step!, original, data, residual, linSolveCache,
-        stateVector, x, ts, iteration, tol)
-    note_flips!(before, data.inner_control.mode[:, ts])
-    return changed
-end
-
-# One method per formulation: each is more specific than the union-typed method in `src/`.
-for (R, Jt) in (
-    (:ACPowerFlowResidual, :ACPowerFlowJacobian),
-    (:ACRectangularCIResidual, :ACRectangularCIJacobian),
-    (:ACMixedCPBResidual, :ACMixedCPBJacobian),
-)
-    @eval begin
-        function PF._trust_region_step(
-            time_step::Int,
-            stateVector::PF.StateVectorCache,
-            linSolveCache::PNM.LinearSolverCache,
-            residual::PF.$R,
-            J::PF.$Jt,
-            data::PF.ACPowerFlowData,
-            delta::Float64,
-            delta_max::Float64,
-            eta::Float64,
-            autoscale::Bool,
-            iwamoto_fallback::Bool,
-        )::Tuple{Float64, Bool}
-            original = Tuple{Int, PF.StateVectorCache, PNM.LinearSolverCache,
-                Union{PF.ACPowerFlowResidual, PF.ACRectangularCIResidual,
-                    PF.ACMixedCPBResidual},
-                Union{PF.ACPowerFlowJacobian, PF.ACRectangularCIJacobian,
-                    PF.ACMixedCPBJacobian},
-                PF.ACPowerFlowData, Float64, Float64, Float64, Bool, Bool}
-            result = invoke(PF._trust_region_step, original, time_step, stateVector,
-                linSolveCache, residual, J, data, delta, delta_max, eta, autoscale,
-                iwamoto_fallback)
-            if TRACE.active && !last(result)
-                note_rejection!()
-            end
-            return result
-        end
-
-        function PF.update_damping_factor!(
-            x::Vector{Float64},
-            residual::PF.$R,
-            J::PF.$Jt,
-            data::PF.ACPowerFlowData,
-            μ::Float64,
-            time_step::Int,
-            ws::PF.LMWorkspace,
-            previous_step_accepted::Bool,
-        )
-            original = Tuple{Vector{Float64},
-                Union{PF.ACPowerFlowResidual, PF.ACRectangularCIResidual,
-                    PF.ACMixedCPBResidual},
-                Union{PF.ACPowerFlowJacobian, PF.ACRectangularCIJacobian,
-                    PF.ACMixedCPBJacobian},
-                PF.ACPowerFlowData, Float64, Int, PF.LMWorkspace, Bool}
-            result = invoke(PF.update_damping_factor!, original, x, residual, J, data, μ,
-                time_step, ws, previous_step_accepted)
-            if TRACE.active && !last(result)
-                note_rejection!()
-            end
-            return result
-        end
-    end
-end
 
 # Same test as `control_residual_violations` in `test/test_utils/common.jl`.
 function kkt_violations(data, ts::Int, tol::Float64)
     n = 0
     for r in PF._kkt_rows(data, ts)
-        res = PF.eval_control_row(PF.SemismoothBoxMCP(), PF.HOLD_DB, r.u, r.y, r.y_lo,
+        res = PF.eval_control_row(PF.SemismoothBoxMCP(), r.u, r.y, r.y_lo,
             r.y_hi, r.u_lo, r.u_hi, r.u0, r.κ, 0.0)[1]
         n += Int(abs(res) > tol * max(1.0, abs(r.κ)))
     end
@@ -574,18 +449,13 @@ function kkt_violations(data, ts::Int, tol::Float64)
 end
 
 function _bakeoff_params(kw0, extra, kernel)
-    return merge(kw0, extra, (; control_kernel = kernel))
+    return merge(kw0, extra, (; solution_parameters = PF.SolutionParameters(; control_kernel = kernel)))
 end
 
 function _bakeoff_first_run(F, S, sys, kw)
     pf = F{S}(; kw...)
     data = PF.PowerFlowData(pf, sys)
-    start_trace!(length(data.inner_control.rows))
-    ok = try
-        PF.solve_power_flow!(data)
-    finally
-        stop_trace!()
-    end
+    ok = PF.solve_power_flow!(data)
     num = PF.get_control_numeric_refactor_count(data)
     sens = PF.get_control_sensitivity_refactor_count(data)
     return (;
@@ -595,8 +465,6 @@ function _bakeoff_first_run(F, S, sys, kw)
         lean_rejects = PF._lean_counts(data).rejects,
         kkt_violations = kkt_violations(data, 1, PF.get_solution_parameters(pf).tol),
         fallback_ran = any(>(0), data.inner_control.epsilon_continuations),
-        bounces = count(>(2), TRACE.mode_changes),
-        tr_lm_rejects = TRACE.tr_lm_rejects,
     )
 end
 
@@ -612,10 +480,8 @@ Run the `cont+qlim` config of `run_suite` on each case for each kernel, solver (
 formulation (polar, rectangular, mixed). Return one `NamedTuple` per row with the fields
 `case, kernel, solver, formulation, ok, nr_iterations, numeric_refactors,
 sensitivity_refactors, factorizations, repivots, lean_rejects, kkt_violations, fallback_ran,
-bounces, tr_lm_rejects, wall_ms`. Counts come from the first run on a fresh `data`; `wall_ms`
-is the median of `reps` runs with ±1% load perturbation. `bounces` counts the rows whose
-`set.mode` changes more than 2 times in the solve. `tr_lm_rejects` counts the TR and LM step
-rejections that follow a step that changed a mode. Print the table, and write it as Markdown to
+wall_ms`. Counts come from the first run on a fresh `data`; `wall_ms`
+is the median of `reps` runs with ±1% load perturbation. Print the table, and write it as Markdown to
 `out` when `out` is not empty.
 """
 function kernel_bakeoff(;
@@ -653,10 +519,10 @@ function kernel_bakeoff(;
                 )
             end
             push!(rows, row)
-            @printf("%-32s %-10s %-2s %-11s ok=%-5s NRit=%5d fact=%5d repiv=%3d lrej=%3d kkt=%2d fb=%-5s bounce=%3d rej=%3d wall=%9.1f ms\n",
+            @printf("%-32s %-10s %-2s %-11s ok=%-5s NRit=%5d fact=%5d repiv=%3d lrej=%3d kkt=%2d fb=%-5s wall=%9.1f ms\n",
                 row.case, row.kernel, row.solver, row.formulation, row.ok, row.nr_iterations,
                 row.factorizations, row.repivots, row.lean_rejects, row.kkt_violations,
-                row.fallback_ran, row.bounces, row.tr_lm_rejects, row.wall_ms)
+                row.fallback_ran, row.wall_ms)
             flush(stdout)
         end
     end

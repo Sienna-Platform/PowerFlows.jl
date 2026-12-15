@@ -1877,7 +1877,7 @@ end
 function control_residual_violations(data, ts::Int; tol::Float64)
     out = String[]
     for r in PF._kkt_rows(data, ts)
-        res = PF.eval_control_row(PF.SemismoothBoxMCP(), PF.HOLD_DB, r.u, r.y, r.y_lo,
+        res = PF.eval_control_row(PF.SemismoothBoxMCP(), r.u, r.y, r.y_lo,
             r.y_hi, r.u_lo, r.u_hi, r.u0, r.κ, 0.0)[1]
         if abs(res) > tol * max(1.0, abs(r.κ))
             push!(out, r.name)

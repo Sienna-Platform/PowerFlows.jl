@@ -5,6 +5,8 @@ export DeviceControlMode
 export LockedControl
 export ContinuousControl
 export DiscreteControl
+export BandEdge
+export BandMidpoint
 export DCPowerFlow
 export NewtonRaphsonACPowerFlow
 export TrustRegionACPowerFlow

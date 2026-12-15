@@ -13,9 +13,17 @@ struct DiscreteControl <: DeviceControlMode end
 abstract type InnerControlKernel end
 struct SmoothedBoxMCP <: InnerControlKernel end
 struct SemismoothBoxMCP <: InnerControlKernel end
-struct ActiveSetControl <: InnerControlKernel end
 
-@enum ControlRowMode AT_MIN REG_LO HOLD_DB REG_HI AT_MAX
+"""Selects the target of a controlled value that starts out of its deadband."""
+abstract type BandTarget end
+
+"""Hold the device in the band and regulate to the nearest band edge. The default."""
+struct BandEdge <: BandTarget end
+
+"""Hold the device while the value is in the band. After the value leaves the band, regulate to
+the band midpoint. The result depends on the solve history: a device that latched stays on the
+midpoint until the solve ends."""
+struct BandMidpoint <: BandTarget end
 
 _controls_devices(::LockedControl) = false
 _controls_devices(::DeviceControlMode) = true
