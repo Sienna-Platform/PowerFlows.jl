@@ -795,7 +795,7 @@ function _set_Δx_nr!(time_step::Int, stateVector::StateVectorCache,
            _refresh_singular_J_fallback!(M_prev, J.Jv, stateVector.x)
             M = M_prev
             cache = cache_prev
-            numeric_refactor!(cache, M)
+            _refactor_singular_J_fallback!(cache, M)
         else
             M = _build_singular_J_fallback(J.Jv, stateVector.x)
             cache = make_linear_solver_cache(PNM.KLUSolver(), M)
@@ -843,6 +843,20 @@ function _build_singular_J_fallback(Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
     M = copy(fjac2)
     _fill_singular_J_fallback!(M, fjac2, x)
     return M
+end
+
+"""Refactors the fallback cache for the refreshed `M`. A stale KLU pivot order can hit a zero pivot
+even though `M` is nonsingular, so on `SingularException` the cache is factored again with
+fresh pivots. Any other exception, or a second failure, propagates."""
+function _refactor_singular_J_fallback!(cache::PNM.LinearSolverCache,
+    M::SparseMatrixCSC{Float64, J_INDEX_TYPE})
+    try
+        numeric_refactor!(cache, M)
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        full_factor!(cache, M)
+    end
+    return
 end
 
 """Refresh `M = -(JᵀJ + λI)` in place (λ as in [`_build_singular_J_fallback`](@ref)). Returns

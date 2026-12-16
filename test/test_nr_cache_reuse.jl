@@ -210,6 +210,30 @@ end
     @test PowerFlows._refresh_singular_J_fallback!(copy(M), Jv2, x)
 end
 
+@testset "Singular-Jacobian fallback refactor re-pivots after a stale pivot order" begin
+    # M1 forces a row swap; M2 has the same pattern but zeros where the swapped pivots sit.
+    M1 = SparseArrays.sparse(
+        PowerFlows.J_INDEX_TYPE[1, 2, 1, 2],
+        PowerFlows.J_INDEX_TYPE[1, 1, 2, 2],
+        -[1e-9, 1.0, 1.0, 4.0],
+    )
+    M2 = SparseArrays.sparse(
+        PowerFlows.J_INDEX_TYPE[1, 2, 1, 2],
+        PowerFlows.J_INDEX_TYPE[1, 1, 2, 2],
+        -[1.0, 0.0, 0.0, 2.0],
+    )
+    cache = PowerFlows.PNM.make_linear_solver_cache(PowerFlows.PNM.KLUSolver(), M1)
+    PowerFlows.PNM.full_factor!(cache, M1)
+    @test_throws LinearAlgebra.SingularException PowerFlows.PNM.numeric_refactor!(cache, M2)
+
+    PowerFlows.PNM.full_factor!(cache, M1)
+    PowerFlows._refactor_singular_J_fallback!(cache, M2)
+    b = [3.0, -5.0]
+    x = copy(b)
+    PowerFlows.PNM.solve!(cache, x)
+    @test isapprox(x, Matrix(M2) \ b; atol = 1e-12)
+end
+
 @testset "Discrete-control symbolic factorization count is honest" begin
     # Each real symbolic factorization is counted once. The polar sensitivity context reuses the
     # Newton factor, so only the first `_ctrl_solve!` counts.
