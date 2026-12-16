@@ -235,8 +235,8 @@ end
 end
 
 @testset "Discrete-control symbolic factorization count is honest" begin
-    # Each real symbolic factorization is counted once. The polar sensitivity context reuses the
-    # Newton factor, so only the first `_ctrl_solve!` counts.
+    # Each real symbolic factorization is counted once. The control solve reuses the
+    # Newton factor, so only the first factorization counts.
     sys = _make_solvable_tap_shunt_system()
     pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)

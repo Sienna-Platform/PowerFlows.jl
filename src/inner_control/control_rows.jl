@@ -162,7 +162,6 @@ _engine_solver(::AbstractACPowerFlow) = false
 _engine_solver(::AbstractACPowerFlow{NewtonRaphsonACPowerFlow}) = true
 _engine_solver(::AbstractACPowerFlow{TrustRegionACPowerFlow}) = true
 _engine_solver(::AbstractACPowerFlow{LevenbergMarquardtACPowerFlow}) = true
-_engine_device_set(::DeviceControlMode, cd::Union{Nothing, ControlledDeviceSet}) = cd
 
 # A voltage tap regulates a bus; a flow tap or phase shifter regulates a branch flow.
 _regulated_bus_ix(::BusVoltage, d::ControlledBranch) = d.controlled_ix
@@ -429,7 +428,7 @@ function build_inner_control_set!(data, pf)
         _fill_inner_control_set!(
             data.inner_control,
             data,
-            _engine_device_set(get_device_control(pf), data.controlled_devices),
+            data.controlled_devices,
             get_control_kernel(pf),
         )
         data.inner_control.band_target = get_band_target(pf)

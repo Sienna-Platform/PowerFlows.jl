@@ -5,7 +5,7 @@ _initial_eps(::SemismoothBoxMCP) = 0.0
 
 # State a rolled-back trial must restore. `bus_type` is here because the inner solve's Q-limit
 # logic makes one-way PV→PQ flips. An absent VSC or LCC subsystem is carried as empty vectors,
-# which is what the capture/restore guards test.
+# which is what the restore guards test.
 struct ControlStateSnapshot
     vmag::Vector{Float64}
     vang::Vector{Float64}
@@ -57,31 +57,6 @@ end
         data.area_interchange.delta_p[:, ts],
     )
 end
-@inline function _capture_state!(snap::ControlStateSnapshot, data, ts::Int)
-    snap.vmag .= view(data.bus_magnitude, :, ts)
-    snap.vang .= view(data.bus_angles, :, ts)
-    snap.btype .= view(data.bus_type, :, ts)
-    snap.q_flipped .= view(data.q_limit_flipped, :, ts)
-    snap.q_vset .= view(data.q_limit_vset, :, ts)
-    snap.pinj .= view(data.bus_active_power_injections, :, ts)
-    snap.qinj .= view(data.bus_reactive_power_injections, :, ts)
-    snap.area_dp .= view(data.area_interchange.delta_p, :, ts)
-    if !isempty(snap.dc_v)
-        dcn = get_dc_network(data)
-        snap.dc_p .= view(dcn.p_c, :, ts)
-        snap.dc_q .= view(dcn.q_c, :, ts)
-        snap.dc_v .= view(dcn.node_vdc, :, ts)
-    end
-    if !isempty(snap.lcc_i_dc)
-        lcc = data.lcc
-        snap.lcc_rectifier_tap .= view(lcc.rectifier.tap, :, ts)
-        snap.lcc_inverter_tap .= view(lcc.inverter.tap, :, ts)
-        snap.lcc_rectifier_angle .= view(lcc.rectifier.thyristor_angle, :, ts)
-        snap.lcc_inverter_angle .= view(lcc.inverter.thyristor_angle, :, ts)
-        snap.lcc_i_dc .= view(lcc.i_dc, :, ts)
-    end
-    return
-end
 @inline function _restore_state!(data, ts::Int, snap::ControlStateSnapshot)
     data.bus_magnitude[:, ts] .= snap.vmag
     data.bus_angles[:, ts] .= snap.vang
@@ -116,6 +91,10 @@ const CONTROL_EPS_SCHEDULE = (1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8)
 function _reset_control_start!(data, ts::Int, pre::ControlStateSnapshot)
     set = data.inner_control
     _restore_state!(data, ts, pre)
+    for k in eachindex(set.rows)
+        set.pv_held[k, ts] = _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
+    end
+    set.no_authority[:, ts] .= false
     set.u[:, ts] .= view(set.u_hold, :, ts)
     set.ξ[:, ts] .= 0.5
     set.held[:, ts] .= true

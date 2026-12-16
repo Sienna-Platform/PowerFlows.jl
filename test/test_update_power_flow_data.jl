@@ -550,10 +550,6 @@ end
     for ts in 1:2
         PF.load_device_state!(set, data, ts)
         @test d.initial == d.current
-        before = data.bus_reactive_power_constant_impedance_withdrawals[d.bus_ix, ts]
-        PF._snap_device_group!(set.shunts, data, ts, zeros(1), 0)
-        @test data.bus_reactive_power_constant_impedance_withdrawals[d.bus_ix, ts] == before
-        @test d.current == d.initial
     end
 end
 

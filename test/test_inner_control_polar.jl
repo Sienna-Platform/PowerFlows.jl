@@ -139,7 +139,6 @@
         data = PF.PowerFlowData(
             PF.ACPolarPowerFlow(; device_control = PF.LockedControl()), sys)
         @test !PF._has_control_rows(data)
-        @test iszero(PF._control_eps(data, 1))
         residual = PF.ACPowerFlowResidual(data, 1)
         residual(data, PF.calculate_x0(data, 1), 1)
         @test all(isfinite, residual.Rv)
@@ -1139,7 +1138,46 @@ end
         set.latched[:, 1] .= true
         set.release_pending[1] = false
         @test PF._control_epsilon_continuation!(_engine_pf(), data, 1, pre)
+        @test !set.release_pending[1]
         @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+    end
+
+    @testset "engine: ε-continuation releases the rows after stages that take no step" begin
+        pf = _engine_pf()
+        sys = _make_ieee14_scaled_load_system(1.4)
+        _add_facts_shunt!(sys, 3)
+        _add_switched_shunt!(sys, 9)
+        data = PF.PowerFlowData(pf, sys)
+        @test solve_power_flow!(data)
+        set = data.inner_control
+        # Held at the solved values, every stage converges with 0 iterations.
+        set.u_hold[:, 1] .= set.u[:, 1]
+        pre = PF._snapshot_state(data, 1)
+        PF._reset_control_start!(data, 1, pre)
+        set.ε[1] = 1e-2
+        set.ε_fixed[1] = true
+        @test PF._newton_power_flow(pf, data, 1)
+        @test set.release_pending[1]
+        set.ε_fixed[1] = false
+        @test PF._control_epsilon_continuation!(pf, data, 1, pre)
+        @test !set.release_pending[1]
+        @test view(set.held, :, 1) == view(set.pv_held, :, 1)
+        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+    end
+
+    @testset "engine: ε-continuation start recomputes pv_held and clears no_authority" begin
+        data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
+        set = data.inner_control
+        pre = PF._snapshot_state(data, 1)
+        expected = [
+            PF._hold_device_row(data, set.rows[k], 1) || set.tap_held[k] for
+            k in eachindex(set.rows)
+        ]
+        set.pv_held[:, 1] .= .!expected
+        set.no_authority[:, 1] .= true
+        PF._reset_control_start!(data, 1, pre)
+        @test view(set.pv_held, :, 1) == expected
+        @test !any(view(set.no_authority, :, 1))
     end
 end
 

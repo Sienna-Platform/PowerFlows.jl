@@ -358,9 +358,8 @@ parameter_limits(d::ControlledSwitchedShunt) = (d.b_min, d.b_max)
 parameter_limits(d::ControlledFACTS) = (-d.b_lim, d.b_lim)
 current_parameter(d::AbstractControlledDevice) = d.current
 
-# The continuation drives `measured_value(d, data, ts)` toward `control_setpoint(d)`.
-# `_measure` is the only quantity-specific seam: the rest of the continuation engine does not
-# know what the device regulates.
+# `_measure` is the only quantity-specific seam: the control engine does not know what the
+# device regulates.
 measured_value(d::AbstractControlledDevice, data, ts::Int) =
     _measure(regulated_quantity(d), d, data, ts)
 _measure(::BusVoltage, d, data, ts::Int) = data.bus_magnitude[controlled_bus_ix(d), ts]
@@ -669,54 +668,6 @@ function _close_bracket(lo::Float64, hi::Float64)
     return lo, hi
 end
 
-_band_bounds(d::ControlledBranch) = (d.band_lo, d.band_hi)
-_band_bounds(d::ControlledSwitchedShunt) = (d.vset_lo, d.vset_hi)
-
-function _band_violation(d, y::Float64)
-    lo, hi = _band_bounds(d)
-    return max(lo - y, y - hi, 0.0)
-end
-
-# Choose between the two levels around `p` by the band violation of the predicted
-# regulated quantity `y_now + g·(level − p)`. In-band beats out-of-band; ties go to the
-# nearer level.
-function _pick_level(d, p::Float64, y_now::Float64, g::Float64)
-    lo, hi = _bracketing_levels(d, p)
-    lo == hi && return lo
-    p_lo, p_hi = parameter_limits(d)
-    pc = clamp(p, p_lo, p_hi)
-    v_lo = _band_violation(d, y_now + g * (lo - pc))
-    v_hi = _band_violation(d, y_now + g * (hi - pc))
-    if v_lo < v_hi
-        return lo
-    elseif v_hi < v_lo
-        return hi
-    end
-    if abs(lo - pc) <= abs(hi - pc)
-        return lo
-    end
-    return hi
-end
-
-function snap_to_discrete(d::ControlledBranch, p::Float64, y_now::Float64, g::Float64)
-    return _pick_level(d, p, y_now, g)
-end
-
-function snap_to_discrete(
-    d::ControlledSwitchedShunt, b::Float64, y_now::Float64, g::Float64,
-)
-    d.continuous && return clamp(b, d.b_min, d.b_max)
-    # The two-argument method sets `block_n` for the chosen level, which is on the grid.
-    return snap_to_discrete(d, _pick_level(d, b, y_now, g))
-end
-
-# A shunt that regulates its own PV bus has no voltage gain: the bus holds |V|. Its only
-# effect is the generator Q, Q(level) = q + (b_now − level)·|V|².
-function _regulates_own_pv_bus(d::ControlledSwitchedShunt, data, ts::Int)
-    return d.bus_ix == d.controlled_ix &&
-           data.bus_type[d.bus_ix, ts] == PSY.ACBusTypes.PV
-end
-
 function _grid_levels(d::ControlledSwitchedShunt)
     levels = [0.0]
     for positive in (true, false)
@@ -760,30 +711,6 @@ function _pick_level_in_q_limits(d::ControlledSwitchedShunt, data, ts::Int, b::F
     return best
 end
 
-# After a snap moves a shunt on its own PV bus, the generator Q moves by `(b_old − b_new)·|V|²`.
-# Later shunts on the same bus then pick levels against the updated Q.
-_track_generator_q!(d, data, ts::Int, b_old::Float64) = nothing
-function _track_generator_q!(d::ControlledSwitchedShunt, data, ts::Int, b_old::Float64)
-    _regulates_own_pv_bus(d, data, ts) || return
-    data.bus_reactive_power_injections[d.bus_ix, ts] +=
-        (b_old - d.current) * data.bus_magnitude[d.bus_ix, ts]^2
-    return
-end
-
-# Snap with the bus state. A shunt on its own PV bus picks by the generator Q limits.
-function snap_to_discrete(d, data, ts::Int, p::Float64, y_now::Float64, g::Float64)
-    return snap_to_discrete(d, p, y_now, g)
-end
-
-function snap_to_discrete(
-    d::ControlledSwitchedShunt, data, ts::Int, b::Float64, y_now::Float64, g::Float64,
-)
-    if d.continuous || !_regulates_own_pv_bus(d, data, ts)
-        return snap_to_discrete(d, b, y_now, g)
-    end
-    return snap_to_discrete(d, _pick_level_in_q_limits(d, data, ts, b))
-end
-
 # Effective |b| bound at the measured terminal bus voltage (Q = b·V²). SVC is
 # susceptance-bounded at `rating`, with an independent MVA ceiling `q_cap` that tightens the
 # bound as |Q|=b·V² approaches q_cap. STATCOM is current-limited (|Q|<=V·I_max => b<=I_max/V),
@@ -799,8 +726,6 @@ end
 
 # Continuous devices: no discrete grid, just clamp into the refreshed voltage-dependent band.
 snap_to_discrete(d::ControlledFACTS, b::Float64) = clamp(b, -d.b_lim, d.b_lim)
-snap_to_discrete(d::ControlledFACTS, b::Float64, ::Float64, ::Float64) =
-    snap_to_discrete(d, b)
 
 # Delivered reactive power Q = b·|V|² in MVA, evaluated at the device's own (sending) bus
 # voltage `vmag` — the susceptance sits there, not at the regulated bus (which may be remote).

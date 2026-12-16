@@ -99,13 +99,12 @@ end
 
 # Fills `P_net`/`Q_net`/`P_net_set` and the four constant-I/Z withdrawal vectors from `data` at
 # `time_step`, in place. `P_net` is (re)set to the freshly computed value, not accumulated onto —
-# the PQ ZIP path in `_update_residual_values!` telescopes onto whatever is here, so every caller
-# (construction, `_refresh_polar_residual!`'s cache reuse, the sensitivity context's per-pass
-# refresh) must rebuild it fresh from `data`, not fold onto a stale value.
-"""Always succeeds for the polar residual; returns `true`."""
+# the PQ ZIP path in `_update_residual_values!` telescopes onto whatever is here, so every
+# caller (construction, `_refresh_polar_residual!`'s cache reuse) must rebuild it fresh from
+# `data`, not fold onto a stale value.
 function _refresh_residual_setpoints!(
     residual::ACPowerFlowResidual, data::ACPowerFlowData, time_step::Int64,
-)::Bool
+)
     _load_bus_state!(residual.bus_state, data, time_step)
     @inbounds for ix in eachindex(residual.P_net)
         p =
@@ -126,7 +125,7 @@ function _refresh_residual_setpoints!(
         view(data.bus_active_power_constant_impedance_withdrawals, :, time_step)
     residual.bus_reactive_constant_Z .=
         view(data.bus_reactive_power_constant_impedance_withdrawals, :, time_step)
-    return true
+    return
 end
 
 """

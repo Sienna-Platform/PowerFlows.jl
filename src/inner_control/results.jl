@@ -49,54 +49,62 @@ per-step results are available. Returns an empty frame when the data was built w
 discrete control.
 """
 function get_controlled_device_results(data)
-    family = String[]
-    name = String[]
-    device_name = Union{String, Missing}[]
-    circuit_index = Union{Int, Missing}[]
-    actuator = String[]
-    time_step = Int[]
-    lower = Float64[]
-    upper = Float64[]
-    initial = Float64[]
-    final = Float64[]
-    delivered_q_mvar = Union{Float64, Missing}[]
-    saturated = Bool[]
+    cols = (
+        family = String[],
+        name = String[],
+        device_name = Union{String, Missing}[],
+        circuit_index = Union{Int, Missing}[],
+        actuator = String[],
+        time_step = Int[],
+        lower = Float64[],
+        upper = Float64[],
+        initial = Float64[],
+        final = Float64[],
+        delivered_q_mvar = Union{Float64, Missing}[],
+        saturated = Bool[],
+    )
     set = get_controlled_devices(data)
     if !isnothing(set)
         for ts in 1:get_time_steps(data)
-            for devices in (
-                set.voltage_taps, set.flow_taps, set.phase_shifters, set.shunts, set.facts,
-            )
-                for (i, d) in enumerate(devices)
-                    lo, hi = stored_parameter_limits(set, d, i, ts)
-                    push!(family, control_family(d))
-                    push!(name, d.name)
-                    push!(device_name, _report_device_name(d))
-                    push!(circuit_index, _report_circuit_index(d))
-                    push!(actuator, control_actuator(d))
-                    push!(time_step, ts)
-                    push!(lower, lo)
-                    push!(upper, hi)
-                    push!(initial, stored_initial(set, d, i, ts))
-                    push!(final, stored_current(set, d, i, ts))
-                    push!(delivered_q_mvar, stored_delivered_q_mvar(set, d, i, data, ts))
-                    push!(saturated, stored_saturated(set, d, i, ts))
-                end
-            end
+            _append_family_results!(cols, set, set.voltage_taps, data, ts)
+            _append_family_results!(cols, set, set.flow_taps, data, ts)
+            _append_family_results!(cols, set, set.phase_shifters, data, ts)
+            _append_family_results!(cols, set, set.shunts, data, ts)
+            _append_family_results!(cols, set, set.facts, data, ts)
         end
     end
     return DataFrames.DataFrame(
-        "family" => family,
-        "name" => name,
-        "device_name" => device_name,
-        "circuit_index" => circuit_index,
-        "actuator" => actuator,
-        "time_step" => time_step,
-        "lower_limit" => lower,
-        "upper_limit" => upper,
-        "initial" => initial,
-        "final" => final,
-        "delivered_q_mvar" => delivered_q_mvar,
-        "saturated" => saturated,
+        "family" => cols.family,
+        "name" => cols.name,
+        "device_name" => cols.device_name,
+        "circuit_index" => cols.circuit_index,
+        "actuator" => cols.actuator,
+        "time_step" => cols.time_step,
+        "lower_limit" => cols.lower,
+        "upper_limit" => cols.upper,
+        "initial" => cols.initial,
+        "final" => cols.final,
+        "delivered_q_mvar" => cols.delivered_q_mvar,
+        "saturated" => cols.saturated,
     )
+end
+
+# Function barrier: `devices` has a concrete type here, so the per-device calls dispatch statically.
+function _append_family_results!(cols, set, devices::Vector, data, ts::Int)
+    for (i, d) in enumerate(devices)
+        lo, hi = stored_parameter_limits(set, d, i, ts)
+        push!(cols.family, control_family(d))
+        push!(cols.name, d.name)
+        push!(cols.device_name, _report_device_name(d))
+        push!(cols.circuit_index, _report_circuit_index(d))
+        push!(cols.actuator, control_actuator(d))
+        push!(cols.time_step, ts)
+        push!(cols.lower, lo)
+        push!(cols.upper, hi)
+        push!(cols.initial, stored_initial(set, d, i, ts))
+        push!(cols.final, stored_current(set, d, i, ts))
+        push!(cols.delivered_q_mvar, stored_delivered_q_mvar(set, d, i, data, ts))
+        push!(cols.saturated, stored_saturated(set, d, i, ts))
+    end
+    return
 end

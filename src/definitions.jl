@@ -10,8 +10,6 @@ const CONTROL_PARAM_TOL = 1e-5
 # Relative floor of the settle tolerance: tol_d = max(CONTROL_PARAM_TOL, RTOL·range).
 const CONTROL_PARAM_RTOL = 1e-4
 const CONTROL_SNAP_MAX_TRIALS = 4
-# Clamp-and-solve passes that enforce the voltage-dependent FACTS bound after a snap.
-const CONTROL_FACTS_CLAMP_PASSES = 5
 # Post-solve saturation classification band for a continuous FACTS device: |V−vset| within
 # this is "at setpoint". A device pinned at its V-dependent susceptance bound with |V−vset|
 # above this is reported saturated (the homotopy analogue of a PV→PQ Q-limit release). Matches

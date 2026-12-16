@@ -756,11 +756,13 @@ end
 function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
     (_engine_active(pf) && control_tail_length(data) > 0) || return false
     set = data.inner_control
-    cd = _engine_device_set(get_device_control(pf), data.controlled_devices)
+    cd = data.controlled_devices
     moved = false
     for i in eachindex(cd.shunts)
         k = set.offsets.shunts + i
-        set.pinned[k, ts] && continue
+        # A pinned row that the PV-bus rule holds can back off on its grid. The next check keeps
+        # only a shunt at its own PV bus.
+        set.pinned[k, ts] && !set.pv_held[k, ts] && continue
         row = set.rows[k]
         ix = row.terminal_ix
         (ix == row.regulated_ix &&
@@ -774,6 +776,11 @@ function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
         u_new = _backoff_level(get_device_control(pf), cd.shunts[i], data, ts, u_old, u_new)
         abs(u_new - u_old) <= BOUNDS_TOLERANCE && continue
         set.u[k, ts] = u_new
+        if set.pinned[k, ts]
+            set.pin_level[k, ts] = u_new
+        end
+        data.bus_reactive_power_injections[ix, ts] +=
+            (u_old - u_new) * data.bus_magnitude[ix, ts]^2
         moved = true
     end
     return moved
@@ -856,7 +863,7 @@ function _raise_strict_violations!(
     )
 end
 
-"""Dispatch on `data.controlled_devices` so the discrete-control continuation is compiled only
+"""Dispatch on `data.controlled_devices` so the discrete-control path is compiled only
 for solves that carry a `ControlledDeviceSet`."""
 function _ac_power_flow(
     data::ACPowerFlowData,
@@ -893,7 +900,7 @@ function _ac_power_flow(
         _engine_active(pf) && _classify_facts_saturation!(cd, data, converged, time_step)
         return converged
     end
-    return _run_device_control!(get_device_control(pf), pf, data, time_step; kwargs...)
+    return _solve_with_q_limits!(pf, data, time_step; kwargs...)
 end
 
 """

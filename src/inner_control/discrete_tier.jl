@@ -32,11 +32,6 @@ function _pin_row!(set::InnerControlSet, row::Int, level::Float64, ts::Int)
     return
 end
 
-function _unpin_row!(set::InnerControlSet, row::Int, ts::Int)
-    set.pinned[row, ts] = false
-    return
-end
-
 """Clear every pin of time step `ts`."""
 function _clear_pins!(data, ts::Int)::Nothing
     if _has_control_rows(data)
@@ -45,6 +40,19 @@ function _clear_pins!(data, ts::Int)::Nothing
         set.group_pinned[:, ts] .= false
     end
     return
+end
+
+# Discrete devices that the PV-bus rule holds. A Q-limit round can free their bus, so the tier
+# pins them at the held value.
+function _discrete_held(set::InnerControlSet, data, ts::Int)::Vector{Int}
+    held = Int[]
+    for k in eachindex(set.rows)
+        d = _row_device(data.controlled_devices, set.offsets, k)
+        if !_is_continuous(d) && set.pv_held[k, ts]
+            push!(held, k)
+        end
+    end
+    return held
 end
 
 # Pin each discrete group member at the nearer level. A group whose free members are all
@@ -112,7 +120,7 @@ function _restore_tier!(data, ts::Int, st::TierState)
     set.u[:, ts] .= st.u
     set.ξ[:, ts] .= st.ξ
     _restore_pins!(set, st, ts)
-    _write_device_actuators!(cd, DiscreteControl(), data, true, ts)
+    _write_device_actuators!(cd, DiscreteControl(), data, ts)
     for (d, n) in zip(cd.shunts, st.block_n)
         d.block_n .= n
     end
@@ -135,12 +143,27 @@ function _tier_factor!(residual, Jv, data, ts::Int)
     return _local_tier_factor!(Jv, data, ts)
 end
 
-function _tier_factor!(::ACPowerFlowResidual, Jv, data, ts::Int, entry::PolarNRCache)
+function _tier_factor!(
+    ::ACPowerFlowResidual,
+    Jv,
+    data,
+    ts::Int,
+    entry::PolarNRCache{<:PNM.KLULinSolveCache},
+)
     c = entry.linSolveCache
-    PNM.numeric_refactor!(c, Jv)
+    _resume_lean!(c)
+    _align_lean_plan!(c, entry.lean, view(data.bus_type, :, ts))
     _count_numeric_refactor!(data, ts)
-    if !PNM.is_factored(c)
-        throw(LinearAlgebra.SingularException(0))
+    try
+        PNM.numeric_refactor!(c, Jv)
+        PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        # The pivot order of the last Newton factor can put a zero on a pinned row.
+        _count_numeric_refactor!(data, ts)
+        _count_repivot!(data, ts)
+        _repivot!(c, Jv)
+        PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
     end
     return c
 end
@@ -280,10 +303,11 @@ function _log_tier_failure(data, rows::Vector{Int}, p::Vector{Float64}, reason::
 end
 
 # Trial `j` moves the first `j` devices of the sorted order to their other bracket level. Keep
-# the first trial that converges. Return `false` with the pre-tier state restored when none does.
+# the first trial that converges. Each trial starts from `start`, the state before the first tier
+# solve. Return `false` with the pre-tier state `pre` restored when none does.
 function _failure_trials!(
-    pf, data, rows::Vector{Int}, p::Vector{Float64}, first_levels::Vector{Float64},
-    pre::TierState, ts::Int; kwargs...,
+    pf, data, rows::Vector{Int}, members::Vector{Int}, p::Vector{Float64},
+    first_levels::Vector{Float64}, start::TierState, pre::TierState, ts::Int; kwargs...,
 )::Bool
     set = data.inner_control
     cd = data.controlled_devices
@@ -295,7 +319,7 @@ function _failure_trials!(
     gap = abs.(p .- first_levels)
     order = Int[i for i in _tier_order(set, data, rows, gap) if i in moved]
     for j in 1:min(length(order), CONTROL_SNAP_MAX_TRIALS)
-        _restore_state!(data, ts, pre.snap)
+        _restore_tier!(data, ts, start)
         for (i, k) in enumerate(rows)
             level = first_levels[i]
             if i in view(order, 1:j)
@@ -308,7 +332,10 @@ function _failure_trials!(
         end
     end
     _restore_tier!(data, ts, pre)
-    _log_tier_failure(data, rows, p, "no on-grid level set converges", ts)
+    _log_tier_failure(
+        data, vcat(rows, members), vcat(p, pre.u[members]),
+        "no on-grid level set converges", ts,
+    )
     return false
 end
 
@@ -325,8 +352,9 @@ function _record_visits!(set::InnerControlSet, rows, visited, data, ts::Int)
     return
 end
 
-# The level that `cur` moves to, at most `DISCRETE_TIER_MAX_MOVES` steps toward the band edge,
-# with the gain `κ` that the engine solve computed. It returns `cur` for a row in band.
+# The level that `cur` moves to: one level at a time toward the band, at most
+# `DISCRETE_TIER_MAX_MOVES` levels, with the gain `κ` of the engine solve. It stops at the first
+# level whose predicted `y` is in band. It returns `cur` for a row in band.
 function _corrected_level(set::InnerControlSet, d, k::Int, data, ts::Int)::Float64
     cur = set.pin_level[k, ts]
     y = _row_y(data, set, k, cur, ts)
@@ -337,20 +365,33 @@ function _corrected_level(set::InnerControlSet, d, k::Int, data, ts::Int)::Float
     elseif y >= row.y_lo
         return cur
     end
-    target = cur + set.κ[k, ts] * (edge - y)
-    if iszero(target - cur)
+    κ = set.κ[k, ts]
+    step = Int(sign(κ * (edge - y)))
+    if iszero(step)
         return cur
     end
     grid = _grid(d)
+    tol = _param_tol(d)
+    i = searchsortedfirst(grid, cur + tol)
+    if step < 0
+        i = searchsortedlast(grid, cur - tol)
+    end
     level = cur
+    viol = _band_violation_at(y, row.y_lo, row.y_hi)
     for _ in 1:DISCRETE_TIER_MAX_MOVES
-        i = argmin(abs.(grid .- level))
-        nxt = grid[clamp(i + Int(sign(target - cur)), 1, length(grid))]
-        if abs(nxt - target) < abs(level - target)
-            level = nxt
-        else
+        if !(1 <= i <= length(grid))
             break
         end
+        v = _band_violation_at(y + (grid[i] - cur) / κ, row.y_lo, row.y_hi)
+        if v >= viol
+            break
+        end
+        level = grid[i]
+        viol = v
+        if v <= DISCRETE_TIER_BAND_TOL
+            break
+        end
+        i += step
     end
     return level
 end
@@ -448,20 +489,29 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
     for (i, k) in enumerate(rows)
         _pin_row!(set, k, p[i], ts)
     end
+    for k in _discrete_held(set, data, ts)
+        _pin_row!(set, k, set.u[k, ts], ts)
+    end
     _pin_members!(set, data, members, ts)
     if !isempty(rows)
         residual, J = _sensitivity_residual_jacobian(pf, data, ts)
         G = Matrix{Float64}(undef, length(rows), length(rows))
         if !_discrete_sensitivities!(G, residual, J.Jv, data, set, rows, ts)
             _restore_tier!(data, ts, pre)
-            _log_tier_failure(data, rows, p, "singular Jacobian at the pinned state", ts)
+            _log_tier_failure(
+                data, vcat(rows, members), vcat(p, pre.u[members]),
+                "singular Jacobian at the pinned state", ts,
+            )
             return false
         end
         _first_pin!(set, G, rows, data, ts)
     end
     first_levels = Float64[set.pin_level[k, ts] for k in rows]
+    start = _save_tier(data, ts)
     if !_tier_solve!(pf, data, ts; kwargs...) &&
-       !_failure_trials!(pf, data, rows, p, first_levels, pre, ts; kwargs...)
+       !_failure_trials!(
+        pf, data, rows, members, p, first_levels, start, pre, ts; kwargs...,
+    )
         return false
     end
     visited = [Dict{Float64, Float64}() for _ in rows]
@@ -474,7 +524,7 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
        !_tier_solve!(pf, data, ts; kwargs...)
         _restore_tier!(data, ts, good)
     end
-    _warn_unreached_bands(data, rows, ts)
+    _warn_unreached_bands(data, vcat(rows, members), ts)
     return true
 end
 

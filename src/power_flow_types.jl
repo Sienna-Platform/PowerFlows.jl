@@ -211,7 +211,7 @@ See also: [`ACPowerFlow`](@ref).
 struct TrustRegionACPowerFlow <: ACPowerFlowSolverType end
 
 # Device control is validated for NR/TR/LM inner solvers (FD reuses stale B′/B″
-# after tap moves; LM/GD/Homotopy are unvalidated). The three formulation constructors
+# after tap moves; GD/Homotopy are unvalidated). The three formulation constructors
 # call this, so they cannot drift.
 _validate_device_control(::LockedControl, ::Type{<:ACPowerFlowSolverType}) = nothing
 function _validate_device_control(
@@ -226,8 +226,9 @@ _require_control_solver(::Type{TrustRegionACPowerFlow}) = nothing
 function _require_control_solver(::Type{ACSolver}) where {ACSolver <: ACPowerFlowSolverType}
     throw(
         ArgumentError(
-            "device_control requires a NewtonRaphsonACPowerFlow or " *
-            "TrustRegionACPowerFlow solver; got $(ACSolver). Other solvers are not " *
+            "device_control requires a NewtonRaphsonACPowerFlow, " *
+            "TrustRegionACPowerFlow, or LevenbergMarquardtACPowerFlow solver; " *
+            "got $(ACSolver). Other solvers are not " *
             "validated as control inner solvers (FastDecoupled would reuse " *
             "stale B′/B″ factorizations after tap moves).",
         ),
