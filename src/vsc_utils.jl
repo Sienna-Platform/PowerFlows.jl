@@ -387,8 +387,28 @@ function _push_converter!(
     return length(b.ac_bus_ix)
 end
 
-# A converter has no active-power band of its own: its MVA rating bounds P in both directions.
-_symmetric_limits(rating::Float64) = (min = -rating, max = rating)
+# Band on each end's AC injection `p_c` (positive into the AC network). The end's MVA rating
+# bounds both directions. An `operational_flow_limit` caps each direction by its `max`, as POM
+# reads it: flow from → to is withdrawn at the from end and injected at the to end.
+function _vsc_line_p_limits(rating_from::Float64, rating_to::Float64, ::Nothing)
+    return (
+        from = (min = -rating_from, max = rating_from),
+        to = (min = -rating_to, max = rating_to),
+    )
+end
+
+function _vsc_line_p_limits(
+    rating_from::Float64,
+    rating_to::Float64,
+    limit::PSY.OperationalFlowLimit,
+)
+    from_to = limit.from_to.max
+    to_from = limit.to_from.max
+    return (
+        from = (min = -min(rating_from, from_to), max = min(rating_from, to_from)),
+        to = (min = -min(rating_to, to_from), max = min(rating_to, from_to)),
+    )
+end
 
 _required_setpoint(value::Float64, ::Any, ::Symbol) = value
 function _required_setpoint(::Nothing, device, field::Symbol)
@@ -485,6 +505,11 @@ function _lower_vsc_lines!(
         to_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, to_number)
         nf = _new_dc_node!(b, -1)
         nt = _new_dc_node!(b, -1)
+        p_limits = _vsc_line_p_limits(
+            PSY.get_rating_from(line, u"SU"),
+            PSY.get_rating_to(line, u"SU"),
+            PSY.get_operational_flow_limit(line, u"SU"),
+        )
         _push_converter!(
             b, "$(PSY.get_name(line)) (from)", from_ix, from_number, nf,
             PSY.get_dc_control_from(line), PSY.get_ac_control_from(line),
@@ -498,7 +523,7 @@ function _lower_vsc_lines!(
                 u"SU",
             ),
             PSY.get_rating_from(line, u"SU"),
-            _symmetric_limits(PSY.get_rating_from(line, u"SU")),
+            p_limits.from,
             PSY.get_reactive_power_limits_from(line, u"SU"),
             _vsc_dc_set_from(line),
             _vsc_ac_set_from(line), PSY.get_reactive_power_from(line, u"SU"),
@@ -516,7 +541,7 @@ function _lower_vsc_lines!(
                 u"SU",
             ),
             PSY.get_rating_to(line, u"SU"),
-            _symmetric_limits(PSY.get_rating_to(line, u"SU")),
+            p_limits.to,
             PSY.get_reactive_power_limits_to(line, u"SU"), _vsc_dc_set_to(line),
             _vsc_ac_set_to(line), PSY.get_reactive_power_to(line, u"SU"),
         )

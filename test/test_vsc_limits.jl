@@ -59,6 +59,35 @@ end
     @test converged
 end
 
+@testset "VSC active-power band follows operational_flow_limit" begin
+    # The to converter injects p_set = 0.4, i.e. 0.4 flows from → to: above from_to.max.
+    # to_from.max exceeds the converter ratings, so the ratings bind that direction.
+    sys = _build_vsc_pq_system(;
+        name = "vsc_limits",
+        p_set = 0.4,
+        rating_from = 1.0,
+        rating_to = 1.0,
+        operational_flow_limit = (
+            from_to = (min = 0.0, max = 0.3),
+            to_from = (min = 0.0, max = 1.5),
+        ),
+    )
+    data = PowerFlowData(
+        ACPowerFlow{NewtonRaphsonACPowerFlow}(;
+            solution_parameters = VSC_SOLUTION_PARAMETERS,
+        ),
+        sys,
+    )
+    dcn = PF.get_dc_network(data)
+    # Bands are on the AC injection: from → to flow is withdrawn at from, injected at to.
+    @test dcn.p_min == [-0.3, -1.0]
+    @test dcn.p_max == [1.0, 0.3]
+    converged = @test_logs (:warn, r"P = .* outside") match_mode = :any begin
+        solve_power_flow!(data)
+    end
+    @test converged
+end
+
 @testset "VSC limit warning: silent when the solution is within capability" begin
     sys = _build_vsc_pq_system(;
         name = "vsc_limits",
