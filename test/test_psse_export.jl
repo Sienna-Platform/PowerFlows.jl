@@ -1246,7 +1246,7 @@ end
     @test PSY.get_active_power(gen_to, u"SU") ≈ P_to
 end
 
-@testset "PSSE Exporter: generic HVDC end limits follow operational_flow_limit" begin
+function _generic_hvdc_ofl_system(operational_flow_limit, active_power_flow)
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
     b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
@@ -1255,33 +1255,66 @@ end
     hvdc = TwoTerminalGenericHVDCLine(;
         name = "hvdc_1_2",
         available = true,
-        active_power_flow = 0.3,
+        active_power_flow = active_power_flow,
         arc = Arc(b1, b2),
         rating = 1.0,
         reactive_power_limits_from = (min = 0.0, max = 0.0),
         reactive_power_limits_to = (min = 0.0, max = 0.0),
-        # to_from exceeds the rating, so the rating binds that direction.
-        operational_flow_limit = (
-            from_to = (min = 0.0, max = 0.6),
-            to_from = (min = 0.0, max = 1.5),
-        ),
+        operational_flow_limit = operational_flow_limit,
         base_power = 100.0, input_basis = u"CU",
     )
     add_component!(sys, hvdc)
+    return sys
+end
 
-    export_location = joinpath(test_psse_export_dir, "v35", "generic_hvdc_ofl")
+function _export_generic_hvdc(sys, label)
+    export_location = joinpath(test_psse_export_dir, "v35", "generic_hvdc_ofl_$label")
     exporter = PSSEExporter(sys, :v35, export_location; overwrite = true)
-    write_export(exporter, "generic_hvdc_ofl"; overwrite = true)
-    sys2 = read_system_with_metadata(joinpath(export_location, "generic_hvdc_ofl"))
+    write_export(exporter, label; overwrite = true)
+    return read_system_with_metadata(joinpath(export_location, label))
+end
 
+# Each limit is how the parsers store a signed band [pmin, pmax] on the line flow:
+# from_to = (max(pmin, 0), max(pmax, 0)), to_from = (max(-pmax, 0), max(-pmin, 0)).
+@testset "PSSE Exporter: generic HVDC end limits follow operational_flow_limit ($label)" for (
+    label,
+    from_to,
+    to_from,
+    flow,
+    band,
+) in (
+    # to_from exceeds the rating 1.0, so the rating binds that direction.
+    ("rating_binds", (min = 0.0, max = 0.6), (min = 0.0, max = 1.5), 0.3, (-1.0, 0.6)),
+    # A minimum flow from → to, as in MATPOWER case5_dc.
+    ("min_flow", (min = 0.1, max = 0.6), (min = 0.0, max = 0.0), 0.3, (0.1, 0.6)),
+    # A fixed transfer, PMIN = PMAX, as in MATPOWER case_SyntheticUSA.
+    ("fixed", (min = 0.5, max = 0.5), (min = 0.0, max = 0.0), 0.5, (0.5, 0.5)),
+    ("reverse_only", (min = 0.0, max = 0.0), (min = 0.2, max = 0.8), -0.5, (-0.8, -0.2)),
+)
+    sys = _generic_hvdc_ofl_system((from_to = from_to, to_from = to_from), flow)
+    sys2 = _export_generic_hvdc(sys, label)
     end_gen(suffix) = only(
         PSY.get_components(g -> endswith(PSY.get_name(g), suffix), ThermalStandard, sys2),
     )
-    # Line flow band is [-1.0, 0.6]. TO injects the flow; FROM injects its negative.
+    # TO injects the line flow; FROM injects its negative.
     limits_to = PSY.get_active_power_limits(end_gen("_TO"), u"SU")
     limits_from = PSY.get_active_power_limits(end_gen("_FR"), u"SU")
-    @test limits_to.min ≈ -1.0 && limits_to.max ≈ 0.6
-    @test limits_from.min ≈ -0.6 && limits_from.max ≈ 1.0
+    @test limits_to.min ≈ band[1] && limits_to.max ≈ band[2]
+    @test limits_from.min ≈ -band[2] && limits_from.max ≈ -band[1]
+end
+
+@testset "PSSE Exporter: generic HVDC limit that is not one band errors ($label)" for (
+    label,
+    from_to,
+    to_from,
+) in (
+    # A minimum from → to alongside a nonzero maximum to → from: two intervals.
+    ("disjoint", (min = 0.1, max = 0.6), (min = 0.0, max = 0.4)),
+    # A minimum flow above the rating 1.0.
+    ("min_above_rating", (min = 1.2, max = 1.5), (min = 0.0, max = 0.0)),
+)
+    sys = _generic_hvdc_ofl_system((from_to = from_to, to_from = to_from), 0.0)
+    @test_throws ErrorException _export_generic_hvdc(sys, label)
 end
 
 @testset "PSSE Exporter: transformer NMETR/VECGRP/ZCOD round-trip through ext ($version)" for (
