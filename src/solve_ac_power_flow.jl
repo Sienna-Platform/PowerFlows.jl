@@ -305,7 +305,10 @@ function _solve_columns!(
     try
         for pos in positions
             t = steps[pos]
-            build_plan && _snapshot_start_types!(start_types, data, t)
+            if build_plan
+                _reset_q_limit_state!(data, t)
+                _snapshot_start_types!(start_types, data, t)
+            end
             converged, violations = _solve_column!(data, pf, t, flows, cd, merged_kwargs)
             ts_converged[pos] = converged
             strict_violations[pos] = violations
@@ -730,7 +733,9 @@ end
 """Log the number of buses of column `ts` that the Q-limit loop holds at a limit."""
 function _log_q_limit_flips(data::ACPowerFlowData, ts::Int)
     n_flipped = count(view(data.q_limit_flipped, :, ts))
-    iszero(n_flipped) || @info "Q limits: $n_flipped bus(es) held at a reactive power limit"
+    iszero(n_flipped) ||
+        @info "Q limits: $n_flipped bus(es) held at a reactive power limit" maxlog =
+            PF_MAX_LOG
     return
 end
 
@@ -757,13 +762,16 @@ function _q_limit_violations(data::ACPowerFlowData, ts::Int)
 end
 
 function _format_q_limit_violations(violations)
-    return join(
+    shown = join(
         (
             "bus $(v[1]): $(v[5]), Q = $(v[2]), limits [$(v[3]), $(v[4])]" for
-            v in violations
+            v in first(violations, PF_MAX_LOG)
         ),
         "; ",
     )
+    n_more = length(violations) - PF_MAX_LOG
+    n_more > 0 && (shown *= "; and $n_more more")
+    return shown
 end
 
 _on_limit_violation(::IgnoreViolation, violations) = QLimitViolation[]

@@ -82,7 +82,29 @@ function _newton_sensitivity_context(
 )
     _newton_factor_usable(cache, data, ts) ||
         return _sensitivity_context(pf, data, ts; kwargs...)
-    return _wrap_newton_cache(cache)
+    ctx = _wrap_newton_cache(cache)
+    _newton_factor_accurate!(ctx, data, ts) ||
+        return _sensitivity_context(pf, data, ts; kwargs...)
+    return ctx
+end
+
+# Test-only: relative residual above which a borrowed lean factor is rejected.
+const _NEWTON_FACTOR_GUARD_TOL = Ref(DEFAULT_REFINEMENT_THRESHOLD)
+
+_skips_refinement(ctx::_NewtonSensitivityContext) = _skips_refinement(ctx.lin_cache)
+
+# The lean factor has no residual check of its own (`_factor_solve_ok!` returns after the pivot
+# check), and sensitivities read its solve as the answer. Probe one solve with the all-ones
+# right-hand side and apply the `‖J·x − r‖/‖r‖` test of `_set_Δx_nr!`. Other backends already
+# passed that test in the Newton step.
+function _newton_factor_accurate!(ctx::_NewtonSensitivityContext, data, ts::Int)
+    _skips_refinement(ctx) || return true
+    fill!(ctx.rhs, 1.0)
+    copyto!(ctx.sol, ctx.rhs)
+    _count_sensitivity_solve!(data, ts)
+    solve!(ctx.lin_cache, ctx.sol)
+    residual = sum(abs, ctx.J.Jv * ctx.sol .- ctx.rhs) / sum(abs, ctx.rhs)
+    return isfinite(residual) && residual <= _NEWTON_FACTOR_GUARD_TOL[]
 end
 
 # Retry promotion out of the FD-probe fallback once per continuation stage: the base Jacobian
@@ -124,7 +146,8 @@ end
 function _refresh_sensitivity_context!(
     ctx::_NewtonSensitivityContext, data, ts::Int,
 )::Bool
-    return _refresh_newton_context(ctx, data.polar_nr_cache[], data, ts)
+    return _refresh_newton_context(ctx, data.polar_nr_cache[], data, ts) &&
+           _newton_factor_accurate!(ctx, data, ts)
 end
 
 _refresh_newton_context(::_NewtonSensitivityContext, ::Nothing, data, ts::Int) = false

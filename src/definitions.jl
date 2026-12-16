@@ -34,6 +34,8 @@ const INITIAL_CONTROL_STEEPNESS = 1.0e2   # paper eq.10: start (S−λ_S)≈100
 const MAX_CONTROL_STEEPNESS = 5.0e3       # paper: full S≈5000
 const CONTROL_STEEPNESS_GROWTH = 2.0
 const CONTROL_SNAP_MAX_TRIALS = 4
+# Clamp-and-solve passes that enforce the voltage-dependent FACTS bound after a snap.
+const CONTROL_FACTS_CLAMP_PASSES = 5
 # Iteration cap of a trial solve inside the regulation passes.
 const CONTROL_TRIAL_MAX_ITERATIONS = 10
 const CONTROL_OSCILLATION_LIMIT = 3

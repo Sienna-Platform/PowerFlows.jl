@@ -560,6 +560,7 @@ function _initialize_bus_data!(
     sizehint!(temp_bus_types, length(bus_numbers))
     temp_bus_map = Dict{Int, String}()
     sizehint!(temp_bus_map, length(bus_numbers))
+    unsourced = Dict{Int, String}()
     for bus in PSY.get_components(PSY.ACBus, sys)
         bt = PSY.get_bustype(bus)
         bus_no = PSY.get_number(bus)
@@ -592,12 +593,10 @@ function _initialize_bus_data!(
                           "the power flow.$note" maxlog = PF_MAX_LOG
                 bt = PSY.ACBusTypes.PQ
             elseif _considers_bustype(pf, bt)
-                throw(
-                    ArgumentError(
-                        "No available sources at bus $bus_name of bus type 2 (PV) " *
-                        " or 3 (REF). Please change the bus type to PQ.$note",
-                    ),
-                )
+                # A merge can put the bus with a source bus: decided after the merge.
+                unsourced[bus_no] =
+                    "No available sources at bus $bus_name of bus type 2 " *
+                    "(PV) or 3 (REF). Please change the bus type to PQ.$note"
             end
         elseif bt == PSY.ACBusTypes.PQ && bus_no in forced_PV && _considers_bustype(pf, bt)
             @warn "Active generators found at bus $bus_name of bus" *
@@ -607,6 +606,12 @@ function _initialize_bus_data!(
         temp_bus_types[bus_no] = bt
     end
 
+    for (bus_no, message) in unsourced
+        rep = get(reverse_bus_search_map, bus_no, bus_no)
+        merged = get(bus_reduction_map, rep, Set{Int}())
+        (rep in possible_PV || any(in(possible_PV), merged)) ||
+            throw(ArgumentError(message))
+    end
     for (bus_no, reduced_bus_nos) in bus_reduction_map
         # pick the "highest" bus type among the reduced buses, where REF > PV > PQ.
         corrected_bus_types =

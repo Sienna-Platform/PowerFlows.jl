@@ -674,27 +674,36 @@ function _solve_free_joint!(
     end
 end
 
-# Whether a clamped device lowers the error ‖e + G·Δp‖² by moving inside its range: the
-# gradient `Gᵀ(e + G·Δp)` points into the bound it sits on.
+# Release the clamped device whose gradient `Gᵀ(e + G·Δp)` points furthest into the bound it sits
+# on: moving it inside its range lowers the error ‖e + G·Δp‖² the most. One device per pass,
+# because a joint release can over-correct. Returns whether a device was released.
 function _release_clamped!(
     state::Vector{Int}, G::Matrix{Float64}, e::Vector{Float64},
     p_tgt::Vector{Float64}, p_now::Vector{Float64},
 )::Bool
     grad = G' * (e + G * (p_tgt - p_now))
-    released = false
+    best = 0
+    best_gain = CONTROL_RELEASE_TOL
     for i in eachindex(state)
-        at_hi = state[i] == JOINT_AT_HI && grad[i] > CONTROL_RELEASE_TOL
-        at_lo = state[i] == JOINT_AT_LO && grad[i] < -CONTROL_RELEASE_TOL
-        if at_hi || at_lo
-            state[i] = JOINT_FREE
-            released = true
+        gain = 0.0
+        if state[i] == JOINT_AT_HI
+            gain = grad[i]
+        elseif state[i] == JOINT_AT_LO
+            gain = -grad[i]
+        end
+        if gain > best_gain
+            best = i
+            best_gain = gain
         end
     end
-    return released
+    iszero(best) && return false
+    state[best] = JOINT_FREE
+    return true
 end
 
 # Box-constrained least squares `min ‖e + G·Δp‖²` with `lo ≤ p_now + Δp ≤ hi`, by an active set:
-# solve the free devices, then release each clamped device that can lower the error.
+# solve the free devices, then release the clamped device that lowers the error most. The loop
+# ends with a solve, so a released device is never left unsolved.
 function _joint_continuous_targets(
     devs::Vector{AbstractShuntControl}, ts::Int, G::Matrix{Float64}, e::Vector{Float64},
     p_now::Vector{Float64}, lo::Vector{Float64}, hi::Vector{Float64},
@@ -702,10 +711,11 @@ function _joint_continuous_targets(
     n = length(e)
     p_tgt = copy(p_now)
     state = fill(JOINT_FREE, n)
-    for _ in 1:(n + 1)
+    for _ in 1:(2n + 1)
         _solve_free_joint!(p_tgt, state, devs, ts, G, e, p_now, lo, hi)
-        _release_clamped!(state, G, e, p_tgt, p_now) || break
+        _release_clamped!(state, G, e, p_tgt, p_now) || return p_tgt
     end
+    _solve_free_joint!(p_tgt, state, devs, ts, G, e, p_now, lo, hi)
     return p_tgt
 end
 
@@ -1046,7 +1056,16 @@ function _control_continuation!(
         first_ok || @warn "discrete control: the initial solve with reactive power limits \
             did not converge at time step $ts; regulating devices without the limits, then \
             again with them"
+        kept = _snapshot_state(data, ts)
+        kept_devices = _snapshot_devices(set)
         ok = _regulate_with_back_off!(pf, data, set, ts, pre, scratch, with_q, without_q)
+        if first_ok && !ok
+            @warn "discrete control: the back-off path failed at time step $ts; regulating \
+                from the first converged state"
+            _restore_devices!(set, data, ts, kept_devices)
+            _restore_state!(data, ts, kept)
+            ok = _regulate_devices!(pf, data, set, ts, scratch; with_q...)
+        end
     else
         return false
     end
@@ -1111,7 +1130,7 @@ Q-limited solve can diverge."""
 function _back_off_colocated_shunts!(data, set::ControlledDeviceSet, ts::Int)
     for d in set.shunts
         ix = d.bus_ix
-        (ix == d.controlled_ix && data.bus_type[ix, ts] == PSY.ACBusTypes.PV) || continue
+        _regulates_own_pv_bus(d, data, ts) || continue
         q = data.bus_reactive_power_injections[ix, ts]
         q_min, q_max = data.bus_reactive_power_bounds[ix, ts]
         excess = q - clamp(q, q_min, q_max)
@@ -1371,8 +1390,10 @@ end
 
 # A snap can move the terminal voltage, which moves the FACTS bound. Refresh each bound at the
 # snapped voltage. A device over its new bound is clamped and the network is solved again with
-# the discrete devices held. If that solve fails, the snapped state stays and a warning names
-# the devices. Returns `true`: the snapped solve converged.
+# the discrete devices held. The clamp solve moves the voltage and the bound again, so the pass
+# repeats up to `CONTROL_FACTS_CLAMP_PASSES` times. If a solve fails, the snapped state stays and
+# a warning names the devices. If a device is still over its bound after the last pass, a warning
+# names it. Returns `true`: the snapped solve converged.
 function _enforce_facts_limits!(
     pf,
     data,
@@ -1380,29 +1401,40 @@ function _enforce_facts_limits!(
     ts::Int;
     kwargs...,
 )::Bool
+    pre = nothing
+    held = Float64[]
+    for _ in 1:CONTROL_FACTS_CLAMP_PASSES
+        over = String[]
+        for d in set.facts
+            _refresh_facts_limit!(d, data, ts, false)
+            abs(d.current) > d.b_lim && push!(over, d.name)
+        end
+        isempty(over) && return true
+        if isnothing(pre)
+            pre = _snapshot_state(data, ts)
+            held = [d.current for d in set.facts]
+        end
+        for d in set.facts
+            apply_parameter!(d, data, snap_to_discrete(d, d.current), ts)
+        end
+        if !_ctrl_solve!(pf, data, ts; kwargs...)
+            for (d, b) in zip(set.facts, held)
+                apply_parameter!(d, data, b, ts)
+            end
+            _restore_state!(data, ts, pre)
+            @warn "discrete control: FACTS device(s) $(join(over, ", ")) exceed the bound at \
+                the snapped voltage and the solve with the clamped devices failed (time step \
+                $ts)"
+            return true
+        end
+    end
     over = String[]
     for d in set.facts
         _refresh_facts_limit!(d, data, ts, false)
         abs(d.current) > d.b_lim && push!(over, d.name)
     end
-    isempty(over) && return true
-    pre = _snapshot_state(data, ts)
-    held = [d.current for d in set.facts]
-    for d in set.facts
-        apply_parameter!(d, data, snap_to_discrete(d, d.current), ts)
-    end
-    if _ctrl_solve!(pf, data, ts; kwargs...)
-        for d in set.facts
-            _refresh_facts_limit!(d, data, ts, false)
-        end
-        return true
-    end
-    for (d, b) in zip(set.facts, held)
-        apply_parameter!(d, data, b, ts)
-    end
-    _restore_state!(data, ts, pre)
-    @warn "discrete control: FACTS device(s) $(join(over, ", ")) exceed the bound at the \
-        snapped voltage and the solve with the clamped devices failed (time step $ts)"
+    isempty(over) || @warn "discrete control: FACTS device(s) $(join(over, ", ")) still \
+        exceed the bound after $CONTROL_FACTS_CLAMP_PASSES clamp passes (time step $ts)"
     return true
 end
 

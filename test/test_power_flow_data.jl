@@ -222,6 +222,31 @@ end
     @test PF.PowerFlowData(PF.ACPowerFlow{NewtonRaphsonACPowerFlow}(), sys) isa Any
 end
 
+# REF 1 ── line ── PV 2 (generator) ── line ── PV 3 (no source) ── load. The 2-3 line has no
+# impedance, so the reduction merges bus 3 into bus 2.
+function _pv_without_source_system(; zero_impedance::Bool = true)
+    sys = PSY.System(100.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0, 0.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0, 0.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PV, 230.0, 1.0, 0.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
+    _add_simple_load!(sys, b3, 15.0, 6.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.10, 0.05)
+    z = 0.0
+    if !zero_impedance
+        z = 0.1
+    end
+    _add_simple_line!(sys, b2, b3, z, z, 0.0)
+    return sys
+end
+
+@testset "a PV bus without a source throws unless the zero-impedance merge reaches a source" begin
+    @test PF.PowerFlowData(ACPowerFlow(), _pv_without_source_system()) isa Any
+    @test_throws ArgumentError PF.PowerFlowData(
+        ACPowerFlow(), _pv_without_source_system(; zero_impedance = false))
+end
+
 @testset "ACPowerFlow alias resolves to ACPolarPowerFlow" begin
     @test PF.ACPowerFlow === PF.ACPolarPowerFlow
     @test PF.ACPolarPowerFlow <: PF.AbstractACPowerFlow

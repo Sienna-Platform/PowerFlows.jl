@@ -82,7 +82,7 @@ end
 power is `b·|V|²`. Applied through the constant-Z reactive-withdrawal slot (never the
 Y-bus), so a step does not invalidate a fast-decoupled B″ factorization. `svc` selects the
 limit law (`_facts_b_limit`); `b_lim` is the current effective |b| bound, refreshed each
-outer iteration from the measured controlled-bus voltage. At a susceptance limit the clamp
+outer iteration from the measured terminal bus voltage. At a susceptance limit the clamp
 holds it there — the homotopy equivalent of the PV→PQ Q-limit release."""
 mutable struct ControlledFACTS <: AbstractShuntControl
     name::String
@@ -780,7 +780,7 @@ function snap_to_discrete(
     return snap_to_discrete(d, _pick_level_in_q_limits(d, data, ts, b))
 end
 
-# Effective |b| bound at the measured controlled-bus voltage (Q = b·V²). SVC is
+# Effective |b| bound at the measured terminal bus voltage (Q = b·V²). SVC is
 # susceptance-bounded at `rating`, with an independent MVA ceiling `q_cap` that tightens the
 # bound as |Q|=b·V² approaches q_cap. STATCOM is current-limited (|Q|<=V·I_max => b<=I_max/V),
 # subject to the same MVA ceiling.

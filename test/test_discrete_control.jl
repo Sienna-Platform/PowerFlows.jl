@@ -2088,6 +2088,32 @@ end
     @test !_is_finite_difference(ctx)
 end
 
+@testset "polar sensitivities fall back when the lean Newton factor fails the residual guard" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPolarPowerFlow()
+    data = PowerFlowData(pf, sys)
+    # The first solve builds the lean plan; the second runs on it.
+    @test solve_power_flow!(data)
+    data.bus_active_power_withdrawals .*= 1.01
+    data.bus_reactive_power_withdrawals .*= 1.01
+    @test solve_power_flow!(data)
+    cache = data.polar_nr_cache[]
+    @test PF._skips_refinement(cache.linSolveCache)
+    # The guard accepts the factor at the default tolerance.
+    ctx = PF._newton_sensitivity_context(pf, data, 1)
+    @test PF._wraps_newton_cache(ctx, cache)
+    # A negative tolerance fails every residual: the own factor is built.
+    n0 = PF.get_control_sensitivity_refactor_count(data)
+    PF._NEWTON_FACTOR_GUARD_TOL[] = -1.0
+    try
+        ctx = PF._newton_sensitivity_context(pf, data, 1)
+    finally
+        PF._NEWTON_FACTOR_GUARD_TOL[] = PF.DEFAULT_REFINEMENT_THRESHOLD
+    end
+    @test ctx isa PF._SensitivityContext
+    @test PF.get_control_sensitivity_refactor_count(data) == n0 + 1
+end
+
 @testset "solve counters count without device control and reset per time step" begin
     sys = _make_ieee14_scaled_load_system(1.4)
     pf = ACPolarPowerFlow()
@@ -2295,6 +2321,22 @@ end
     @test p ≈ ref atol = 0.01
     # Exact: device 2 stays at 0; device 1 minimizes (p − 0.65)² + (0.9p − 0.3)².
     @test p ≈ [0.92 / 1.81, 0.0] atol = 1e-9
+end
+
+@testset "joint continuous step solves again after the last release" begin
+    G = [2.78 -1.46 0.79; -1.46 1.46 -0.83; 0.79 -0.83 0.70]
+    e = [-0.344, 1.0196, 1.4254]
+    p_now = [1.0, 1.0, 0.0]
+    lo = zeros(3)
+    hi = ones(3)
+    p = PowerFlows._joint_continuous_targets(
+        _placeholder_shunts(3), 1, G, e, p_now, lo, hi)
+    err(x) = sum(abs2, e + G * (x - p_now))
+    # Reference: grid minimum of the box-constrained least-squares error.
+    grid = 0.0:0.01:1.0
+    best = minimum(err([x, y, z]) for x in grid, y in grid, z in grid)
+    @test all(lo .<= p .<= hi)
+    @test err(p) <= best + 1e-9
 end
 
 @testset "a failed snap restores the shunt block counts" begin
