@@ -58,7 +58,7 @@ pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
 Every solver-facing field name matches the keyword the corresponding solver already
 accepts, so a parameter may also be overridden per call — `solve_power_flow!(data; tol =
 1e-8)` wins over the stored value for that solve only. The network-control fields
-(`dc_warm_start`, `device_control`, `control_kernel`, `band_target`,
+(`dc_warm_start`, `device_control`, `band_target`,
 `net_interchange_control`, `interchange_tolerance`, `tie_definition`,
 `model_dc_network`, `n_threads`) are read from the stored parameters. Most of them shape
 `PowerFlowData` at construction time, so `solve_power_flow!` throws `ArgumentError` when a
@@ -89,8 +89,6 @@ on every Q-limit retry, so a per-call override takes effect.
   [`LockedControl`](@ref) (the default) holds them at their data settings,
   [`ContinuousControl`](@ref) treats all of them as continuous, and
   [`DiscreteControl`](@ref) solves continuously, then runs a discrete stage.
-- `control_kernel::InnerControlKernel`: row kernel of the inner control engine. The default
-  is `SemismoothBoxMCP()`.
 - `band_target::BandTarget`: target of a device whose regulated value starts out of its
   deadband. [`BandEdge`](@ref) (the default) regulates to the nearest band edge.
   [`BandMidpoint`](@ref) regulates to the band midpoint once the value leaves the band; the
@@ -154,7 +152,6 @@ Base.@kwdef struct SolutionParameters
     q_limit_violation::QLimitViolationPolicy = WarnViolation()
     dc_warm_start::Bool = true
     device_control::DeviceControlMode = LockedControl()
-    control_kernel::InnerControlKernel = SemismoothBoxMCP()
     band_target::BandTarget = BandEdge()
     net_interchange_control::Bool = false
     interchange_tolerance::Float64 = DEFAULT_INTERCHANGE_TOLERANCE
@@ -211,7 +208,6 @@ const _SOLUTION_PARAMETER_CONTROL_FIELDS = (
     :q_limit_violation,
     :dc_warm_start,
     :device_control,
-    :control_kernel,
     :band_target,
     :net_interchange_control,
     :interchange_tolerance,

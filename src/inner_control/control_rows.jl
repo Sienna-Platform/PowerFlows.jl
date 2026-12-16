@@ -24,20 +24,21 @@ end
 `tail_offset + tail_slot[row]`. All `[row, ts]` and `[bus, ts]` fields are shared by the
 parallel time-step workers, so every write must name its `ts` column. `held[row, ts]` makes a row
 an identity row. `dr` and `u_eval` hold the partials and the actuator value of the last residual
-evaluation, which the Jacobian reads. `ε[ts]` is the smoothing of the kernel. `scratch` is the
+evaluation, which the Jacobian reads. `ε[ts]` is the smoothing of the rows. `scratch` is the
 solve column of the κ computation. `x_factor[ts]` is the state at which the last Newton
 factor was built; κ is evaluated there. `pv_held` marks the rows that the PV-bus rule holds. `no_authority` marks the rows (also in `pv_held`) that
 the gain check holds because `∂y/∂u` is zero; the refresh checks them again.
-`ε_fixed[ts]` stops the hook from changing `ε[ts]`. `release_pending[ts]` is true until the hook
-releases the rows. `ε_start` and `release_start` save the engine state at the start
+`release_pending[ts]` is true until the hook
+releases the rows. `release_start` saves the engine state at the start
 of a Newton call, for the cold restart. `groups[g]` is a set of co-located rows (see
 `ControlGroup`) and `ξ[g, ts]` is its coordinator. `row_group[row]` is the group of `row`, or 0.
 `tap_held[row]` marks a voltage tap that a conflict holds at `u0`. `u_slope[row, ts]` is
 `∂u/∂ξ` of a group member at the last residual evaluation. `member_rails[:, row, ts]` holds
 `(u_lo, u_hi, ∂u_lo/∂Vt, ∂u_hi/∂Vt)` of a group member at that evaluation, and `ξ_eval[g, ts]`
 holds the `ξ` of that evaluation. `epsilon_continuations[ts]` counts the ε-continuation
-fallbacks of the solve. `band_target` is fixed at build time. `latched[row, ts]` marks a row that
-`BandMidpoint` moved to the band midpoint, and `latched_start` saves it for the cold restart.
+fallbacks of the solve. `band_midpoint` is fixed at build time: it is true for the
+`BandMidpoint` target. `latched[row, ts]` marks a row that `BandMidpoint` moved to the band
+midpoint, and `latched_start` saves it for the cold restart.
 `band_pinned[row, ts]` marks a row whose regulated bus the Q-limit loop flipped. Its band is the
 point `band_pin[row, ts]`, the generator setpoint. `u_hold[row, ts]` is the value a held row keeps:
 `u0`, or the value of the last Q-limit round in a later round.
@@ -58,7 +59,6 @@ mutable struct InnerControlSet
     u::Matrix{Float64}
     y::Matrix{Float64}
     tail_offset::Int
-    kernel::InnerControlKernel
     held::Matrix{Bool}
     dr::Array{Float64, 3}
     u_eval::Matrix{Float64}
@@ -66,9 +66,7 @@ mutable struct InnerControlSet
     scratch::Matrix{Float64}
     pv_held::Matrix{Bool}
     no_authority::Matrix{Bool}
-    ε_fixed::Vector{Bool}
     release_pending::Vector{Bool}
-    ε_start::Vector{Float64}
     release_start::Vector{Bool}
     groups::Vector{ControlGroup}
     ξ::Matrix{Float64}
@@ -78,7 +76,7 @@ mutable struct InnerControlSet
     member_rails::Array{Float64, 3}
     ξ_eval::Matrix{Float64}
     epsilon_continuations::Vector{Int}
-    band_target::BandTarget
+    band_midpoint::Bool
     latched::Matrix{Bool}
     latched_start::Matrix{Bool}
     band_pinned::Matrix{Bool}
@@ -109,7 +107,6 @@ function InnerControlSet()
         zeros(0, 0),
         zeros(0, 0),
         0,
-        SmoothedBoxMCP(),
         zeros(Bool, 0, 0),
         zeros(4, 0, 0),
         zeros(0, 0),
@@ -118,8 +115,6 @@ function InnerControlSet()
         zeros(Bool, 0, 0),
         zeros(Bool, 0, 0),
         Bool[],
-        Bool[],
-        Float64[],
         Bool[],
         ControlGroup[],
         zeros(0, 0),
@@ -129,7 +124,7 @@ function InnerControlSet()
         zeros(4, 0, 0),
         zeros(0, 0),
         Int[],
-        BandEdge(),
+        false,
         zeros(Bool, 0, 0),
         zeros(Bool, 0, 0),
         zeros(Bool, 0, 0),
@@ -217,11 +212,12 @@ function _row_band(set::InnerControlSet, k::Int, ts::Int)::Tuple{Float64, Float6
 end
 
 """Latch each unlatched, free row whose regulated value is out of band. Return `true` when a row
-latched. `BandEdge` never latches. A held row (`pv_held`, which includes a conflicting tap and a
-row without authority) never latches."""
-_update_latches!(::BandEdge, ::InnerControlSet, ::Int) = false
-
-function _update_latches!(::BandMidpoint, set::InnerControlSet, ts::Int)::Bool
+latched. `BandEdge` never latches (`band_midpoint` is false). A held row (`pv_held`, which
+includes a conflicting tap and a row without authority) never latches."""
+function _update_latches!(set::InnerControlSet, ts::Int)::Bool
+    if !set.band_midpoint
+        return false
+    end
     changed = false
     for (k, row) in enumerate(set.rows)
         y = set.y[k, ts]
@@ -238,7 +234,6 @@ function _size_inner_control_set!(
     data,
     rows::Vector{ControlRow},
     offsets::GroupOffsets,
-    kernel::InnerControlKernel,
 )
     n_rows = length(rows)
     n_ts = size(data.bus_type, 2)
@@ -250,7 +245,6 @@ function _size_inner_control_set!(
     set.u = zeros(n_rows, n_ts)
     set.y = zeros(n_rows, n_ts)
     set.tail_offset = control_tail_offset(data, get_dc_network(data))
-    set.kernel = kernel
     set.held = zeros(Bool, n_rows, n_ts)
     set.dr = zeros(4, n_rows, n_ts)
     set.u_eval = zeros(n_rows, n_ts)
@@ -258,9 +252,7 @@ function _size_inner_control_set!(
     set.scratch = zeros(0, n_ts)
     set.pv_held = zeros(Bool, n_rows, n_ts)
     set.no_authority = zeros(Bool, n_rows, n_ts)
-    set.ε_fixed = zeros(Bool, n_ts)
     set.release_pending = zeros(Bool, n_ts)
-    set.ε_start = zeros(n_ts)
     set.release_start = zeros(Bool, n_ts)
     set.groups = ControlGroup[]
     set.ξ = zeros(0, n_ts)
@@ -398,14 +390,13 @@ function _fill_inner_control_set!(
     set::InnerControlSet,
     data,
     cd::ControlledDeviceSet,
-    kernel::InnerControlKernel,
 )
     rows = ControlRow[_control_row(i, d) for (i, d) in enumerate(cd.voltage_taps)]
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.flow_taps)))
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.phase_shifters)))
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.shunts)))
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.facts)))
-    _size_inner_control_set!(set, data, rows, GroupOffsets(cd), kernel)
+    _size_inner_control_set!(set, data, rows, GroupOffsets(cd))
     _set_control_groups!(set, data)
     n_buses, n_ts = size(data.bus_type)
     # `state_tail_length` reads `set.rows`, so the solve column is sized after the rows are set.
@@ -419,7 +410,7 @@ function _fill_inner_control_set!(
 end
 
 # No devices: the set stays empty.
-_fill_inner_control_set!(::InnerControlSet, data, ::Nothing, ::InnerControlKernel) = nothing
+_fill_inner_control_set!(::InnerControlSet, data, ::Nothing) = nothing
 
 """Fill `data.inner_control` from the controlled devices when the engine is active for `pf`. Call it after the DC network is built, because the tail offset
 depends on it."""
@@ -429,12 +420,14 @@ function build_inner_control_set!(data, pf)
             data.inner_control,
             data,
             data.controlled_devices,
-            get_control_kernel(pf),
         )
-        data.inner_control.band_target = get_band_target(pf)
+        data.inner_control.band_midpoint = _is_band_midpoint(get_band_target(pf))
     end
     return
 end
+
+_is_band_midpoint(::BandEdge) = false
+_is_band_midpoint(::BandMidpoint) = true
 
 """`true` when `|V|` is a free state at bus `b`: a PQ bus."""
 function _has_vm_state(data, b::Int, ts::Int)
@@ -452,13 +445,4 @@ control_tail_length(data) = maximum(data.inner_control.tail_slot; init = 0)
 """`x`-index offset of the control band: `[bus block][LCC][VSC]` come first."""
 function control_tail_offset(data, dcn)
     return 2 * size(data.bus_type, 1) + 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn)
-end
-
-"""Kernel of the row evaluation at time step `ts`. The continuation solves fix `ε` and need the
-smoothed kernel. `set.kernel` is shared by parallel time steps, so a solve never assigns it."""
-function _row_kernel(set::InnerControlSet, ts::Int)::InnerControlKernel
-    if set.ε_fixed[ts]
-        return SmoothedBoxMCP()
-    end
-    return set.kernel
 end

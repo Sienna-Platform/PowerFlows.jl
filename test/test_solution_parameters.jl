@@ -13,7 +13,6 @@
         :check_reactive_power_limits,
         :dc_warm_start,
         :device_control,
-        :control_kernel,
         :net_interchange_control,
         :interchange_tolerance,
         :tie_definition,
@@ -145,7 +144,6 @@ end
     for (k, v) in (
         :dc_warm_start => false,
         :device_control => PF.DiscreteControl(),
-        :control_kernel => PF.SemismoothBoxMCP(),
         :band_target => PF.BandMidpoint(),
         :net_interchange_control => true,
         :interchange_tolerance => 1e-3,

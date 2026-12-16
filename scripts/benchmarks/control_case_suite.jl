@@ -420,10 +420,6 @@ const BAKEOFF_CASES = (
     "ieee14_controlled", "issue562", "psse_ACTIVSg2000_sys",
     "pti_modified_case25_v35_sys", "psse_14_tap_correction_test_system",
 )
-const BAKEOFF_KERNELS = (
-    ("smoothed", PF.SmoothedBoxMCP()),
-    ("semismooth", PF.SemismoothBoxMCP()),
-)
 const BAKEOFF_SOLVERS = (
     ("NR", PF.NewtonRaphsonACPowerFlow),
     ("TR", PF.TrustRegionACPowerFlow),
@@ -434,7 +430,7 @@ const BAKEOFF_FORMULATIONS = (
     ("mixed", PF.ACMixedPowerFlow),
 )
 const BAKEOFF_COLUMNS = (
-    :case, :kernel, :solver, :formulation, :ok, :nr_iterations, :numeric_refactors,
+    :case, :solver, :formulation, :ok, :nr_iterations, :numeric_refactors,
     :sensitivity_refactors, :factorizations, :repivots, :lean_rejects, :kkt_violations,
     :fallback_ran, :timed_failed, :wall_ms,
 )
@@ -443,15 +439,15 @@ const BAKEOFF_COLUMNS = (
 function kkt_violations(data, ts::Int, tol::Float64)
     n = 0
     for r in PF._kkt_rows(data, ts)
-        res = PF.eval_control_row(PF.SemismoothBoxMCP(), r.u, r.y, r.y_lo,
+        res = PF.eval_control_row(r.u, r.y, r.y_lo,
             r.y_hi, r.u_lo, r.u_hi, r.u0, r.κ, 0.0)[1]
         n += Int(abs(res) > tol * max(1.0, abs(r.κ)))
     end
     return n
 end
 
-function _bakeoff_params(kw0, extra, kernel)
-    return merge(kw0, extra, (; solution_parameters = PF.SolutionParameters(; control_kernel = kernel)))
+function _bakeoff_params(kw0, extra)
+    return merge(kw0, extra)
 end
 
 function _bakeoff_first_run(F, S, sys, kw)
@@ -479,9 +475,9 @@ end
 """
     kernel_bakeoff(; cases = BAKEOFF_CASES, reps = 5, out = "")
 
-Run the `cont+qlim` config of `run_suite` on each case for each kernel, solver (NR, TR, LM) and
+Run the `cont+qlim` config of `run_suite` on each case for each solver (NR, TR, LM) and
 formulation (polar, rectangular, mixed). Return one `NamedTuple` per row with the fields
-`case, kernel, solver, formulation, ok, nr_iterations, numeric_refactors,
+`case, solver, formulation, ok, nr_iterations, numeric_refactors,
 sensitivity_refactors, factorizations, repivots, lean_rejects, kkt_violations, fallback_ran,
 wall_ms`. Counts come from the first run on a fresh `data`; `wall_ms`
 is the median of `reps` runs with ±1% load perturbation. Print the table, and write it as Markdown to
@@ -502,11 +498,10 @@ function kernel_bakeoff(;
         else
             case_kwargs(String(key))
         end
-        for (kernel_label, kernel) in BAKEOFF_KERNELS,
-            (solver_label, S) in BAKEOFF_SOLVERS,
+        for (solver_label, S) in BAKEOFF_SOLVERS,
             (form_label, F) in BAKEOFF_FORMULATIONS
 
-            kw = _bakeoff_params(kw0, extra, kernel)
+            kw = _bakeoff_params(kw0, extra)
             rng = Random.MersenneTwister(1234)
             row = with_logger(QUIET) do
                 scale_loads!(sys, base, 1.0)
@@ -516,7 +511,7 @@ function kernel_bakeoff(;
                     _bakeoff_timed_run(F, S, sys, kw)
                 end for _ in 1:reps]
                 merge(
-                    (; case = String(key), kernel = kernel_label, solver = solver_label,
+                    (; case = String(key), solver = solver_label,
                         formulation = form_label),
                     first,
                     (; timed_failed = count(t -> !t.ok, timed),
@@ -524,8 +519,8 @@ function kernel_bakeoff(;
                 )
             end
             push!(rows, row)
-            @printf("%-32s %-10s %-2s %-11s ok=%-5s NRit=%5d fact=%5d repiv=%3d lrej=%3d kkt=%2d fb=%-5s tfail=%d wall=%9.1f ms\n",
-                row.case, row.kernel, row.solver, row.formulation, row.ok, row.nr_iterations,
+            @printf("%-32s %-2s %-11s ok=%-5s NRit=%5d fact=%5d repiv=%3d lrej=%3d kkt=%2d fb=%-5s tfail=%d wall=%9.1f ms\n",
+                row.case, row.solver, row.formulation, row.ok, row.nr_iterations,
                 row.factorizations, row.repivots, row.lean_rejects, row.kkt_violations,
                 row.fallback_ran, row.timed_failed, row.wall_ms)
             flush(stdout)

@@ -1,8 +1,3 @@
-"""Smoothing `ε` at the start of an engine solve: the smoothed kernel needs `CONTROL_EPS0`, the
-semismooth kernel has no smoothing."""
-_initial_eps(::SmoothedBoxMCP) = CONTROL_EPS0
-_initial_eps(::SemismoothBoxMCP) = 0.0
-
 # State a rolled-back trial must restore. `bus_type` is here because the inner solve's Q-limit
 # logic makes one-way PV→PQ flips. An absent VSC or LCC subsystem is carried as empty vectors,
 # which is what the restore guards test.
@@ -99,12 +94,13 @@ function _reset_control_start!(data, ts::Int, pre::ControlStateSnapshot)
     set.kappa_refresh[ts] = false
     set.f_prev[ts] = Inf
     set.latched[:, ts] .= false
+    set.ε[ts] = 0.0
     return
 end
 
 """Fallback of `_solve_with_inner_control!` after a failed Newton solve. Solve with the smoothed
-kernel at a fixed `ε` that falls from 1e-2 to 1e-8, each solve warm-started from the last. Then
-solve once with the selected kernel and `ε = 0`. On failure, log the control table of the last
+row at a fixed `ε` that falls from 1e-2 to 1e-8, each solve warm-started from the last. Then
+solve once at `ε = 0`. On failure, log the control table of the last
 iterate, restore `pre` and return `false`."""
 function _control_epsilon_continuation!(
     pf,
@@ -121,13 +117,11 @@ function _control_epsilon_continuation!(
     stage_kwargs = kwargs
     for ε in CONTROL_EPS_SCHEDULE
         set.ε[ts] = ε
-        set.ε_fixed[ts] = true
         if !_newton_with_release!(pf, data, ts; stage_kwargs...)
             return _fail_epsilon_continuation!(data, ts, pre, ε)
         end
         stage_kwargs = chained
     end
-    set.ε_fixed[ts] = false
     set.ε[ts] = 0.0
     if !_newton_with_release!(pf, data, ts; stage_kwargs...)
         return _fail_epsilon_continuation!(data, ts, pre, 0.0)
@@ -137,7 +131,6 @@ end
 
 function _fail_epsilon_continuation!(data, ts::Int, pre::ControlStateSnapshot, ε::Float64)
     set = data.inner_control
-    set.ε_fixed[ts] = false
     @error "engine: ε-continuation failed; control rows at the last iterate:\n$(_control_table(data, ts))" ts ε
     _reset_control_start!(data, ts, pre)
     return false

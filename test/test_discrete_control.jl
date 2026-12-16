@@ -92,7 +92,6 @@ end
               PF.DiscreteControl()
     end
     @test PF.get_device_control(DCPowerFlow()) === PF.LockedControl()
-    @test PF.get_control_kernel(PF.ACPolarPowerFlow()) === PF.SemismoothBoxMCP()
     @test_throws ArgumentError PF.ACPolarPowerFlow{PF.GradientDescentACPowerFlow}(;
         device_control = PF.ContinuousControl(),
     )
@@ -1463,7 +1462,7 @@ end
         row = PowerFlows.get_arc_lookup(data)[(1, 2)]
         reported_p = data.arc_active_power_flow_from_to[row, 1]
         reported_q = data.arc_reactive_power_flow_from_to[row, 1]
-        S = PowerFlows._from_side_flow(d, data, 1)
+        S = PowerFlows._from_side_flow(d, data, 1, d.current)
         @test reported_p ≈ real(S) atol = 1e-6
         @test reported_q ≈ imag(S) atol = 1e-6
     end
@@ -1629,7 +1628,7 @@ end
     @test solve_power_flow!(data)
     @test PF.get_numeric_refactor_count(data) > 0
     @test PF.get_inner_solve_count(data) == 0
-    data.solve_counters.numeric_refactors[1] = 10^6
+    data.solve_counters.counts[PF.NUMERIC_REFACTORS, 1] = 10^6
     solve_power_flow!(data)
     @test PF.get_numeric_refactor_count(data) < 10^6
 end

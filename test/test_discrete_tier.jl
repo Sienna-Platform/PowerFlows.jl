@@ -187,16 +187,15 @@ end
         residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
         m = length(rows)
         G = zeros(m, m)
-        counters = data.solve_counters
-        refactors = counters.sensitivity_refactors[1]
-        solves = counters.sensitivity_solves[1]
+        refactors = PF.get_sensitivity_refactor_count(data, 1)
+        solves = PF.get_sensitivity_solve_count(data, 1)
         @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
         c = data.polar_nr_cache[].linSolveCache
         @test m >= PF.SELECTED_SOLVE_MIN_ROWS
         @test PNM.KLUWrapper.lean_active(c)
         expected = 1
-        @test counters.sensitivity_refactors[1] == refactors
-        @test counters.sensitivity_solves[1] == solves + expected
+        @test PF.get_sensitivity_refactor_count(data, 1) == refactors
+        @test PF.get_sensitivity_solve_count(data, 1) == solves + expected
         first_solve = data.polar_nr_cache[].selected.solve[1]
         @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
         @test data.polar_nr_cache[].selected.solve[1] === first_solve
@@ -213,12 +212,11 @@ end
             residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
             m = length(rows)
             G = zeros(m, m)
-            counters = data.solve_counters
-            refactors = counters.sensitivity_refactors[1]
-            solves = counters.sensitivity_solves[1]
+            refactors = PF.get_sensitivity_refactor_count(data, 1)
+            solves = PF.get_sensitivity_solve_count(data, 1)
             @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
-            @test counters.sensitivity_refactors[1] == refactors + 1
-            @test counters.sensitivity_solves[1] == solves + m
+            @test PF.get_sensitivity_refactor_count(data, 1) == refactors + 1
+            @test PF.get_sensitivity_solve_count(data, 1) == solves + m
         end
     end
 

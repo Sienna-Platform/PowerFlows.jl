@@ -33,8 +33,9 @@ end
 
 # Explicit part of ∂S_f/∂p: V_f·conj(∂I_f/∂p) at fixed voltages.
 function _explicit_dSf(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64, p::Float64)
-    dYff, dYft, _ = _branch_dY(d, p)
-    return Vf * conj(dYff * Vf + dYft * Vt)
+    dYff, dYft, dYtf = _branch_dY(d, p)
+    dIf, _ = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
+    return Vf * conj(dIf)
 end
 
 # Polar: x[2b−1] is Vm directly, so dVm/dp = −sol[2b−1] (dx/dp = −J⁻¹·∂F/∂p).

@@ -60,14 +60,12 @@ end
 function _form_pf(
     F;
     solver = PF.NewtonRaphsonACPowerFlow,
-    kernel = PF.SmoothedBoxMCP(),
     check = false,
     kwargs...,
 )
     return F{solver}(;
         device_control = PF.ContinuousControl(),
         solution_parameters = PF.SolutionParameters(;
-            control_kernel = kernel,
             check_reactive_power_limits = check,
         ),
         kwargs...,
@@ -118,20 +116,20 @@ end
             (PF.ACMixedPowerFlow, PF.ACMixedCPBResidual, PF.ACMixedCPBJacobian),
         )
         for (label, make_sys) in cases,
-            kernel in (PF.SmoothedBoxMCP(), PF.SemismoothBoxMCP()),
+            ε in (1e-4, 0.0),
             (F, R, J) in formulations
 
-            data = PF.PowerFlowData(_form_pf(F; kernel = kernel), make_sys())
+            data = PF.PowerFlowData(_form_pf(F), make_sys())
             set = PF.get_inner_control(data)
             @test !isempty(set.rows)
-            set.ε[1] = 1e-4
+            set.ε[1] = ε
             Random.seed!(11)
             x0 = PF.calculate_x0(data, 1)
             x0 .+= 1e-3 .* randn(length(x0))
             if label == "two FACTS group" || label == "non-adjacent group"
                 x0[set.tail_offset + 1] = 0.7
             end
-            @testset "$label, $(nameof(F)), $(typeof(kernel))" begin
+            @testset "$label, $(nameof(F)), ε = $ε" begin
                 @test _form_fd_error(data, x0, 1, R, J) <= 1e-6
                 set.held[:, 1] .= true
                 @test _form_fd_error(data, x0, 1, R, J) <= 1e-6
@@ -396,7 +394,7 @@ function _band_target_solve(F, target, sys)
     )
     data = PF.PowerFlowData(pf, sys)
     @test PF.get_band_target(pf) === target
-    @test data.inner_control.band_target === target
+    @test data.inner_control.band_midpoint == PF._is_band_midpoint(target)
     @test PF.solve_power_flow!(data)
     return data, data.bus_magnitude[PF.get_bus_lookup(data)[9], 1]
 end
@@ -446,7 +444,7 @@ function _form_release_kappa(F, make_sys)
     fset.pv_held[:, 1] .= set.pv_held[:, 1]
     fset.u[:, 1] .= set.u_hold[:, 1]
     fset.ξ[:, 1] .= 0.5
-    fset.ε[1] = PF.CONTROL_EPS0
+    fset.ε[1] = 1e-5
     @test PF._fresh_control_kappa!(pf, fresh, 1)
     return set.κ[:, 1], fset.κ[:, 1]
 end

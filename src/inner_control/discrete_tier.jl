@@ -164,7 +164,7 @@ function _tier_factor!(residual::ACPowerFlowResidual, Jv, data, ts::Int)
 end
 
 function _tier_factor!(residual, Jv, data, ts::Int)
-    return _local_tier_factor!(Jv, data, ts)
+    return _fresh_klu_factor!(Jv, data, ts)
 end
 
 function _tier_factor!(
@@ -177,15 +177,15 @@ function _tier_factor!(
     c = entry.linSolveCache
     _resume_lean!(c)
     _align_lean_plan!(c, entry.lean, view(data.bus_type, :, ts))
-    _count_numeric_refactor!(data, ts)
+    _count!(data, NUMERIC_REFACTORS, ts)
     try
         PNM.numeric_refactor!(c, Jv)
         PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
         # The pivot order of the last Newton factor can put a zero on a pinned row.
-        _count_numeric_refactor!(data, ts)
-        _count_repivot!(data, ts)
+        _count!(data, NUMERIC_REFACTORS, ts)
+        _count!(data, REPIVOTS, ts)
         _repivot!(c, Jv)
         PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
     end
@@ -193,13 +193,18 @@ function _tier_factor!(
 end
 
 function _tier_factor!(residual::ACPowerFlowResidual, Jv, data, ts::Int, ::Any)
-    return _local_tier_factor!(Jv, data, ts)
+    return _fresh_klu_factor!(Jv, data, ts)
 end
 
-function _local_tier_factor!(Jv, data, ts::Int)
+function _fresh_klu_symbolic(Jv)
     c = make_linear_solver_cache(resolve_linear_solver_backend("KLU"), Jv)
     symbolic_factor!(c, Jv)
-    _count_sensitivity_refactor!(data, ts)
+    return c
+end
+
+function _fresh_klu_factor!(Jv, data, ts::Int)
+    c = _fresh_klu_symbolic(Jv)
+    _count!(data, SENSITIVITY_REFACTORS, ts)
     numeric_refactor!(c, Jv)
     PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
     return c
@@ -243,7 +248,7 @@ end
 # Regulated value of row `k` at the final state for the actuator value `u`.
 function _row_y(data, set::InnerControlSet, k::Int, u::Float64, ts::Int)::Float64
     d = _row_device(data.controlled_devices, set.offsets, k)
-    return _final_y(regulated_quantity(d), d, set.rows[k], data, ts, u)
+    return _measure(regulated_quantity(d), d, data, ts, u)
 end
 
 # Rows in the order that the prediction rule and the failure rule use: the gap to the nearest

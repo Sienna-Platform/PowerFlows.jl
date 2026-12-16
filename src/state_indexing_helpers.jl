@@ -47,6 +47,24 @@ function area_tail_offset(data::ACPowerFlowData, dcn::DCNetwork)
     return control_tail_offset(data, dcn) + control_tail_length(data)
 end
 
+"""Write the control tail of `x` from column `time_step`: the held setting `u` of each inner-engine
+row, or `ξ` for a group slot. Return the number of slots written."""
+function _fill_control_tail!(x::Vector{Float64}, set, time_step::Int)
+    n = 0
+    for row in eachindex(set.rows)
+        g = set.row_group[row]
+        slot = set.tail_offset + set.tail_slot[row]
+        if iszero(g)
+            x[slot] = set.u[row, time_step]
+            n += 1
+        elseif row == first(set.groups[g].members)
+            x[slot] = set.ξ[g, time_step]
+            n += 1
+        end
+    end
+    return n
+end
+
 """Update state vector based on values of fields of data.
 
 The REF/PV power slots hold the *net* injection `P_gen - P_load_total`, where
@@ -106,18 +124,7 @@ function update_state!(x::Vector{Float64},
         x[state_variable_count] = dcn.node_vdc[k, time_step]
         state_variable_count += 1
     end
-    # Control tail: the held setting of each inner-engine row, or `ξ` for a group slot.
-    set = data.inner_control
-    for row in eachindex(set.rows)
-        g = set.row_group[row]
-        if iszero(g)
-            x[set.tail_offset + set.tail_slot[row]] = set.u[row, time_step]
-            state_variable_count += 1
-        elseif row == first(set.groups[g].members)
-            x[set.tail_offset + set.tail_slot[row]] = set.ξ[g, time_step]
-            state_variable_count += 1
-        end
-    end
+    state_variable_count += _fill_control_tail!(x, data.inner_control, time_step)
     # Area-interchange tail (ΔP_a): mirrored on `delta_p` every residual evaluation and
     # read back here (time-step indexed, like the LCC/VSC tails above) so a warm re-solve
     # resumes from the converged ΔP_a instead of resetting to 0.

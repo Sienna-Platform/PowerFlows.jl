@@ -222,7 +222,7 @@ end
     slot = d.worker_slots[2]
     @test !isnothing(slot.polar_nr_cache[])
     @test_throws Exception PF._solve_columns!(
-        fill(false, 8), [PF.QLimitViolation[] for _ in 1:8],
+        [PF.ColumnResult(false, PF.QLimitViolation[]) for _ in 1:8],
         PF._column_worker(d, 1:8, slot),
         d.pf, 1:8, 5:99,
         PF.resolve_linear_solver_backend("KLU"), (;); build_plan = false)
