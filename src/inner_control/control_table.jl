@@ -51,11 +51,11 @@ function _kkt_rows(data, ts::Int)::Vector{KKTRow}
     for k in eachindex(set.rows)
         g = set.row_group[k]
         if iszero(g)
-            if (!set.pv_held[k, ts] || set.no_authority[k, ts]) && !set.pinned[k, ts]
+            if set.hold[k, ts] != ROW_HELD && !set.pinned[k, ts]
                 push!(out, _kkt_row(data, k, set.u[k, ts], set.u0[k, ts], false, ts))
             end
         elseif k == first(set.groups[g].members) &&
-               (!_group_all_pv_held(set, g, ts) || set.no_authority[k, ts]) &&
+               (!_group_all_held(set, g, ts) || set.hold[k, ts] == ROW_NO_AUTHORITY) &&
                !set.group_pinned[g, ts]
             push!(out, _kkt_row(data, k, set.ξ[g, ts], 0.5, true, ts))
         end

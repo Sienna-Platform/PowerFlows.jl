@@ -371,7 +371,7 @@ function _plan_at_solved!(
     set = data.inner_control
     saved_dr = [set.dr[:, k, time_step] for k in eachindex(set.rows)]
     for k in eachindex(set.rows)
-        if _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+        if _structural_hold(data, set, k, time_step) != ROW_FREE
             set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
         end
     end
@@ -2073,11 +2073,10 @@ function _plan_rect_mixed_at_solved!(
     solved_types = copy(column)
     copyto!(column, start_types)
     set = data.inner_control
-    saved_held = copy(view(set.held, :, time_step))
-    saved_dr = copy(set.dr)
+    saved_hold = copy(view(set.hold, :, time_step))
+    saved_dr = copy(view(set.dr, :, :, time_step))
     for k in eachindex(set.rows)
-        set.held[k, time_step] =
-            _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+        set.hold[k, time_step] = _structural_hold(data, set, k, time_step)
     end
     try
         Jv = _solved_jacobian(pf, data, time_step).Jv
@@ -2095,8 +2094,8 @@ function _plan_rect_mixed_at_solved!(
         end
     finally
         copyto!(column, solved_types)
-        copyto!(set.dr, saved_dr)
-        set.held[:, time_step] .= saved_held
+        set.dr[:, :, time_step] .= saved_dr
+        set.hold[:, time_step] .= saved_hold
     end
     return
 end

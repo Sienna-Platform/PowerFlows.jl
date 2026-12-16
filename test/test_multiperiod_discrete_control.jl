@@ -319,8 +319,8 @@ end
                 PowerFlows.get_controlled_device_results(ref).final[1]; atol = 1e-6)
             @test PF.get_q_limit_round_count(data, t) ==
                   PF.get_q_limit_round_count(ref, 1)
-            @test data.solve_counters.inner_solves[t] ==
-                  ref.solve_counters.inner_solves[1]
+            @test data.solve_counters.counts[PF.INNER_SOLVES, t] ==
+                  ref.solve_counters.counts[PF.INNER_SOLVES, 1]
 
             # Absolute values: the heavy step (scale 4) flips PV to PQ at the Q bound and
             # rails the shunt; the other steps stay PV with the bus-3 voltage at the band.

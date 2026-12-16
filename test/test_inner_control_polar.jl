@@ -63,7 +63,7 @@
             x0 = PF.calculate_x0(data, 1)
             x0 .+= 1e-3 .* randn(length(x0))
             @test _fd_jacobian_error(data, x0, 1) <= 1e-6
-            set.held[:, 1] .= true
+            set.release_pending[1] = true
             @test _fd_jacobian_error(data, x0, 1) <= 1e-6
         end
     end
@@ -111,7 +111,7 @@
             x0 .+= 1e-3 .* randn(length(x0))
             @testset "$label, ε = $ε" begin
                 @test _fd_jacobian_error(data, x0, 1) <= 1e-6
-                set.held[:, 1] .= true
+                set.release_pending[1] = true
                 @test _fd_jacobian_error(data, x0, 1) <= 1e-6
             end
         end
@@ -223,7 +223,7 @@ end
     @testset "engine: a start that solves the held system still regulates" begin
         pf = _engine_pf()
         data = PF.PowerFlowData(pf, _engine_fixture())
-        data.inner_control.held[:, 1] .= true
+        data.inner_control.hold[:, 1] .= PF.ROW_HELD
         @test PF._newton_power_flow(pf, data, 1)
         ok = PF._solve_with_inner_control!(pf, data, 1)
         @test ok
@@ -253,7 +253,7 @@ end
         data = PF.PowerFlowData(_engine_pf(), sys)
         @test PF.solve_power_flow!(data)
         set = data.inner_control
-        @test set.pv_held[1, 1]
+        @test PF._is_held(set, 1, 1)
         @test abs(set.u[1, 1] - set.u0[1, 1]) <= 1e-10
         locked = PF.PowerFlowData(PF.ACPolarPowerFlow(), sys)
         @test PF.solve_power_flow!(locked)
@@ -338,7 +338,7 @@ end
         pf, data = _kappa_data()
         c = data.polar_nr_cache[]
         set = data.inner_control
-        rows = Int[k for k in eachindex(set.rows) if !set.pv_held[k, 1]]
+        rows = Int[k for k in eachindex(set.rows) if !PF._is_held(set, k, 1)]
         m = length(rows)
         X_p = Matrix{Float64}(undef, m, m)
         PF._plain_adjoint!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
@@ -362,7 +362,7 @@ end
         pf, data = _kappa_data()
         c = data.polar_nr_cache[]
         set = data.inner_control
-        rows = Int[k for k in eachindex(set.rows) if !set.pv_held[k, 1]]
+        rows = Int[k for k in eachindex(set.rows) if !PF._is_held(set, k, 1)]
         m = length(rows)
         X_p = Matrix{Float64}(undef, m, m)
         PF._plain_adjoint!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
@@ -393,18 +393,16 @@ end
         PF._refresh_u0!(set, data.controlled_devices, 1)
         set.u[:, 1] .= view(set.u0, :, 1)
         for k in eachindex(set.rows)
-            set.pv_held[k, 1] = PF._hold_device_row(data, set.rows[k], 1)
+            set.hold[k, 1] = PF._structural_hold(data, set, k, 1)
         end
-        set.held[:, 1] .= true
         set.release_pending[1] = true
         x0 = PF.calculate_x0(data, 1)
-        held, u = copy(set.held[:, 1]), copy(set.u[:, 1])
+        u = copy(set.u[:, 1])
         ε, pending = set.ε[1], set.release_pending[1]
         PF._save_inner_control_start!(data, 1)
         @test PF._newton_power_flow(pf, data, 1)
         PF._rearm_inner_control!(data, 1)
         PF._write_inner_control_tail!(data, x0, 1)
-        @test set.held[:, 1] == held
         @test set.u[:, 1] == u
         @test set.ε[1] == ε
         @test set.release_pending[1] == pending
@@ -417,20 +415,19 @@ end
     pf = _engine_pf()
     data = PF.PowerFlowData(pf, _engine_fixture())
     set = data.inner_control
-    set.pv_held[:, 1] .= false
-    set.no_authority[:, 1] .= false
-    set.held[:, 1] .= true
-    set.u_hold[:, 1] .= 0.25
+    set.hold[:, 1] .= PF.ROW_HELD
+    set.u_fix[:, 1] .= 0.25
     PF._save_inner_control_start!(data, 1)
-    set.pv_held[:, 1] .= true
-    set.no_authority[:, 1] .= true
-    set.held[:, 1] .= false
-    set.u_hold[:, 1] .= 0.75
+    set.hold[:, 1] .= PF.ROW_NO_AUTHORITY
+    set.u_fix[:, 1] .= 0.75
     PF._rearm_inner_control!(data, 1)
-    @test !any(view(set.pv_held, :, 1))
-    @test !any(view(set.no_authority, :, 1))
-    @test all(view(set.held, :, 1))
-    @test all(==(0.25), view(set.u_hold, :, 1))
+    @test all(==(PF.ROW_HELD), view(set.hold, :, 1))
+    @test all(==(0.25), view(set.u_fix, :, 1))
+    set.pinned[1, 1] = true
+    set.u_fix[1, 1] = 0.5
+    PF._rearm_inner_control!(data, 1)
+    @test set.u_fix[1, 1] == 0.5
+    @test all(==(0.25), view(set.u_fix, 2:size(set.u_fix, 1), 1))
 end
 
 @testset "inner control polar area relax" begin
@@ -458,7 +455,7 @@ end
         @test ok_engine && ok_locked
         @test !isempty(get(data.area_interchange.relaxed, 1, []))
         @test PF.control_tail_length(data) == 1
-        @test !data.inner_control.pv_held[1, 1]
+        @test !PF._is_held(data.inner_control, 1, 1)
         @test data.inner_control.κ[1, 1] != 1.0
         @test length(data.inner_control.scratch[:, 1]) >=
               2 * size(data.bus_type, 1) + PF.control_tail_length(data)
@@ -481,16 +478,15 @@ end
 function _control_root_violations(pf, data, ts::Int; tol = 1e-6)
     set = data.inner_control
     stored = PF._kkt_rows(data, ts)
-    saved = (copy(set.κ), copy(set.held), copy(set.pv_held), copy(set.no_authority))
-    set.held .= true
+    saved = (copy(set.κ), copy(set.hold), set.release_pending[ts])
+    set.release_pending[ts] = true
     fresh = try
         @test PF._fresh_control_kappa!(pf, data, ts)
         PF._kkt_rows(data, ts)
     finally
         set.κ .= saved[1]
-        set.held .= saved[2]
-        set.pv_held .= saved[3]
-        set.no_authority .= saved[4]
+        set.hold .= saved[2]
+        set.release_pending[ts] = saved[3]
     end
     bad = String[]
     for (s, r) in zip(stored, fresh)
@@ -773,7 +769,6 @@ end
         @testset "ξ = $ξ" for ξ in (0.7, 1.05, -0.05)
             data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
             set = data.inner_control
-            set.held[:, 1] .= false
             set.ε[1] = 1e-3
             x0 = PF.calculate_x0(data, 1)
             slot = set.tail_offset + 1
@@ -810,7 +805,6 @@ end
         PSY.set_remote_regulated_bus!(sa, PSY.get_bus(sys, 13))
         data = PF.PowerFlowData(_engine_pf(), sys)
         set = data.inner_control
-        set.held[:, 1] .= false
         set.ε[1] = 1e-3
         lookup = PF.get_bus_lookup(data)
         @test !(lookup[13] in data.neighbors[lookup[10]])
@@ -864,7 +858,7 @@ end
             @test PF._group_member_actuator(grp, k, 0.5, set, 1)[1] ≈
                   set.u0[grp.members[k], 1]
         end
-        set.pv_held[rf, 1] = true
+        set.hold[rf, 1] = PF.ROW_HELD
         for ξ in (0.0, 0.3, 0.5, 0.9, 1.0)
             @test PF._group_member_actuator(grp, kf, ξ, set, 1) == (set.u0[rf, 1], 0.0)
         end
@@ -1016,8 +1010,8 @@ end
             @test PF.solve_power_flow!(data; tol = 1e-8)
             set = data.inner_control
             for k in 1:(set.offsets.flow_taps)
-                push!(held, set.pv_held[k, 1])
-                if set.pv_held[k, 1]
+                push!(held, PF._is_held(set, k, 1))
+                if PF._is_held(set, k, 1)
                     continue
                 end
                 at_rail = min(
@@ -1031,7 +1025,7 @@ end
             # A tap without authority stays held; the KKT check reports it.
             held_names = [
                 PF._control_device_name(data.controlled_devices, set, k) for
-                k in 1:(set.offsets.flow_taps) if set.pv_held[k, 1]
+                k in 1:(set.offsets.flow_taps) if PF._is_held(set, k, 1)
             ]
             @test issubset(control_residual_violations(data, 1; tol = 1e-8), held_names)
         end
@@ -1057,9 +1051,12 @@ end
         @test !failed[]
         # A failed continuation leaves the hold start, not a κ-refreshed mid-iterate value.
         @test data.inner_control.u[:, 1] == data.inner_control.u0[:, 1]
-        @test data.inner_control.u_hold[:, 1] == data.inner_control.u0[:, 1]
+        @test data.inner_control.u_fix[:, 1] == data.inner_control.u0[:, 1]
         @test iszero(PF.get_inner_control(data).ε[1])
-        @test !all(view(data.inner_control.pv_held, :, 1))
+        @test !all(
+            k -> PF._is_held(data.inner_control, k, 1),
+            eachindex(data.inner_control.rows),
+        )
         @test PF._control_epsilon_continuation!(pf, data, 1, pre)
         @test data.inner_control.epsilon_continuations[1] == 2
         @test isempty(control_residual_violations(data, 1; tol = 1e-8))
@@ -1110,15 +1107,13 @@ end
         data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
         set = data.inner_control
         pre = PF._snapshot_state(data, 1)
-        set.held[:, 1] .= false
         set.latched[:, 1] .= true
         set.release_pending[1] = false
         PF._reset_control_start!(data, 1, pre)
-        @test all(view(set.held, :, 1))
+        @test all(k -> PF._row_fixed(set, k, 1), eachindex(set.rows))
         @test !any(view(set.latched, :, 1))
         @test set.release_pending[1]
         # A failed solve after the release leaves that state; the continuation must recover.
-        set.held[:, 1] .= false
         set.latched[:, 1] .= true
         set.release_pending[1] = false
         @test PF._control_epsilon_continuation!(_engine_pf(), data, 1, pre)
@@ -1135,7 +1130,7 @@ end
         @test solve_power_flow!(data)
         set = data.inner_control
         # Held at the solved values, every stage converges with 0 iterations.
-        set.u_hold[:, 1] .= set.u[:, 1]
+        set.u_fix[:, 1] .= set.u[:, 1]
         pre = PF._snapshot_state(data, 1)
         PF._reset_control_start!(data, 1, pre)
         set.ε[1] = 1e-2
@@ -1143,24 +1138,36 @@ end
         @test set.release_pending[1]
         @test PF._control_epsilon_continuation!(pf, data, 1, pre)
         @test !set.release_pending[1]
-        @test view(set.held, :, 1) == view(set.pv_held, :, 1)
+        @test all(
+            k -> PF._row_fixed(set, k, 1) == PF._is_held(set, k, 1),
+            eachindex(set.rows),
+        )
         @test isempty(control_residual_violations(data, 1; tol = 1e-8))
     end
 
-    @testset "engine: ε-continuation start recomputes pv_held and clears no_authority" begin
+    @testset "engine: ε-continuation start recomputes hold and clears no_authority" begin
         data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
         set = data.inner_control
         pre = PF._snapshot_state(data, 1)
-        expected = [
-            PF._hold_device_row(data, set.rows[k], 1) || set.tap_held[k] for
-            k in eachindex(set.rows)
-        ]
-        set.pv_held[:, 1] .= .!expected
-        set.no_authority[:, 1] .= true
+        expected = [PF._structural_hold(data, set, k, 1) for k in eachindex(set.rows)]
+        set.hold[:, 1] .= PF.ROW_NO_AUTHORITY
         PF._reset_control_start!(data, 1, pre)
-        @test view(set.pv_held, :, 1) == expected
-        @test !any(view(set.no_authority, :, 1))
+        @test view(set.hold, :, 1) == expected
+        @test !any(==(PF.ROW_NO_AUTHORITY), view(set.hold, :, 1))
     end
+end
+
+@testset "inner control set construction" begin
+    empty_set = PF.InnerControlSet()
+    @test all(f -> isdefined(empty_set, f), fieldnames(PF.InnerControlSet))
+    data = PF.PowerFlowData(_engine_pf(), _engine_fixture())
+    set = data.inner_control
+    @test all(f -> isdefined(set, f), fieldnames(PF.InnerControlSet))
+    @test set.tail_offset == PF.control_tail_offset(data, PF.get_dc_network(data))
+    @test size(set.scratch, 1) ==
+          2 * size(data.bus_type, 1) + PF.state_tail_length(data, PF.get_dc_network(data))
+    @test all(==(PF.ROW_FREE), set.hold)
+    @test all(==(0.5), set.ξ_fix)
 end
 
 @testset "inner control polar no authority" begin
@@ -1171,8 +1178,8 @@ end
         )
         @test PF.solve_power_flow!(data)
         set = data.inner_control
-        @test all(view(set.pv_held, :, 1))
-        @test view(set.u, :, 1) == view(set.u_hold, :, 1)
+        @test all(k -> PF._is_held(set, k, 1), eachindex(set.rows))
+        @test view(set.u, :, 1) == view(set.u_fix, :, 1)
     end
 end
 
@@ -1190,12 +1197,13 @@ PF._control_step_ok(::Val{:ok}, _) = true
     data.bus_type[lookup[10], 1] = PSY.ACBusTypes.PV
     pinned = [PF._hold_device_row(data, row, 1) for row in set.rows]
     @test any(pinned) && !all(pinned)
-    set.pv_held[:, 1] .= pinned
+    structural = [PF._structural_hold(data, set, k, 1) for k in eachindex(set.rows)]
+    set.release_pending[1] = true
+    set.hold[:, 1] .= structural
     PF._hold_without_authority!(data, set, findfirst(!, pinned), 0.0, 1)
-    @test all(view(set.no_authority, :, 1))
+    @test all(==(PF.ROW_NO_AUTHORITY), view(set.hold, :, 1))
     @test PF._try_refresh_kappa!(
         data, (; Rv = zeros(1)), nothing, Val(:ok), PF.calculate_x0(data, 1), 1,
     )
-    @test !any(view(set.no_authority, :, 1))
-    @test collect(view(set.pv_held, :, 1)) == pinned
+    @test collect(view(set.hold, :, 1)) == structural
 end

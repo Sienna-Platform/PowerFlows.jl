@@ -34,8 +34,14 @@ polar/rectangular/mixed formulations. The ONLY place the tail composition is def
 state/residual sizing site calls this.
 """
 function state_tail_length(data::ACPowerFlowData, dcn::DCNetwork)
-    return 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn) +
-           control_tail_length(data) + area_tail_length(data.area_interchange)
+    return _state_tail_length(data, dcn, control_tail_length(data))
+end
+
+# `n_control` is the length of the control band.
+# The inner control set calls this while it is built.
+function _state_tail_length(data::ACPowerFlowData, dcn::DCNetwork, n_control::Int)
+    return 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn) + n_control +
+           area_tail_length(data.area_interchange)
 end
 
 """

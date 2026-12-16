@@ -131,7 +131,7 @@ end
             end
             @testset "$label, $(nameof(F)), ε = $ε" begin
                 @test _form_fd_error(data, x0, 1, R, J) <= 1e-6
-                set.held[:, 1] .= true
+                set.release_pending[1] = true
                 @test _form_fd_error(data, x0, 1, R, J) <= 1e-6
             end
         end
@@ -142,7 +142,6 @@ end
             _form_pf(PF.ACRectangularPowerFlow), _form_split_group_system(),
         )
         set = data.inner_control
-        set.held[:, 1] .= false
         set.ε[1] = 1e-3
         lookup = PF.get_bus_lookup(data)
         @test !(lookup[13] in data.neighbors[lookup[10]])
@@ -309,7 +308,7 @@ end
 
 function _form_dydu(data, pf, row)
     set = data.inner_control
-    set.held[:, 1] .= true
+    set.release_pending[1] = true
     residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
     F = lu(SparseMatrixCSC{Float64, Int}(J.Jv))
     e = zeros(size(J.Jv, 1))
@@ -440,9 +439,9 @@ function _form_release_kappa(F, make_sys)
         end
     end
     fset = fresh.inner_control
-    fset.held[:, 1] .= true
-    fset.pv_held[:, 1] .= set.pv_held[:, 1]
-    fset.u[:, 1] .= set.u_hold[:, 1]
+    fset.release_pending[1] = true
+    fset.hold[:, 1] .= set.hold[:, 1]
+    fset.u[:, 1] .= set.u_fix[:, 1]
     fset.ξ[:, 1] .= 0.5
     fset.ε[1] = 1e-5
     @test PF._fresh_control_kappa!(pf, fresh, 1)

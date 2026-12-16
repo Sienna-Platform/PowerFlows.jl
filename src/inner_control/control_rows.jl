@@ -20,129 +20,99 @@ struct ControlGroup
     tiers::Vector{Int}
 end
 
+"""Hold state of a control row at one time step. `ROW_HELD`: the PV-bus rule or a tap conflict
+holds the row at `u_fix`. `ROW_NO_AUTHORITY`: the gain check holds the row at `u_fix` because
+`∂y/∂u` is zero; the κ refresh checks it again."""
+@enum ControlRowHold::Int8 ROW_FREE = 0 ROW_HELD = 1 ROW_NO_AUTHORITY = 2
+
 """State of the inner control engine. The tail state and tail residual row of row `row` are at
 `tail_offset + tail_slot[row]`. All `[row, ts]` and `[bus, ts]` fields are shared by the
-parallel time-step workers, so every write must name its `ts` column. `held[row, ts]` makes a row
-an identity row. `dr` and `u_eval` hold the partials and the actuator value of the last residual
-evaluation, which the Jacobian reads. `ε[ts]` is the smoothing of the rows. `scratch` is the
-solve column of the κ computation. `x_factor[ts]` is the state at which the last Newton
-factor was built; κ is evaluated there. `pv_held` marks the rows that the PV-bus rule holds. `no_authority` marks the rows (also in `pv_held`) that
-the gain check holds because `∂y/∂u` is zero; the refresh checks them again.
-`release_pending[ts]` is true until the hook
-releases the rows. `release_start` saves the engine state at the start
-of a Newton call, for the cold restart. `groups[g]` is a set of co-located rows (see
-`ControlGroup`) and `ξ[g, ts]` is its coordinator. `row_group[row]` is the group of `row`, or 0.
-`tap_held[row]` marks a voltage tap that a conflict holds at `u0`. `u_slope[row, ts]` is
-`∂u/∂ξ` of a group member at the last residual evaluation. `member_rails[:, row, ts]` holds
-`(u_lo, u_hi, ∂u_lo/∂Vt, ∂u_hi/∂Vt)` of a group member at that evaluation, and `ξ_eval[g, ts]`
-holds the `ξ` of that evaluation. `epsilon_continuations[ts]` counts the ε-continuation
-fallbacks of the solve. `band_midpoint` is fixed at build time: it is true for the
-`BandMidpoint` target. `latched[row, ts]` marks a row that `BandMidpoint` moved to the band
-midpoint, and `latched_start` saves it for the cold restart.
+parallel time-step workers, so every write must name its `ts` column. `rows`, `offsets`,
+`groups`, `row_group`, `tail_slot`, `tail_offset`, `tap_held` and `band_midpoint` are fixed at
+build time. `band_midpoint` is true for the `BandMidpoint` target.
+
+A row is fixed (`_row_fixed`) when it is pinned, when `release_pending[ts]` is true, or when
+`hold[row, ts]` is not `ROW_FREE`. A fixed row is an identity row `r = u - u_fix[row, ts]`.
+`hold` is the PV-bus rule, a tap conflict (`tap_held[row]` marks a voltage tap that a conflict
+holds), or the gain check. `pinned[row, ts]` pins a row for the discrete tier and persists across
+solves. `u_fix[row, ts]` is the value of a fixed row: `u0`, the value of the last Q-limit round
+in a later round, or the pin level. The κ refresh rewrites it for the free,
+unpinned rows. `group_pinned[g, ts]` pins the coordinator of a group at `ξ_fix[g, ts]`, which is
+0.5 for an unpinned group.
+
+`dr` and `u_eval` hold the partials and the actuator value of the last residual evaluation, which
+the Jacobian reads. `ε[ts]` is the smoothing of the rows. `scratch` is the solve column of the κ
+computation. `x_factor[ts]` is the state at which the last Newton factor was built; κ is
+evaluated there. `release_pending[ts]` is true until the hook releases the rows. `release_start`
+saves it at the start of a Newton call, for the cold restart. `groups[g]` is a set of co-located
+rows (see `ControlGroup`) and `ξ[g, ts]` is its coordinator. `row_group[row]` is the group of
+`row`, or 0. `u_slope[row, ts]` is `∂u/∂ξ` of a group member at the last residual evaluation.
+`member_rails[:, row, ts]` holds `(u_lo, u_hi, ∂u_lo/∂Vt, ∂u_hi/∂Vt)` of a group member at that
+evaluation, and `ξ_eval[g, ts]` holds the `ξ` of that evaluation. `epsilon_continuations[ts]`
+counts the ε-continuation fallbacks of the solve. `latched[row, ts]` marks a row that
+`BandMidpoint` moved to the band midpoint, and `latched_start` saves it for the cold restart.
 `band_pinned[row, ts]` marks a row whose regulated bus the Q-limit loop flipped. Its band is the
-point `band_pin[row, ts]`, the generator setpoint. `u_hold[row, ts]` is the value a held row keeps:
-`u0`, or the value of the last Q-limit round in a later round.
-`kappa_refresh[ts]` is true from the release of the rows until the hook computes κ again near the
-solution, and `refresh_start` saves it for the cold restart. `pv_held_start`,
-`no_authority_start`, `held_start` and `u_hold_start` save the row hold state for the cold
-restart. `f_prev[ts]` is the lowest residual norm of the solve, while the rows wait for release.
-`pinned[row, ts]` and `pin_level[row, ts]` pin a row to a level for the discrete tier, and
-`group_pinned[g, ts]` and `group_pin[g, ts]` pin the coordinator of a group. A pinned row
-has `r = u - level`. A pinned group member stays at its pin level.
-`tail_slot`, `groups`, `row_group` and `tap_held` are fixed at build time."""
+point `band_pin[row, ts]`, the generator setpoint. `kappa_refresh[ts]` is true from the release
+of the rows until the hook computes κ again near the solution, and `refresh_start` saves it for
+the cold restart. `hold_start` and `u_fix_start` save the row hold state and the fixed values for
+the cold restart. `f_prev[ts]` is the lowest residual norm of the solve, while the rows wait for
+release.
+
+The inner constructor leaves every field undefined. `_size_inner_control_set!` assigns each
+field once."""
 mutable struct InnerControlSet
+    # Fixed at build time.
     rows::Vector{ControlRow}
     offsets::GroupOffsets
+    groups::Vector{ControlGroup}
+    row_group::Vector{Int}
     tail_slot::Vector{Int}
+    tail_offset::Int
+    tap_held::Vector{Bool}
+    band_midpoint::Bool
+    # Indexed [row, ts].
     u0::Matrix{Float64}
     κ::Matrix{Float64}
     u::Matrix{Float64}
     y::Matrix{Float64}
-    tail_offset::Int
-    held::Matrix{Bool}
-    dr::Array{Float64, 3}
     u_eval::Matrix{Float64}
-    ε::Vector{Float64}
-    scratch::Matrix{Float64}
-    pv_held::Matrix{Bool}
-    no_authority::Matrix{Bool}
-    release_pending::Vector{Bool}
-    release_start::Vector{Bool}
-    groups::Vector{ControlGroup}
-    ξ::Matrix{Float64}
-    tap_held::Vector{Bool}
-    row_group::Vector{Int}
     u_slope::Matrix{Float64}
+    dr::Array{Float64, 3}
     member_rails::Array{Float64, 3}
-    ξ_eval::Matrix{Float64}
-    epsilon_continuations::Vector{Int}
-    band_midpoint::Bool
+    hold::Matrix{ControlRowHold}
+    hold_start::Matrix{ControlRowHold}
+    pinned::Matrix{Bool}
+    u_fix::Matrix{Float64}
+    u_fix_start::Matrix{Float64}
     latched::Matrix{Bool}
     latched_start::Matrix{Bool}
     band_pinned::Matrix{Bool}
     band_pin::Matrix{Float64}
-    u_hold::Matrix{Float64}
-    x_factor::Vector{Vector{Float64}}
+    # Indexed [group, ts].
+    ξ::Matrix{Float64}
+    ξ_eval::Matrix{Float64}
+    group_pinned::Matrix{Bool}
+    ξ_fix::Matrix{Float64}
+    # Indexed [ts].
+    ε::Vector{Float64}
+    f_prev::Vector{Float64}
+    release_pending::Vector{Bool}
+    release_start::Vector{Bool}
     kappa_refresh::Vector{Bool}
     refresh_start::Vector{Bool}
-    f_prev::Vector{Float64}
-    pv_held_start::Matrix{Bool}
-    no_authority_start::Matrix{Bool}
-    held_start::Matrix{Bool}
-    u_hold_start::Matrix{Float64}
-    pinned::Matrix{Bool}
-    pin_level::Matrix{Float64}
-    group_pinned::Matrix{Bool}
-    group_pin::Matrix{Float64}
-end
+    epsilon_continuations::Vector{Int}
+    scratch::Matrix{Float64}
+    x_factor::Vector{Vector{Float64}}
 
-"""An empty set: the engine is off."""
-function InnerControlSet()
-    return InnerControlSet(
-        ControlRow[],
-        GroupOffsets(0, 0, 0, 0, 0),
-        Int[],
-        zeros(0, 0),
-        zeros(0, 0),
-        zeros(0, 0),
-        zeros(0, 0),
-        0,
-        zeros(Bool, 0, 0),
-        zeros(4, 0, 0),
-        zeros(0, 0),
-        Float64[],
-        zeros(0, 0),
-        zeros(Bool, 0, 0),
-        zeros(Bool, 0, 0),
-        Bool[],
-        Bool[],
-        ControlGroup[],
-        zeros(0, 0),
-        Bool[],
-        Int[],
-        zeros(0, 0),
-        zeros(4, 0, 0),
-        zeros(0, 0),
-        Int[],
-        false,
-        zeros(Bool, 0, 0),
-        zeros(Bool, 0, 0),
-        zeros(Bool, 0, 0),
-        zeros(0, 0),
-        zeros(0, 0),
-        Vector{Vector{Float64}}(),
-        Bool[],
-        Bool[],
-        Float64[],
-        zeros(Bool, 0, 0),
-        zeros(Bool, 0, 0),
-        zeros(Bool, 0, 0),
-        zeros(0, 0),
-        zeros(Bool, 0, 0),
-        zeros(0, 0),
-        zeros(Bool, 0, 0),
-        zeros(0, 0),
-    )
+    # An empty set: the engine is off.
+    function InnerControlSet()
+        set = new()
+        _size_inner_control_set!(
+            set, ControlRow[], GroupOffsets(0, 0, 0, 0, 0), ControlGroup[], Bool[], 0, 0, 0,
+            false,
+        )
+        return set
+    end
 end
 
 """`true` when the solve of `pf` runs the inner control engine: a device control mode on a
@@ -212,7 +182,7 @@ function _row_band(set::InnerControlSet, k::Int, ts::Int)::Tuple{Float64, Float6
 end
 
 """Latch each unlatched, free row whose regulated value is out of band. Return `true` when a row
-latched. `BandEdge` never latches (`band_midpoint` is false). A held row (`pv_held`, which
+latched. `BandEdge` never latches (`band_midpoint` is false). A held row (`_is_held`, which
 includes a conflicting tap and a row without authority) never latches."""
 function _update_latches!(set::InnerControlSet, ts::Int)::Bool
     if !set.band_midpoint
@@ -221,66 +191,12 @@ function _update_latches!(set::InnerControlSet, ts::Int)::Bool
     changed = false
     for (k, row) in enumerate(set.rows)
         y = set.y[k, ts]
-        if !set.pv_held[k, ts] && !set.latched[k, ts] && (y < row.y_lo || y > row.y_hi)
+        if !_is_held(set, k, ts) && !set.latched[k, ts] && (y < row.y_lo || y > row.y_hi)
             set.latched[k, ts] = true
             changed = true
         end
     end
     return changed
-end
-
-function _size_inner_control_set!(
-    set::InnerControlSet,
-    data,
-    rows::Vector{ControlRow},
-    offsets::GroupOffsets,
-)
-    n_rows = length(rows)
-    n_ts = size(data.bus_type, 2)
-    set.rows = rows
-    set.offsets = offsets
-    set.tail_slot = collect(1:n_rows)
-    set.u0 = zeros(n_rows, n_ts)
-    set.κ = ones(n_rows, n_ts)
-    set.u = zeros(n_rows, n_ts)
-    set.y = zeros(n_rows, n_ts)
-    set.tail_offset = control_tail_offset(data, get_dc_network(data))
-    set.held = zeros(Bool, n_rows, n_ts)
-    set.dr = zeros(4, n_rows, n_ts)
-    set.u_eval = zeros(n_rows, n_ts)
-    set.ε = zeros(n_ts)
-    set.scratch = zeros(0, n_ts)
-    set.pv_held = zeros(Bool, n_rows, n_ts)
-    set.no_authority = zeros(Bool, n_rows, n_ts)
-    set.release_pending = zeros(Bool, n_ts)
-    set.release_start = zeros(Bool, n_ts)
-    set.groups = ControlGroup[]
-    set.ξ = zeros(0, n_ts)
-    set.tap_held = zeros(Bool, n_rows)
-    set.row_group = zeros(Int, n_rows)
-    set.u_slope = zeros(n_rows, n_ts)
-    set.member_rails = zeros(4, n_rows, n_ts)
-    for (k, row) in enumerate(rows)
-        set.member_rails[1, k, :] .= row.u_lo
-        set.member_rails[2, k, :] .= row.u_hi
-    end
-    set.ξ_eval = zeros(0, n_ts)
-    set.epsilon_continuations = zeros(Int, n_ts)
-    set.latched = zeros(Bool, n_rows, n_ts)
-    set.latched_start = zeros(Bool, n_rows, n_ts)
-    set.band_pinned = zeros(Bool, n_rows, n_ts)
-    set.band_pin = zeros(n_rows, n_ts)
-    set.u_hold = zeros(n_rows, n_ts)
-    set.kappa_refresh = zeros(Bool, n_ts)
-    set.refresh_start = zeros(Bool, n_ts)
-    set.f_prev = fill(Inf, n_ts)
-    set.pv_held_start = zeros(Bool, n_rows, n_ts)
-    set.no_authority_start = zeros(Bool, n_rows, n_ts)
-    set.held_start = zeros(Bool, n_rows, n_ts)
-    set.u_hold_start = zeros(n_rows, n_ts)
-    set.pinned = zeros(Bool, n_rows, n_ts)
-    set.pin_level = zeros(n_rows, n_ts)
-    return
 end
 
 # Priority tier of a group member row: FACTS 2, continuous shunt 3.
@@ -299,8 +215,9 @@ end
 # Rows `cluster` regulate one bus to one band. Shunts and FACTS share a coordinator. A voltage
 # tap gives way: it is held when any other row conflicts with it, and among taps only the tap
 # with the first name stays free.
-function _resolve_conflict!(groups, set::InnerControlSet, cd, cluster::Vector{Int})
-    offs = set.offsets
+function _resolve_conflict!(
+    groups, tap_held, offs::GroupOffsets, cd, cluster::Vector{Int},
+)
     taps = Int[k for k in cluster if k <= offs.flow_taps]
     devs = Int[k for k in cluster if k > offs.shunts]
     if length(devs) >= 2
@@ -311,18 +228,19 @@ function _resolve_conflict!(groups, set::InnerControlSet, cd, cluster::Vector{In
         free = taps[argmin([cd.voltage_taps[k].name for k in taps])]
     end
     for k in taps
-        set.tap_held[k] = k != free
+        tap_held[k] = k != free
     end
     return
 end
 
 """Find the groups of co-located rows. Two rows conflict when they regulate the same bus with
-the same band. Flow rows never conflict. Set `set.tap_held`."""
-function _find_control_groups(set::InnerControlSet, data)::Vector{ControlGroup}
-    cd = data.controlled_devices
-    fill!(set.tap_held, false)
+the same band. Flow rows never conflict. Return the groups and `tap_held`."""
+function _find_control_groups(
+    rows::Vector{ControlRow}, offsets::GroupOffsets, cd,
+)::Tuple{Vector{ControlGroup}, Vector{Bool}}
+    tap_held = zeros(Bool, length(rows))
     by_bus = Dict{Int, Vector{Int}}()
-    for (k, row) in enumerate(set.rows)
+    for (k, row) in enumerate(rows)
         if !iszero(row.regulated_ix)
             push!(get!(Vector{Int}, by_bus, row.regulated_ix), k)
         end
@@ -338,51 +256,110 @@ function _find_control_groups(set::InnerControlSet, data)::Vector{ControlGroup}
             cluster = Int[ks[i]]
             taken[i] = true
             for j in (i + 1):length(ks)
-                if !taken[j] && _same_band(set.rows[ks[i]], set.rows[ks[j]])
+                if !taken[j] && _same_band(rows[ks[i]], rows[ks[j]])
                     push!(cluster, ks[j])
                     taken[j] = true
                 end
             end
             if length(cluster) >= 2
-                _resolve_conflict!(groups, set, cd, cluster)
+                _resolve_conflict!(groups, tap_held, offsets, cd, cluster)
             end
         end
     end
     sort!(groups; by = g -> first(g.members))
-    return groups
+    return groups, tap_held
 end
 
-# Number the tail slots in row order: one per row outside a group, one per group.
-function _assign_tail_slots!(set::InnerControlSet)
+# `row_group` and `tail_slot`. Number the tail slots in row order: one per row outside a group,
+# one per group.
+function _tail_slots(
+    n_rows::Int, groups::Vector{ControlGroup},
+)::Tuple{Vector{Int}, Vector{Int}}
+    row_group = zeros(Int, n_rows)
+    for (g, grp) in enumerate(groups), m in grp.members
+        row_group[m] = g
+    end
+    tail_slot = zeros(Int, n_rows)
+    group_slot = zeros(Int, length(groups))
     n = 0
-    group_slot = zeros(Int, length(set.groups))
-    for k in eachindex(set.rows)
-        g = set.row_group[k]
+    for k in 1:n_rows
+        g = row_group[k]
         if iszero(g)
             n += 1
-            set.tail_slot[k] = n
+            tail_slot[k] = n
         else
             if iszero(group_slot[g])
                 n += 1
                 group_slot[g] = n
             end
-            set.tail_slot[k] = group_slot[g]
+            tail_slot[k] = group_slot[g]
         end
     end
-    return
+    return row_group, tail_slot
 end
 
-function _set_control_groups!(set::InnerControlSet, data)
-    set.groups = _find_control_groups(set, data)
-    fill!(set.row_group, 0)
-    for (g, grp) in enumerate(set.groups), m in grp.members
-        set.row_group[m] = g
+"""Assign every field of `set`, once, by name. `n_x` is the length of the state vector."""
+function _size_inner_control_set!(
+    set::InnerControlSet,
+    rows::Vector{ControlRow},
+    offsets::GroupOffsets,
+    groups::Vector{ControlGroup},
+    tap_held::Vector{Bool},
+    tail_offset::Int,
+    n_x::Int,
+    n_ts::Int,
+    band_midpoint::Bool,
+)
+    n_rows = length(rows)
+    n_groups = length(groups)
+    row_group, tail_slot = _tail_slots(n_rows, groups)
+    member_rails = zeros(4, n_rows, n_ts)
+    for (k, row) in enumerate(rows)
+        member_rails[1, k, :] .= row.u_lo
+        member_rails[2, k, :] .= row.u_hi
     end
-    set.ξ = fill(0.5, length(set.groups), size(set.u0, 2))
-    set.ξ_eval = fill(0.5, length(set.groups), size(set.u0, 2))
-    set.group_pinned = zeros(Bool, length(set.groups), size(set.u0, 2))
-    set.group_pin = zeros(length(set.groups), size(set.u0, 2))
-    _assign_tail_slots!(set)
+    # Build time.
+    set.rows = rows
+    set.offsets = offsets
+    set.groups = groups
+    set.row_group = row_group
+    set.tail_slot = tail_slot
+    set.tail_offset = tail_offset
+    set.tap_held = tap_held
+    set.band_midpoint = band_midpoint
+    # [row, ts]
+    set.u0 = zeros(n_rows, n_ts)
+    set.κ = ones(n_rows, n_ts)
+    set.u = zeros(n_rows, n_ts)
+    set.y = zeros(n_rows, n_ts)
+    set.u_eval = zeros(n_rows, n_ts)
+    set.u_slope = zeros(n_rows, n_ts)
+    set.dr = zeros(4, n_rows, n_ts)
+    set.member_rails = member_rails
+    set.hold = fill(ROW_FREE, n_rows, n_ts)
+    set.hold_start = fill(ROW_FREE, n_rows, n_ts)
+    set.pinned = zeros(Bool, n_rows, n_ts)
+    set.u_fix = zeros(n_rows, n_ts)
+    set.u_fix_start = zeros(n_rows, n_ts)
+    set.latched = zeros(Bool, n_rows, n_ts)
+    set.latched_start = zeros(Bool, n_rows, n_ts)
+    set.band_pinned = zeros(Bool, n_rows, n_ts)
+    set.band_pin = zeros(n_rows, n_ts)
+    # [group, ts]
+    set.ξ = fill(0.5, n_groups, n_ts)
+    set.ξ_eval = fill(0.5, n_groups, n_ts)
+    set.group_pinned = zeros(Bool, n_groups, n_ts)
+    set.ξ_fix = fill(0.5, n_groups, n_ts)
+    # [ts]
+    set.ε = zeros(n_ts)
+    set.f_prev = fill(Inf, n_ts)
+    set.release_pending = zeros(Bool, n_ts)
+    set.release_start = zeros(Bool, n_ts)
+    set.kappa_refresh = zeros(Bool, n_ts)
+    set.refresh_start = zeros(Bool, n_ts)
+    set.epsilon_continuations = zeros(Int, n_ts)
+    set.scratch = zeros(n_x, n_ts)
+    set.x_factor = [zeros(n_x) for _ in 1:n_ts]
     return
 end
 
@@ -390,19 +367,23 @@ function _fill_inner_control_set!(
     set::InnerControlSet,
     data,
     cd::ControlledDeviceSet,
+    band_midpoint::Bool,
 )
     rows = ControlRow[_control_row(i, d) for (i, d) in enumerate(cd.voltage_taps)]
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.flow_taps)))
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.phase_shifters)))
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.shunts)))
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.facts)))
-    _size_inner_control_set!(set, data, rows, GroupOffsets(cd))
-    _set_control_groups!(set, data)
+    offsets = GroupOffsets(cd)
+    groups, tap_held = _find_control_groups(rows, offsets, cd)
+    n_control = maximum(last(_tail_slots(length(rows), groups)); init = 0)
+    dcn = get_dc_network(data)
     n_buses, n_ts = size(data.bus_type)
-    # `state_tail_length` reads `set.rows`, so the solve column is sized after the rows are set.
-    set.scratch = zeros(2 * n_buses + state_tail_length(data, get_dc_network(data)), n_ts)
-    set.x_factor = [zeros(size(set.scratch, 1)) for _ in 1:n_ts]
-    for ts in axes(data.bus_type, 2)
+    _size_inner_control_set!(
+        set, rows, offsets, groups, tap_held, control_tail_offset(data, dcn),
+        2 * n_buses + _state_tail_length(data, dcn, n_control), n_ts, band_midpoint,
+    )
+    for ts in 1:n_ts
         _refresh_u0!(set, cd, ts)
     end
     set.u .= set.u0
@@ -410,7 +391,7 @@ function _fill_inner_control_set!(
 end
 
 # No devices: the set stays empty.
-_fill_inner_control_set!(::InnerControlSet, data, ::Nothing) = nothing
+_fill_inner_control_set!(::InnerControlSet, data, ::Nothing, ::Bool) = nothing
 
 """Fill `data.inner_control` from the controlled devices when the engine is active for `pf`. Call it after the DC network is built, because the tail offset
 depends on it."""
@@ -420,14 +401,30 @@ function build_inner_control_set!(data, pf)
             data.inner_control,
             data,
             data.controlled_devices,
+            _is_band_midpoint(get_band_target(pf)),
         )
-        data.inner_control.band_midpoint = _is_band_midpoint(get_band_target(pf))
     end
     return
 end
 
 _is_band_midpoint(::BandEdge) = false
 _is_band_midpoint(::BandMidpoint) = true
+
+# A row that the PV-bus rule or a tap conflict holds, from the bus types of column `ts`.
+function _structural_hold(data, set::InnerControlSet, k::Int, ts::Int)::ControlRowHold
+    if _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
+        return ROW_HELD
+    end
+    return ROW_FREE
+end
+
+_is_held(set::InnerControlSet, k::Int, ts::Int)::Bool = set.hold[k, ts] != ROW_FREE
+
+"""`true` when row `k` is an identity row `r = u - u_fix`. `_is_held` leaves out the pin and the
+pending release."""
+function _row_fixed(set::InnerControlSet, k::Int, ts::Int)::Bool
+    return set.pinned[k, ts] || set.release_pending[ts] || _is_held(set, k, ts)
+end
 
 """`true` when `|V|` is a free state at bus `b`: a PQ bus."""
 function _has_vm_state(data, b::Int, ts::Int)

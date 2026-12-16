@@ -151,7 +151,7 @@ function _group_range_sums(g::ControlGroup, k::Int, set::InnerControlSet, ts::In
     after = 0.0
     for j in eachindex(g.members)
         mj = g.members[j]
-        if !set.pv_held[mj, ts]
+        if !_is_held(set, mj, ts)
             r = _member_range(set, mj, ts, up)
             total += r
             if g.tiers[j] < g.tiers[k]
@@ -174,7 +174,7 @@ function _group_moves_up(g::ControlGroup, ξ::Float64, set::InnerControlSet, ts:
         return false
     end
     for m in g.members
-        if !set.pv_held[m, ts] && _member_range(set, m, ts, true) > 0.0
+        if !_is_held(set, m, ts) && _member_range(set, m, ts, true) > 0.0
             return true
         end
     end
@@ -184,8 +184,8 @@ end
 """Actuator `u_k(ξ)` of member `k` of group `g` and its slope `∂u_k/∂ξ`. At `ξ = 0.5` every
 member is at `u0`. Moving away from 0.5, the tiers move in priority order, and each tier takes a
 segment of width proportional to its summed range. Inside a tier the members move in proportion
-to their range. A member that `pv_held` holds stays at `u_hold`. The slope at a segment end belongs
-to the next segment.
+to their range. A pinned member or a member that `_is_held` holds stays at `u_fix`. The slope
+at a segment end belongs to the next segment.
 
 The last tier that has range in the direction of motion continues with its slope past `ξ = 0`
 and `ξ = 1`. The group row holds `ξ` in [0, 1] at a solution, so the members end inside their
@@ -195,11 +195,8 @@ function _group_member_actuator(
     g::ControlGroup, k::Int, ξ::Float64, set::InnerControlSet, ts::Int,
 )::Tuple{Float64, Float64}
     m = g.members[k]
-    if set.pinned[m, ts]
-        return set.pin_level[m, ts], 0.0
-    end
-    if set.pv_held[m, ts]
-        return set.u_hold[m, ts], 0.0
+    if set.pinned[m, ts] || _is_held(set, m, ts)
+        return set.u_fix[m, ts], 0.0
     end
     u0 = _member_u0(set, m, ts)
     up = _group_moves_up(g, ξ, set, ts)
@@ -248,7 +245,7 @@ function _group_member_voltage_slope(
 )::Float64
     m = g.members[k]
     mj = g.members[j]
-    if set.pv_held[m, ts] || set.pv_held[mj, ts]
+    if _is_held(set, m, ts) || _is_held(set, mj, ts)
         return 0.0
     end
     up, total, before, in_tier, after = sums
@@ -297,9 +294,13 @@ function _row_actuator(set::InnerControlSet, k::Int, x, ts::Int)::Float64
     return first(_group_member_actuator(grp, _member_position(grp, k), ξ, set, ts))
 end
 
-function _group_held(set::InnerControlSet, g::ControlGroup, ts::Int)::Bool
+# Not `_row_fixed`: a member pin does not fix the coordinator, `group_pinned` does.
+function _group_fixed(set::InnerControlSet, g::ControlGroup, ts::Int)::Bool
+    if set.release_pending[ts]
+        return true
+    end
     for m in g.members
-        if !set.held[m, ts]
+        if !_is_held(set, m, ts)
             return false
         end
     end
@@ -395,12 +396,8 @@ function _add_member_row!(F, bs, set, x, ts, ε, d, k::Int, g::Int)
         return
     end
     y_lo, y_hi = _row_band(set, k, ts)
-    if set.group_pinned[g, ts]
-        F[slot] = ξ - set.group_pin[g, ts]
-        set.dr[1, k, ts] = 1.0
-        set.dr[2, k, ts] = 0.0
-    elseif _group_held(set, grp, ts)
-        F[slot] = ξ - 0.5
+    if set.group_pinned[g, ts] || _group_fixed(set, grp, ts)
+        F[slot] = ξ - set.ξ_fix[g, ts]
         set.dr[1, k, ts] = 1.0
         set.dr[2, k, ts] = 0.0
     else
@@ -432,14 +429,8 @@ function _add_group_rows!(F, bs, set, x, ts, ε, devs, off)
         y = _control_y(d, bs, row, u)
         set.y[k, ts] = y
         set.u_eval[k, ts] = u
-        if set.pinned[k, ts]
-            F[slot] = u - set.pin_level[k, ts]
-            set.dr[1, k, ts] = 1.0
-            set.dr[2, k, ts] = 0.0
-            set.dr[3, k, ts] = 0.0
-            set.dr[4, k, ts] = 0.0
-        elseif set.held[k, ts]
-            F[slot] = u - set.u_hold[k, ts]
+        if _row_fixed(set, k, ts)
+            F[slot] = u - set.u_fix[k, ts]
             set.dr[1, k, ts] = 1.0
             set.dr[2, k, ts] = 0.0
             set.dr[3, k, ts] = 0.0
@@ -996,10 +987,10 @@ function _kappa_rows(set::InnerControlSet, ts::Int)::Vector{Int}
     for k in eachindex(set.rows)
         g = set.row_group[k]
         if iszero(g)
-            if !set.pv_held[k, ts] && !set.pinned[k, ts]
+            if !_is_held(set, k, ts) && !set.pinned[k, ts]
                 push!(rows, k)
             end
-        elseif k == first(set.groups[g].members) && !_group_all_pv_held(set, g, ts) &&
+        elseif k == first(set.groups[g].members) && !_group_all_held(set, g, ts) &&
                !set.group_pinned[g, ts]
             push!(rows, k)
         end
@@ -1007,9 +998,9 @@ function _kappa_rows(set::InnerControlSet, ts::Int)::Vector{Int}
     return rows
 end
 
-function _group_all_pv_held(set::InnerControlSet, g::Int, ts::Int)::Bool
+function _group_all_held(set::InnerControlSet, g::Int, ts::Int)::Bool
     for m in set.groups[g].members
-        if !set.pv_held[m, ts]
+        if !_is_held(set, m, ts)
             return false
         end
     end
@@ -1026,15 +1017,14 @@ function _hold_without_authority!(
     @warn "engine: $(_control_device_name(data.controlled_devices, set, k)) has no authority \
         over its regulated value; it stays at its hold value" ts dydu y = set.y[k, ts] y_lo y_hi maxlog =
         PF_MAX_LOG
+    IS.@assert_op set.release_pending[ts] == true
     g = set.row_group[k]
     if iszero(g)
-        set.pv_held[k, ts] = true
-        set.no_authority[k, ts] = true
+        set.hold[k, ts] = ROW_NO_AUTHORITY
         return
     end
     for m in set.groups[g].members
-        set.pv_held[m, ts] = true
-        set.no_authority[m, ts] = true
+        set.hold[m, ts] = ROW_NO_AUTHORITY
     end
     return
 end
@@ -1099,7 +1089,7 @@ function _fresh_control_kappa!(pf, data, ts::Int; kwargs...)::Bool
         set = data.inner_control
         names = [
             _control_device_name(data.controlled_devices, set, k)
-            for k in eachindex(set.rows) if !set.pv_held[k, ts]
+            for k in eachindex(set.rows) if !_is_held(set, k, ts)
         ]
         @error "engine: singular Jacobian at the solved state; cannot compute the control \
             gains" ts devices = names
@@ -1117,13 +1107,6 @@ function _save_factor_state!(data, x::Vector{Float64}, r::Vector{Float64}, ts::I
             copyto!(set.x_factor[ts], x)
             set.f_prev[ts] = min(set.f_prev[ts], norm(r, Inf))
         end
-    end
-    return
-end
-
-function _release_held_rows!(set::InnerControlSet, ts::Int)
-    for k in eachindex(set.rows)
-        set.held[k, ts] = set.pv_held[k, ts]
     end
     return
 end
@@ -1166,7 +1149,6 @@ function _try_release_rows!(
         set.f_prev[ts] = min(set.f_prev[ts], f)
     end
     if released
-        _release_held_rows!(set, ts)
         _drop_numeric_on_release!(linSolveCache)
         set.release_pending[ts] = false
         set.kappa_refresh[ts] = f >= CONTROL_KAPPA_REFRESH_NORM
@@ -1187,16 +1169,13 @@ function _try_refresh_kappa!(
     end
     _write_control_tail!(set, x, ts)
     for k in eachindex(set.rows)
-        if set.no_authority[k, ts]
-            set.pv_held[k, ts] =
-                _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
-            set.no_authority[k, ts] = false
+        if set.hold[k, ts] == ROW_NO_AUTHORITY
+            set.hold[k, ts] = _structural_hold(data, set, k, ts)
         end
-        if !set.pv_held[k, ts]
-            set.u_hold[k, ts] = set.u[k, ts]
+        if !_is_held(set, k, ts) && !set.pinned[k, ts]
+            set.u_fix[k, ts] = set.u[k, ts]
         end
     end
-    set.held[:, ts] .= true
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
     return true
@@ -1239,10 +1218,8 @@ function _save_inner_control_start!(data, ts::Int)
     set.latched_start[:, ts] .= view(set.latched, :, ts)
     set.release_start[ts] = set.release_pending[ts]
     set.refresh_start[ts] = set.kappa_refresh[ts]
-    set.pv_held_start[:, ts] .= view(set.pv_held, :, ts)
-    set.no_authority_start[:, ts] .= view(set.no_authority, :, ts)
-    set.held_start[:, ts] .= view(set.held, :, ts)
-    set.u_hold_start[:, ts] .= view(set.u_hold, :, ts)
+    set.hold_start[:, ts] .= view(set.hold, :, ts)
+    set.u_fix_start[:, ts] .= view(set.u_fix, :, ts)
     return
 end
 
@@ -1252,10 +1229,12 @@ function _rearm_inner_control!(data, ts::Int)
         return
     end
     set = data.inner_control
-    set.pv_held[:, ts] .= view(set.pv_held_start, :, ts)
-    set.no_authority[:, ts] .= view(set.no_authority_start, :, ts)
-    set.held[:, ts] .= view(set.held_start, :, ts)
-    set.u_hold[:, ts] .= view(set.u_hold_start, :, ts)
+    set.hold[:, ts] .= view(set.hold_start, :, ts)
+    for k in eachindex(set.rows)
+        if !set.pinned[k, ts]
+            set.u_fix[k, ts] = set.u_fix_start[k, ts]
+        end
+    end
     set.release_pending[ts] = set.release_start[ts]
     set.kappa_refresh[ts] = set.refresh_start[ts]
     set.f_prev[ts] = Inf
@@ -1302,7 +1281,7 @@ function _write_device_actuators!(
     for (i, d) in enumerate(cd.shunts)
         k = set.offsets.shunts + i
         d.current = set.u[k, ts]
-        if set.pinned[k, ts] || set.pv_held[k, ts]
+        if set.pinned[k, ts] || _is_held(set, k, ts)
             _snap_held_shunt!(mode, d)
         end
     end
@@ -1348,12 +1327,14 @@ function _pin_band!(set::InnerControlSet, data, k::Int, ts::Int)
 end
 
 # A group is pinned while it has free members and all of them are pinned. A Q-limit round can
-# change `pv_held` between inner solves, so the pin can start or end.
+# change `hold` between inner solves, so the pin can start or end.
 function _refresh_group_pin!(set::InnerControlSet, g::Int, ts::Int)::Nothing
-    free = Int[m for m in set.groups[g].members if !set.pv_held[m, ts]]
+    free = Int[m for m in set.groups[g].members if !_is_held(set, m, ts)]
     pinned = !isempty(free) && all(m -> set.pinned[m, ts], free)
     if pinned && !set.group_pinned[g, ts]
-        set.group_pin[g, ts] = set.ξ[g, ts]
+        set.ξ_fix[g, ts] = set.ξ[g, ts]
+    elseif !pinned
+        set.ξ_fix[g, ts] = 0.5
     end
     set.group_pinned[g, ts] = pinned
     return
@@ -1380,7 +1361,6 @@ function _newton_with_release!(pf, data, ts::Int; kwargs...)::Bool
     ok = _newton_power_flow(pf, data, ts; kwargs...)
     if ok && set.release_pending[ts]
         _fresh_control_kappa!(pf, data, ts; kwargs...) || return false
-        _release_held_rows!(set, ts)
         set.release_pending[ts] = false
         _update_latches!(set, ts)
         @debug "engine: rows not released; rerun with released rows" ts
@@ -1396,24 +1376,22 @@ function _hold_rows_at_start!(
     mode::DeviceControlMode, set, data, cd, ts::Int, carry::Bool,
 )
     for k in eachindex(set.rows)
-        set.pv_held[k, ts] = _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
-        # A later Q-limit round starts every row at the value of the last round. The row
-        # equation keeps `u0`, so the solution set does not change.
-        if carry
-            set.u_hold[k, ts] = _carried_hold(
+        set.hold[k, ts] = _structural_hold(data, set, k, ts)
+        if set.pinned[k, ts]
+            # The pin level stays.
+        elseif carry
+            # A later Q-limit round starts every row at the value of the last round. The row
+            # equation keeps `u0`, so the solution set does not change.
+            set.u_fix[k, ts] = _carried_hold(
                 mode,
                 _row_device(cd, set.offsets, k),
                 set.u[k, ts],
                 set.u0[k, ts],
             )
         else
-            set.u_hold[k, ts] = set.u0[k, ts]
+            set.u_fix[k, ts] = set.u0[k, ts]
         end
-        if set.pinned[k, ts]
-            set.u_hold[k, ts] = set.pin_level[k, ts]
-        end
-        set.u[k, ts] = set.u_hold[k, ts]
-        set.held[k, ts] = true
+        set.u[k, ts] = set.u_fix[k, ts]
         _pin_band!(set, data, k, ts)
     end
     return
@@ -1430,27 +1408,27 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     _hold_rows_at_start!(get_device_control(pf), set, data, cd, ts, carry)
     set.ξ[:, ts] .= 0.5
     for g in eachindex(set.groups)
-        _refresh_group_pin!(set, g, ts)
-        if set.group_pinned[g, ts]
-            set.ξ[g, ts] = set.group_pin[g, ts]
+        if !set.group_pinned[g, ts]
+            IS.@assert_op set.ξ_fix[g, ts] == 0.5
         end
+        _refresh_group_pin!(set, g, ts)
+        set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
     set.latched[:, ts] .= false
-    set.no_authority[:, ts] .= false
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
     set.f_prev[ts] = Inf
     set.ε[ts] = 0.0
     pre = _snapshot_state(data, ts)
-    # The κ refresh rewrites `u_hold` in the Newton loop. The continuation starts from the
+    # The κ refresh rewrites `u_fix` in the Newton loop. The continuation starts from the
     # rewritten holds. A failed continuation restores `hold_start`.
-    hold_start = set.u_hold[:, ts]
+    hold_start = set.u_fix[:, ts]
     ok = _newton_with_release!(pf, data, ts; kwargs...)
     if !ok
         ok = _control_epsilon_continuation!(pf, data, ts, pre; kwargs...)
         if !ok
-            # A κ refresh in the continuation rewrote `u_hold` with mid-iterate values.
-            set.u_hold[:, ts] .= hold_start
+            # A κ refresh in the continuation rewrote `u_fix` with mid-iterate values.
+            set.u_fix[:, ts] .= hold_start
             set.u[:, ts] .= hold_start
         end
     end

@@ -839,7 +839,7 @@ function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
         k = set.offsets.shunts + i
         # A pinned row that the PV-bus rule holds can back off on its grid. The next check keeps
         # only a shunt at its own PV bus.
-        set.pinned[k, ts] && !set.pv_held[k, ts] && continue
+        set.pinned[k, ts] && !_is_held(set, k, ts) && continue
         row = set.rows[k]
         ix = row.terminal_ix
         (ix == row.regulated_ix &&
@@ -854,7 +854,7 @@ function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
         abs(u_new - u_old) <= BOUNDS_TOLERANCE && continue
         set.u[k, ts] = u_new
         if set.pinned[k, ts]
-            set.pin_level[k, ts] = u_new
+            set.u_fix[k, ts] = u_new
         end
         data.bus_reactive_power_injections[ix, ts] +=
             (u_old - u_new) * data.bus_magnitude[ix, ts]^2
