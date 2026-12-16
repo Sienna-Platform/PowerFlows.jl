@@ -210,7 +210,7 @@ See also: [`ACPowerFlow`](@ref).
 """
 struct TrustRegionACPowerFlow <: ACPowerFlowSolverType end
 
-# Device control is validated for NR/TR inner solvers, and LM with ContinuousControl (FD reuses stale B′/B″
+# Device control is validated for NR/TR/LM inner solvers (FD reuses stale B′/B″
 # after tap moves; LM/GD/Homotopy are unvalidated). The three formulation constructors
 # call this, so they cannot drift.
 _validate_device_control(::LockedControl, ::Type{<:ACPowerFlowSolverType}) = nothing
@@ -260,6 +260,8 @@ See also: [`ACPowerFlow`](@ref).
 struct LevenbergMarquardtACPowerFlow <: ACPowerFlowSolverType end
 
 _validate_device_control(::ContinuousControl, ::Type{LevenbergMarquardtACPowerFlow}) =
+    nothing
+_validate_device_control(::DiscreteControl, ::Type{LevenbergMarquardtACPowerFlow}) =
     nothing
 
 """

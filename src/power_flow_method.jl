@@ -278,14 +278,6 @@ function _restore_partition!(entry::PolarNRCache, snap::PartitionSnapshot)
     return
 end
 
-# The Newton factor is reusable when the last solve converged on the current bus types and the
-# numeric factor is alive.
-function _newton_factor_usable(cache::PolarNRCache, data, ts::Int)
-    return cache.stateVector.last_step_ok[] &&
-           PNM.is_factored(cache.linSolveCache) &&
-           cache.bus_type_snapshot == view(data.bus_type, :, ts)
-end
-
 _invalidate_newton_factor!(::Nothing) = nothing
 function _invalidate_newton_factor!(cache::PolarNRCache)
     cache.stateVector.last_step_ok[] = false
@@ -302,17 +294,6 @@ function _selected_cache(entry::PolarNRCache, c)
     return SelectedSolveCache()
 end
 _selected_cache(::Any, c) = SelectedSolveCache()
-
-function _wrap_newton_cache(cache::PolarNRCache)
-    n = length(cache.residual.Rv)
-    return _NewtonSensitivityContext(
-        cache.linSolveCache, cache.residual, cache.J, zeros(n), zeros(n),
-    )
-end
-
-function _wraps_newton_cache(ctx::_NewtonSensitivityContext, cache::PolarNRCache)
-    return ctx.lin_cache === cache.linSolveCache && ctx.residual === cache.residual
-end
 
 # Test-only switch: `false` keeps every polar NR cache on plain KLU, for comparing against it.
 const _USE_LEAN_LU = Ref(true)

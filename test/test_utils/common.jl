@@ -952,7 +952,7 @@ function _make_multiperiod_qlimit_shunt_system()
     b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     gen = _add_simple_thermal_standard!(sys, b2, 0.1, 0.0)
-    set_reactive_power_limits!(gen, (min = -0.02 * u"SU", max = 0.02 * u"SU"))
+    set_reactive_power_limits!(gen, (min = -0.02 * u"SU", max = -0.003 * u"SU"))
     _add_simple_line!(sys, b1, b2, 0.01, 0.10, 0.0)
     _add_simple_line!(sys, b2, b3, 0.01, 0.10, 0.0)
     _add_mp_load!(sys, b3, 0.2, 0.3)
@@ -1884,4 +1884,19 @@ function control_residual_violations(data, ts::Int; tol::Float64)
         end
     end
     return out
+end
+
+function _q_limited_shunt_system()
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0, 0.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    gen = _add_simple_thermal_standard!(sys, b2, 0.0, 0.0)
+    set_reactive_power_limits!(gen, (min = -0.5 * u"SU", max = 0.5 * u"SU"))
+    _add_simple_line!(sys, b1, b2, 0.01, 0.4, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.01, 0.1, 0.0)
+    _add_simple_load!(sys, b3, 50.0, 150.0)
+    _add_switched_shunt!(sys, 3; n_steps = 10, mvar_per_step = 20.0, deadband = 0.02)
+    return sys
 end

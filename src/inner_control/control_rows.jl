@@ -45,6 +45,9 @@ point `band_pin[row, ts]`, the generator setpoint. `u_hold[row, ts]` is the valu
 solution, and `refresh_start` saves it for the cold restart. `pv_held_start`,
 `no_authority_start`, `held_start` and `u_hold_start` save the row hold state for the cold
 restart. `f_prev[ts]` is the lowest residual norm of the solve, while the rows wait for release.
+`pinned[row, ts]` and `pin_level[row, ts]` pin a row to a level for the discrete tier, and
+`group_pinned[g, ts]` and `group_pin[g, ts]` pin the coordinator of a group. A pinned row
+has `r = u - level`. A pinned group member stays at its pin level.
 `tail_slot`, `groups`, `row_group` and `tap_held` are fixed at build time."""
 mutable struct InnerControlSet
     rows::Vector{ControlRow}
@@ -89,6 +92,10 @@ mutable struct InnerControlSet
     no_authority_start::Matrix{Bool}
     held_start::Matrix{Bool}
     u_hold_start::Matrix{Float64}
+    pinned::Matrix{Bool}
+    pin_level::Matrix{Float64}
+    group_pinned::Matrix{Bool}
+    group_pin::Matrix{Float64}
 end
 
 """An empty set: the engine is off."""
@@ -136,30 +143,25 @@ function InnerControlSet()
         zeros(Bool, 0, 0),
         zeros(Bool, 0, 0),
         zeros(0, 0),
+        zeros(Bool, 0, 0),
+        zeros(0, 0),
+        zeros(Bool, 0, 0),
+        zeros(0, 0),
     )
 end
 
-"""`true` when the solve of `pf` runs the inner control engine. Every other combination of
-formulation, solver and control mode keeps the legacy path."""
+"""`true` when the solve of `pf` runs the inner control engine: a device control mode on a
+Newton, trust-region or Levenberg-Marquardt solver."""
 _engine_active(::PowerFlowEvaluationModel) = false
 _engine_active(pf::AbstractACPowerFlow) = _engine_active(pf, get_device_control(pf))
-_engine_active(::AbstractACPowerFlow, ::DeviceControlMode) = false
-_engine_active(::ACPolarPowerFlow{NewtonRaphsonACPowerFlow}, ::ContinuousControl) = true
-_engine_active(::ACPolarPowerFlow{TrustRegionACPowerFlow}, ::ContinuousControl) = true
-_engine_active(::ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}, ::ContinuousControl) =
-    true
-_engine_active(::ACRectangularPowerFlow{TrustRegionACPowerFlow}, ::ContinuousControl) = true
-_engine_active(::ACMixedPowerFlow{NewtonRaphsonACPowerFlow}, ::ContinuousControl) = true
-_engine_active(::ACMixedPowerFlow{TrustRegionACPowerFlow}, ::ContinuousControl) = true
-_engine_active(::ACPolarPowerFlow{LevenbergMarquardtACPowerFlow}, ::ContinuousControl) =
-    true
-_engine_active(
-    ::ACRectangularPowerFlow{LevenbergMarquardtACPowerFlow},
-    ::ContinuousControl,
-) =
-    true
-_engine_active(::ACMixedPowerFlow{LevenbergMarquardtACPowerFlow}, ::ContinuousControl) =
-    true
+function _engine_active(pf::AbstractACPowerFlow, mode::DeviceControlMode)
+    return _controls_devices(mode) && _engine_solver(pf)
+end
+
+_engine_solver(::AbstractACPowerFlow) = false
+_engine_solver(::AbstractACPowerFlow{NewtonRaphsonACPowerFlow}) = true
+_engine_solver(::AbstractACPowerFlow{TrustRegionACPowerFlow}) = true
+_engine_solver(::AbstractACPowerFlow{LevenbergMarquardtACPowerFlow}) = true
 _engine_device_set(::DeviceControlMode, cd::Union{Nothing, ControlledDeviceSet}) = cd
 
 # A voltage tap regulates a bus; a flow tap or phase shifter regulates a branch flow.
@@ -285,6 +287,8 @@ function _size_inner_control_set!(
     set.no_authority_start = zeros(Bool, n_rows, n_ts)
     set.held_start = zeros(Bool, n_rows, n_ts)
     set.u_hold_start = zeros(n_rows, n_ts)
+    set.pinned = zeros(Bool, n_rows, n_ts)
+    set.pin_level = zeros(n_rows, n_ts)
     return
 end
 
@@ -385,6 +389,8 @@ function _set_control_groups!(set::InnerControlSet, data)
     end
     set.ξ = fill(0.5, length(set.groups), size(set.u0, 2))
     set.ξ_eval = fill(0.5, length(set.groups), size(set.u0, 2))
+    set.group_pinned = zeros(Bool, length(set.groups), size(set.u0, 2))
+    set.group_pin = zeros(length(set.groups), size(set.u0, 2))
     _assign_tail_slots!(set)
     return
 end

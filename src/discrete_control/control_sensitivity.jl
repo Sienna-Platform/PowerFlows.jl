@@ -56,66 +56,6 @@ function _singular_base_solve!(probe, lin_cache::PNM.LinearSolverCache, J)
     return !isfinite(residual) || residual > DEFAULT_REFINEMENT_THRESHOLD
 end
 
-# Gates `use_batched`: only a live context (every formulation has a `_refresh_sensitivity_context!`
-# method) supports the batched per-pass refresh; the FD-probe fallback does not.
-_supports_batched_refresh(::FiniteDifferenceProbes) = false
-_supports_batched_refresh(::AbstractSensitivityContext) = true
-
-# Polar reuses the Newton factor of the latest solve: no factorization and no count. It needs the
-# step to have been accepted and the numeric factor to be alive; otherwise the own-context path runs.
-_newton_sensitivity_context(pf, data, ts::Int; kwargs...) =
-    _sensitivity_context(pf, data, ts; kwargs...)
-
-function _newton_sensitivity_context(pf::ACPolarPowerFlow, data, ts::Int; kwargs...)
-    return _newton_sensitivity_context(
-        data.polar_nr_cache[], pf, data, ts; kwargs...)
-end
-
-function _newton_sensitivity_context(
-    ::Nothing, pf::ACPolarPowerFlow, data, ts::Int; kwargs...,
-)
-    return _sensitivity_context(pf, data, ts; kwargs...)
-end
-
-function _newton_sensitivity_context(
-    cache::AbstractNRCache, pf::ACPolarPowerFlow, data, ts::Int; kwargs...,
-)
-    _newton_factor_usable(cache, data, ts) ||
-        return _sensitivity_context(pf, data, ts; kwargs...)
-    ctx = _wrap_newton_cache(cache)
-    _newton_factor_accurate!(ctx, data, ts) ||
-        return _sensitivity_context(pf, data, ts; kwargs...)
-    return ctx
-end
-
-# Test-only: relative residual above which a borrowed lean factor is rejected.
-const _NEWTON_FACTOR_GUARD_TOL = Ref(DEFAULT_REFINEMENT_THRESHOLD)
-
-_skips_refinement(ctx::_NewtonSensitivityContext) = _skips_refinement(ctx.lin_cache)
-
-# The lean factor has no residual check of its own (`_factor_solve_ok!` returns after the pivot
-# check), and sensitivities read its solve as the answer. Probe one solve with the all-ones
-# right-hand side and apply the `‖J·x − r‖/‖r‖` test of `_set_Δx_nr!`. Other backends already
-# passed that test in the Newton step.
-function _newton_factor_accurate!(ctx::_NewtonSensitivityContext, data, ts::Int)
-    _skips_refinement(ctx) || return true
-    fill!(ctx.rhs, 1.0)
-    copyto!(ctx.sol, ctx.rhs)
-    _count_sensitivity_solve!(data, ts)
-    solve!(ctx.lin_cache, ctx.sol)
-    residual = sum(abs, ctx.J.Jv * ctx.sol .- ctx.rhs) / sum(abs, ctx.rhs)
-    return isfinite(residual) && residual <= _NEWTON_FACTOR_GUARD_TOL[]
-end
-
-# Retry promotion out of the FD-probe fallback once per continuation stage: the base Jacobian
-# that was singular at an earlier converged state may factor cleanly at a later one, and
-# without a retry a single singular stage locks the continuation into sequential passes
-# forever. A live context is already promoted; no-op.
-_maybe_repromote(ctx::AbstractSensitivityContext, pf, data, ts::Int; kwargs...) =
-    _usable_context(ctx, pf, data, ts; kwargs...)
-_maybe_repromote(::FiniteDifferenceProbes, pf, data, ts::Int; kwargs...) =
-    _newton_sensitivity_context(pf, data, ts; kwargs...)
-
 _sensitivity_x0(::ACPowerFlowResidual, data, ts::Int) = calculate_x0(data, ts)
 
 # `ACPowerFlowJacobian`'s p-dependent fields are the SAME vectors as the residual's (passed by
@@ -139,50 +79,6 @@ function _refresh_sensitivity_context!(ctx::AbstractSensitivityContext, data, ts
     end
     _count_sensitivity_solve!(data, ts)
     return !_singular_base_solve!(ctx.probe, ctx.lin_cache, ctx.J)
-end
-
-# The Newton cache was refilled and refactored by the solve that just ran: the wrapper stays
-# valid while it is the same cache and its factor is accepted and alive. No factorization here.
-function _refresh_sensitivity_context!(
-    ctx::_NewtonSensitivityContext, data, ts::Int,
-)::Bool
-    return _refresh_newton_context(ctx, data.polar_nr_cache[], data, ts) &&
-           _newton_factor_accurate!(ctx, data, ts)
-end
-
-_refresh_newton_context(::_NewtonSensitivityContext, ::Nothing, data, ts::Int) = false
-
-function _refresh_newton_context(
-    ctx::_NewtonSensitivityContext, cache::AbstractNRCache, data, ts::Int,
-)
-    return _wraps_newton_cache(ctx, cache) && _newton_factor_usable(cache, data, ts)
-end
-
-# A borrowed Newton factor dies when a solve fails or a rollback restores the state. An own
-# context keeps its factor.
-_context_alive(::_SensitivityContext, data, ts::Int) = true
-function _context_alive(ctx::_NewtonSensitivityContext, data, ts::Int)
-    return _refresh_newton_context(ctx, data.polar_nr_cache[], data, ts)
-end
-
-# The context to use now: the same one while its factor is alive, else a fresh one.
-_usable_context(ctx::_SensitivityContext, pf, data, ts::Int; kwargs...) = ctx
-_usable_context(ctx::FiniteDifferenceProbes, pf, data, ts::Int; kwargs...) = ctx
-function _usable_context(ctx::_NewtonSensitivityContext, pf, data, ts::Int; kwargs...)
-    _context_alive(ctx, data, ts) && return ctx
-    return _newton_sensitivity_context(pf, data, ts; kwargs...)
-end
-
-# `_refresh_sensitivity_context!` refuses in-place reuse across a PV/PQ Q-limit flip (its
-# baked-in subnetwork/slack layout goes stale) or a numeric refactor that turns singular.
-# Rebuild fresh (a new base-state factorization, counted like any other) instead of leaving
-# batching disabled for the rest of the continuation, as a stale `ctx` never replaced would.
-# Only takes a live `ctx`; a `FiniteDifferenceProbes` fallback is retried by `_maybe_repromote`.
-function _refresh_or_rebuild_context(
-    ctx::AbstractSensitivityContext, pf, data, ts::Int; kwargs...,
-)
-    _refresh_sensitivity_context!(ctx, data, ts) && return ctx
-    return _newton_sensitivity_context(pf, data, ts; kwargs...)
 end
 
 # ∂Y/∂p of the from-side terms (t = p·cis(α)); Y_tt = yt is p-independent (see `_branch_terms`).
@@ -268,69 +164,6 @@ _dVm_from_sol(
 ) =
     -sol[2 * cbus - 1]
 
-function _linear_plant_sign(d, data, ts::Int, ctx::AbstractSensitivityContext)
-    _context_alive(ctx, data, ts) || return 0.0, false
-    _dF_dp!(ctx.rhs, d, ctx.residual, data, ts) || return 0.0, false
-    return _quantity_sensitivity(regulated_quantity(d), d, ctx, data, ts)
-end
-
-function _quantity_sensitivity(
-    ::BusVoltage,
-    d,
-    ctx::AbstractSensitivityContext,
-    data,
-    ts::Int,
-)
-    cbus = controlled_bus_ix(d)
-    # Voltage is a free state only at PQ (PV/REF pin it), so dVm/dp = 0 there by construction —
-    # matches the FD probe's behavior and freezes the device via the caller's gain floor.
-    if data.bus_type[cbus, ts] != PSY.ACBusTypes.PQ
-        return 0.0, true
-    end
-    copyto!(ctx.sol, ctx.rhs)
-    _count_sensitivity_solve!(data, ts)
-    solve!(ctx.lin_cache, ctx.sol)        # sol = J⁻¹·(∂F/∂p)
-    return _dVm_from_sol(ctx.residual, ctx.sol, cbus, data, ts), true
-end
-
-function _quantity_sensitivity(
-    q::Union{ReactivePowerFlow, ActivePowerFlow},
-    d,
-    ctx::AbstractSensitivityContext,
-    data,
-    ts::Int,
-)
-    copyto!(ctx.sol, ctx.rhs)
-    _count_sensitivity_solve!(data, ts)
-    solve!(ctx.lin_cache, ctx.sol)        # sol = J⁻¹·(∂F/∂p)
-    return _flow_component(q, _dSf_dp(d, ctx.residual, ctx.sol, data, ts)), true
-end
-
-# G[i, j] = ∂V_i/∂p_j for the continuous voltage devices `devs`: one solve per device column,
-# every device's regulated voltage read from that one solution (dx/dp = −J⁻¹·∂F/∂p). A device on a
-# non-PQ bus has no free voltage there, so its row is zero.
-function _continuous_sensitivity_matrix(
-    ctx::AbstractSensitivityContext, devs::Vector{AbstractShuntControl}, data, ts::Int,
-)::Matrix{Float64}
-    n = length(devs)
-    G = zeros(n, n)
-    cbuses = [controlled_bus_ix(d) for d in devs]
-    for j in 1:n
-        _dF_dp!(ctx.rhs, devs[j], ctx.residual, data, ts) ||
-            error("no analytic ∂F/∂p for continuous device \"$(devs[j].name)\"")
-        copyto!(ctx.sol, ctx.rhs)
-        _count_sensitivity_solve!(data, ts)
-        solve!(ctx.lin_cache, ctx.sol)
-        for i in 1:n
-            cbus = cbuses[i]
-            if data.bus_type[cbus, ts] == PSY.ACBusTypes.PQ
-                G[i, j] = _dVm_from_sol(ctx.residual, ctx.sol, cbus, data, ts)
-            end
-        end
-    end
-    return G
-end
-
 # ∂S_f/∂(θ_f, θ_t, Vm_f, Vm_t) in polar coordinates.
 function _flow_partials_polar(
     Vf::ComplexF64, Vt::ComplexF64, Yff::ComplexF64, Yft::ComplexF64, If::ComplexF64,
@@ -352,37 +185,6 @@ function _flow_partials_rect(
     de_t = Vf * conj(Yft)
     df_t = -im * Vf * conj(Yft)
     return de_f, df_f, de_t, df_t
-end
-
-# ∂S_f/∂p = ∂S_f/∂Y·dY/∂p (explicit) + Σ ∂S_f/∂x_b·dx_b/dp, with dx/dp = −sol.
-function _dSf_dp(
-    d::ControlledBranch,
-    ::ACPowerFlowResidual,
-    sol::Vector{Float64},
-    data,
-    ts::Int,
-)
-    f, t = d.from_ix, d.to_ix
-    Vf = _polar_bus_voltage(data, f, ts)
-    Vt = _polar_bus_voltage(data, t, ts)
-    Yff, Yft, If = _from_side_terms(d, Vf, Vt)
-    dθf, dθt, dVmf, dVmt = _flow_partials_polar(Vf, Vt, Yff, Yft, If)
-    dS = _explicit_dSf(d, Vf, Vt)
-    dS += _polar_bus_term(data.bus_type[f, ts], sol, f, dVmf, dθf)
-    dS += _polar_bus_term(data.bus_type[t, ts], sol, t, dVmt, dθt)
-    return ComplexF64(dS)
-end
-
-# Vm is a free state only at PQ; θ at PQ and PV; REF carries neither (see `update_state!`).
-function _polar_bus_term(
-    bt::PSY.ACBusTypes.Value, sol::Vector{Float64}, b::Int, cVm::ComplexF64, cθ::ComplexF64,
-)
-    if bt == PSY.ACBusTypes.PQ
-        return -(cVm * sol[2 * b - 1] + cθ * sol[2 * b])
-    elseif bt == PSY.ACBusTypes.PV
-        return -(cθ * sol[2 * b])
-    end
-    return 0.0 + 0.0im
 end
 
 # ── Rectangular CI and MCPB ───────────────────────────────────────────────────────────────
@@ -553,27 +355,4 @@ function _sensitivity_residual_jacobian(::ACMixedPowerFlow, data, ts::Int)
     J = ACMixedCPBJacobian(data, residual, ts)
     J(data, ts)
     return residual, J
-end
-
-# Rect/mixed: (e, f) are free states at PQ and PV; REF slots hold (P, Q), so its voltage is fixed.
-function _dSf_dp(
-    d::ControlledBranch, r::_RectOrMixedResidual, sol::Vector{Float64}, data, ts::Int,
-)
-    f, t = d.from_ix, d.to_ix
-    Vf, Vt = ComplexF64(_bus_voltage(r, f)), ComplexF64(_bus_voltage(r, t))
-    Yff, Yft, If = _from_side_terms(d, Vf, Vt)
-    de_f, df_f, de_t, df_t = _flow_partials_rect(Vf, Yff, Yft, If)
-    dS = _explicit_dSf(d, Vf, Vt)
-    dS += _rect_bus_term(data.bus_type[f, ts], sol, _state_offset(r, f), de_f, df_f)
-    dS += _rect_bus_term(data.bus_type[t, ts], sol, _state_offset(r, t), de_t, df_t)
-    return ComplexF64(dS)
-end
-
-function _rect_bus_term(
-    bt::PSY.ACBusTypes.Value, sol::Vector{Float64}, off::Int, ce::ComplexF64, cf::ComplexF64,
-)
-    if bt == PSY.ACBusTypes.REF
-        return 0.0 + 0.0im
-    end
-    return -(ce * sol[off] + cf * sol[off + 1])
 end

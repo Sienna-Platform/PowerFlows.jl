@@ -21,7 +21,7 @@ struct ActivePowerFlow <: ControlledQuantity end
 """Transformer circuit that moves one actuator `A` to regulate one quantity `Q`.
 `nz_offsets` are the 4 cached `nzval` linear indices of the (from,to)x(from,to) Y-bus
 block. The control orientation is NOT stored: it comes from the measured plant sensitivity
-dy/dp (see `_control_target`), which is correct for any wiring of the controlled bus.
+dy/dp, which is correct for any wiring of the controlled bus.
 `setpoint` is the midpoint of the target band `[band_lo, band_hi]`. `fixed` is the part of the
 complex tap that the actuator does not move: the phase shift for `TapRatio`, the ratio for
 `PhaseAngle`. `y_fr` is the from-side shunt. It does not depend on the actuator."""
@@ -204,7 +204,7 @@ function GroupOffsets(set::ControlledDeviceSet)
 end
 
 """Load the persisted state of time step `ts` into the device scratch that
-`_legacy_continuous_solve!` mutates. Shunt and FACTS state is a plain scalar swap. Branch devices
+the engine mutates. Shunt and FACTS state is a plain scalar swap. Branch devices
 return to `d.initial` and the device entries of the Y-bus and the arc rows are rewritten.
 Every step then regulates from the same network, with no round-off carried over from earlier
 steps."""
@@ -237,7 +237,7 @@ function _reset_to_initial!(devices::Vector{<:ControlledBranch})
     return
 end
 
-"""Persist the device scratch for time step `ts` into the per-ts store after `_legacy_continuous_solve!`
+"""Persist the device scratch for time step `ts` into the per-ts store after the engine
 runs for that step. Branch devices persist their converged position for reporting; the next
 `load_device_state!` resets the Y-bus to baseline before the next step regulates."""
 function save_device_state!(set::ControlledDeviceSet, data, ts::Int)

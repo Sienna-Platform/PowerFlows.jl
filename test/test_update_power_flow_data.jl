@@ -517,14 +517,15 @@ end
     set = PF.get_controlled_devices(data)
     first_current = set.shunt_current[1, 1]
     @test first_current > 0.0
-    @test data.bus_reactive_power_constant_impedance_withdrawals[ix, 1] ≈ -first_current
+    # The engine keeps the withdrawal at the data setting; the solved change is `u − u0`.
+    @test data.bus_reactive_power_constant_impedance_withdrawals[ix, 1] ≈ 0.0
     v_first = data.bus_magnitude[ix, 1]
     rewrite_all!(data, sys)
     @test data.bus_reactive_power_constant_impedance_withdrawals[ix, 1] ≈ 0.0
     @test set.shunt_current[1, 1] ≈ 0.0
     @test set.shunt_initial[1, 1] ≈ 0.0
     solve_power_flow!(data)
-    @test data.bus_reactive_power_constant_impedance_withdrawals[ix, 1] ≈ -first_current
+    @test set.shunt_current[1, 1] ≈ first_current
     @test data.bus_magnitude[ix, 1] ≈ v_first atol = 1e-8
     (_, _, fresh) = tap_shunt_data()
     solve_power_flow!(fresh)

@@ -107,6 +107,9 @@ end
 
 # Range of a member above (`up`) or below its setting `u0`, from the rails of the last evaluation.
 function _member_range(set::InnerControlSet, m::Int, ts::Int, up::Bool)::Float64
+    if set.pinned[m, ts]
+        return 0.0
+    end
     if up
         return max(set.member_rails[2, m, ts] - _member_u0(set, m, ts), 0.0)
     end
@@ -200,6 +203,9 @@ function _group_member_actuator(
     g::ControlGroup, k::Int, ξ::Float64, set::InnerControlSet, ts::Int,
 )::Tuple{Float64, Float64}
     m = g.members[k]
+    if set.pinned[m, ts]
+        return set.pin_level[m, ts], 0.0
+    end
     if set.pv_held[m, ts]
         return set.u0[m, ts], 0.0
     end
@@ -390,7 +396,11 @@ function _add_member_row!(F, bs, set, x, ts, kernel, ε, d, k::Int, g::Int)
         return
     end
     y_lo, y_hi = _row_band(set, k, ts)
-    if _group_held(set, grp, ts)
+    if set.group_pinned[g, ts]
+        F[slot] = ξ - set.group_pin[g, ts]
+        set.dr[1, k, ts] = 1.0
+        set.dr[2, k, ts] = 0.0
+    elseif _group_held(set, grp, ts)
         F[slot] = ξ - 0.5
         set.dr[1, k, ts] = 1.0
         set.dr[2, k, ts] = 0.0
@@ -423,7 +433,13 @@ function _add_group_rows!(F, bs, set, x, ts, kernel, ε, devs, off)
         y = _control_y(d, bs, row, u)
         set.y[k, ts] = y
         set.u_eval[k, ts] = u
-        if set.held[k, ts]
+        if set.pinned[k, ts]
+            F[slot] = u - set.pin_level[k, ts]
+            set.dr[1, k, ts] = 1.0
+            set.dr[2, k, ts] = 0.0
+            set.dr[3, k, ts] = 0.0
+            set.dr[4, k, ts] = 0.0
+        elseif set.held[k, ts]
             F[slot] = u - set.u_hold[k, ts]
             set.dr[1, k, ts] = 1.0
             set.dr[2, k, ts] = 0.0
@@ -904,6 +920,31 @@ function _plain_adjoint!(
     return d
 end
 
+"""Fill all of `X`, `X[j, i] = c_iᵀ z_j` with `z_j = A⁻¹ e_{t_j}`, one solve per row. The discrete
+tier reads the full matrix."""
+function _plain_adjoint_full!(
+    X::Matrix{Float64},
+    residual,
+    data,
+    set::InnerControlSet,
+    rows::Vector{Int},
+    cache,
+    ts::Int,
+)::Vector{Float64}
+    d = _row_direct_terms(residual, data, set, rows, ts)
+    z = view(set.scratch, 1:length(residual.Rv), ts)
+    for (j, kj) in enumerate(rows)
+        fill!(z, 0.0)
+        z[set.tail_offset + set.tail_slot[kj]] = 1.0
+        solve!(cache, z)
+        _count_sensitivity_solve!(data, ts)
+        for (i, ki) in enumerate(rows)
+            X[j, i] = _row_dydu(residual, data, set, ki, z, ts) - d[i]
+        end
+    end
+    return d
+end
+
 """Fill all of `X` from one selected-rows transpose solve on the lean LU factors. Its diagonal
 equals that of `_plain_adjoint!`. The factors are extracted, not recomputed."""
 function _selected_adjoint!(
@@ -943,18 +984,25 @@ function _adjoint_rows!(
     rows::Vector{Int},
     cache::PNM.KLULinSolveCache{Float64, J_INDEX_TYPE},
     sel::SelectedSolveCache,
-    ts::Int,
+    ts::Int;
+    full::Bool = false,
 )::Vector{Float64}
     if length(rows) >= SELECTED_SOLVE_MIN_ROWS && PNM.KLUWrapper.lean_active(cache)
         return _selected_adjoint!(X, residual, data, set, rows, cache, sel, ts)
+    end
+    if full
+        return _plain_adjoint_full!(X, residual, data, set, rows, cache, ts)
     end
     return _plain_adjoint!(X, residual, data, set, rows, cache, ts)
 end
 
 function _adjoint_rows!(
     X::Matrix{Float64}, residual, data, set::InnerControlSet, rows::Vector{Int},
-    cache, ::SelectedSolveCache, ts::Int,
+    cache, ::SelectedSolveCache, ts::Int; full::Bool = false,
 )::Vector{Float64}
+    if full
+        return _plain_adjoint_full!(X, residual, data, set, rows, cache, ts)
+    end
     return _plain_adjoint!(X, residual, data, set, rows, cache, ts)
 end
 
@@ -965,10 +1013,11 @@ function _kappa_rows(set::InnerControlSet, ts::Int)::Vector{Int}
     for k in eachindex(set.rows)
         g = set.row_group[k]
         if iszero(g)
-            if !set.pv_held[k, ts]
+            if !set.pv_held[k, ts] && !set.pinned[k, ts]
                 push!(rows, k)
             end
-        elseif k == first(set.groups[g].members) && !_group_all_pv_held(set, g, ts)
+        elseif k == first(set.groups[g].members) && !_group_all_pv_held(set, g, ts) &&
+               !set.group_pinned[g, ts]
             push!(rows, k)
         end
     end
@@ -1254,11 +1303,23 @@ function _write_inner_control_tail!(data, x0::Vector{Float64}, ts::Int)
     return
 end
 
-_write_device_actuators!(::Nothing, data, ok::Bool, ts::Int) = nothing
+_write_device_actuators!(::Nothing, mode, data, ok::Bool, ts::Int) = nothing
+
+_snap_held_shunt!(::ContinuousControl, d) = nothing
+function _snap_held_shunt!(::DiscreteControl, d)
+    d.continuous || snap_to_discrete(d, d.current)
+    return
+end
 
 """Store the solved actuators in the device scratch. `save_device_state!` then copies them to the
 per-time-step store that the results read."""
-function _write_device_actuators!(cd::ControlledDeviceSet, data, ok::Bool, ts::Int)::Nothing
+function _write_device_actuators!(
+    cd::ControlledDeviceSet,
+    mode::DeviceControlMode,
+    data,
+    ok::Bool,
+    ts::Int,
+)::Nothing
     set = data.inner_control
     for (i, d) in enumerate(cd.voltage_taps)
         d.current = set.u[i, ts]
@@ -1271,7 +1332,11 @@ function _write_device_actuators!(cd::ControlledDeviceSet, data, ok::Bool, ts::I
     end
     _sync_arc_admittances!(data, cd)
     for (i, d) in enumerate(cd.shunts)
-        d.current = set.u[set.offsets.shunts + i, ts]
+        k = set.offsets.shunts + i
+        d.current = set.u[k, ts]
+        if set.pinned[k, ts] || set.pv_held[k, ts]
+            _snap_held_shunt!(mode, d)
+        end
     end
     for (i, d) in enumerate(cd.facts)
         u = set.u[set.offsets.facts + i, ts]
@@ -1283,6 +1348,20 @@ function _write_device_actuators!(cd::ControlledDeviceSet, data, ok::Bool, ts::I
             d.current = u / max(vt, 1e-3)
         end
         d.b_lim = _facts_b_limit(d, vt)
+        d.saturated = false
+    end
+    return
+end
+
+"""Classify the FACTS saturation of the final state of a time step. The Q-limit rounds and the
+discrete tier call `_write_device_actuators!` on states that can still change."""
+function _classify_facts_saturation!(
+    cd::ControlledDeviceSet,
+    data,
+    ok::Bool,
+    ts::Int,
+)::Nothing
+    for d in cd.facts
         d.saturated = ok && classify_facts_saturation!(d, measured_value(d, data, ts))
     end
     return
@@ -1339,11 +1418,19 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
         else
             set.u_hold[k, ts] = set.u0[k, ts]
         end
+        if set.pinned[k, ts]
+            set.u_hold[k, ts] = set.pin_level[k, ts]
+        end
         set.u[k, ts] = set.u_hold[k, ts]
         set.held[k, ts] = true
         _pin_band!(set, data, k, ts)
     end
     set.ξ[:, ts] .= 0.5
+    for g in eachindex(set.groups)
+        if set.group_pinned[g, ts]
+            set.ξ[g, ts] = set.group_pin[g, ts]
+        end
+    end
     set.latched[:, ts] .= false
     set.no_authority[:, ts] .= false
     set.release_pending[ts] = true
@@ -1355,7 +1442,7 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     if !ok
         ok = _control_epsilon_continuation!(pf, data, ts, pre; kwargs...)
     end
-    _write_device_actuators!(cd, data, ok, ts)
+    _write_device_actuators!(cd, get_device_control(pf), data, ok, ts)
     return ok
 end
 

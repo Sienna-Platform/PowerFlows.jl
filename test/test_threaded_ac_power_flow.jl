@@ -297,6 +297,12 @@ end
     end
     serial = tap_data(1)
     @test solve_power_flow!(serial)
+    resolved = tap_data(1)
+    @test solve_power_flow!(resolved)
+    @test solve_power_flow!(resolved; time_steps = [T])
+    _set_multiperiod_tap_loads!(resolved, T)
+    fill!(resolved.converged, false)
+    @test solve_power_flow!(resolved)
     for _ in 1:3
         thr = tap_data(T)
         @test solve_power_flow!(thr)
@@ -307,14 +313,13 @@ end
         @test PF.get_controlled_device_results(thr).final ==
               PF.get_controlled_device_results(serial).final
         # A single-step solve runs serially on the base Y-bus and moves its tap entries. The
-        # re-solve then copies a moved base Y-bus into the workers. It warm-starts, and the
-        # sensitivities reuse the factor one Newton step before convergence, so the match is
-        # to a tolerance, not bitwise.
+        # re-solve then copies the moved Y-bus into the workers. A worker clears `converged`,
+        # so the serial reference clears it too. Both then start from the same point and
+        # must agree bitwise. A start from a different point differs by the solver tolerance.
         @test solve_power_flow!(thr; time_steps = [T])
         _set_multiperiod_tap_loads!(thr, T)
         @test solve_power_flow!(thr)
-        # Measured gap 3.3e-15: 1e-12 still fails on a race between the workers.
-        @test isapprox(thr.bus_magnitude, serial.bus_magnitude; atol = 1e-12)
+        @test thr.bus_magnitude == resolved.bus_magnitude
     end
 end
 
