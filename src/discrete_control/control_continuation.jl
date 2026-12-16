@@ -701,22 +701,82 @@ function _release_clamped!(
     return true
 end
 
-# Box-constrained least squares `min ‖e + G·Δp‖²` with `lo ≤ p_now + Δp ≤ hi`, by an active set:
-# solve the free devices, then release the clamped device that lowers the error most. The loop
-# ends with a solve, so a released device is never left unsolved.
+# Largest projected-gradient entry of `‖r‖²` over the active devices `act`: a gradient that
+# points out of the box at a bound does not count.
+function _box_ls_residual(
+    G::Matrix{Float64}, r::Vector{Float64}, p::Vector{Float64},
+    lo::Vector{Float64}, hi::Vector{Float64}, act::Vector{Bool},
+)
+    worst = 0.0
+    for i in eachindex(p)
+        act[i] || continue
+        g = LinearAlgebra.dot(view(G, :, i), r)
+        if (p[i] <= lo[i] && g > 0) || (p[i] >= hi[i] && g < 0)
+            continue
+        end
+        worst = max(worst, abs(g))
+    end
+    return worst
+end
+
+# Projected cyclic coordinate descent on `min ‖e + G·(p − p_now)‖²` from the warm start `p`. It
+# never raises the error, and it converges where the active set can cycle or stop early. Devices
+# in `act == false` (dropped, or a non-finite column of G) stay at `p_now`. Returns whether the
+# projected gradient reached `CONTROL_RELEASE_TOL`.
+function _polish_box_ls!(
+    p::Vector{Float64}, ts::Int, G::Matrix{Float64}, e::Vector{Float64},
+    p_now::Vector{Float64}, lo::Vector{Float64}, hi::Vector{Float64}, act::Vector{Bool},
+)::Bool
+    r = copy(e)
+    for i in eachindex(p)
+        act[i] || continue
+        Δ = p[i] - p_now[i]
+        r .+= view(G, :, i) .* Δ
+    end
+    h = [sum(abs2, view(G, :, i)) for i in eachindex(p)]
+    for _ in 1:JOINT_POLISH_MAX_SWEEPS
+        _box_ls_residual(G, r, p, lo, hi, act) <= CONTROL_RELEASE_TOL && return true
+        for i in eachindex(p)
+            (act[i] && h[i] > eps(Float64)) || continue
+            g = LinearAlgebra.dot(view(G, :, i), r)
+            new = clamp(p[i] - g / h[i], lo[i], hi[i])
+            Δ = new - p[i]
+            iszero(Δ) && continue
+            for j in eachindex(r)
+                r[j] += G[j, i] * Δ
+            end
+            p[i] = new
+        end
+    end
+    pg = _box_ls_residual(G, r, p, lo, hi, act)
+    pg <= CONTROL_RELEASE_TOL && return true
+    @debug "discrete control: joint step polish hit the sweep cap" projected_gradient = pg time_step =
+        ts
+    return false
+end
+
+# Box-constrained least squares `min ‖e + G·Δp‖²` with `lo ≤ p_now + Δp ≤ hi`. An active set
+# gives the warm start: solve the free devices, then release the clamped device that lowers the
+# error most. `_polish_box_ls!` then finishes it. Returns `(p_tgt, converged)`.
 function _joint_continuous_targets(
     devs::Vector{AbstractShuntControl}, ts::Int, G::Matrix{Float64}, e::Vector{Float64},
     p_now::Vector{Float64}, lo::Vector{Float64}, hi::Vector{Float64},
-)::Vector{Float64}
+)
     n = length(e)
     p_tgt = copy(p_now)
     state = fill(JOINT_FREE, n)
+    stopped = false
     for _ in 1:(2n + 1)
         _solve_free_joint!(p_tgt, state, devs, ts, G, e, p_now, lo, hi)
-        _release_clamped!(state, G, e, p_tgt, p_now) || return p_tgt
+        if !_release_clamped!(state, G, e, p_tgt, p_now)
+            stopped = true
+            break
+        end
     end
-    _solve_free_joint!(p_tgt, state, devs, ts, G, e, p_now, lo, hi)
-    return p_tgt
+    stopped || _solve_free_joint!(p_tgt, state, devs, ts, G, e, p_now, lo, hi)
+    act = [state[i] != JOINT_DROPPED && all(isfinite, view(G, :, i)) for i in 1:n]
+    converged = _polish_box_ls!(p_tgt, ts, G, e, p_now, lo, hi, act)
+    return p_tgt, converged
 end
 
 # Joint step of every continuous voltage device (`G·Δp = −e`), applied without solving. Records
@@ -736,9 +796,9 @@ function _apply_continuous_joint!(
     p_now = [current_parameter(d) for d in devs]
     lo = [parameter_limits(d)[1] for d in devs]
     hi = [parameter_limits(d)[2] for d in devs]
-    p_tgt = _joint_continuous_targets(devs, ts, G, e, p_now, lo, hi)
+    p_tgt, converged = _joint_continuous_targets(devs, ts, G, e, p_now, lo, hi)
     any_moved = false
-    unsettled = false
+    unsettled = !converged
     for (k, d) in enumerate(devs)
         iszero(p_tgt[k] - p_now[k]) && continue
         p_prev[idxs[k]] = p_now[k]

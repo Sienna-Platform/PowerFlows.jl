@@ -23,6 +23,8 @@ const CONTROL_STAGE_TOL = 1e-6
 const CONTROL_RELEASE_TOL = 1e-9
 # Relative singular-value cutoff of the joint-step pseudo-inverse.
 const JOINT_PINV_RTOL = 1e-8
+# Sweep cap of the joint-step coordinate-descent polish; a cap exit marks the step unsettled.
+const JOINT_POLISH_MAX_SWEEPS = 200
 # |Δy| below this is solver noise (intermediate stages converge only to
 # CONTROL_STAGE_TOL=1e-6): skip the secant gain refresh — a noise-signed sample must not
 # trip the reverse-action freeze.

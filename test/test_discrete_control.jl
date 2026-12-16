@@ -2313,7 +2313,7 @@ end
     lo = [0.0, 0.0]
     hi = [1.0, 1.0]
     devs = _placeholder_shunts(2)
-    p = PowerFlows._joint_continuous_targets(devs, 1, G, e, p_now, lo, hi)
+    p, _ = PowerFlows._joint_continuous_targets(devs, 1, G, e, p_now, lo, hi)
     # Reference: grid minimum of the box-constrained least-squares error.
     grid = 0.0:0.01:1.0
     best = argmin([sum(abs2, e + G * [x, y]) for x in grid, y in grid])
@@ -2323,13 +2323,46 @@ end
     @test p ≈ [0.92 / 1.81, 0.0] atol = 1e-9
 end
 
+@testset "joint continuous step reaches the box KKT point on a 5x5 case" begin
+    G = [0.97 -0.35 -1.66 -2.13 0.96; -0.35 1.52 -0.51 0.58 -2.06;
+        -1.66 -0.51 6.16 5.65 -1.39; -2.13 0.58 5.65 6.86 -3.65;
+        0.96 -2.06 -1.39 -3.65 5.07]
+    e = [-0.54, -0.36, 1.88, 1.98, 1.46]
+    p_now = [0.0, 1.0, 0.0, 1.0, 0.0]
+    lo = zeros(5)
+    hi = ones(5)
+    p, converged = PowerFlows._joint_continuous_targets(
+        _placeholder_shunts(5), 1, G, e, p_now, lo, hi)
+    err(x) = sum(abs2, e + G * (x - p_now))
+    @test converged
+    @test all(lo .<= p .<= hi)
+    @test err(p) <= 8.8335
+    g = G' * (e + G * (p - p_now))
+    for i in 1:5
+        if p[i] <= lo[i]
+            @test g[i] >= -1e-6
+        elseif p[i] >= hi[i]
+            @test g[i] <= 1e-6
+        else
+            @test abs(g[i]) <= 1e-6
+        end
+    end
+    # Reference: long projected-gradient run with step 1/‖GᵀG‖.
+    step = 1 / opnorm(G' * G)
+    q = copy(p_now)
+    for _ in 1:100_000
+        q = clamp.(q - step * (G' * (e + G * (q - p_now))), lo, hi)
+    end
+    @test err(p) ≈ err(q) atol = 1e-8
+end
+
 @testset "joint continuous step solves again after the last release" begin
     G = [2.78 -1.46 0.79; -1.46 1.46 -0.83; 0.79 -0.83 0.70]
     e = [-0.344, 1.0196, 1.4254]
     p_now = [1.0, 1.0, 0.0]
     lo = zeros(3)
     hi = ones(3)
-    p = PowerFlows._joint_continuous_targets(
+    p, _ = PowerFlows._joint_continuous_targets(
         _placeholder_shunts(3), 1, G, e, p_now, lo, hi)
     err(x) = sum(abs2, e + G * (x - p_now))
     # Reference: grid minimum of the box-constrained least-squares error.
@@ -2406,7 +2439,7 @@ end
     for ε in (0.0, 1e-15)
         G = [0.5 0.5 0.1; 0.5 0.5 0.1; 0.1 0.1 0.3]
         G[1, 2] += ε
-        p = PowerFlows._joint_continuous_targets(devs, 1, G, e, p_now, lo, hi)
+        p, _ = PowerFlows._joint_continuous_targets(devs, 1, G, e, p_now, lo, hi)
         @test p[1] ≈ p[2] atol = 1e-6
         @test G * p ≈ -e atol = 1e-6
     end
