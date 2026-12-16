@@ -294,7 +294,8 @@ end
         @test solve_power_flow!(thr; time_steps = [T])
         _set_multiperiod_tap_loads!(thr, T)
         @test solve_power_flow!(thr)
-        @test isapprox(thr.bus_magnitude, serial.bus_magnitude; atol = THREADED_PARITY_ATOL)
+        # Measured gap 3.3e-15: 1e-12 still fails on a race between the workers.
+        @test isapprox(thr.bus_magnitude, serial.bus_magnitude; atol = 1e-12)
     end
 end
 

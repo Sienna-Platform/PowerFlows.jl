@@ -1092,7 +1092,7 @@ function _warn_out_of_band_shunts(set::ControlledDeviceSet, data, ts::Int)
         y = measured_value(d, data, ts)
         _in_deadband(d, y) && continue
         @warn "switched shunt $(d.name) at b = $(d.current) leaves the regulated voltage \
-            $y outside [$(d.vset_lo), $(d.vset_hi)] at time step $ts"
+            $y outside [$(d.vset_lo), $(d.vset_hi)] at time step $ts" maxlog = PF_MAX_LOG
     end
     return
 end
