@@ -94,6 +94,7 @@ function _add_locked_facts_withdrawals!(
         number = PSY.get_number(PSY.get_bus(facts))
         number in removed_buses && continue
         PSY.get_name(facts) in enrolled_facts && continue
+        _is_voltage_mode(facts) || continue
         bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, number)
         bus_reactive_power_withdrawals[bus_ix] -=
             PSY.get_reactive_power_required(facts) / base_power

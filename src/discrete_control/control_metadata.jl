@@ -528,6 +528,11 @@ function _enroll_facts!(
                 (series-only FACTS records parse with 0.0); device not enrolled."
             continue
         end
+        if q_cap <= 0.0
+            @warn "ControlledFACTS \"$name\": max_reactive_power must be positive; \
+                device not enrolled."
+            continue
+        end
         vset = _regulated_voltage_target(fd, reg_bus)
         _validate_vset("ControlledFACTS", name, vset) || continue
         b0 = rating   # enrollment-time bound at unity voltage

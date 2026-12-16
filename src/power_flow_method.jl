@@ -769,7 +769,7 @@ function _set_Δx_nr!(time_step::Int, stateVector::StateVectorCache,
     solver::ACPowerFlowSolverType,
     refinement_threshold::Float64,
     refinement_eps::Float64)
-    _save_factor_state!(data, stateVector.x, time_step)
+    _save_factor_state!(data, stateVector.x, stateVector.r, time_step)
     _count_numeric_refactor!(data, time_step)
     ok = _factor_solve_ok!(
         numeric_refactor!, stateVector, J, linSolveCache,
@@ -1653,12 +1653,11 @@ function _run_power_flow_method(time_step::Int,
         )
         if step_accepted
             n_accepted += 1
-            ε_before = _control_eps(data, time_step)
             changed = _after_accepted_step!(
                 data, residual, linSolveCache, stateVector, stateVector.x, time_step,
                 n_accepted, tol,
             )
-            if changed || _control_eps(data, time_step) != ε_before
+            if changed
                 _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
                     J(data, time_step)
                 _accept_trust_region_step!(stateVector, residual, J.Jv, autoscale)
@@ -2073,7 +2072,8 @@ function _build_rect_mixed_cache!(
     linSolveCache = _polar_jacobian_cache(backend, Jv)
     bus_type = view(data.bus_type, :, time_step)
     lean = LeanPlanSlot()
-    if plan && _USE_LEAN_LU[]
+    # A plan built on the held identity rows does not fit the Jacobian after the release.
+    if plan && _USE_LEAN_LU[] && !_has_control_rows(data)
         lean = _rect_mixed_symbolic!(linSolveCache, Jv, bus_type, time_step)
     else
         symbolic_factor!(linSolveCache, Jv)
@@ -2477,8 +2477,9 @@ function _newton_power_flow(
             # changes a solve's status.
             @debug "solve failed on a reused pivot order; retrying on a fresh factorization" time_step
             PNM.KLUWrapper.cold_restart!(linSolveCache)
-            _rearm_inner_control!(data, x0_init, time_step)
+            _rearm_inner_control!(data, time_step)
             _restart_from!(stateVector, residual, J, data, x0_init, time_step)
+            _write_inner_control_tail!(data, x0_init, time_step)
             converged, i_cold = run_method()
             i += i_cold
         end

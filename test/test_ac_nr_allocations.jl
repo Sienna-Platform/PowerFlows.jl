@@ -265,7 +265,8 @@ end
     pf_data = PF.PowerFlowData(pf, sys)
     PF.get_inner_control(pf_data).ε[1] = 1e-4
     residual = PF.ACRectangularCIResidual(pf_data, 1)
-    x0 = PF.calculate_x0(pf_data, 1)
+    x0 = Vector{Float64}(undef, length(residual.Rv))
+    PF.rect_initial_state!(x0, pf_data, residual.bus_state_offset, 1)
     residual(pf_data, x0, 1)    # warm
     @test (@allocated residual(pf_data, x0, 1)) < 200
 end

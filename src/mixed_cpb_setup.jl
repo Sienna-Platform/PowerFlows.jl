@@ -195,6 +195,9 @@ function mixed_finalize_bus_injections!(
             end
         end
     end
+    if _has_control_rows(data)
+        _add_control_delta_currents!(YVr, YVi, data, e_state, f_state, x, time_step)
+    end
     for (ref_bus, subnetwork_buses) in subnetworks
         # pass 1: total slack. Buffer covers ALL REF/PV buses (pass 2 writes
         # even non-participating c_k==0 ones); slack accumulates only for c_k!=0.

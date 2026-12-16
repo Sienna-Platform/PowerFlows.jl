@@ -1,6 +1,6 @@
 """`true` when `data` holds control rows."""
 function _has_control_rows(data)::Bool
-    return control_tail_length(data) > 0
+    return !isempty(data.inner_control.rows)
 end
 
 """Smoothing `ε` of the control rows at time step `ts`. It is `0.0` when there are no rows."""
@@ -217,18 +217,30 @@ end
 
 _member_position(g::ControlGroup, k::Int) = searchsortedfirst(g.members, k)
 
+"""Direction and range sums of member `k` at `ξ`: `(up, total, before, in_tier)`. They do not
+depend on the member `j` of `_group_member_voltage_slope`, so the caller computes them once per
+member `k`."""
+function _group_slope_sums(
+    g::ControlGroup, k::Int, ξ::Float64, set::InnerControlSet, ts::Int,
+)::Tuple{Bool, Float64, Float64, Float64}
+    up = _group_moves_up(g, ξ, set, ts)
+    total, before, in_tier = _group_range_sums(g, k, set, ts, up)
+    return up, total, before, in_tier
+end
+
 """`∂u_k/∂Vt_j`: slope of the actuator of member `k` with respect to the terminal voltage of
 member `j`, through the voltage-dependent rail of `j`. Same segment rule as
-`_group_member_actuator`."""
+`_group_member_actuator`. `sums` is `_group_slope_sums(g, k, ξ, set, ts)`."""
 function _group_member_voltage_slope(
     g::ControlGroup, k::Int, j::Int, ξ::Float64, set::InnerControlSet, ts::Int,
+    sums::Tuple{Bool, Float64, Float64, Float64},
 )::Float64
     m = g.members[k]
     mj = g.members[j]
     if set.pv_held[m, ts] || set.pv_held[mj, ts]
         return 0.0
     end
-    up = _group_moves_up(g, ξ, set, ts)
+    up, total, before, in_tier = sums
     range_k = _member_range(set, m, ts, up)
     base = 0.0
     if j == k
@@ -237,7 +249,6 @@ function _group_member_voltage_slope(
     if iszero(range_k)
         return base
     end
-    total, before, in_tier = _group_range_sums(g, k, set, ts, up)
     p = abs(ξ - 0.5)
     a = 2 * p * total - before
     dc = 0.0
@@ -358,8 +369,6 @@ function _add_member_row!(F, bs, set, x, ts, kernel, ε, d, k::Int, g::Int)
     set.y[k, ts] = y
     set.u_eval[k, ts] = u
     set.u_slope[k, ts] = du
-    set.rails[1, k, ts] = 0.0
-    set.rails[2, k, ts] = 1.0
     if k != first(grp.members)
         return
     end
@@ -398,8 +407,6 @@ function _add_group_rows!(F, bs, set, x, ts, kernel, ε, devs, off)
         set.y[k, ts] = y
         set.u_eval[k, ts] = u
         if set.held[k, ts]
-            set.rails[1, k, ts] = row.u_lo
-            set.rails[2, k, ts] = row.u_hi
             F[slot] = u - set.u_hold[k, ts]
             set.dr[1, k, ts] = 1.0
             set.dr[2, k, ts] = 0.0
@@ -408,8 +415,6 @@ function _add_group_rows!(F, bs, set, x, ts, kernel, ε, devs, off)
         else
             u_lo, u_hi, _, _ = _effective_rails(d, row, _terminal_vm(d, row, bs.Vm))
             y_lo, y_hi = _row_band(set, k, ts)
-            set.rails[1, k, ts] = u_lo
-            set.rails[2, k, ts] = u_hi
             r, du, dy, dlo, dhi = eval_control_row(
                 kernel, u, y, y_lo, y_hi, u_lo, u_hi, u0,
                 set.κ[k, ts], ε,
@@ -440,9 +445,9 @@ end
 function _add_control_rows_kernel!(
     F, bs, set, x, ts::Int, kernel::InnerControlKernel, cd::ControlledDeviceSet,
 )
+    # The injections of the same evaluation refresh `member_rails` before the rows read them.
     ε = set.ε[ts]
     offs = set.offsets
-    _refresh_member_rails!(set, cd, bs.Vm, ts)
     _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.voltage_taps, 0)
     _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.flow_taps, offs.flow_taps)
     _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.phase_shifters, offs.phase_shifters)
@@ -516,9 +521,8 @@ function _structure_control_row!(
     return
 end
 
-# The first member writes the group row and clears the member column entries and the member
-# voltage slots outside the Y-bus pattern, which the bus sweep does not rewrite. Every member then
-# adds its own terms, because two members can share a terminal bus.
+# The first member writes the group row. Every member adds its own terms, because two members
+# can share a terminal bus. `_zero_group_slots!` clears the slots they add to.
 function _set_member_jacobian!(Jv, Vm, set, data, ts, d, k::Int, g::Int)
     grp = set.groups[g]
     row = set.rows[k]
@@ -526,16 +530,6 @@ function _set_member_jacobian!(Jv, Vm, set, data, ts, d, k::Int, g::Int)
     t = row.terminal_ix
     Vt = Vm[t]
     if k == first(grp.members)
-        for m in grp.members
-            tm = set.rows[m].terminal_ix
-            Jv[2 * tm, c] = 0.0
-            for mj in grp.members
-                tj = set.rows[mj].terminal_ix
-                if !(tj in data.neighbors[tm])
-                    Jv[2 * tm, 2 * tj - 1] = 0.0
-                end
-            end
-        end
         reg = row.regulated_ix
         Jv[c, c] = set.dr[1, k, ts]
         Jv[c, 2 * reg - 1] = 0.0
@@ -549,12 +543,33 @@ function _set_member_jacobian!(Jv, Vm, set, data, ts, d, k::Int, g::Int)
             -(set.u_eval[k, ts] - set.u0[k, ts]) * _injection_dscale(d, Vt)
     end
     kp = _member_position(grp, k)
+    sums = _group_slope_sums(grp, kp, set.ξ_eval[g, ts], set, ts)
     for (j, mj) in enumerate(grp.members)
         tj = set.rows[mj].terminal_ix
         if _has_vm_state(data, tj, ts)
             Jv[2 * t, 2 * tj - 1] +=
                 -_injection_scale(d, Vt) *
-                _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts)
+                _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts, sums)
+        end
+    end
+    return
+end
+
+# Clear the member column entries and the member voltage slots outside the Y-bus pattern, which
+# the bus sweep does not rewrite. All groups clear before any group adds, because two groups can
+# share a terminal bus.
+function _zero_group_slots!(Jv, set::InnerControlSet, data)
+    for grp in set.groups
+        c = set.tail_offset + set.tail_slot[first(grp.members)]
+        for m in grp.members
+            tm = set.rows[m].terminal_ix
+            Jv[2 * tm, c] = 0.0
+            for mj in grp.members
+                tj = set.rows[mj].terminal_ix
+                if !(tj in data.neighbors[tm])
+                    Jv[2 * tm, 2 * tj - 1] = 0.0
+                end
+            end
         end
     end
     return
@@ -684,6 +699,7 @@ function _set_entries_for_control(data, J::ACPowerFlowJacobian, ts::Int)
     cd = data.controlled_devices
     Vm = J.bus_state.Vm
     offs = set.offsets
+    _zero_group_slots!(J.Jv, set, data)
     _set_branch_group_jacobian!(J, set, data, ts, cd.voltage_taps, 0)
     _set_branch_group_jacobian!(J, set, data, ts, cd.flow_taps, offs.flow_taps)
     _set_branch_group_jacobian!(J, set, data, ts, cd.phase_shifters, offs.phase_shifters)
@@ -848,7 +864,8 @@ function _row_coefficients(
     return sparse(I, J, V, n, length(rows))
 end
 
-"""Fill `X[j, i] = c_iᵀ z_j` with `z_j = A⁻¹ e_{t_j}`, one transpose-free solve per row."""
+"""Fill the diagonal `X[j, j] = c_jᵀ z_j` with `z_j = A⁻¹ e_{t_j}`, one transpose-free solve per
+row. The κ computation reads only the diagonal."""
 function _plain_adjoint!(
     X::Matrix{Float64},
     residual,
@@ -865,15 +882,13 @@ function _plain_adjoint!(
         z[set.tail_offset + set.tail_slot[kj]] = 1.0
         solve!(cache, z)
         _count_sensitivity_solve!(data, ts)
-        for (i, ki) in enumerate(rows)
-            X[j, i] = _row_dydu(residual, data, set, ki, z, ts) - d[i]
-        end
+        X[j, j] = _row_dydu(residual, data, set, kj, z, ts) - d[j]
     end
     return d
 end
 
-"""Same result as `_plain_adjoint!`, from one selected-rows transpose solve on the lean LU
-factors. The factors are extracted, not recomputed."""
+"""Fill all of `X` from one selected-rows transpose solve on the lean LU factors. Its diagonal
+equals that of `_plain_adjoint!`. The factors are extracted, not recomputed."""
 function _selected_adjoint!(
     X::Matrix{Float64},
     residual,
@@ -952,6 +967,29 @@ function _group_all_pv_held(set::InnerControlSet, g::Int, ts::Int)::Bool
     return true
 end
 
+"""Hold row `k`, and the group it belongs to, at its hold value for the rest of the solve: the
+regulated value does not respond to the actuator, so no gain `κ` is usable. The refresh checks the
+row again."""
+function _hold_without_authority!(
+    data, set::InnerControlSet, k::Int, dydu::Float64, ts::Int,
+)
+    y_lo, y_hi = _row_band(set, k, ts)
+    @warn "engine: $(_control_device_name(data.controlled_devices, set, k)) has no authority \
+        over its regulated value; it stays at its hold value" ts dydu y = set.y[k, ts] y_lo y_hi maxlog =
+        PF_MAX_LOG
+    g = set.row_group[k]
+    if iszero(g)
+        set.pv_held[k, ts] = true
+        set.no_authority[k, ts] = true
+        return
+    end
+    for m in set.groups[g].members
+        set.pv_held[m, ts] = true
+        set.no_authority[m, ts] = true
+    end
+    return
+end
+
 """Write the gain `κ` of every released row from the factor in `linSolveCache`. Return `true`
 when `κ` was written. With `step_ok == false` the factor is unusable and `κ` stays unchanged: a
 fixed `κ` has the wrong sign for a row with `∂y/∂u < 0`. Every row is still held when this runs,
@@ -981,7 +1019,11 @@ function _compute_control_kappa!(
     )
     for i in 1:m
         dydu = X[i, i] + d[i]
-        set.κ[rows[i], ts] = copysign(1 / max(abs(dydu), CONTROL_KAPPA_FLOOR), dydu)
+        if abs(dydu) < CONTROL_KAPPA_FLOOR
+            _hold_without_authority!(data, set, rows[i], dydu, ts)
+        else
+            set.κ[rows[i], ts] = 1 / dydu
+        end
     end
     for grp in set.groups
         for m in grp.members
@@ -1018,17 +1060,96 @@ function _fresh_control_kappa!(pf, data, ts::Int; kwargs...)::Bool
     return _compute_control_kappa!(residual, data, cache, true, ts)
 end
 
-"""Save the state `x` at which a Newton factor is built, while the rows wait for release."""
-function _save_factor_state!(data, x::Vector{Float64}, ts::Int)
-    if _has_control_rows(data) && data.inner_control.release_pending[ts]
-        copyto!(data.inner_control.x_factor[ts], x)
+"""Save the state `x` at which a Newton factor is built, and the residual norm there, while the
+rows wait for release or for the gain refresh. `r` is the residual at `x`."""
+function _save_factor_state!(data, x::Vector{Float64}, r::Vector{Float64}, ts::Int)
+    if _has_control_rows(data)
+        set = data.inner_control
+        if set.release_pending[ts] || set.kappa_refresh[ts]
+            copyto!(set.x_factor[ts], x)
+            set.f_prev[ts] = min(set.f_prev[ts], norm(r, Inf))
+        end
     end
     return
 end
 
+function _release_held_rows!(set::InnerControlSet, ts::Int)
+    for k in eachindex(set.rows)
+        set.held[k, ts] = set.pv_held[k, ts]
+    end
+    return
+end
+
+# The factor is of J(x_factor); the residual state must be at the same point. `x` is restored
+# afterwards.
+function _kappa_at_factor!(
+    residual, data, linSolveCache, x::Vector{Float64}, step_ok::Bool, ts::Int,
+)::Bool
+    set = data.inner_control
+    if step_ok
+        _write_control_tail!(set, set.x_factor[ts], ts)
+        residual(data, set.x_factor[ts], ts)
+    end
+    done = _compute_control_kappa!(residual, data, linSolveCache, step_ok, ts)
+    if step_ok
+        residual(data, x, ts)
+    end
+    return done
+end
+
+# Release the rows when this step has a usable factor and its residual stays within
+# `CONTROL_RELEASE_GROWTH` of the lowest residual of the solve. A held start can be far from a
+# solution: the gain `κ` of the far state has the wrong sign.
+function _try_release_rows!(
+    data, residual, linSolveCache, stateVector, x::Vector{Float64}, ts::Int,
+)::Bool
+    set = data.inner_control
+    f = norm(residual.Rv, Inf)
+    step_ok =
+        _control_step_ok(stateVector, linSolveCache) &&
+        f <= CONTROL_RELEASE_GROWTH * set.f_prev[ts]
+    released = _kappa_at_factor!(residual, data, linSolveCache, x, step_ok, ts)
+    if isfinite(f)
+        set.f_prev[ts] = min(set.f_prev[ts], f)
+    end
+    if released
+        _release_held_rows!(set, ts)
+        set.release_pending[ts] = false
+        set.kappa_refresh[ts] = f >= CONTROL_KAPPA_REFRESH_NORM
+    end
+    return released
+end
+
+# The first gain comes from a far state and can have the wrong sign. Hold every row at its
+# present value, so that the next accepted step computes the gain again on a factor with held
+# rows. A row without authority gets another check.
+function _try_refresh_kappa!(
+    data, residual, linSolveCache, stateVector, x::Vector{Float64}, ts::Int,
+)::Bool
+    set = data.inner_control
+    if !(norm(residual.Rv, Inf) < CONTROL_KAPPA_REFRESH_NORM) ||
+       !_control_step_ok(stateVector, linSolveCache)
+        return false
+    end
+    _write_control_tail!(set, x, ts)
+    for k in eachindex(set.rows)
+        if set.no_authority[k, ts]
+            set.pv_held[k, ts] = false
+            set.no_authority[k, ts] = false
+        end
+        if !set.pv_held[k, ts]
+            set.u_hold[k, ts] = set.u[k, ts]
+        end
+    end
+    set.held[:, ts] .= true
+    set.release_pending[ts] = true
+    set.kappa_refresh[ts] = false
+    return true
+end
+
 """Hook that the Newton loops call after each accepted step. Return `true` when the rows were
-released or `ε` went from a positive value to 0: the residual at `x` is then
-stale. `stateVector` has no type annotation because LM passes its workspace."""
+released, `κ` was refreshed or `ε` changed: the residual at `x` is then stale. `stateVector` has
+no type annotation because LM passes its workspace."""
 function _after_accepted_step!(
     data,
     residual,
@@ -1043,24 +1164,12 @@ function _after_accepted_step!(
         return false
     end
     set = data.inner_control
+    ε_prev = set.ε[ts]
     changed = false
     if set.release_pending[ts]
-        step_ok = _control_step_ok(stateVector, linSolveCache)
-        if step_ok
-            # The factor is of J(x_factor); the residual state must be at the same point.
-            residual(data, set.x_factor[ts], ts)
-        end
-        released = _compute_control_kappa!(residual, data, linSolveCache, step_ok, ts)
-        if step_ok
-            residual(data, x, ts)
-        end
-        if released
-            for k in eachindex(set.rows)
-                set.held[k, ts] = set.pv_held[k, ts]
-            end
-            set.release_pending[ts] = false
-            changed = true
-        end
+        changed = _try_release_rows!(data, residual, linSolveCache, stateVector, x, ts)
+    elseif set.kappa_refresh[ts]
+        changed = _try_refresh_kappa!(data, residual, linSolveCache, stateVector, x, ts)
     end
     if !set.release_pending[ts]
         changed |= _update_latches!(set.band_target, set, ts)
@@ -1070,12 +1179,11 @@ function _after_accepted_step!(
         f = norm(residual.Rv, Inf)
         if f < 10 * tol
             set.ε[ts] = 0.0
-            changed = true
         else
             set.ε[ts] = max(1e-14, min(set.ε[ts], 1e-2 * f * f))
         end
     end
-    return changed
+    return changed || set.ε[ts] != ε_prev
 end
 
 """Save the engine state at the start of a Newton call, for the cold restart."""
@@ -1087,12 +1195,12 @@ function _save_inner_control_start!(data, ts::Int)
     set.latched_start[:, ts] .= view(set.latched, :, ts)
     set.ε_start[ts] = set.ε[ts]
     set.release_start[ts] = set.release_pending[ts]
+    set.refresh_start[ts] = set.kappa_refresh[ts]
     return
 end
 
-"""Restore the engine state that `_save_inner_control_start!` saved. `x0` holds `u` at the
-start of the call."""
-function _rearm_inner_control!(data, x0::Vector{Float64}, ts::Int)
+"""Restore the engine state that `_save_inner_control_start!` saved."""
+function _rearm_inner_control!(data, ts::Int)
     if !_has_control_rows(data)
         return
     end
@@ -1103,9 +1211,19 @@ function _rearm_inner_control!(data, x0::Vector{Float64}, ts::Int)
         end
     end
     set.release_pending[ts] = set.release_start[ts]
+    set.kappa_refresh[ts] = set.refresh_start[ts]
+    set.f_prev[ts] = Inf
     set.latched[:, ts] .= view(set.latched_start, :, ts)
     set.ε[ts] = set.ε_start[ts]
-    _write_control_tail!(set, x0, ts)
+    return
+end
+
+"""Write `u` of the start state `x0` after the residual evaluation of `_restart_from!`, which
+refreshes the member rails that a group actuator reads."""
+function _write_inner_control_tail!(data, x0::Vector{Float64}, ts::Int)
+    if _has_control_rows(data)
+        _write_control_tail!(data.inner_control, x0, ts)
+    end
     return
 end
 
@@ -1176,17 +1294,18 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     end
     set.ξ[:, ts] .= 0.5
     set.latched[:, ts] .= false
+    set.no_authority[:, ts] .= false
     set.release_pending[ts] = true
-    set.ε[ts] = CONTROL_EPS0
+    set.kappa_refresh[ts] = false
+    set.f_prev[ts] = Inf
+    set.ε[ts] = _initial_eps(set.kernel)
     pre = _snapshot_state(data, ts)
     _count_inner_solve!(data, ts)
     ok = _newton_power_flow(pf, data, ts; kwargs...)
     if ok && set.release_pending[ts]
         # No accepted step with a usable factor ran: the solved state solves the held system.
         _fresh_control_kappa!(pf, data, ts; kwargs...) || return false
-        for k in eachindex(set.rows)
-            set.held[k, ts] = set.pv_held[k, ts]
-        end
+        _release_held_rows!(set, ts)
         set.release_pending[ts] = false
         if !set.ε_fixed[ts]
             set.ε[ts] = 0.0
@@ -1205,7 +1324,7 @@ end
 
 """Run one Newton solve: through the engine when it is active and has rows, else plain."""
 function _inner_solve!(pf, data, ts::Int; kwargs...)::Bool
-    if _engine_active(pf, data) && control_tail_length(data) > 0
+    if _engine_active(pf) && control_tail_length(data) > 0
         return _solve_with_inner_control!(pf, data, ts; kwargs...)
     end
     return _newton_power_flow(pf, data, ts; kwargs...)

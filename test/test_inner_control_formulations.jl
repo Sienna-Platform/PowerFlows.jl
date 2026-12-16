@@ -31,12 +31,6 @@ function _form_generator_tap_system()
     return sys
 end
 
-function _form_bus13_tap_system()
-    sys = _make_ieee14_scaled_load_system(1.4)
-    _add_control_tap!(sys, PSY.get_bus(sys, 13), PSY.get_bus(sys, 14))
-    return sys
-end
-
 function _form_issue562_system()
     sys = _make_issue562_system()
     for b in (2, 3, 6)
@@ -83,6 +77,7 @@ end
 # Residual, Jacobian and a central-difference Jacobian at `x0`; returns the scaled maximum error.
 function _form_fd_error(data, x0, ts, ::Type{R}, ::Type{J}) where {R, J}
     residual = R(data, ts)
+    residual(data, x0, ts)
     jac = J(data, residual, ts)
     n = length(x0)
     h = 1e-6
@@ -110,7 +105,7 @@ end
             ("two FACTS group", _form_two_facts_system),
             ("non-adjacent group", _form_split_group_system),
             ("voltage tap", _make_multiperiod_tap_system),
-            ("tap at a generator bus", _form_bus13_tap_system),
+            ("tap at a generator bus", _form_generator_tap_system),
             ("flow tap", _make_flow_tap_system),
             ("phase shifter", _make_phase_shifter_system),
         )
@@ -156,8 +151,8 @@ end
         x0 = PF.calculate_x0(data, 1)
         x0[set.tail_offset + 1] = 0.9
         residual = PF.ACRectangularCIResidual(data, 1)
-        J = PF.ACRectangularCIJacobian(data, residual, 1)
         residual(data, x0, 1)
+        J = PF.ACRectangularCIJacobian(data, residual, 1)
         J(data, 1)
         first_values = copy(J.Jv.nzval)
         for _ in 1:3
@@ -172,6 +167,9 @@ end
             _form_fixture(),
         )
         residual = PF.ACRectangularCIResidual(data, 1)
+        x0 = Vector{Float64}(undef, length(residual.Rv))
+        PF.rect_initial_state!(x0, data, residual.bus_state_offset, 1)
+        residual(data, x0, 1)
         J = PF.ACRectangularCIJacobian(data, residual, 1)
         @test isempty(J.control_nz)
         @test PF.control_tail_length(data) == 0
@@ -179,6 +177,9 @@ end
             PF.ACMixedPowerFlow(; device_control = PF.LockedControl()), _form_fixture(),
         )
         mresidual = PF.ACMixedCPBResidual(mixed, 1)
+        mx0 = Vector{Float64}(undef, length(mresidual.Rv))
+        PF.mixed_initial_state!(mx0, mixed, mresidual.bus_state_offset, 1)
+        mresidual(mixed, mx0, 1)
         @test isempty(PF.ACMixedCPBJacobian(mixed, mresidual, 1).control_nz)
     end
 end
@@ -235,6 +236,28 @@ end
         end
     end
 
+    @testset "engine: PV and REF reactive power match polar" begin
+        for make_sys in (_form_generator_tap_system, _form_fixture),
+            F in (PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
+
+            kw = (; correct_bustypes = true)
+            polar = PF.PowerFlowData(_form_pf(PF.ACPolarPowerFlow; kw...), make_sys())
+            other = PF.PowerFlowData(_form_pf(F; kw...), make_sys())
+            @test PF.solve_power_flow!(polar; maxIterations = 200)
+            @test PF.solve_power_flow!(other; maxIterations = 200)
+            @test maximum(
+                abs,
+                other.bus_reactive_power_injections[:, 1] .-
+                polar.bus_reactive_power_injections[:, 1],
+            ) <= 1e-6
+            @test maximum(
+                abs,
+                other.bus_active_power_injections[:, 1] .-
+                polar.bus_active_power_injections[:, 1],
+            ) <= 1e-6
+        end
+    end
+
     @testset "engine: TR matches NR on the rectangular formulation" begin
         nr = PF.PowerFlowData(_form_pf(PF.ACRectangularPowerFlow), _form_fixture())
         tr = PF.PowerFlowData(
@@ -257,29 +280,32 @@ end
         @test maximum(abs, nr.bus_magnitude[:, 1] .- tr.bus_magnitude[:, 1]) <= 1e-6
     end
 
-    @testset "engine: a time step starts from its own settings in mixed" begin
-        data = PF.PowerFlowData(
-            _form_pf(PF.ACMixedPowerFlow), _make_multiperiod_tap_system(),
-        )
-        set = data.inner_control
-        offsets = PF.ACMixedCPBResidual(data, 1).bus_state_offset
-        x = zeros(length(PF.ACMixedCPBResidual(data, 1).Rv))
-        set.u[:, 1] .= set.u0[:, 1] .+ 0.01
-        PF.mixed_initial_state!(x, data, offsets, 1)
-        @test x[set.tail_offset .+ set.tail_slot] ≈ set.u[:, 1]
-    end
-
-    @testset "engine: a time step starts from its own settings in rect" begin
-        data = PF.PowerFlowData(
-            _form_pf(PF.ACRectangularPowerFlow), _make_multiperiod_tap_system(),
-        )
-        set = data.inner_control
-        x = zeros(length(PF.ACRectangularCIResidual(data, 1).Rv))
-        set.u[:, 1] .= set.u0[:, 1] .+ 0.01
-        PF.rect_initial_state!(
-            x, data, PF.ACRectangularCIResidual(data, 1).bus_state_offset, 1,
-        )
-        @test x[set.tail_offset .+ set.tail_slot] ≈ set.u[:, 1]
+    @testset "engine: the control tail reads its own period, $(nameof(F))" for (
+        F, R, fill!,
+    ) in (
+        (PF.ACRectangularPowerFlow, PF.ACRectangularCIResidual, PF._rect_fill_state!),
+        (PF.ACMixedPowerFlow, PF.ACMixedCPBResidual, PF._mixed_fill_state!),
+    )
+        for make_sys in (_make_multiperiod_tap_system, _form_two_facts_system)
+            data = PF.PowerFlowData(_form_pf(F; time_steps = 2), make_sys())
+            set = data.inner_control
+            residual = R(data, 1)
+            set.u[:, 1] .= set.u0[:, 1] .+ 0.01
+            set.u[:, 2] .= set.u0[:, 2] .+ 0.02
+            set.ξ[:, 1] .= 0.3
+            set.ξ[:, 2] .= 0.6
+            x = zeros(length(residual.Rv))
+            fill!(x, data, residual.bus_state_offset, 2, 1)
+            for row in eachindex(set.rows)
+                g = set.row_group[row]
+                slot = set.tail_offset + set.tail_slot[row]
+                if iszero(g)
+                    @test x[slot] == set.u[row, 2]
+                elseif row == first(set.groups[g].members)
+                    @test x[slot] == set.ξ[g, 2]
+                end
+            end
+        end
     end
 end
 
@@ -433,14 +459,38 @@ end
 
 @testset "inner control release kappa" begin
     @testset "engine: κ of the Newton hook uses the state of its factor, $(nameof(F))" for F in
-                                                                                         (
+                                                                                           (
         PF.ACRectangularPowerFlow,
         PF.ACMixedPowerFlow,
     )
         hook, fresh = _form_release_kappa(F, _form_fixture)
         @test !isempty(hook)
+        # The hook computes κ near the solution from a factor with held rows.
         for k in eachindex(hook)
             @test isapprox(hook[k], fresh[k]; rtol = 1e-8)
+        end
+    end
+end
+
+@testset "engine: issue 562 capacitors back off and keep their buses PV" begin
+    # Reference values: the legacy back-off solves this fixture to the same capacitor values.
+    expected = Dict("cap2" => 0.765755, "cap3" => 0.246209, "cap6" => 0.16442)
+    for F in (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow),
+        S in (PF.NewtonRaphsonACPowerFlow, PF.TrustRegionACPowerFlow)
+
+        pf = F{S}(;
+            device_control = PF.ContinuousControl(), check_reactive_power_limits = true,
+        )
+        data = PF.PowerFlowData(pf, _make_issue562_system())
+        @test PF.solve_power_flow!(data)
+        for d in data.controlled_devices.shunts
+            ix = d.bus_ix
+            q_min, q_max = data.bus_reactive_power_bounds[ix, 1]
+            @test d.current ≈ expected[d.name] atol = 1e-5
+            @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
+            @test q_min - PF.BOUNDS_TOLERANCE <=
+                  data.bus_reactive_power_injections[ix, 1] <=
+                  q_max + PF.BOUNDS_TOLERANCE
         end
     end
 end

@@ -128,9 +128,9 @@ function _add_control_rows_rect!(
     F, bs::RectBusState, set, x, ts::Int, kernel::InnerControlKernel,
     cd::ControlledDeviceSet,
 )
+    # The injections of the same evaluation refresh `member_rails` before the rows read them.
     ε = set.ε[ts]
     offs = set.offsets
-    _refresh_member_rails!(set, cd, bs.Vm, ts)
     _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.voltage_taps, 0)
     _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.flow_taps, offs.flow_taps)
     _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.phase_shifters, offs.phase_shifters)
@@ -393,9 +393,10 @@ function _set_device_control_rect!(
     n = _bump!(Jvnz, nz, n, -qw * sc * set.u_slope[k, ts])
     n = _bump_vm!(Jvnz, nz, n, bus_types[t], et, ft, -qw * Δu * dsc)
     kp = _member_position(grp, k)
+    sums = _group_slope_sums(grp, kp, set.ξ_eval[g, ts], set, ts)
     for (j, mj) in enumerate(grp.members)
         tj = set.rows[mj].terminal_ix
-        slope = _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts)
+        slope = _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts, sums)
         n = _bump_vm!(Jvnz, nz, n, bus_types[tj], e[tj], f[tj], -qw * sc * slope)
     end
     if k == first(grp.members)
@@ -619,6 +620,56 @@ function _add_branch_control_injections_mixed!(F, bs::RectBusState, offs, data, 
     return
 end
 
+function _accumulate_device_dI!(dIr, dIi, e, f, set, x, ts, devs, off)
+    for (i, d) in enumerate(devs)
+        k = off + i
+        t = set.rows[k].terminal_ix
+        Δu = _row_actuator(set, k, x, ts) - set.u0[k, ts]
+        dI = _device_dI(d, ComplexF64(e[t], f[t]), Δu)
+        dIr[t] += real(dI)
+        dIi[t] += imag(dI)
+    end
+    return
+end
+
+function _accumulate_branch_dI!(dIr, dIi, e, f, set, x, ts, devs, off)
+    for (i, d) in enumerate(devs)
+        p = x[set.tail_offset + set.tail_slot[off + i]]
+        f_ix, t_ix = d.from_ix, d.to_ix
+        Vf = ComplexF64(e[f_ix], f[f_ix])
+        Vt = ComplexF64(e[t_ix], f[t_ix])
+        dYff, dYft, dYtf = _branch_delta_terms(d, p)
+        dIf = dYff * Vf + dYft * Vt
+        dIt = dYtf * Vf
+        dIr[f_ix] += real(dIf)
+        dIi[f_ix] += imag(dIf)
+        dIr[t_ix] += real(dIt)
+        dIi[t_ix] += imag(dIt)
+    end
+    return
+end
+
+"""Add the current that each actuator adds to the base Y-bus current at its buses, in the
+convention of the residual rows: `ΔI = Y_bus-delta·V` for a branch, `ΔI = j(u − u0)·scale/|V|²·V`
+for a shunt or FACTS device. The finalizers add it to `Y·V` before they recover the bus power."""
+function _add_control_delta_currents!(
+    dIr::Vector{Float64}, dIi::Vector{Float64},
+    data, e::Vector{Float64}, f::Vector{Float64}, x::Vector{Float64}, ts::Int,
+)
+    set = data.inner_control
+    cd = data.controlled_devices
+    offs = set.offsets
+    _refresh_member_rails!(set, cd, RectMagnitudes(e, f), ts)
+    _accumulate_device_dI!(dIr, dIi, e, f, set, x, ts, cd.shunts, offs.shunts)
+    _accumulate_device_dI!(dIr, dIi, e, f, set, x, ts, cd.facts, offs.facts)
+    _accumulate_branch_dI!(dIr, dIi, e, f, set, x, ts, cd.voltage_taps, 0)
+    _accumulate_branch_dI!(dIr, dIi, e, f, set, x, ts, cd.flow_taps, offs.flow_taps)
+    _accumulate_branch_dI!(
+        dIr, dIi, e, f, set, x, ts, cd.phase_shifters, offs.phase_shifters,
+    )
+    return
+end
+
 """Function barrier of the mixed residual: the kernel type is only known at run time. The control
 rows are the rectangular ones."""
 function _add_control_terms_mixed!(
@@ -821,9 +872,10 @@ function _set_device_control_mixed!(
     n = _bump_dI_col!(Jvnz, nz, n, bt, V, dI, g_u * set.u_slope[k, ts])
     n = _bump_dI_block!(Jvnz, nz, n, bt, bt, true, V, dI, cIe, cIf)
     kp = _member_position(grp, k)
+    sums = _group_slope_sums(grp, kp, set.ξ_eval[g, ts], set, ts)
     for (j, mj) in enumerate(grp.members)
         tj = set.rows[mj].terminal_ix
-        slope = _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts)
+        slope = _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts, sums)
         w = slope * _inv_vm(e[tj], f[tj])
         n = _bump_dI_block!(
             Jvnz, nz, n, bt, bus_types[tj], false, V, dI,

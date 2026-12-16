@@ -233,6 +233,11 @@ function rect_finalize_bus_injections!(
     spf = residual.bus_slack_participation_factors
     e_state = residual.e_state
     f_state = residual.f_state
+    if _has_control_rows(data)
+        _add_control_delta_currents!(
+            residual.Ir_acc, residual.Ii_acc, data, e_state, f_state, x, time_step,
+        )
+    end
     for (ref_bus, subnetwork_buses) in residual.subnetworks
         ref_off = Int(residual.bus_state_offset[ref_bus])
         P_slack_total = x[ref_off] - P_net_set[ref_bus]

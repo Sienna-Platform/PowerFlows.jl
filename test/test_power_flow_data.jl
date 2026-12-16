@@ -463,3 +463,17 @@ end
     @test data.bus_reactive_power_injections[ix, 1] ≈
           data0.bus_reactive_power_injections[ix0, 1] - 0.5 atol = 1e-4
 end
+
+@testset "locked FACTS that is out of service adds no withdrawal" begin
+    sys0 = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    sys = _c_sys14_with_facts(50.0)
+    facts = PSY.get_component(PSY.FACTSControlDevice, sys, "facts_13")
+    PSY.set_control_mode!(facts, PSY.FACTSOperationModes.OOS)
+    data0 = PowerFlowData(ACPowerFlow(), sys0)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    ix = PF.get_bus_lookup(data)[13]
+    @test all(_facts_q_diff(data, data0, ix) .≈ 0.0)
+    PF.clear_injection_data!(data)
+    PF.add_reactive_power!(data, facts, [0.5])
+    @test iszero(data.bus_reactive_power_withdrawals[ix, 1])
+end

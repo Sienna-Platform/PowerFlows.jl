@@ -149,6 +149,9 @@ call site rather than stored on the model. `base_power` is the system base in MV
 converts the per-unit convergence tolerance into the record's MW/MVAr mismatch.
 
 DC models carry no solve parameters, so they map to the format defaults.
+
+PSS/E has no continuous tap mode. `ContinuousControl` and `DiscreteControl` both map to
+`ACTAPS=1`, so the record cannot tell them apart. This is by design.
 """
 function solution_record_values(
     pf::AbstractACPowerFlow,

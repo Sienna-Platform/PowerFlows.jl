@@ -705,6 +705,9 @@ function _solve_with_q_limits!(
     for round in 1:MAX_REACTIVE_POWER_ITERATIONS
         converged = _inner_solve!(pf, data, time_step; kwargs...)
         check_reactive_power_limits && _count_q_limit_round!(data, time_step)
+        # A moved shunt keeps its bus PV; the next round re-solves with the new value.
+        converged && check_reactive_power_limits && round < MAX_REACTIVE_POWER_ITERATIONS &&
+            _back_off_engine_shunts!(pf, data, time_step) && continue
         # The last round only flips, so a bus that chatters ends PQ at a limit, not PV outside it.
         allow_return = round < MAX_REACTIVE_POWER_ITERATIONS
         if !converged || !check_reactive_power_limits ||
@@ -728,6 +731,34 @@ function _solve_with_q_limits!(
     converged = _inner_solve!(pf, data, time_step; kwargs...)
     _log_q_limit_flips(data, time_step)
     return converged
+end
+
+"""Engine counterpart of `_back_off_colocated_shunts!`. Move each engine shunt row that
+regulates its own PV bus until the generator Q of the bus is inside its limits, clamped to the row
+rails. The bus holds `|V|`, so the generator Q changes by `Δu·|V|²` and no other bus changes. The
+next Q-limit round carries the moved value as the held value of the row. Returns whether a row moved."""
+function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
+    (_engine_active(pf) && control_tail_length(data) > 0) || return false
+    set = data.inner_control
+    cd = _engine_device_set(get_device_control(pf), data.controlled_devices)
+    moved = false
+    for i in eachindex(cd.shunts)
+        k = set.offsets.shunts + i
+        row = set.rows[k]
+        ix = row.terminal_ix
+        (ix == row.regulated_ix &&
+         data.bus_type[ix, ts] == PSY.ACBusTypes.PV) || continue
+        q = data.bus_reactive_power_injections[ix, ts]
+        q_min, q_max = data.bus_reactive_power_bounds[ix, ts]
+        excess = q - clamp(q, q_min, q_max)
+        abs(excess) <= BOUNDS_TOLERANCE && continue
+        u_old = set.u[k, ts]
+        u_new = clamp(u_old + excess / data.bus_magnitude[ix, ts]^2, row.u_lo, row.u_hi)
+        abs(u_new - u_old) <= BOUNDS_TOLERANCE && continue
+        set.u[k, ts] = u_new
+        moved = true
+    end
+    return moved
 end
 
 """Log the number of buses of column `ts` that the Q-limit loop holds at a limit."""
@@ -836,7 +867,7 @@ function _ac_power_flow(
     time_step::Int64;
     kwargs...,
 )
-    if _engine_active(pf, data) || isempty(cd)
+    if _engine_active(pf) || isempty(cd)
         return _solve_with_q_limits!(pf, data, time_step; kwargs...)
     end
     return _run_device_control!(get_device_control(pf), pf, data, time_step; kwargs...)

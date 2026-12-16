@@ -149,6 +149,24 @@ check_point_setpoint(::PF.InnerControlKernel, r, u, y) =
         end
     end
 
+    @testset "zero-width band at the tie takes the edge branch" begin
+        for k in KERNELS
+            r, dr_du, dr_dy, dr_dlo, dr_dhi = PF.eval_control_row(
+                k, 0.25, 1.0, 1.0, 1.0, -1.0, 1.0, 0.25, 1.0, 0.0,
+            )
+            @test r == 0.0
+            @test (dr_du, dr_dy) == (0.0, 1.0)
+            @test (dr_dlo, dr_dhi) == (0.0, 0.0)
+        end
+    end
+
+    @testset "smoothed residual has no cancellation in a very wide band" begin
+        r, _... = PF.eval_control_row(
+            PF.SmoothedBoxMCP(), 1e-4, 1.0, -1e6, 1e6, -1.0, 1.0, 1e-4, 1000.0, 1e-10,
+        )
+        @test abs(r) < 1e-9
+    end
+
     @testset "smoothed matches semismooth for small ε" begin
         rng = MersenneTwister(2)
         for _ in 1:20

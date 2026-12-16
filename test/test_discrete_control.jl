@@ -2506,3 +2506,16 @@ end
     PF._collect_snap_moves!(moves, [d], cont, data, 1)
     @test length(moves) == 1
 end
+
+@testset "FACTS with a non-positive max_reactive_power is not enrolled" begin
+    sys = build_ieee14_facts_system()
+    facts = only(PSY.get_components(PSY.FACTSControlDevice, sys))
+    set_max_reactive_power!(facts, 0.0u"MVA")
+    pf = ACPowerFlow(; device_control = PF.ContinuousControl())
+    data = @test_logs(
+        (:warn, r"max_reactive_power must be positive"),
+        match_mode = :any,
+        PowerFlows.PowerFlowData(pf, sys),
+    )
+    @test isnothing(PowerFlows.get_controlled_devices(data))
+end

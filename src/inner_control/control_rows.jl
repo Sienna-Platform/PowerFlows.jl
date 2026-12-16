@@ -14,22 +14,20 @@ end
 
 """Rows that regulate one bus to one band. They share one coordinator state `ξ`. `members` are
 row indices into `rows`, in ascending order. `tiers[j]` is the priority tier of `members[j]`: 2 for
-a FACTS device, 3 for a continuous shunt (a lower tier moves first). `gen_bus` is the bus of a
-generator member, or 0. Generator Q limits stay in the outer loop, so it is always 0."""
+a FACTS device, 3 for a continuous shunt (a lower tier moves first)."""
 struct ControlGroup
     members::Vector{Int}
     tiers::Vector{Int}
-    gen_bus::Int
 end
 
 """State of the inner control engine. The tail state and tail residual row of row `row` are at
 `tail_offset + tail_slot[row]`. All `[row, ts]` and `[bus, ts]` fields are shared by the
 parallel time-step workers, so every write must name its `ts` column. `held[row, ts]` makes a row
 an identity row. `dr` and `u_eval` hold the partials and the actuator value of the last residual
-evaluation, which the Jacobian reads. `rails[:, row, ts]` holds the effective `(u_lo, u_hi)` of
-that evaluation. `ε[ts]` is the smoothing of the kernel. `scratch` is the
+evaluation, which the Jacobian reads. `ε[ts]` is the smoothing of the kernel. `scratch` is the
 solve column of the κ computation. `x_factor[ts]` is the state at which the last Newton
-factor was built; κ is evaluated there. `pv_held` marks the rows that the PV-bus rule holds.
+factor was built; κ is evaluated there. `pv_held` marks the rows that the PV-bus rule holds. `no_authority` marks the rows (also in `pv_held`) that
+the gain check holds because `∂y/∂u` is zero; the refresh checks them again.
 `ε_fixed[ts]` stops the hook from changing `ε[ts]`. `release_pending[ts]` is true until the hook
 releases the rows. `ε_start` and `release_start` save the engine state at the start
 of a Newton call, for the cold restart. `groups[g]` is a set of co-located rows (see
@@ -43,8 +41,10 @@ fallbacks of the solve. `band_target` is fixed at build time. `latched[row, ts]`
 `band_pinned[row, ts]` marks a row whose regulated bus the Q-limit loop flipped. Its band is the
 point `band_pin[row, ts]`, the generator setpoint. `u_hold[row, ts]` is the value a held row keeps:
 `u0`, or the value of the last Q-limit round for a row that a flipped bus released.
-`tail_slot`, `groups`, `row_group` and `tap_held` are fixed at
-build time."""
+`kappa_refresh[ts]` is true from the release of the rows until the hook computes κ again near the
+solution, and `refresh_start` saves it for the cold restart. `f_prev[ts]` is the lowest residual
+norm of the solve, while the rows wait for release.
+`tail_slot`, `groups`, `row_group` and `tap_held` are fixed at build time."""
 mutable struct InnerControlSet
     rows::Vector{ControlRow}
     offsets::GroupOffsets
@@ -58,10 +58,10 @@ mutable struct InnerControlSet
     held::Matrix{Bool}
     dr::Array{Float64, 3}
     u_eval::Matrix{Float64}
-    rails::Array{Float64, 3}
     ε::Vector{Float64}
     scratch::Matrix{Float64}
     pv_held::Matrix{Bool}
+    no_authority::Matrix{Bool}
     ε_fixed::Vector{Bool}
     release_pending::Vector{Bool}
     ε_start::Vector{Float64}
@@ -81,6 +81,9 @@ mutable struct InnerControlSet
     band_pin::Matrix{Float64}
     u_hold::Matrix{Float64}
     x_factor::Vector{Vector{Float64}}
+    kappa_refresh::Vector{Bool}
+    refresh_start::Vector{Bool}
+    f_prev::Vector{Float64}
 end
 
 """An empty set: the engine is off."""
@@ -98,9 +101,9 @@ function InnerControlSet()
         zeros(Bool, 0, 0),
         zeros(4, 0, 0),
         zeros(0, 0),
-        zeros(2, 0, 0),
         Float64[],
         zeros(0, 0),
+        zeros(Bool, 0, 0),
         zeros(Bool, 0, 0),
         Bool[],
         Bool[],
@@ -121,13 +124,16 @@ function InnerControlSet()
         zeros(0, 0),
         zeros(0, 0),
         Vector{Vector{Float64}}(),
+        Bool[],
+        Bool[],
+        Float64[],
     )
 end
 
 """`true` when the solve of `pf` runs the inner control engine. Every other combination of
 formulation, solver and control mode keeps the legacy path."""
-_engine_active(::PowerFlowEvaluationModel, data) = false
-_engine_active(pf::AbstractACPowerFlow, data) = _engine_active(pf, get_device_control(pf))
+_engine_active(::PowerFlowEvaluationModel) = false
+_engine_active(pf::AbstractACPowerFlow) = _engine_active(pf, get_device_control(pf))
 _engine_active(::AbstractACPowerFlow, ::DeviceControlMode) = false
 _engine_active(::ACPolarPowerFlow{NewtonRaphsonACPowerFlow}, ::ContinuousControl) = true
 _engine_active(::ACPolarPowerFlow{TrustRegionACPowerFlow}, ::ContinuousControl) = true
@@ -200,15 +206,16 @@ function _row_band(set::InnerControlSet, k::Int, ts::Int)::Tuple{Float64, Float6
     return row.y_lo, row.y_hi
 end
 
-"""Latch each unlatched row whose regulated value is out of band. Return `true` when a row latched.
-`BandEdge` never latches."""
+"""Latch each unlatched, free row whose regulated value is out of band. Return `true` when a row
+latched. `BandEdge` never latches. A held row (`pv_held`, which includes a conflicting tap and a
+row without authority) never latches."""
 _update_latches!(::BandEdge, ::InnerControlSet, ::Int) = false
 
 function _update_latches!(::BandMidpoint, set::InnerControlSet, ts::Int)::Bool
     changed = false
     for (k, row) in enumerate(set.rows)
         y = set.y[k, ts]
-        if !set.latched[k, ts] && (y < row.y_lo || y > row.y_hi)
+        if !set.pv_held[k, ts] && !set.latched[k, ts] && (y < row.y_lo || y > row.y_hi)
             set.latched[k, ts] = true
             changed = true
         end
@@ -237,10 +244,10 @@ function _size_inner_control_set!(
     set.held = zeros(Bool, n_rows, n_ts)
     set.dr = zeros(4, n_rows, n_ts)
     set.u_eval = zeros(n_rows, n_ts)
-    set.rails = zeros(2, n_rows, n_ts)
     set.ε = zeros(n_ts)
     set.scratch = zeros(0, n_ts)
     set.pv_held = zeros(Bool, n_rows, n_ts)
+    set.no_authority = zeros(Bool, n_rows, n_ts)
     set.ε_fixed = zeros(Bool, n_ts)
     set.release_pending = zeros(Bool, n_ts)
     set.ε_start = zeros(n_ts)
@@ -262,6 +269,9 @@ function _size_inner_control_set!(
     set.band_pinned = zeros(Bool, n_rows, n_ts)
     set.band_pin = zeros(n_rows, n_ts)
     set.u_hold = zeros(n_rows, n_ts)
+    set.kappa_refresh = zeros(Bool, n_ts)
+    set.refresh_start = zeros(Bool, n_ts)
+    set.f_prev = fill(Inf, n_ts)
     return
 end
 
@@ -286,7 +296,7 @@ function _resolve_conflict!(groups, set::InnerControlSet, cd, cluster::Vector{In
     taps = Int[k for k in cluster if k <= offs.flow_taps]
     devs = Int[k for k in cluster if k > offs.shunts]
     if length(devs) >= 2
-        push!(groups, ControlGroup(devs, Int[_row_tier(offs, k) for k in devs], 0))
+        push!(groups, ControlGroup(devs, Int[_row_tier(offs, k) for k in devs]))
     end
     free = 0
     if isempty(devs)
@@ -396,7 +406,7 @@ _fill_inner_control_set!(::InnerControlSet, data, ::Nothing, ::InnerControlKerne
 """Fill `data.inner_control` from the controlled devices when the engine is active for `pf`. Call it after the DC network is built, because the tail offset
 depends on it."""
 function build_inner_control_set!(data, pf)
-    if _engine_active(pf, data)
+    if _engine_active(pf)
         _fill_inner_control_set!(
             data.inner_control,
             data,

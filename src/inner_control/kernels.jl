@@ -1,26 +1,32 @@
-# Smoothed max/min of two (value, gradient) pairs. The gradient tracks (u, y, u_lo, u_hi).
+# Smoothed max/min of two (value, gradient) pairs. The gradient tracks (u, y, u_lo, u_hi). The
+# value is the winning branch plus `2ε/(s + |d|)`, which equals `(s - |d|)/2` without the
+# cancellation of `s` against `|d|` for a large `d`.
 @inline function _smooth_max(
     xv::Float64, xg::NTuple{4, Float64}, yv::Float64, yg::NTuple{4, Float64}, ε::Float64,
 )
     d = xv - yv
-    s = sqrt(d * d + 4 * ε)
+    s = hypot(d, 2 * sqrt(ε))
     w = 0.5
+    delta = 0.0
     if !iszero(s)
         w = 0.5 * (1 + d / s)
+        delta = 2 * ε / (s + abs(d))
     end
-    return (xv + yv + s) / 2, w .* xg .+ (1 - w) .* yg
+    return max(xv, yv) + delta, w .* xg .+ (1 - w) .* yg
 end
 
 @inline function _smooth_min(
     xv::Float64, xg::NTuple{4, Float64}, yv::Float64, yg::NTuple{4, Float64}, ε::Float64,
 )
     d = xv - yv
-    s = sqrt(d * d + 4 * ε)
+    s = hypot(d, 2 * sqrt(ε))
     w = 0.5
+    delta = 0.0
     if !iszero(s)
         w = 0.5 * (1 - d / s)
+        delta = 2 * ε / (s + abs(d))
     end
-    return (xv + yv - s) / 2, w .* xg .+ (1 - w) .* yg
+    return min(xv, yv) - delta, w .* xg .+ (1 - w) .* yg
 end
 
 """
@@ -36,9 +42,16 @@ function eval_control_row(
     u::Float64, y::Float64, y_lo::Float64, y_hi::Float64,
     u_lo::Float64, u_hi::Float64, u0::Float64, κ::Float64, ε::Float64,
 )
-    ga = (1.0, -κ, 0.0, 0.0)
     a = u + κ * (y_lo - y)
     b = u + κ * (y_hi - y)
+    if iszero(ε) && a == b
+        # A zero-width band has no interior branch, and the smooth max and min split the tie
+        # in half. Take the edge branch of the semismooth kernel.
+        return eval_control_row(
+            SemismoothBoxMCP(), u, y, y_lo, y_hi, u_lo, u_hi, u0, κ, ε,
+        )
+    end
+    ga = (1.0, -κ, 0.0, 0.0)
     lo, glo = _smooth_min(a, ga, b, ga, ε)
     hi, ghi = _smooth_max(a, ga, b, ga, ε)
     zero4 = (0.0, 0.0, 0.0, 0.0)

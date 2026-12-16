@@ -367,6 +367,7 @@ function _add_locked_facts_reactive_power!(
 )
     PSY.get_name(fd) in _enrolled_facts_names(get_controlled_devices(data)) && return
     considers_reactive_power(get_pf(data)) || return
+    _is_voltage_mode(fd) || return
     _with_bus_ix(data, fd) do bus_ix
         @views get_bus_reactive_power_withdrawals(data)[bus_ix, :] .-= q
     end

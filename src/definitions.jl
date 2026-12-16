@@ -258,6 +258,10 @@ const FOLD_BORDER_STRIDE = 0.7390851332151607
 
 # Floor on `|∂y/∂u|` in the control-row gain κ.
 const CONTROL_KAPPA_FLOOR = 1e-3
+# The gain κ is computed again once at the first accepted step with a residual below this norm.
+const CONTROL_KAPPA_REFRESH_NORM = 1e-2
+# The rows do not release at a step whose residual grew more than this factor.
+const CONTROL_RELEASE_GROWTH = 1e3
 # Smoothing of the control rows at the start of an engine solve.
 const CONTROL_EPS0 = 1e-5
 # Two control rows on one bus conflict when their bands match within this tolerance.

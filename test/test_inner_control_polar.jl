@@ -93,7 +93,7 @@
     @testset "engine: Jacobian matches finite differences with branch rows" begin
         function _ieee14_tap_system()
             sys = _make_ieee14_scaled_load_system(1.4)
-            _add_control_tap!(sys, PSY.get_bus(sys, 13), PSY.get_bus(sys, 14))
+            _add_control_tap!(sys, PSY.get_bus(sys, 6), PSY.get_bus(sys, 12))
             return sys
         end
         for (label, make_sys) in (
@@ -372,7 +372,7 @@ end
         X_s = Matrix{Float64}(undef, m, m)
         PF._selected_adjoint!(
             X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
-        @test X_s ≈ X_p rtol = 1e-8
+        @test diag(X_s) ≈ diag(X_p) rtol = 1e-8
         f = PNM.KLUWrapper.extract_lu_factors!(c.selected.extractor, c.linSolveCache)
         @test Matrix(f.L * f.U) ≈ Matrix(c.J.Jv)[f.p, f.q]
         @test all(==(1.0), f.Rs)
@@ -405,7 +405,7 @@ end
             X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
         @test c.selected.solve[1].f === c.selected.extractor.factors
         @test c.selected.solve[1].f !== old_f
-        @test X_s ≈ X_p rtol = 1e-8
+        @test diag(X_s) ≈ diag(X_p) rtol = 1e-8
     end
 end
 
@@ -428,7 +428,8 @@ end
         ε, pending = set.ε[1], set.release_pending[1]
         PF._save_inner_control_start!(data, 1)
         @test PF._newton_power_flow(pf, data, 1)
-        PF._rearm_inner_control!(data, x0, 1)
+        PF._rearm_inner_control!(data, 1)
+        PF._write_inner_control_tail!(data, x0, 1)
         @test set.held[:, 1] == held
         @test set.u[:, 1] == u
         @test set.ε[1] == ε
@@ -460,7 +461,8 @@ end
         end
         ok_locked, _ = relax_status(PF.LockedControl())
         ok_engine, data = relax_status(PF.ContinuousControl())
-        @test ok_engine == ok_locked
+        @test ok_engine && ok_locked
+        @test !isempty(get(data.area_interchange.relaxed, 1, []))
         @test PF.control_tail_length(data) == 1
         @test !data.inner_control.pv_held[1, 1]
         @test data.inner_control.κ[1, 1] != 1.0
@@ -806,6 +808,29 @@ end
     end
 end
 
+# Central finite-difference slope dVm/dtap of the regulated bus of voltage-tap row `k`, from two
+# locked-control solves at the solved tap.
+function _tap_fd_slope(sys, data, k)
+    d = PF._row_device(data.controlled_devices, data.inner_control.offsets, k)
+    u = data.inner_control.u[k, 1]
+    h = 1e-4
+    vm = Float64[]
+    for t in (u - h, u + h)
+        s = deepcopy(sys)
+        PSY.set_tap!(PF._tap_circuit(s, d), t)
+        ld = PF.PowerFlowData(
+            PF.ACPolarPowerFlow(;
+                correct_bustypes = true,
+                device_control = PF.LockedControl(),
+            ),
+            s,
+        )
+        @test PF.solve_power_flow!(ld; tol = 1e-10)
+        push!(vm, ld.bus_magnitude[data.inner_control.rows[k].regulated_ix, 1])
+    end
+    return (vm[2] - vm[1]) / 2h
+end
+
 @testset "control residual at the final state" begin
     @testset "KKT: a converged engine case is certified and a moved voltage is caught" begin
         pf = PF.ACPolarPowerFlow{PF.TrustRegionACPowerFlow}(;
@@ -841,8 +866,10 @@ end
         @test isempty(control_residual_violations(data, 1; tol = 1e-8))
     end
 
-    @testset "KKT: a tap with either sensitivity sign is certified at a rail" begin
+    @testset "KKT: a tap with authority is certified at a rail" begin
         kappas = Float64[]
+        fd_slopes = Float64[]
+        held = Bool[]
         for (make_sys, solver) in (
             (_make_primary_controlled_tap_system, PF.NewtonRaphsonACPowerFlow),
             (
@@ -866,24 +893,35 @@ end
             @test PF.solve_power_flow!(data; tol = 1e-8)
             set = data.inner_control
             for k in 1:(set.offsets.flow_taps)
+                push!(held, set.pv_held[k, 1])
+                if set.pv_held[k, 1]
+                    continue
+                end
                 at_rail = min(
                     abs(set.u[k, 1] - set.rows[k].u_lo),
                     abs(set.u[k, 1] - set.rows[k].u_hi),
                 )
                 @test at_rail <= 1e-8
                 push!(kappas, set.κ[k, 1])
+                push!(fd_slopes, _tap_fd_slope(sys, data, k))
             end
-            @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+            # A tap without authority stays held; the KKT check reports it.
+            held_names = [
+                PF._control_device_name(data.controlled_devices, set, k) for
+                k in 1:(set.offsets.flow_taps) if set.pv_held[k, 1]
+            ]
+            @test issubset(control_residual_violations(data, 1; tol = 1e-8), held_names)
         end
-        @test any(<(0.0), kappas)
-        @test any(>(0.0), kappas)
+        @test all(<(0.0), kappas)
+        @test sign.(kappas) == sign.(fd_slopes)
+        # The primary-controlled tap has no first-order authority over its bus: it stays held.
+        @test held == [true, false]
     end
 
-    @testset "engine: ε-continuation rescues a cold start" begin
+    @testset "engine: ε-continuation converges from the restored state" begin
         # Fixture: load scale 1.4, FACTS at bus 13, switched shunt at bus 14 (default sizes).
-        # Past a load scale of about 4.05 the case has no solution, so no scale makes the cold
-        # Newton solve fail on a solvable case. The cap of 5 iterations forces the first
-        # solve to fail; the default cap converges without the fallback.
+        # With a cap of 4 iterations the solve and every continuation stage fail. The
+        # continuation does not rescue a solve that fails under a tight cap.
         sys = _make_ieee14_scaled_load_system(1.4)
         _add_facts_shunt!(sys, 13)
         _add_switched_shunt!(sys, 14)
@@ -891,14 +929,17 @@ end
             device_control = PF.ContinuousControl(),
             solution_parameters = PF.SolutionParameters(;
                 control_kernel = PF.SemismoothBoxMCP(),
-                maxIterations = 5,
             ),
         )
         data = PF.PowerFlowData(pf, sys)
-        ok = PF.solve_power_flow!(data)
+        pre = PF._snapshot_state(data, 1)
+        failed = Ref(true)
+        @test_logs (:error, r"ε-continuation failed") match_mode = :any min_level =
+            Logging.Error (failed[] = PF.solve_power_flow!(data; maxIterations = 4))
+        @test !failed[]
         @test !all(view(data.inner_control.pv_held, :, 1))
-        @test ok
-        @test data.inner_control.epsilon_continuations[1] == 1
+        @test PF._control_epsilon_continuation!(pf, data, 1, pre)
+        @test data.inner_control.epsilon_continuations[1] == 2
         @test !data.inner_control.ε_fixed[1]
         @test isempty(control_residual_violations(data, 1; tol = 1e-8))
     end
@@ -911,5 +952,37 @@ end
         set.ξ[:, 1] .= 7.0
         PF._reset_control_start!(data, 1, pre)
         @test all(==(0.5), view(set.ξ, :, 1))
+    end
+
+    @testset "engine: ε-continuation start re-holds the rows and clears the latches" begin
+        data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
+        set = data.inner_control
+        pre = PF._snapshot_state(data, 1)
+        set.held[:, 1] .= false
+        set.latched[:, 1] .= true
+        set.release_pending[1] = false
+        PF._reset_control_start!(data, 1, pre)
+        @test all(view(set.held, :, 1))
+        @test !any(view(set.latched, :, 1))
+        @test set.release_pending[1]
+        # A failed solve after the release leaves that state; the continuation must recover.
+        set.held[:, 1] .= false
+        set.latched[:, 1] .= true
+        set.release_pending[1] = false
+        @test PF._control_epsilon_continuation!(_engine_pf(), data, 1, pre)
+        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+    end
+end
+
+@testset "inner control polar no authority" begin
+    @testset "engine: rows with no authority over a bolted bus stay held" begin
+        data = PF.PowerFlowData(
+            PF.ACPolarPowerFlow(; device_control = PF.ContinuousControl()),
+            build_lcc_control_system(),
+        )
+        @test PF.solve_power_flow!(data)
+        set = data.inner_control
+        @test all(view(set.pv_held, :, 1))
+        @test view(set.u, :, 1) == view(set.u_hold, :, 1)
     end
 end

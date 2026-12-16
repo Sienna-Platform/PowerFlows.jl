@@ -221,6 +221,7 @@ function initialize_power_flow_data!(
         data.area_interchange.pristine_delta_p = aid.pristine_delta_p
         append!(data.area_interchange.off_area_loads, aid.off_area_loads)
         append!(data.area_interchange.pristine_off_area_loads, aid.pristine_off_area_loads)
+        _reject_controlled_area_ties(get_device_control(pf), data)
     end
     return data
 end

@@ -240,12 +240,11 @@ function _run_power_flow_method(
             update_damping_factor!(x, residual, J, data, μ, time_step, ws, step_accepted)
         if step_accepted
             n_accepted += 1
-            ε_before = _control_eps(data, time_step)
             changed = _after_accepted_step!(
                 data, residual, ws, ws, x, time_step, n_accepted, tol,
             )
             # The next ratio test needs residualSize and the trial value at one ε.
-            if changed || _control_eps(data, time_step) != ε_before
+            if changed
                 residual(data, x, time_step)
             end
         end
