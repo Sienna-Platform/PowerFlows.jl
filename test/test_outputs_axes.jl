@@ -147,3 +147,13 @@ end
     solve_power_flow!(data)
     @test_throws "network-reduction equivalent" PF.branch_output_rows(data)
 end
+
+@testset "controlled branch circuits are keyed by transformer type" begin
+    sys = _make_flow_tap_system()
+    line = PSY.get_component(PSY.Line, sys, "line_1_3")
+    PSY.set_name!(sys, line, "flow_tap_1_2")
+    data = PowerFlowData(ACPowerFlow(; control_discrete_devices = true), sys)
+    controlled = PF._controlled_branch_circuits(data)
+    @test controlled == Set([((PSY.TwoWindingTransformer, 1), "flow_tap_1_2")])
+    @test !(((PSY.Line, 1), "flow_tap_1_2") in controlled)
+end

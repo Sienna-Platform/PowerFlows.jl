@@ -130,16 +130,20 @@ function _recomputed_branch_flow_entries(data::PowerFlowData, time_step::Int)
     )
 end
 
-# The (transformer name, circuit index) of each controlled branch circuit of AC data.
-_controlled_branch_circuits(::PowerFlowData) = Set{Tuple{String, Int}}()
+# The `_branch_output_key` of each controlled branch circuit of AC data.
+const _BranchOutputKey = Tuple{Tuple{DataType, Int}, String}
+_controlled_branch_circuits(::PowerFlowData) = Set{_BranchOutputKey}()
 function _controlled_branch_circuits(data::ACPowerFlowData)
-    circuits = Set{Tuple{String, Int}}()
+    circuits = Set{_BranchOutputKey}()
     set = get_controlled_devices(data)
     if isnothing(set)
         return circuits
     end
     for devices in (set.voltage_taps, set.flow_taps, set.phase_shifters), d in devices
-        push!(circuits, (get_transformer_name(d), get_circuit_index(d)))
+        push!(
+            circuits,
+            ((get_transformer_type(d), get_circuit_index(d)), get_transformer_name(d)),
+        )
     end
     return circuits
 end
@@ -161,8 +165,7 @@ function _output_branch_flow_entries(data::ACPowerFlowData, time_step::Int)
     arc_lookup = get_arc_lookup(data)
     for (k, arc) in enumerate(keys(PNM.get_direct_branch_map(nrd)))
         (entry, ix_arc) = entries[k]
-        ((_, circuit_index), name) = _branch_output_key(entry.segment)
-        if !((name, circuit_index) in controlled)
+        if !(_branch_output_key(entry.segment) in controlled)
             continue
         end
         IS.@assert_op ix_arc == arc_lookup[arc]

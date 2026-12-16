@@ -1954,7 +1954,7 @@ end
     d = PowerFlows.ControlledBranch{PowerFlows.PhaseAngle, PowerFlows.ActivePowerFlow}(
         "ps", 1, 2, 1, 0.5, 0.4, 0.6, 1.0 / (0.01 + 0.1im), 0.0im, 1.0,
         -0.5, 0.5, collect(range(-0.5, 0.5; length = 5)), (1, 2, 3, 4),
-        0.0, 0.0, "ps", 1)
+        0.0, 0.0, "ps", 1, PSY.TwoWindingTransformer)
     @test PowerFlows.control_setpoint(d) == 0.5
     @test PowerFlows._in_deadband(d, 0.45)
     @test !PowerFlows._in_deadband(d, 0.61)
@@ -1964,7 +1964,7 @@ end
     t = PowerFlows.ControlledBranch{PowerFlows.TapRatio, PowerFlows.ReactivePowerFlow}(
         "ft", 1, 2, 1, 0.1, 0.0, 0.2, 1.0 / (0.01 + 0.1im), 0.0im, 0.3,
         0.9, 1.1, collect(range(0.9, 1.1; length = 5)), (1, 2, 3, 4),
-        1.0, 1.0, "ft", 1)
+        1.0, 1.0, "ft", 1, PSY.TwoWindingTransformer)
     @test PowerFlows._complex_tap(t, 1.05) ≈ 1.05 * cis(0.3)
     @test PowerFlows.regulated_quantity(t) === PowerFlows.ReactivePowerFlow()
 end
