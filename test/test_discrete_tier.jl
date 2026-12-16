@@ -316,6 +316,61 @@ end
         @test PF._carried_hold(PF.DiscreteControl(), d, off, off) == off
     end
 
+    @testset "a carried hold of a row that barely moved returns the data value" begin
+        data = _tier_ieee14_data(_tier_pf())
+        d = first(data.controlled_devices.shunts)
+        u0 = first(PF._grid(d))
+        drift = u0 + 0.5 * PF._param_tol(d)
+        @test PF._carried_hold(PF.DiscreteControl(), d, drift, u0) == u0
+    end
+
+    @testset "the tier pins a held row with no authority on its grid" begin
+        pf = _tier_pf()
+        data = _tier_ieee14_data(pf)
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        set = data.inner_control
+        k = first(PF._discrete_rows(set, data, 1))
+        d = PF._row_device(data.controlled_devices, set.offsets, k)
+        grid = PF._grid(d)
+        set.u0[k, 1] = grid[1]
+        set.u[k, 1] = (grid[1] + grid[2]) / 2 + 0.1 * (grid[2] - grid[1])
+        set.pv_held[k, 1] = true
+        set.no_authority[k, 1] = true
+        @test k in PF._discrete_held(set, data, 1)
+        PF._clear_pins!(data, 1)
+        with_logger(NullLogger()) do
+            PF._discrete_tier!(pf, data, 1)
+        end
+        @test set.pinned[k, 1]
+        @test any(isapprox(set.pin_level[k, 1], lv; atol = 1e-12) for lv in grid)
+    end
+
+    @testset "the tier snaps an off-grid row when every discrete row is held" begin
+        pf = _tier_pf()
+        data = _tier_ieee14_data(pf)
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        set = data.inner_control
+        ks = vcat(PF._discrete_rows(set, data, 1), PF._discrete_members(set, data, 1))
+        for j in ks
+            set.pv_held[j, 1] = true
+            set.no_authority[j, 1] = true
+        end
+        k = first(ks)
+        grid = PF._grid(PF._row_device(data.controlled_devices, set.offsets, k))
+        set.u0[k, 1] = grid[1]
+        set.u[k, 1] = (grid[1] + grid[2]) / 2 + 0.1 * (grid[2] - grid[1])
+        @test isempty(PF._discrete_rows(set, data, 1))
+        @test isempty(PF._discrete_members(set, data, 1))
+        @test with_logger(NullLogger()) do
+            PF._discrete_tier!(pf, data, 1)
+        end
+        @test any(isapprox(set.u[k, 1], lv; atol = 1e-12) for lv in grid)
+    end
+
     @testset "the tier factor resumes a paused lean path" begin
         data = _solved_lean_data()
         set, rows = _pinned_tier_state(data)
@@ -492,5 +547,135 @@ end
         @test !ok
         @test set.u[:, 1] == u0
         @test data.bus_magnitude[:, 1] == vm0
+    end
+end
+
+@testset "discrete tier: failure paths" begin
+    function solved_ieee14()
+        pf = _tier_pf()
+        data = _tier_ieee14_data(pf)
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        return pf, data
+    end
+
+    function tier_error_log(f)
+        tl = Test.TestLogger(; min_level = Logging.Error)
+        ok = Logging.with_logger(f, tl)
+        return ok, join((string(r.message) for r in tl.logs if r.level == Logging.Error), "\n")
+    end
+
+    @testset "no level set converges: false, @error names every device, state restored" begin
+        pf, data = solved_ieee14()
+        set = data.inner_control
+        shunts = data.controlled_devices.shunts
+        data.bus_active_power_withdrawals .*= 100.0
+        vm0 = copy(data.bus_magnitude[:, 1])
+        va0 = copy(data.bus_angles[:, 1])
+        u0 = copy(set.u[:, 1])
+        pinned0 = copy(set.pinned[:, 1])
+        current0 = [d.current for d in shunts]
+        ok, msg = tier_error_log() do
+            PF._discrete_tier!(pf, data, 1)
+        end
+        @test !ok
+        @test occursin("no on-grid level set converges", msg)
+        for d in shunts
+            @test occursin(d.name, msg)
+            @test _tier_on_grid(d)
+        end
+        @test [d.current for d in shunts] == current0
+        @test data.bus_magnitude[:, 1] == vm0
+        @test data.bus_angles[:, 1] == va0
+        @test set.u[:, 1] == u0
+        @test set.pinned[:, 1] == pinned0
+    end
+
+    @testset "singular pinned Jacobian: false, @error names every device, state restored" begin
+        pf, data = solved_ieee14()
+        set = data.inner_control
+        shunts = data.controlled_devices.shunts
+        data.bus_magnitude[:, 1] .= 0.0
+        va0 = copy(data.bus_angles[:, 1])
+        u0 = copy(set.u[:, 1])
+        pinned0 = copy(set.pinned[:, 1])
+        current0 = [d.current for d in shunts]
+        ok, msg = tier_error_log() do
+            PF._discrete_tier!(pf, data, 1)
+        end
+        @test !ok
+        @test occursin("singular Jacobian at the pinned state", msg)
+        for d in shunts
+            @test occursin(d.name, msg)
+        end
+        @test [d.current for d in shunts] == current0
+        @test all(iszero, data.bus_magnitude[:, 1])
+        @test data.bus_angles[:, 1] == va0
+        @test set.u[:, 1] == u0
+        @test set.pinned[:, 1] == pinned0
+    end
+
+    @testset "a failed engine solve leaves a discrete shunt on grid at its initial value" begin
+        data = PF.PowerFlowData(_tier_pf(), _q_limited_shunt_system())
+        d = only(data.controlled_devices.shunts)
+        data.bus_active_power_withdrawals .*= 100.0
+        ok = with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        @test !ok
+        @test d.current == d.initial
+        @test _tier_on_grid(d)
+    end
+
+    @testset "_correct_pins! restores the last converged pins when a pass fails" begin
+        data = PF.PowerFlowData(_tier_pf(), _q_limited_shunt_system())
+        pf = _tier_pf()
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        set = data.inner_control
+        rows = PF._discrete_rows(set, data, 1)
+        k = only(rows)
+        PF._pin_row!(set, k, set.u[k, 1], 1)
+        r = set.rows[k]
+        y = PF._row_y(data, set, k, set.pin_level[k, 1], 1)
+        set.rows[k] = PF.ControlRow(
+            r.device_index, r.terminal_ix, r.regulated_ix, y + 1.0, y + 2.0, r.u_lo,
+            r.u_hi,
+        )
+        level0 = set.pin_level[k, 1]
+        vm0 = copy(data.bus_magnitude[:, 1])
+        u0 = copy(set.u[:, 1])
+        data.bus_active_power_withdrawals .*= 100.0
+        visited = [Dict{Float64, Float64}() for _ in rows]
+        ok = with_logger(NullLogger()) do
+            PF._correct_pins!(pf, set, rows, visited, data, 1)
+        end
+        @test !ok
+        @test set.pin_level[k, 1] == level0
+        @test set.pinned[k, 1]
+        @test data.bus_magnitude[:, 1] == vm0
+        @test set.u[:, 1] == u0
+        @test only(data.controlled_devices.shunts).current == level0
+    end
+
+    @testset "_settle_brackets! pins the visited level with the smallest violation" begin
+        data = PF.PowerFlowData(_tier_pf(), _q_limited_shunt_system())
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        set = data.inner_control
+        rows = PF._discrete_rows(set, data, 1)
+        k = only(rows)
+        cur = set.pin_level[k, 1]
+        grid = PF._grid(only(data.controlled_devices.shunts))
+        other = first(l for l in grid if l != cur)
+        PF._settle_brackets!(set, rows, [Dict(cur => 0.2)], data, 1)
+        @test set.pin_level[k, 1] == cur
+        PF._settle_brackets!(set, rows, [Dict(cur => 0.2, other => 0.1)], data, 1)
+        @test set.pin_level[k, 1] == other
+        PF._settle_brackets!(set, rows, [Dict(cur => 0.1, other => 0.1)], data, 1)
+        @test set.pin_level[k, 1] == other
     end
 end

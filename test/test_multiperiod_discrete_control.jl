@@ -293,7 +293,7 @@ end
         PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
     for F in formulations, scales in ((0.5, 3.0, 4.0), (4.0, 0.5, 3.0))
         time_steps = length(scales)
-        sys = _make_multiperiod_qlimit_shunt_system()
+        sys = _make_multiperiod_qlimit_shunt_system(; q_max = 0.02)
         data = PowerFlowData(_continuous_qlimit_pf(F, time_steps), sys)
         _set_multiperiod_loads!(data, time_steps, t -> scales[t])
         @test solve_power_flow!(data)
@@ -306,7 +306,7 @@ end
             ref_pf = F{NewtonRaphsonACPowerFlow}(;
                 device_control = PF.ContinuousControl(),
                 check_reactive_power_limits = true)
-            ref = PowerFlowData(ref_pf, _make_multiperiod_qlimit_shunt_system())
+            ref = PowerFlowData(ref_pf, _make_multiperiod_qlimit_shunt_system(; q_max = 0.02))
             ref.bus_reactive_power_withdrawals[:, 1] .*= scales[t]
             @test solve_power_flow!(ref)
             @test data.bus_type[:, t] == ref.bus_type[:, 1]
@@ -339,4 +339,75 @@ end
         @test isapprox(
             sort(results.final[collect(scales) .< 4.0]), [0.167205, 0.917956]; atol = 1e-4)
     end
+end
+
+@testset "DiscreteControl + Q limits: flat start reaches the warm-start settings" begin
+    function make_data()
+        pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
+            device_control = PF.DiscreteControl(), check_reactive_power_limits = true)
+        data = PowerFlowData(pf, _make_multiperiod_qlimit_shunt_system())
+        data.bus_reactive_power_withdrawals[:, 1] .*= _shunt_step_q_scale(3)
+        return data
+    end
+    ref = make_data()
+    @test solve_power_flow!(ref)
+    ref_final = PowerFlows.get_controlled_device_results(ref).final
+    @test any(!iszero, ref_final)
+    @test PF.get_q_limit_round_count(ref, 1) >= 2
+
+    warm = make_data()
+    warm.bus_angles[:, 1] .= ref.bus_angles[:, 1]
+    warm.bus_magnitude[:, 1] .= ref.bus_magnitude[:, 1]
+    @test solve_power_flow!(warm)
+
+    flat = make_data()
+    flat.bus_angles[:, 1] .= 0.0
+    for (ix, bt) in enumerate(flat.bus_type[:, 1])
+        if bt == PSY.ACBusTypes.PQ
+            flat.bus_magnitude[ix, 1] = 1.0
+        end
+    end
+    @test solve_power_flow!(flat)
+    @test all(flat.converged)
+
+    flat_final = PowerFlows.get_controlled_device_results(flat).final
+    warm_final = PowerFlows.get_controlled_device_results(warm).final
+    @test isapprox(flat_final, warm_final; atol = 1e-6)
+    @test isapprox(flat_final, ref_final; atol = 1e-6)
+    @test flat.bus_type[:, 1] == ref.bus_type[:, 1]
+    @test isapprox(flat.bus_magnitude[:, 1], warm.bus_magnitude[:, 1]; atol = 1e-6)
+    @test isapprox(flat.bus_angles[:, 1], warm.bus_angles[:, 1]; atol = 1e-6)
+    @test isapprox(flat.bus_reactive_power_injections[:, 1],
+        warm.bus_reactive_power_injections[:, 1]; atol = 1e-6)
+    @test PF.get_q_limit_round_count(flat, 1) == PF.get_q_limit_round_count(ref, 1)
+end
+
+@testset "DiscreteControl + Q limits: each time step keeps its own settings and counters" begin
+    time_steps = 3
+    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
+        device_control = PF.DiscreteControl(), check_reactive_power_limits = true,
+        time_steps = time_steps)
+    data = PowerFlowData(pf, _make_multiperiod_qlimit_shunt_system())
+    _set_multiperiod_shunt_loads!(data, time_steps)
+    @test solve_power_flow!(data)
+    @test all(data.converged)
+    results = PowerFlows.get_controlled_device_results(data)
+    finals = [only(results[results.time_step .== t, :].final) for t in 1:time_steps]
+    @test allunique(round.(finals; digits = 6))
+    rounds = [PF.get_q_limit_round_count(data, t) for t in 1:time_steps]
+    pv_ix = PF.get_bus_lookup(data)[2]
+    for t in 1:time_steps
+        ref = _solve_qlimit_shunt_single_ts_at_step(t)
+        @test rounds[t] == PF.get_q_limit_round_count(ref, 1)
+        @test only(PowerFlows.get_controlled_device_results(ref).final) ≈ finals[t] atol = 1e-6
+        @test data.bus_type[pv_ix, t] == ref.bus_type[pv_ix, 1]
+        @test isapprox(data.bus_magnitude[:, t], ref.bus_magnitude[:, 1]; atol = 1e-6)
+        @test isapprox(data.bus_reactive_power_injections[pv_ix, t],
+            ref.bus_reactive_power_injections[pv_ix, 1]; atol = 1e-6)
+    end
+    @test all(==(2), rounds)
+    @test all(==(PSY.ACBusTypes.PQ), data.bus_type[pv_ix, :])
+    @test all(isapprox.(data.bus_reactive_power_injections[pv_ix, :], -0.003; atol = 1e-9))
+    pq_ix = PF.get_bus_lookup(data)[3]
+    @test all(isapprox.(data.bus_magnitude[pq_ix, :], 1.0; atol = 1e-3))
 end

@@ -1069,6 +1069,9 @@ end
         @test_logs (:error, r"ε-continuation failed") match_mode = :any min_level =
             Logging.Error (failed[] = PF.solve_power_flow!(data; maxIterations = 4))
         @test !failed[]
+        # A failed continuation leaves the hold start, not a κ-refreshed mid-iterate value.
+        @test data.inner_control.u[:, 1] == data.inner_control.u0[:, 1]
+        @test data.inner_control.u_hold[:, 1] == data.inner_control.u0[:, 1]
         @test !all(view(data.inner_control.pv_held, :, 1))
         @test PF._control_epsilon_continuation!(pf, data, 1, pre)
         @test data.inner_control.epsilon_continuations[1] == 2

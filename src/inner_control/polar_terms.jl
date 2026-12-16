@@ -1361,8 +1361,10 @@ end
 # its data value, also when it is off the grid.
 _carried_hold(::ContinuousControl, d, u::Float64, u0::Float64) = u
 function _carried_hold(::DiscreteControl, d, u::Float64, u0::Float64)::Float64
-    if _is_continuous(d) || abs(u - u0) < _param_tol(d)
+    if _is_continuous(d)
         return u
+    elseif abs(u - u0) < _param_tol(d)
+        return u0
     end
     return snap_to_discrete(d, u)
 end
@@ -1438,6 +1440,11 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     ok = _newton_with_release!(pf, data, ts; kwargs...)
     if !ok
         ok = _control_epsilon_continuation!(pf, data, ts, pre; kwargs...)
+        if !ok
+            # A κ refresh in the continuation rewrote `u_hold` with mid-iterate values.
+            set.u_hold[:, ts] .= hold_start
+            set.u[:, ts] .= hold_start
+        end
     end
     _write_device_actuators!(cd, get_device_control(pf), data, ts)
     return ok

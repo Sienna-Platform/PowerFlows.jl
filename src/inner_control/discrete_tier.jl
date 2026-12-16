@@ -55,6 +55,15 @@ function _discrete_held(set::InnerControlSet, data, ts::Int)::Vector{Int}
     return held
 end
 
+function _held_level(set::InnerControlSet, data, k::Int, ts::Int)::Float64
+    return _carried_hold(
+        DiscreteControl(),
+        _row_device(data.controlled_devices, set.offsets, k),
+        set.u[k, ts],
+        set.u0[k, ts],
+    )
+end
+
 # Pin each discrete group member at the nearer level. A group whose free members are all
 # pinned gets its coordinator pinned at the solved `ξ`.
 function _pin_members!(set::InnerControlSet, data, members::Vector{Int}, ts::Int)
@@ -481,7 +490,9 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
     set = data.inner_control
     rows = _discrete_rows(set, data, ts)
     members = _discrete_members(set, data, ts)
-    if isempty(rows) && isempty(members)
+    held = _discrete_held(set, data, ts)
+    if isempty(rows) && isempty(members) &&
+       all(k -> _held_level(set, data, k, ts) == set.u[k, ts], held)
         return true
     end
     pre = _save_tier(data, ts)
@@ -489,8 +500,8 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
     for (i, k) in enumerate(rows)
         _pin_row!(set, k, p[i], ts)
     end
-    for k in _discrete_held(set, data, ts)
-        _pin_row!(set, k, set.u[k, ts], ts)
+    for k in held
+        _pin_row!(set, k, _held_level(set, data, k, ts), ts)
     end
     _pin_members!(set, data, members, ts)
     if !isempty(rows)
