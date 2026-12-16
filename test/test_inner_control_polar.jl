@@ -518,6 +518,18 @@ end
         end
     end
 
+    @testset "engine: a release drops the numeric factor, so no repivot" begin
+        data = PF.PowerFlowData(
+            _limit_pf(; device_control = PF.ContinuousControl()),
+            _engine_fixture(),
+        )
+        @test PF.solve_power_flow!(data)
+        @test PF.get_q_limit_round_count(data, 1) >= 1
+        @test iszero(PF.get_control_repivot_count(data))
+        @test only(d.current for d in data.controlled_devices.shunts) ≈ 0.34209309005 atol =
+            1e-9
+    end
+
     @testset "engine: no devices and Q limits off" begin
         pf = _limit_pf(; device_control = PF.ContinuousControl(), check = false)
         data = PF.PowerFlowData(pf, PSB.build_system(PSB.PSITestSystems, "c_sys14"))

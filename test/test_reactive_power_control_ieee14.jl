@@ -448,3 +448,26 @@ end
     @test_throws Regex(first(names)) solve_power_flow!(
         d_override; q_limit_violation = PF.StrictViolation())
 end
+
+@testset "Q-limit return to PV needs a voltage strictly past the setpoint" begin
+    data =
+        PowerFlowData(ACPolarPowerFlow(), PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    ix = first(findall(==(ACBusTypes.PV), data.bus_type[:, 1]))
+    Q_min, Q_max = data.bus_reactive_power_bounds[ix, 1]
+    vset = 1.02
+    data.bus_type[ix, 1] = ACBusTypes.PQ
+    data.q_limit_flipped[ix, 1] = true
+    data.q_limit_vset[ix, 1] = vset
+
+    data.bus_reactive_power_injections[ix, 1] = Q_max
+    data.bus_magnitude[ix, 1] = vset
+    @test !PF._returns_to_pv(data, ix, 1)
+    data.bus_magnitude[ix, 1] = vset + 1e-6
+    @test PF._returns_to_pv(data, ix, 1)
+
+    data.bus_reactive_power_injections[ix, 1] = Q_min
+    data.bus_magnitude[ix, 1] = vset
+    @test !PF._returns_to_pv(data, ix, 1)
+    data.bus_magnitude[ix, 1] = vset - 1e-6
+    @test PF._returns_to_pv(data, ix, 1)
+end

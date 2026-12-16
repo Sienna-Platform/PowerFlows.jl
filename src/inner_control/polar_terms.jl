@@ -1097,6 +1097,11 @@ function _kappa_at_factor!(
     return done
 end
 
+# The held system pivot order fails the residual guard on the released system. A fresh factor
+# costs less than a failed refactor plus a repivot. LM passes its workspace: no factor to drop.
+_drop_numeric_on_release!(c::PNM.LinearSolverCache) = _drop_numeric!(c)
+_drop_numeric_on_release!(::Any) = nothing
+
 # Release the rows when this step has a usable factor and its residual stays within
 # `CONTROL_RELEASE_GROWTH` of the lowest residual of the solve. A held start can be far from a
 # solution: the gain `κ` of the far state has the wrong sign.
@@ -1114,6 +1119,7 @@ function _try_release_rows!(
     end
     if released
         _release_held_rows!(set, ts)
+        _drop_numeric_on_release!(linSolveCache)
         set.release_pending[ts] = false
         set.kappa_refresh[ts] = f >= CONTROL_KAPPA_REFRESH_NORM
     end
