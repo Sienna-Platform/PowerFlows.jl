@@ -259,11 +259,23 @@ end
     solve_power_flow!(data)
     dir = mktempdir()
     bundle = joinpath(dir, IS.system_bundle_dirname(string(PSY.get_system_uuid(sys))))
-    mkpath(bundle)
-    touch(joinpath(bundle, "system.json"))
-    @test_throws IS.DataFormatError write_outputs(dir, data, sys)
+    # A dangling link passes the bundle guard (`ispath` is false) and makes `mkpath` fail.
+    symlink(joinpath(dir, "missing"), bundle)
+    @test_throws Base.IOError write_outputs(dir, data, sys)
     doc = IS.read_outputs_document(joinpath(dir, "outputs.json"))
     @test IS.get_status(doc) == IS.Simulation.RunStatus.FAILED
+end
+
+@testset "write_outputs errors when the system bundle directory already exists" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    solve_power_flow!(data)
+    dir = mktempdir()
+    write_outputs(dir, data, sys)
+    rm(joinpath(dir, "outputs.json"))
+    rm(joinpath(dir, "outputs.h5"))
+    @test_throws ArgumentError write_outputs(dir, data, sys)
+    @test !isfile(joinpath(dir, "outputs.json"))
 end
 
 @testset "write_outputs writes the LCC state of AC data" begin

@@ -1,4 +1,5 @@
 const OUTPUTS_MODEL_NAME = "model"
+const POWER_FLOW_MODEL_TYPE = "power_flow"
 const OUTPUTS_CONTAINER = "aux_variables"
 const SOLVER_STATS_TABLE = "solver_stats"
 
@@ -172,10 +173,11 @@ function _component_axis(sys::PSY.System, ::Type{U}, labels::Vector{String}) whe
         [IS.ComponentAxisColumn(component_type, has_ids)],
         length(labels),
     )
-    axis_data = IS.AxisData(
-        has_ids ? reshape(Vector{Int64}(ids), 1, :) : Matrix{Int64}(undef, 0, 0),
-        reshape(copy(labels), 1, :),
-    )
+    id_matrix = Matrix{Int64}(undef, 0, 0)
+    if has_ids
+        id_matrix = reshape(Vector{Int64}(ids), 1, :)
+    end
+    axis_data = IS.AxisData(id_matrix, reshape(copy(labels), 1, :))
     return (axis, axis_data)
 end
 
@@ -211,13 +213,29 @@ time axis is a `TimeAxis`. `resolution` is a `Dates.FixedPeriod`; calendar perio
 `Year`) are not supported.
 
 The call writes values as stored: system base (SU), component base (CU), and radians. A step that
-did not converge has `PowerFlowConverged` false and its values can be NaN. `load_outputs!` errors
-on NaN values. A reader of this artifact for injections needs the nine bus input rows.
-DC data has no reactive power and no voltage magnitude outputs. Throw an `ArgumentError` when
-`dir` already holds an artifact. Throw an error when a network reduction removed an available
-three-winding transformer circuit, or when a controlled device in a parallel or series group has a
-solved setting that differs from its PSY value. AC rows of direct branches hold the solved arc
-flows. Return `dir`.
+did not converge has `PowerFlowConverged` false. A non-converged AC solve sets only the bus
+voltages, the angles, the active and reactive power injections, and the branch flows computed from
+them to NaN. The withdrawals, the ZIP rows, and the HVDC and LCC state keep their last values. Data
+that was never solved writes the System state with `PowerFlowConverged` false. `load_outputs!`
+refuses unconverged steps unless `allow_unconverged = true`, and errors on NaN values. A reader of
+this artifact for injections needs the nine bus input rows. DC data has no reactive power and no
+voltage magnitude outputs.
+
+The HVDC row holds the generic two-terminal HVDC power only. The write subtracts the fixed LCC
+power from build time and the VSC power from `sys` at write time. The row is correct only while
+`bus_hvdc_net_power` holds that same LCC and VSC power. A caller that refills it with other LCC or
+VSC values, for example optimized flows, gets a wrong row.
+
+AC `write_results` adds the fixed-admittance power into `bus_*_power_withdrawals` with `+=`. Do not
+call `write_outputs` on data that AC `write_results` already used.
+
+A branch that a network reduction (radial, Ward, and others) removed has no row on its axis,
+because the solved data does not hold its flow. Throw an `ArgumentError` when `dir` already holds
+an artifact or the bundle directory of `sys`. Throw an error when a reduction removed an available
+circuit of a three-winding transformer and another circuit of the same transformer kept its row,
+because the missing circuit then needs a value and zero would be false. Throw an error when a
+controlled device in a parallel or series group has a solved setting that differs from its PSY
+value. AC rows of direct branches hold the solved arc flows. Return `dir`.
 """
 function write_outputs(dir::AbstractString, data::PowerFlowData, sys::PSY.System)
     return _write_outputs(dir, data, sys, time_axis(data))
@@ -327,7 +345,7 @@ function _write_outputs(
     bundle = IS.system_bundle_dirname(uuid)
     model = IS.OutputsModel(;
         name = OUTPUTS_MODEL_NAME,
-        model_type = "power_flow",
+        model_type = POWER_FLOW_MODEL_TYPE,
         source_data_uuid = uuid,
         supports_realized_values_post_calculation = false,
         settings = merge(
@@ -347,6 +365,9 @@ function _write_outputs(
         IS.ProducerInfo("PowerFlows", string(pkgversion(PowerFlows)), "julia $(VERSION)")
     doc = IS.OutputsDocument("power_flow", producer, Dict(uuid => bundle), [model])
 
+    if ispath(joinpath(dir, bundle))
+        throw(ArgumentError("system bundle $(joinpath(dir, bundle)) already exists"))
+    end
     writer = IS.open_outputs_writer(
         dir,
         doc;
