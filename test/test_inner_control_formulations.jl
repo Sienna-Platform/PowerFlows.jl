@@ -404,3 +404,43 @@ end
         end
     end
 end
+
+# κ of the first release (the Newton hook) against κ recomputed at the state of that factor.
+function _form_release_kappa(F, make_sys)
+    pf = _form_pf(F)
+    data = PF.PowerFlowData(pf, make_sys())
+    @test PF._solve_with_inner_control!(pf, data, 1)
+    set = data.inner_control
+    fresh = PF.PowerFlowData(pf, make_sys())
+    residual, _ = PF._sensitivity_residual_jacobian(pf, fresh, 1)
+    x0 = set.x_factor[1]
+    for i in axes(fresh.bus_type, 1)
+        if fresh.bus_type[i, 1] != PSY.ACBusTypes.REF
+            off = PF._state_offset(residual, i)
+            fresh.bus_magnitude[i, 1] = hypot(x0[off], x0[off + 1])
+            fresh.bus_angles[i, 1] = atan(x0[off + 1], x0[off])
+        end
+    end
+    fset = fresh.inner_control
+    fset.held[:, 1] .= true
+    fset.pv_held[:, 1] .= set.pv_held[:, 1]
+    fset.u[:, 1] .= set.u_hold[:, 1]
+    fset.ξ[:, 1] .= 0.5
+    fset.ε[1] = PF.CONTROL_EPS0
+    @test PF._fresh_control_kappa!(pf, fresh, 1)
+    return set.κ[:, 1], fset.κ[:, 1]
+end
+
+@testset "inner control release kappa" begin
+    @testset "engine: κ of the Newton hook uses the state of its factor, $(nameof(F))" for F in
+                                                                                         (
+        PF.ACRectangularPowerFlow,
+        PF.ACMixedPowerFlow,
+    )
+        hook, fresh = _form_release_kappa(F, _form_fixture)
+        @test !isempty(hook)
+        for k in eachindex(hook)
+            @test isapprox(hook[k], fresh[k]; rtol = 1e-8)
+        end
+    end
+end

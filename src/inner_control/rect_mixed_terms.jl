@@ -323,12 +323,21 @@ end
     return n + 2
 end
 
-# `v` is the partial with respect to `|V|`; `V_FLOOR2` guards the degenerate `|V|`.
+# `1/|V|`, so `∂|V|/∂e = e/|V|`. The residual reads `|V|` without a floor. The partial is 0 at `V = 0`.
+@inline function _inv_vm(e::Float64, f::Float64)::Float64
+    Vm = hypot(e, f)
+    if iszero(Vm)
+        return 0.0
+    end
+    return inv(Vm)
+end
+
+# `v` is the partial with respect to `|V|`.
 @inline function _bump_vm!(
     Jvnz::Vector{Float64}, nz::Vector{Int}, n::Int, bt::PSY.ACBusTypes.Value,
     e::Float64, f::Float64, v::Float64,
 )::Int
-    w = v / sqrt(max(e * e + f * f, V_FLOOR2))
+    w = v * _inv_vm(e, f)
     return _bump_ef!(Jvnz, nz, n, bt, w * e, w * f)
 end
 
@@ -766,15 +775,21 @@ end
     return n + 4
 end
 
-# `∂(w·V)/∂e` and `∂(w·V)/∂f` at a terminal, with `w = scale/|V|²`.
+# `∂(w·V)/∂e` and `∂(w·V)/∂f` at a terminal, with `w = scale/max(|V|², V_FLOOR2)`. Below the
+# floor the denominator is constant.
 function _weighted_voltage_partials(d, e::Float64, f::Float64)
     V = complex(e, f)
     Vm = hypot(e, f)
-    D = max(e * e + f * f, V_FLOOR2)
-    Vd = sqrt(D)
-    w = _injection_scale(d, Vm) / D
-    dw = _injection_dscale(d, Vm) / D - 2 * _injection_scale(d, Vm) / (D * Vd)
-    return w + V * dw * e / Vd, im * w + V * dw * f / Vd
+    raw = e * e + f * f
+    D = max(raw, V_FLOOR2)
+    sc = _injection_scale(d, Vm)
+    w = sc / D
+    dw = _injection_dscale(d, Vm) * _inv_vm(e, f) / D
+    dD = 0.0
+    if raw > V_FLOOR2
+        dD = 2 * sc / (D * D)
+    end
+    return w + V * (dw - dD) * e, im * w + V * (dw - dD) * f
 end
 
 function _set_device_control_mixed!(
@@ -809,7 +824,7 @@ function _set_device_control_mixed!(
     for (j, mj) in enumerate(grp.members)
         tj = set.rows[mj].terminal_ix
         slope = _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts)
-        w = slope / sqrt(max(e[tj] * e[tj] + f[tj] * f[tj], V_FLOOR2))
+        w = slope * _inv_vm(e[tj], f[tj])
         n = _bump_dI_block!(
             Jvnz, nz, n, bt, bus_types[tj], false, V, dI,
             ComplexF64(g_u * w * e[tj]), ComplexF64(g_u * w * f[tj]),

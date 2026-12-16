@@ -507,9 +507,10 @@ with the specified solver type.
     counts each area's `out_of_area_loads`. Default is `LinesOnly()`.
 - `solution_parameters::SolutionParameters`: The solve parameters — convergence targets,
     step-control limits, network controls and the linear-solver backend. Also the home of
-    `check_reactive_power_limits`, `dc_warm_start`, `control_discrete_devices`,
+    `check_reactive_power_limits`, `dc_warm_start`, `device_control`,
     `net_interchange_control`, `interchange_tolerance` and `tie_definition`, which remain
-    accepted as keywords here and are folded into the stored parameters.
+    accepted as keywords here and are folded into the stored parameters. `control_kernel` is
+    a `SolutionParameters` field only.
 """
 struct ACPolarPowerFlow{ACSolver <: ACPowerFlowSolverType} <: AbstractACPowerFlow{ACSolver}
     exporter::Union{Nothing, PowerFlowEvaluationModel}

@@ -1347,7 +1347,8 @@ function _regulate_devices!(
             (S=$S); regulation may be loose at time step $ts"
     end
     if !snap
-        return _ctrl_solve!(pf, data, ts; kwargs...)
+        _ctrl_solve!(pf, data, ts; kwargs...) || return false
+        return _enforce_facts_limits!(pf, data, set, ts; kwargs...)
     end
     return snap_and_restore!(pf, data, set, ts, dVdp, offs; kwargs...)
 end

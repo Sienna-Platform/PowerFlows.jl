@@ -28,7 +28,8 @@ parallel time-step workers, so every write must name its `ts` column. `held[row,
 an identity row. `dr` and `u_eval` hold the partials and the actuator value of the last residual
 evaluation, which the Jacobian reads. `rails[:, row, ts]` holds the effective `(u_lo, u_hi)` of
 that evaluation. `ε[ts]` is the smoothing of the kernel. `scratch` is the
-solve column of the κ computation. `pv_held` marks the rows that the PV-bus rule holds.
+solve column of the κ computation. `x_factor[ts]` is the state at which the last Newton
+factor was built; κ is evaluated there. `pv_held` marks the rows that the PV-bus rule holds.
 `ε_fixed[ts]` stops the hook from changing `ε[ts]`. `release_pending[ts]` is true until the hook
 releases the rows. `ε_start` and `release_start` save the engine state at the start
 of a Newton call, for the cold restart. `groups[g]` is a set of co-located rows (see
@@ -39,6 +40,9 @@ of a Newton call, for the cold restart. `groups[g]` is a set of co-located rows 
 holds the `ξ` of that evaluation. `epsilon_continuations[ts]` counts the ε-continuation
 fallbacks of the solve. `band_target` is fixed at build time. `latched[row, ts]` marks a row that
 `BandMidpoint` moved to the band midpoint, and `latched_start` saves it for the cold restart.
+`band_pinned[row, ts]` marks a row whose regulated bus the Q-limit loop flipped. Its band is the
+point `band_pin[row, ts]`, the generator setpoint. `u_hold[row, ts]` is the value a held row keeps:
+`u0`, or the value of the last Q-limit round for a row that a flipped bus released.
 `tail_slot`, `groups`, `row_group` and `tap_held` are fixed at
 build time."""
 mutable struct InnerControlSet
@@ -73,6 +77,10 @@ mutable struct InnerControlSet
     band_target::BandTarget
     latched::Matrix{Bool}
     latched_start::Matrix{Bool}
+    band_pinned::Matrix{Bool}
+    band_pin::Matrix{Float64}
+    u_hold::Matrix{Float64}
+    x_factor::Vector{Vector{Float64}}
 end
 
 """An empty set: the engine is off."""
@@ -109,6 +117,10 @@ function InnerControlSet()
         BandEdge(),
         zeros(Bool, 0, 0),
         zeros(Bool, 0, 0),
+        zeros(Bool, 0, 0),
+        zeros(0, 0),
+        zeros(0, 0),
+        Vector{Vector{Float64}}(),
     )
 end
 
@@ -178,6 +190,9 @@ end
 """Band `(y_lo, y_hi)` that row `k` regulates to at time step `ts`: the midpoint for a latched row."""
 function _row_band(set::InnerControlSet, k::Int, ts::Int)::Tuple{Float64, Float64}
     row = set.rows[k]
+    if set.band_pinned[k, ts]
+        return set.band_pin[k, ts], set.band_pin[k, ts]
+    end
     if set.latched[k, ts]
         mid = (row.y_lo + row.y_hi) / 2
         return mid, mid
@@ -244,6 +259,9 @@ function _size_inner_control_set!(
     set.epsilon_continuations = zeros(Int, n_ts)
     set.latched = zeros(Bool, n_rows, n_ts)
     set.latched_start = zeros(Bool, n_rows, n_ts)
+    set.band_pinned = zeros(Bool, n_rows, n_ts)
+    set.band_pin = zeros(n_rows, n_ts)
+    set.u_hold = zeros(n_rows, n_ts)
     return
 end
 
@@ -364,6 +382,7 @@ function _fill_inner_control_set!(
     n_buses, n_ts = size(data.bus_type)
     # `state_tail_length` reads `set.rows`, so the solve column is sized after the rows are set.
     set.scratch = zeros(2 * n_buses + state_tail_length(data, get_dc_network(data)), n_ts)
+    set.x_factor = [zeros(size(set.scratch, 1)) for _ in 1:n_ts]
     for ts in axes(data.bus_type, 2)
         _refresh_u0!(set, cd, ts)
     end

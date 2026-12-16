@@ -69,8 +69,9 @@ function eval_control_row(
         return (u - u_lo, 1.0, 0.0, -1.0, 0.0)
     elseif inner > u_hi
         return (u - u_hi, 1.0, 0.0, 0.0, -1.0)
-    elseif u0 < lo || u0 > hi
-        # inner is an edge of the band: ∂inner/∂u = 1, ∂inner/∂y = -κ
+    elseif u0 < lo || u0 > hi || lo >= hi
+        # inner is an edge of the band: ∂inner/∂u = 1, ∂inner/∂y = -κ. A zero-width band has
+        # no interior branch.
         return (u - inner, 0.0, κ, 0.0, 0.0)
     end
     return (u - inner, 1.0, 0.0, 0.0, 0.0)

@@ -138,6 +138,17 @@ check_point_setpoint(::PF.InnerControlKernel, r, u, y) =
               -1.0
     end
 
+    @testset "zero-width band takes the edge branch" begin
+        # r = κ(y - 1) near u = u0, so (∂r/∂u, ∂r/∂y) = (0, κ)
+        for κ in (1.0, -2.0)
+            r = PF.eval_control_row(
+                PF.SemismoothBoxMCP(), 0.5, 1.0, 1.0, 1.0, 0.0, 1.0, 0.5, κ, 0.0)
+            @test r[1] == 0.0
+            @test r[2] == 0.0
+            @test r[3] == κ
+        end
+    end
+
     @testset "smoothed matches semismooth for small ε" begin
         rng = MersenneTwister(2)
         for _ in 1:20

@@ -385,6 +385,15 @@ function _plan_at_solved!(
     column = view(data.bus_type, :, time_step)
     solved_types = copy(column)
     copyto!(column, start_types)
+    # A row that the start types hold is an identity row. The solved `dr` holds the released
+    # partials of a row that a Q-limit flip released.
+    set = data.inner_control
+    saved_dr = copy(set.dr)
+    for k in eachindex(set.rows)
+        if _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+            set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
+        end
+    end
     try
         residual = ACPowerFlowResidual(data, time_step)
         J = ACPowerFlowJacobian(data, residual, time_step)
@@ -398,6 +407,7 @@ function _plan_at_solved!(
         _build_lean_plan!(slot, J.Jv, time_step)
     finally
         copyto!(column, solved_types)
+        copyto!(set.dr, saved_dr)
     end
     return
 end
@@ -759,6 +769,7 @@ function _set_Δx_nr!(time_step::Int, stateVector::StateVectorCache,
     solver::ACPowerFlowSolverType,
     refinement_threshold::Float64,
     refinement_eps::Float64)
+    _save_factor_state!(data, stateVector.x, time_step)
     _count_numeric_refactor!(data, time_step)
     ok = _factor_solve_ok!(
         numeric_refactor!, stateVector, J, linSolveCache,

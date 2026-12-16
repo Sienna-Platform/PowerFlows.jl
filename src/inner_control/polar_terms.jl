@@ -89,12 +89,28 @@ function _control_y(
     return _flow_component(q, Vf * conj(If))
 end
 
+# Setting `u0` of a member, clamped to its rails of the last evaluation. At high voltage a
+# rail can shrink below `u0`.
+function _member_u0(set::InnerControlSet, m::Int, ts::Int)::Float64
+    return clamp(set.u0[m, ts], set.member_rails[1, m, ts], set.member_rails[2, m, ts])
+end
+
+# `∂(_member_u0)/∂Vt` of member `m`: the slope of the rail that clamps it, else zero.
+function _member_u0_slope(set::InnerControlSet, m::Int, ts::Int)::Float64
+    if set.u0[m, ts] > set.member_rails[2, m, ts]
+        return set.member_rails[4, m, ts]
+    elseif set.u0[m, ts] < set.member_rails[1, m, ts]
+        return set.member_rails[3, m, ts]
+    end
+    return 0.0
+end
+
 # Range of a member above (`up`) or below its setting `u0`, from the rails of the last evaluation.
 function _member_range(set::InnerControlSet, m::Int, ts::Int, up::Bool)::Float64
     if up
-        return max(set.member_rails[2, m, ts] - set.u0[m, ts], 0.0)
+        return max(set.member_rails[2, m, ts] - _member_u0(set, m, ts), 0.0)
     end
-    return max(set.u0[m, ts] - set.member_rails[1, m, ts], 0.0)
+    return max(_member_u0(set, m, ts) - set.member_rails[1, m, ts], 0.0)
 end
 
 # `∂range/∂Vt` of member `m`; zero when the range is zero.
@@ -102,10 +118,11 @@ function _member_range_slope(set::InnerControlSet, m::Int, ts::Int, up::Bool)::F
     if iszero(_member_range(set, m, ts, up))
         return 0.0
     end
+    du0 = _member_u0_slope(set, m, ts)
     if up
-        return set.member_rails[4, m, ts]
+        return set.member_rails[4, m, ts] - du0
     end
-    return -set.member_rails[3, m, ts]
+    return du0 - set.member_rails[3, m, ts]
 end
 
 function _refresh_group_rails!(set::InnerControlSet, Vm, ts::Int, devs, off::Int)
@@ -174,10 +191,10 @@ function _group_member_actuator(
     g::ControlGroup, k::Int, ξ::Float64, set::InnerControlSet, ts::Int,
 )::Tuple{Float64, Float64}
     m = g.members[k]
-    u0 = set.u0[m, ts]
     if set.pv_held[m, ts]
-        return u0, 0.0
+        return set.u0[m, ts], 0.0
     end
+    u0 = _member_u0(set, m, ts)
     up = _group_moves_up(g, ξ, set, ts)
     total, before, in_tier = _group_range_sums(g, k, set, ts, up)
     range_k = _member_range(set, m, ts, up)
@@ -213,8 +230,12 @@ function _group_member_voltage_slope(
     end
     up = _group_moves_up(g, ξ, set, ts)
     range_k = _member_range(set, m, ts, up)
+    base = 0.0
+    if j == k
+        base = _member_u0_slope(set, m, ts)
+    end
     if iszero(range_k)
-        return 0.0
+        return base
     end
     total, before, in_tier = _group_range_sums(g, k, set, ts, up)
     p = abs(ξ - 0.5)
@@ -234,9 +255,9 @@ function _group_member_voltage_slope(
         dc += range_k * ((2 * p - dbefore) * in_tier - a * din) / (in_tier * in_tier)
     end
     if up
-        return dc * _member_range_slope(set, mj, ts, up)
+        return base + dc * _member_range_slope(set, mj, ts, up)
     end
-    return -dc * _member_range_slope(set, mj, ts, up)
+    return base - dc * _member_range_slope(set, mj, ts, up)
 end
 
 # Actuator of row `k` at the state `x`: the tail state, or the member value of its group.
@@ -379,7 +400,7 @@ function _add_group_rows!(F, bs, set, x, ts, kernel, ε, devs, off)
         if set.held[k, ts]
             set.rails[1, k, ts] = row.u_lo
             set.rails[2, k, ts] = row.u_hi
-            F[slot] = u - u0
+            F[slot] = u - set.u_hold[k, ts]
             set.dr[1, k, ts] = 1.0
             set.dr[2, k, ts] = 0.0
             set.dr[3, k, ts] = 0.0
@@ -997,6 +1018,14 @@ function _fresh_control_kappa!(pf, data, ts::Int; kwargs...)::Bool
     return _compute_control_kappa!(residual, data, cache, true, ts)
 end
 
+"""Save the state `x` at which a Newton factor is built, while the rows wait for release."""
+function _save_factor_state!(data, x::Vector{Float64}, ts::Int)
+    if _has_control_rows(data) && data.inner_control.release_pending[ts]
+        copyto!(data.inner_control.x_factor[ts], x)
+    end
+    return
+end
+
 """Hook that the Newton loops call after each accepted step. Return `true` when the rows were
 released or `ε` went from a positive value to 0: the residual at `x` is then
 stale. `stateVector` has no type annotation because LM passes its workspace."""
@@ -1017,7 +1046,15 @@ function _after_accepted_step!(
     changed = false
     if set.release_pending[ts]
         step_ok = _control_step_ok(stateVector, linSolveCache)
-        if _compute_control_kappa!(residual, data, linSolveCache, step_ok, ts)
+        if step_ok
+            # The factor is of J(x_factor); the residual state must be at the same point.
+            residual(data, set.x_factor[ts], ts)
+        end
+        released = _compute_control_kappa!(residual, data, linSolveCache, step_ok, ts)
+        if step_ok
+            residual(data, x, ts)
+        end
+        if released
             for k in eachindex(set.rows)
                 set.held[k, ts] = set.pv_held[k, ts]
             end
@@ -1106,16 +1143,36 @@ function _write_device_actuators!(cd::ControlledDeviceSet, data, ok::Bool, ts::I
     return
 end
 
+"""Pin the band of row `k` to the generator setpoint when the Q-limit loop flipped its regulated
+bus. The generator keeps `|V|` there and the shunt backs off."""
+function _pin_band!(set::InnerControlSet, data, k::Int, ts::Int)
+    ix = set.rows[k].regulated_ix
+    pinned = !iszero(ix) && data.q_limit_flipped[ix, ts]
+    set.band_pinned[k, ts] = pinned
+    if pinned
+        set.band_pin[k, ts] = data.q_limit_vset[ix, ts]
+    end
+    return
+end
+
 """Solve one time step with the inner control engine. All rows start held at `u0`. The Newton
 hook releases them once a usable factor gives `κ`."""
 function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     set = data.inner_control
     cd = _engine_device_set(get_device_control(pf), data.controlled_devices)
     _refresh_u0!(set, cd, ts)
+    carry = !iszero(data.q_limit_rounds[ts])
     for k in eachindex(set.rows)
-        set.u[k, ts] = set.u0[k, ts]
         set.pv_held[k, ts] = _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
+        # A row that a Q-limit round backed off keeps its value once its bus is PV again.
+        if carry && set.pv_held[k, ts]
+            set.u_hold[k, ts] = set.u[k, ts]
+        else
+            set.u_hold[k, ts] = set.u0[k, ts]
+        end
+        set.u[k, ts] = set.u_hold[k, ts]
         set.held[k, ts] = true
+        _pin_band!(set, data, k, ts)
     end
     set.ξ[:, ts] .= 0.5
     set.latched[:, ts] .= false

@@ -496,6 +496,26 @@ end
         @test PF.get_q_limit_round_count(data, 1) >= 1
     end
 
+    @testset "engine: generators stay PV and the shunts back off" begin
+        for Y in (0.6, 1.0)
+            pf = _limit_pf(; device_control = PF.ContinuousControl())
+            data = PF.PowerFlowData(pf, issue562(Y))
+            @test PF.solve_power_flow!(data)
+            for d in data.controlled_devices.shunts
+                ix = d.bus_ix
+                q_min, q_max = data.bus_reactive_power_bounds[ix, 1]
+                @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
+                @test q_min - 1e-6 <= data.bus_reactive_power_injections[ix, 1] <=
+                      q_max + 1e-6
+            end
+            legacy = PF.PowerFlowData(
+                _limit_pf(; device_control = PF.DiscreteControl()), issue562(Y))
+            @test PF.solve_power_flow!(legacy)
+            @test data.bus_magnitude ≈ legacy.bus_magnitude atol = 1e-6
+            @test data.bus_type == legacy.bus_type
+        end
+    end
+
     @testset "engine: no devices and Q limits off" begin
         pf = _limit_pf(; device_control = PF.ContinuousControl(), check = false)
         data = PF.PowerFlowData(pf, PSB.build_system(PSB.PSITestSystems, "c_sys14"))

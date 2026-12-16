@@ -294,8 +294,8 @@ function _count_q_binding(data)
         q_min, q_max = data.bus_reactive_power_bounds[ix, 1]
         q = data.bus_reactive_power_injections[ix, 1]
         q_max - q_min > 2 * PF.BOUNDS_TOLERANCE || continue
-        at_min = isfinite(q_min) && q <= q_min + PF.BOUNDS_TOLERANCE
-        at_max = isfinite(q_max) && q >= q_max - PF.BOUNDS_TOLERANCE
+        at_min = isfinite(q_min) && abs(q - q_min) <= PF.BOUNDS_TOLERANCE
+        at_max = isfinite(q_max) && abs(q - q_max) <= PF.BOUNDS_TOLERANCE
         n += Int(at_min || at_max)
     end
     return n
@@ -332,13 +332,14 @@ end
 
 function _timed_run(sys, kw)
     data = _study_data(sys, kw)
-    return 1e3 * @elapsed PF.solve_power_flow!(data)
+    wall = @elapsed ok = PF.solve_power_flow!(data)
+    return (; wall_ms = 1e3 * wall, ok)
 end
 
 const STUDY_COLUMNS = (
     :case, :scale, :alpha, :config, :ok, :q_binding, :outer_rounds, :inner_solves,
     :nr_iterations, :numeric_refactors, :sensitivity_refactors, :factorizations, :repivots,
-    :jac_nnz, :factor_nnz, :factor_flops, :wall_ms,
+    :jac_nnz, :factor_nnz, :factor_flops, :timed_failed, :wall_ms,
 )
 
 function write_study_markdown(path::AbstractString, rows, columns = STUDY_COLUMNS)
@@ -357,7 +358,7 @@ end
 
 Run the Q-limit outer loop on each case, load scale, Q-limit tightening `alpha` and config. Return one `NamedTuple` per row with the fields `case, scale,
 alpha, config, ok, q_binding, outer_rounds, inner_solves, nr_iterations, numeric_refactors,
-sensitivity_refactors, factorizations, repivots, jac_nnz, factor_nnz, factor_flops, wall_ms`.
+sensitivity_refactors, factorizations, repivots, jac_nnz, factor_nnz, factor_flops, timed_failed, wall_ms`.
 Counts and the fill statistics come from the first run on a fresh `data`; `wall_ms` is the
 median of `reps` runs with ±1% load perturbation. Print the table, and write it as Markdown to
 `out` when `out` is not empty.
@@ -388,7 +389,7 @@ function qlimit_study(;
                 row = with_logger(QUIET) do
                     scale_loads!(sys, base, Float64(scale))
                     first = _first_run(sys, kw)
-                    walls = [begin
+                    timed = [begin
                         scale_loads!(sys, base,
                             Float64(scale) * (1 + 0.01 * (2 * rand(rng) - 1)))
                         _timed_run(sys, kw)
@@ -396,7 +397,9 @@ function qlimit_study(;
                     merge(
                         (; case = String(key), scale = Float64(scale), alpha = Float64(α),
                             config = label),
-                        first, (; wall_ms = median(walls)),
+                        first,
+                        (; timed_failed = count(t -> !t.ok, timed),
+                            wall_ms = median(t.wall_ms for t in timed)),
                     )
                 end
                 push!(rows, row)
@@ -424,7 +427,6 @@ const BAKEOFF_KERNELS = (
 const BAKEOFF_SOLVERS = (
     ("NR", PF.NewtonRaphsonACPowerFlow),
     ("TR", PF.TrustRegionACPowerFlow),
-    ("LM", PF.LevenbergMarquardtACPowerFlow),
 )
 const BAKEOFF_FORMULATIONS = (
     ("polar", PF.ACPolarPowerFlow),
@@ -434,7 +436,7 @@ const BAKEOFF_FORMULATIONS = (
 const BAKEOFF_COLUMNS = (
     :case, :kernel, :solver, :formulation, :ok, :nr_iterations, :numeric_refactors,
     :sensitivity_refactors, :factorizations, :repivots, :lean_rejects, :kkt_violations,
-    :fallback_ran, :wall_ms,
+    :fallback_ran, :timed_failed, :wall_ms,
 )
 
 # Same test as `control_residual_violations` in `test/test_utils/common.jl`.
@@ -470,7 +472,8 @@ end
 
 function _bakeoff_timed_run(F, S, sys, kw)
     data = PF.PowerFlowData(F{S}(; kw...), sys)
-    return 1e3 * @elapsed PF.solve_power_flow!(data)
+    wall = @elapsed ok = PF.solve_power_flow!(data)
+    return (; wall_ms = 1e3 * wall, ok)
 end
 
 """
@@ -508,21 +511,23 @@ function kernel_bakeoff(;
             row = with_logger(QUIET) do
                 scale_loads!(sys, base, 1.0)
                 first = _bakeoff_first_run(F, S, sys, kw)
-                walls = [begin
+                timed = [begin
                     scale_loads!(sys, base, 1 + 0.01 * (2 * rand(rng) - 1))
                     _bakeoff_timed_run(F, S, sys, kw)
                 end for _ in 1:reps]
                 merge(
                     (; case = String(key), kernel = kernel_label, solver = solver_label,
                         formulation = form_label),
-                    first, (; wall_ms = median(walls)),
+                    first,
+                    (; timed_failed = count(t -> !t.ok, timed),
+                        wall_ms = median(t.wall_ms for t in timed)),
                 )
             end
             push!(rows, row)
-            @printf("%-32s %-10s %-2s %-11s ok=%-5s NRit=%5d fact=%5d repiv=%3d lrej=%3d kkt=%2d fb=%-5s wall=%9.1f ms\n",
+            @printf("%-32s %-10s %-2s %-11s ok=%-5s NRit=%5d fact=%5d repiv=%3d lrej=%3d kkt=%2d fb=%-5s tfail=%d wall=%9.1f ms\n",
                 row.case, row.kernel, row.solver, row.formulation, row.ok, row.nr_iterations,
                 row.factorizations, row.repivots, row.lean_rejects, row.kkt_violations,
-                row.fallback_ran, row.wall_ms)
+                row.fallback_ran, row.timed_failed, row.wall_ms)
             flush(stdout)
         end
     end
