@@ -405,6 +405,53 @@ end
     return
 end
 
+_warn_voltage_collapse!(::AbstractACPowerFlow, ::ACPowerFlowData, ::Int) = return
+
+function _warn_voltage_collapse!(
+    ::AbstractACPowerFlow{NewtonRaphsonACPowerFlow},
+    data::ACPowerFlowData,
+    time_step::Int,
+)
+    return _warn_smallest_singular_value(data, time_step, "NewtonRaphsonACPowerFlow")
+end
+
+function _warn_voltage_collapse!(
+    ::AbstractACPowerFlow{TrustRegionACPowerFlow},
+    data::ACPowerFlowData,
+    time_step::Int,
+)
+    return _warn_smallest_singular_value(data, time_step, "TrustRegionACPowerFlow")
+end
+
+# Reads only `data` of this worker and allocates its own Jacobian and buffers. The polar J is
+# built from the voltages in `data`, for every formulation.
+@noinline function _warn_smallest_singular_value(
+    data::ACPowerFlowData,
+    time_step::Int,
+    solver_name::String,
+)
+    _, pv, pq = bus_type_idx(data, time_step)
+    isempty(pq) && return
+    residual = ACPowerFlowResidual(data, time_step)
+    J = ACPowerFlowJacobian(data, residual, time_step)
+    J(data, time_step)
+    pvpq = [pv; pq]
+    rows, cols = _block_J_indices(pvpq, pq)
+    try
+        σ, _, right = _singular_value_decomposition(J.Jv[rows, cols], length(pvpq))
+        weakest = get_bus_axis(data)[pq[argmax(abs.(right))]]
+        @warn "Time step $time_step did not converge ($solver_name). Smallest singular " *
+              "value sigma of the reduced Jacobian at the final voltages: $σ. Weakest bus: " *
+              "$weakest. A sigma near zero indicates voltage collapse."
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        @warn "Time step $time_step did not converge ($solver_name). The Jacobian is " *
+              "singular at the final voltages: sigma = 0. A sigma near zero indicates " *
+              "voltage collapse."
+    end
+    return
+end
+
 """Solve one time step and write its column: voltages, injections, branch flows, and LCC flows
 when the solve converges. Touches no other column of `data`. Returns `(converged, violations)`.
 `violations` holds the Q-limit violations under `StrictViolation`; the caller raises them."""
@@ -436,6 +483,8 @@ function _solve_column!(
     end
     save_device_state!(cd, data, time_step)
     converged && _warn_vsc_limit_violations(data, time_step)
+
+    converged || _warn_voltage_collapse!(pf, data, time_step)
 
     if OVERWRITE_NON_CONVERGED && !converged
         # A failed solve is invalid as a whole; see the `solve_power_flow!` docstring.

@@ -1007,3 +1007,35 @@ end
     @test x[2 * bus_lookup[3] - 1] ≈ (1.02 + 1.04) / 2
     @test x[2 * bus_lookup[5] - 1] ≈ 1.06
 end
+
+function _collapsing_14_bus_data(pf)
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(pf, sys)
+    data.bus_active_power_withdrawals .*= 20.0
+    data.bus_reactive_power_withdrawals .*= 20.0
+    return data
+end
+
+@testset "Smallest singular value warning on non-convergence" begin
+    for solver in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow),
+        formulation in (ACPolarPowerFlow, ACRectangularPowerFlow, ACMixedPowerFlow)
+
+        pf = formulation{solver}()
+        data = _collapsing_14_bus_data(pf)
+        @test_logs (:warn, r"sigma.*Weakest bus: \d+.*voltage collapse") match_mode = :any min_level =
+            Logging.Warn @test !solve_power_flow!(data; maxIterations = 30)
+    end
+
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}()
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(pf, sys)
+    @test_logs min_level = Logging.Warn @test solve_power_flow!(data)
+
+    pf = ACPolarPowerFlow{FastDecoupledACPowerFlow}()
+    data = _collapsing_14_bus_data(pf)
+    logs = Test.collect_test_logs(; min_level = Logging.Warn) do
+        solve_power_flow!(data; maxIterations = 5)
+    end
+    @test !last(logs)
+    @test !any(l -> occursin("singular", string(l.message)), first(logs))
+end
