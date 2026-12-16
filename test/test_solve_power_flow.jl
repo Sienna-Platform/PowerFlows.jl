@@ -1031,6 +1031,21 @@ end
     data = PowerFlowData(pf, sys)
     @test_logs min_level = Logging.Warn @test solve_power_flow!(data)
 
+    # Newton converges but the band check fails: no sigma warning.
+    rect = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}()
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(rect, sys)
+    @test solve_power_flow!(data)
+    pq = data.bus_type[:, 1] .== PSY.ACBusTypes.PQ
+    band = (min = minimum(data.bus_magnitude[pq, 1]) + 1e-3, max = 1.5)
+    data = PowerFlowData(rect, sys)
+    logs = Test.collect_test_logs(; min_level = Logging.Warn) do
+        solve_power_flow!(data; vm_validation_range = band)
+    end
+    @test !last(logs)
+    @test any(l -> occursin("non-physical root", string(l.message)), first(logs))
+    @test !any(l -> occursin("sigma", string(l.message)), first(logs))
+
     pf = ACPolarPowerFlow{FastDecoupledACPowerFlow}()
     data = _collapsing_14_bus_data(pf)
     logs = Test.collect_test_logs(; min_level = Logging.Warn) do

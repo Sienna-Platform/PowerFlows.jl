@@ -442,12 +442,12 @@ end
         weakest = get_bus_axis(data)[pq[argmax(abs.(right))]]
         @warn "Time step $time_step did not converge ($solver_name). Smallest singular " *
               "value sigma of the reduced Jacobian at the final voltages: $σ. Weakest bus: " *
-              "$weakest. A sigma near zero indicates voltage collapse."
+              "$weakest. A sigma near zero indicates voltage collapse." maxlog = PF_MAX_LOG
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
         @warn "Time step $time_step did not converge ($solver_name). The Jacobian is " *
               "singular at the final voltages: sigma = 0. A sigma near zero indicates " *
-              "voltage collapse."
+              "voltage collapse." maxlog = PF_MAX_LOG
     end
     return
 end
@@ -471,8 +471,9 @@ function _solve_column!(
     _reset_solve_counters!(data, time_step)
     _clear_pins!(data, time_step)
     data.q_limit_rounds[time_step] = 0
-    converged = _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)
-    converged = converged && _voltages_in_band(pf, data, time_step, merged_kwargs)
+    newton_converged =
+        _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)
+    converged = newton_converged && _voltages_in_band(pf, data, time_step, merged_kwargs)
     violations = QLimitViolation[]
     if converged &&
        get(merged_kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
@@ -484,7 +485,7 @@ function _solve_column!(
     save_device_state!(cd, data, time_step)
     converged && _warn_vsc_limit_violations(data, time_step)
 
-    converged || _warn_voltage_collapse!(pf, data, time_step)
+    newton_converged || _warn_voltage_collapse!(pf, data, time_step)
 
     if OVERWRITE_NON_CONVERGED && !converged
         # A failed solve is invalid as a whole; see the `solve_power_flow!` docstring.
