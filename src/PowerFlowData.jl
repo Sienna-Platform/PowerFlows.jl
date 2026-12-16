@@ -27,8 +27,10 @@ WorkerSlot() = WorkerSlot(
 )
 
 """Per-time-step solve counts: counts, not wall-clock. Each vector has the time step as its only
-index, so parallel workers write only the entries of their own time steps. See
-[`get_control_inner_solve_count`](@ref) and the other accessors."""
+index, so parallel workers write only the entries of their own time steps. `_solve_column!` resets
+an entry only when its time step solves, so after a partial `time_steps` call the one-argument
+accessors sum each step's latest solve. See [`get_inner_solve_count`](@ref) and the other
+accessors."""
 struct SolveCounters
     inner_solves::Vector{Int}
     symbolic_factors::Vector{Int}
@@ -95,41 +97,112 @@ function _reset_solve_counters!(data, ts::Int)
     return
 end
 
-"""Number of inner-engine and ε-continuation Newton solves: the sum over time steps of each
-step's latest solve. 0 without control rows."""
-function get_control_inner_solve_count(data)
+"""
+    get_inner_solve_count(data)
+    get_inner_solve_count(data, ts)
+
+Number of inner Newton, TR, and LM solves inside `_solve_with_inner_control!` and
+`_control_epsilon_continuation!`, including the discrete-tier solves. 0 when the inner control engine
+does not run.
+
+`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
+call, `get_inner_solve_count(data)` sums each step's latest solve. `get_inner_solve_count(data, ts)` reads
+step `ts` alone.
+"""
+function get_inner_solve_count(data)
     return sum(data.solve_counters.inner_solves)
 end
+function get_inner_solve_count(data, ts::Int)
+    return data.solve_counters.inner_solves[ts]
+end
 
-"""Number of KLU/AA SYMBOLIC factorizations counted: the sum over time steps of each step's
-latest solve. With `PolarNRCache` symbolic reuse this stays O(1) per solve even as
-`inner_solves` grows. Counts with or without device control."""
-function get_control_symbolic_factor_count(data)
+"""
+    get_symbolic_factor_count(data)
+    get_symbolic_factor_count(data, ts)
+
+Number of symbolic factorizations of the AC Newton cache (polar, rectangular, mixed) and of
+the discrete-tier and gain factors. It excludes the singular-Jacobian fallback, Levenberg-Marquardt damped
+factorizations, Fast Decoupled, Generalized Admittance, DC power flow, and diagnostics.
+
+`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
+call, `get_symbolic_factor_count(data)` sums each step's latest solve. `get_symbolic_factor_count(data, ts)` reads
+step `ts` alone.
+"""
+function get_symbolic_factor_count(data)
     return sum(data.solve_counters.symbolic_factors)
 end
+function get_symbolic_factor_count(data, ts::Int)
+    return data.solve_counters.symbolic_factors[ts]
+end
 
-"""Number of per-NR-iteration NUMERIC refactorization attempts: the sum over time steps of each
-step's latest solve. Counts with or without device control."""
-function get_control_numeric_refactor_count(data)
+"""
+    get_numeric_refactor_count(data)
+    get_numeric_refactor_count(data, ts)
+
+Number of numeric refactorization attempts of the main AC Newton path (`_set_Δx_nr!`, polar
+`_tier_factor!`). It excludes the singular-Jacobian fallback, Levenberg-Marquardt damped
+factorizations, Fast Decoupled, Generalized Admittance, DC power flow, and diagnostics.
+
+`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
+call, `get_numeric_refactor_count(data)` sums each step's latest solve. `get_numeric_refactor_count(data, ts)` reads
+step `ts` alone.
+"""
+function get_numeric_refactor_count(data)
     return sum(data.solve_counters.numeric_refactors)
 end
+function get_numeric_refactor_count(data, ts::Int)
+    return data.solve_counters.numeric_refactors[ts]
+end
 
-"""Number of discrete-tier and gain factorizations: the sum over time steps of each step's latest
-solve. Counts with or without device control."""
-function get_control_sensitivity_refactor_count(data)
+"""
+    get_sensitivity_refactor_count(data)
+    get_sensitivity_refactor_count(data, ts)
+
+Number of discrete-tier and gain factorizations.
+
+`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
+call, `get_sensitivity_refactor_count(data)` sums each step's latest solve. `get_sensitivity_refactor_count(data, ts)` reads
+step `ts` alone.
+"""
+function get_sensitivity_refactor_count(data)
     return sum(data.solve_counters.sensitivity_refactors)
 end
-
-"""Number of sensitivity `solve!` calls: the sum over time steps of each step's latest solve.
-Counts with or without device control."""
-function get_control_sensitivity_solve_count(data)
-    return sum(data.solve_counters.sensitivity_solves)
+function get_sensitivity_refactor_count(data, ts::Int)
+    return data.solve_counters.sensitivity_refactors[ts]
 end
 
-"""Number of re-pivot attempts in `_set_Δx_nr!`: the sum over time steps of each step's latest
-solve. Each attempt also counts in the numeric refactor count."""
-function get_control_repivot_count(data)
+"""
+    get_sensitivity_solve_count(data)
+    get_sensitivity_solve_count(data, ts)
+
+Number of discrete-tier and gain `solve!` calls.
+
+`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
+call, `get_sensitivity_solve_count(data)` sums each step's latest solve. `get_sensitivity_solve_count(data, ts)` reads
+step `ts` alone.
+"""
+function get_sensitivity_solve_count(data)
+    return sum(data.solve_counters.sensitivity_solves)
+end
+function get_sensitivity_solve_count(data, ts::Int)
+    return data.solve_counters.sensitivity_solves[ts]
+end
+
+"""
+    get_repivot_count(data)
+    get_repivot_count(data, ts)
+
+Number of re-pivot attempts in `_set_Δx_nr!`. Each attempt also counts in the numeric refactor count.
+
+`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
+call, `get_repivot_count(data)` sums each step's latest solve. `get_repivot_count(data, ts)` reads
+step `ts` alone.
+"""
+function get_repivot_count(data)
     return sum(data.solve_counters.repivots)
+end
+function get_repivot_count(data, ts::Int)
+    return data.solve_counters.repivots[ts]
 end
 
 """
@@ -179,11 +252,10 @@ the respective type of power flow evaluations.
 - `bus_type::Matrix{PSY.ACBusTypes.Value}`:
         matrix containing type of buses present in the system.
 - `bus_magnitude::Matrix{Float64}`:
-        solved bus voltage magnitudes. Also the REF setpoint, and the PV setpoint
-        under polar.
+        solved bus voltage magnitudes.
 - `bus_voltage_setpoint::Matrix{Float64}`:
-        PV voltage setpoints read by rect and mixed. Never written by a solve. To change
-        a PV setpoint, write this and `bus_magnitude`.
+        REF and PV voltage setpoints for every formulation. Never written by a solve.
+        `set_bus_voltage_setpoint!` writes it.
 - `bus_angles::Matrix{Float64}`:
         matrix containing the bus voltage angles.
 - `arc_active_power_flow_from_to::Matrix{Float64}`:
@@ -229,8 +301,8 @@ the respective type of power flow evaluations.
         depending on the method considered.
 - `neighbors::Vector{Set{Int}}`: Vector with the sets of adjacent buses.
 - `solve_counters::SolveCounters`: per-time-step counts of solves and factorizations.
-- `q_limit_flipped::Matrix{Bool}`, `q_limit_vset::Matrix{Float64}`: per `[bus, ts]`, the PV buses
-        that the Q-limit check flipped to PQ and their voltage setpoints. `0 × 0` for DC data.
+- `q_limit_flipped::Matrix{Bool}`: per `[bus, ts]`, the PV buses that the Q-limit check flipped
+        to PQ. Their voltage setpoint stays in `bus_voltage_setpoint`. `0 × 0` for DC data.
 - `q_limit_rounds::Vector{Int}`: per time step, the number of inner solves of the Q-limit loop.
 """
 struct PowerFlowData{
@@ -255,7 +327,7 @@ struct PowerFlowData{
     }
     bus_type::Matrix{PSY.ACBusTypes.Value}
     bus_magnitude::Matrix{Float64}
-    # PV voltage setpoint. Rect and mixed read it; `bus_magnitude` holds the solved |V|.
+    # REF and PV voltage setpoint for every formulation; `bus_magnitude` holds the solved |V|.
     bus_voltage_setpoint::Matrix{Float64}
     bus_angles::Matrix{Float64}
     arc_active_power_flow_from_to::Matrix{Float64}
@@ -284,10 +356,9 @@ struct PowerFlowData{
     converged::BitVector
     iterations::Vector{Int}
     solve_counters::SolveCounters
-    # `[bus, ts]`: PV buses flipped to PQ by the Q-limit check, and their voltage setpoints.
+    # `[bus, ts]`: PV buses flipped to PQ by the Q-limit check.
     # `Matrix{Bool}`, not `BitMatrix`: parallel time steps write neighbouring entries.
     q_limit_flipped::Matrix{Bool}
-    q_limit_vset::Matrix{Float64}
     q_limit_rounds::Vector{Int}
     loss_factors::Union{Matrix{Float64}, Nothing}
     voltage_stability_factors::Union{Matrix{Float64}, Nothing}
@@ -530,9 +601,6 @@ _make_q_limit_flipped(::AbstractACPowerFlow, n_buses, n_time_steps) =
     fill(false, n_buses, n_time_steps)
 _make_q_limit_flipped(::PowerFlowEvaluationModel, n_buses, n_time_steps) =
     fill(false, 0, 0)
-_make_q_limit_vset(::AbstractACPowerFlow, n_buses, n_time_steps) =
-    zeros(n_buses, n_time_steps)
-_make_q_limit_vset(::PowerFlowEvaluationModel, n_buses, n_time_steps) = zeros(0, 0)
 
 """
 Sets the two `PowerNetworkMatrix` fields and a few others (`time_steps`, `time_step_map`),
@@ -608,7 +676,6 @@ function PowerFlowData(
         zeros(Int, n_time_steps), # iterations
         SolveCounters(n_time_steps), # solve_counters
         _make_q_limit_flipped(pf, n_buses, n_time_steps), # q_limit_flipped
-        _make_q_limit_vset(pf, n_buses, n_time_steps), # q_limit_vset
         zeros(Int, n_time_steps), # q_limit_rounds
         calculate_loss_factors ? zeros(n_buses, n_time_steps) : nothing, # loss_factors
         calculate_voltage_stability_factors ? zeros(n_buses, n_time_steps) : nothing, # voltage_stability_factors
@@ -702,6 +769,33 @@ end
 
 _clear_off_area_loads!(::PowerFlowData) = nothing
 
+_reset_all_q_limit_states!(::PowerFlowData) = nothing
+function _reset_all_q_limit_states!(pfd::ACPowerFlowData)
+    for ts in axes(pfd.q_limit_flipped, 2)
+        _reset_q_limit_state!(pfd, ts)
+    end
+    return
+end
+
+# DC data has no PV or REF magnitude: only the `1.0` default applies.
+function _reset_nan_magnitudes!(pfd::PowerFlowData)
+    for ts in axes(pfd.bus_magnitude, 2)
+        any(isnan, view(pfd.bus_magnitude, :, ts)) || continue
+        for ix in axes(pfd.bus_magnitude, 1)
+            pfd.bus_magnitude[ix, ts] = _nan_reset_magnitude(pfd, ix, ts)
+        end
+    end
+    return
+end
+
+_nan_reset_magnitude(::PowerFlowData, ix, ts) = 1.0
+function _nan_reset_magnitude(pfd::ACPowerFlowData, ix, ts)
+    if pfd.bus_type[ix, ts] == PSY.ACBusTypes.PQ
+        return 1.0
+    end
+    return pfd.bus_voltage_setpoint[ix, ts]
+end
+
 function clear_injection_data!(pfd::PowerFlowData)
     pfd.bus_active_power_injections .= 0.0
     pfd.bus_converter_active_power .= 0.0
@@ -715,9 +809,8 @@ function clear_injection_data!(pfd::PowerFlowData)
     for col in eachcol(pfd.bus_angles)
         any(isnan, col) && (col .= 0.0)
     end
-    for col in eachcol(pfd.bus_magnitude)
-        any(isnan, col) && (col .= 1.0)
-    end
+    _reset_all_q_limit_states!(pfd)
+    _reset_nan_magnitudes!(pfd)
     _clear_off_area_loads!(pfd)
     _reset_facts_state!(get_controlled_devices(pfd))
     return

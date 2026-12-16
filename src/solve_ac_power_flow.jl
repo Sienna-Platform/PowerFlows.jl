@@ -152,6 +152,35 @@ function _check_no_lcc_vsc_power(data::ACPowerFlowData)
     return
 end
 
+# `:pf` is absent on purpose: legacy calls pass it.
+const _CONSTRUCTION_ONLY_SOLVE_KWARGS = (
+    :threads,
+    :n_threads,
+    :dc_warm_start,
+    :device_control,
+    :control_kernel,
+    :band_target,
+    :net_interchange_control,
+    :interchange_tolerance,
+    :tie_definition,
+    :model_dc_network,
+)
+
+function _validate_solve_kwargs(pf::AbstractACPowerFlow, kwargs)
+    for k in _CONSTRUCTION_ONLY_SOLVE_KWARGS
+        haskey(kwargs, k) && throw(
+            ArgumentError(
+                "solve_power_flow! takes no `$k` keyword; set it with " *
+                "`SolutionParameters` on the power flow model (`n_threads` sets the " *
+                "worker count).",
+            ),
+        )
+    end
+    check_q = get(kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
+    _validate_q_limits_supported(_solver_type(pf), check_q)
+    return
+end
+
 """
     solve_power_flow!(data::ACPowerFlowData; kwargs...)
 
@@ -198,16 +227,7 @@ function solve_power_flow!(
     kwargs...,
 )
     pf = get_pf(data)
-    # The solvers swallow unknown keywords, so a per-call thread count would run serially
-    # unnoticed.
-    for k in (:threads, :n_threads)
-        haskey(kwargs, k) && throw(
-            ArgumentError(
-                "solve_power_flow! takes no `$k` keyword; set the worker count with " *
-                "`SolutionParameters(; n_threads)` on the power flow model.",
-            ),
-        )
-    end
+    _validate_solve_kwargs(pf, kwargs)
     merged_kwargs = merge(get_solver_kwargs(pf), NamedTuple(kwargs))
     merged_kwargs.maxIterations < 1 && error(
         "maxIterations must be >= 1, got $(merged_kwargs.maxIterations) for $(typeof(pf)).",
@@ -872,6 +892,7 @@ function _ac_power_flow(
     kwargs...,
 )
     _reset_q_limit_state!(data, time_step)
+    _sync_fixed_magnitudes!(pf, data, time_step)
     return _ac_power_flow(data.controlled_devices, data, pf, time_step; kwargs...)
 end
 
@@ -986,20 +1007,39 @@ function _ac_power_flow_with_area_relax!(
     end
 end
 
-"""Return each Q-limit-flipped bus of column `ts` to PV at its saved setpoint, then clear the
+"""Return each Q-limit-flipped bus of column `ts` to PV at its setpoint, then clear the
 flip state. Leaves `q_limit_rounds` alone."""
 function _reset_q_limit_state!(data::ACPowerFlowData, ts::Int)
     for ix in findall(view(data.q_limit_flipped, :, ts))
         data.bus_type[ix, ts] = PSY.ACBusTypes.PV
-        data.bus_magnitude[ix, ts] = data.q_limit_vset[ix, ts]
+        data.bus_magnitude[ix, ts] = data.bus_voltage_setpoint[ix, ts]
         data.q_limit_flipped[ix, ts] = false
-        data.q_limit_vset[ix, ts] = 0.0
     end
     return
 end
 
-"""Two-sided Q-limit check. A PV bus outside its Q range flips to PQ with Q clamped, and its
-magnitude is saved as the setpoint. A flipped PQ bus returns to PV when its voltage moved past the
+_fixed_magnitude_types(::ACPolarPowerFlow) = (PSY.ACBusTypes.REF, PSY.ACBusTypes.PV)
+_fixed_magnitude_types(::ACRectangularPowerFlow) = (PSY.ACBusTypes.REF,)
+_fixed_magnitude_types(::ACMixedPowerFlow) = (PSY.ACBusTypes.REF,)
+
+"""Set `bus_magnitude` of column `ts` to `bus_voltage_setpoint` at every bus whose magnitude the
+formulation holds fixed. Rectangular and mixed leave PV and PQ as the `(e, f)` initial guess."""
+function _sync_fixed_magnitudes!(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int,
+)::Nothing
+    fixed = _fixed_magnitude_types(pf)
+    for ix in axes(data.bus_type, 1)
+        if data.bus_type[ix, ts] in fixed
+            data.bus_magnitude[ix, ts] = data.bus_voltage_setpoint[ix, ts]
+        end
+    end
+    return
+end
+
+"""Two-sided Q-limit check. A PV bus outside its Q range flips to PQ with Q clamped, and the flip is
+recorded in `q_limit_flipped`. A flipped PQ bus returns to PV when its voltage moved past the
 setpoint in the direction that its binding limit cannot hold, unless `allow_return` is false.
 Returns `true` when no bus changed type."""
 function _check_q_limit_bounds!(
@@ -1019,18 +1059,15 @@ function _check_q_limit_bounds!(
                 within_limits = false
                 data.bus_type[ix, time_step] = PSY.ACBusTypes.PQ
                 data.q_limit_flipped[ix, time_step] = true
-                data.q_limit_vset[ix, time_step] = data.bus_magnitude[ix, time_step]
                 data.bus_reactive_power_injections[ix, time_step] =
                     clamp(Q_gen, Q_min, Q_max)
             end
         elseif allow_return && _returns_to_pv(data, ix, time_step)
-            vset = data.q_limit_vset[ix, time_step]
             @debug "Bus $(bus_numbers[ix]) changed back to PSY.ACBusTypes.PV"
             within_limits = false
             data.bus_type[ix, time_step] = PSY.ACBusTypes.PV
-            data.bus_magnitude[ix, time_step] = vset
+            data.bus_magnitude[ix, time_step] = data.bus_voltage_setpoint[ix, time_step]
             data.q_limit_flipped[ix, time_step] = false
-            data.q_limit_vset[ix, time_step] = 0.0
         end
     end
     return within_limits
@@ -1046,7 +1083,7 @@ function _returns_to_pv(data::ACPowerFlowData, ix::Int, ts::Int)
     Q_min, Q_max = data.bus_reactive_power_bounds[ix, ts]
     Q_max - Q_min > 2 * BOUNDS_TOLERANCE || return false
     vm = data.bus_magnitude[ix, ts]
-    vset = data.q_limit_vset[ix, ts]
+    vset = data.bus_voltage_setpoint[ix, ts]
     at_max = Q_gen >= Q_max - BOUNDS_TOLERANCE && vm > vset
     at_min = Q_gen <= Q_min + BOUNDS_TOLERANCE && vm < vset
     return at_max || at_min

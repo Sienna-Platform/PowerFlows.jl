@@ -1340,7 +1340,7 @@ function _pin_band!(set::InnerControlSet, data, k::Int, ts::Int)
     pinned = !iszero(ix) && data.q_limit_flipped[ix, ts]
     set.band_pinned[k, ts] = pinned
     if pinned
-        set.band_pin[k, ts] = data.q_limit_vset[ix, ts]
+        set.band_pin[k, ts] = data.bus_voltage_setpoint[ix, ts]
     end
     return
 end

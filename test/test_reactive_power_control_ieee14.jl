@@ -285,9 +285,10 @@ end
     ix = first(findall(==(ACBusTypes.PV), data.bus_type[:, 1]))
     data.bus_type[ix, 1] = ACBusTypes.PQ
     data.q_limit_flipped[ix, 1] = true
-    data.q_limit_vset[ix, 1] = 1.02
+    data.bus_voltage_setpoint[ix, 1] = 1.02
     data.bus_magnitude[ix, 1] = 1.03
     data.bus_reactive_power_injections[ix, 1] = data.bus_reactive_power_bounds[ix, 1][2]
+    @test !hasfield(typeof(data), :q_limit_vset)
     @test !PF._check_q_limit_bounds!(data, 1)
     @test data.bus_type[ix, 1] == ACBusTypes.PV
     @test !data.q_limit_flipped[ix, 1]
@@ -296,7 +297,7 @@ end
     data.q_limit_rounds[1] = 3
     data.bus_type[ix, 1] = ACBusTypes.PQ
     data.q_limit_flipped[ix, 1] = true
-    data.q_limit_vset[ix, 1] = 1.02
+    data.bus_voltage_setpoint[ix, 1] = 1.02
     PF._reset_q_limit_state!(data, 1)
     @test !any(view(data.q_limit_flipped, :, 1))
     @test data.bus_type[ix, 1] == ACBusTypes.PV
@@ -457,7 +458,7 @@ end
     vset = 1.02
     data.bus_type[ix, 1] = ACBusTypes.PQ
     data.q_limit_flipped[ix, 1] = true
-    data.q_limit_vset[ix, 1] = vset
+    data.bus_voltage_setpoint[ix, 1] = vset
 
     data.bus_reactive_power_injections[ix, 1] = Q_max
     data.bus_magnitude[ix, 1] = vset
@@ -470,4 +471,116 @@ end
     @test !PF._returns_to_pv(data, ix, 1)
     data.bus_magnitude[ix, 1] = vset - 1e-6
     @test PF._returns_to_pv(data, ix, 1)
+end
+
+@testset "flipped PV bus uses updated setpoint on re-solve" begin
+    for pf in (
+        ACPolarPowerFlow(; check_reactive_power_limits = true),
+        ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
+            check_reactive_power_limits = true),
+        ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(; check_reactive_power_limits = true),
+    )
+        sys = PSB.build_system(PSB.PSITestSystems, "c_sys14")
+        data = PowerFlowData(pf, sys)
+        @test solve_power_flow!(data)
+        flipped = findall(data.q_limit_flipped[:, 1])
+        @test !isempty(flipped)
+        ix = first(flipped)
+        bus_number = PF.get_bus_axis(data)[ix]
+        bus = first(
+            b for
+            b in PSY.get_components(PSY.ACBus, sys) if PSY.get_number(b) == bus_number
+        )
+        new_vset = data.bus_voltage_setpoint[ix, 1] - 0.05
+        PF.set_bus_voltage_setpoint!(data, bus, [new_vset])
+        @test solve_power_flow!(data)
+        @test data.bus_voltage_setpoint[ix, 1] == new_vset
+        @test data.bus_type[ix, 1] == ACBusTypes.PV
+        @test isapprox(data.bus_magnitude[ix, 1], new_vset; atol = 1e-6)
+    end
+end
+
+@testset "clear_injection_data! clears Q-limit flips and keeps PV/REF setpoints" begin
+    pf = ACPolarPowerFlow(; check_reactive_power_limits = true)
+    data = PowerFlowData(pf, PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    @test solve_power_flow!(data)
+    @test any(data.q_limit_flipped[:, 1])
+    data.bus_magnitude[:, 1] .= NaN
+    PF.clear_injection_data!(data)
+    @test !any(data.q_limit_flipped)
+    for ix in axes(data.bus_type, 1)
+        if data.bus_type[ix, 1] == ACBusTypes.PQ
+            @test data.bus_magnitude[ix, 1] == 1.0
+        else
+            @test data.bus_magnitude[ix, 1] == data.bus_voltage_setpoint[ix, 1]
+        end
+    end
+end
+
+@testset "set_bus_voltage_setpoint! moves the solved magnitude (every solver)" begin
+    for pf in (
+        ACPolarPowerFlow(),
+        ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(),
+        ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(),
+        ACPolarPowerFlow{FastDecoupledACPowerFlow}(),
+        ACPolarPowerFlow{GeneralizedAdmittanceACPowerFlow}(),
+        ACPolarPowerFlow{RobustHomotopyPowerFlow}(),
+    )
+        sys = PSB.build_system(PSB.PSITestSystems, "c_sys14")
+        data = PowerFlowData(pf, sys)
+        buses = Dict(PF.get_bus_axis(data)[ix] => ix for ix in axes(data.bus_type, 1))
+        targets = Dict{Int, Float64}()
+        for b in PSY.get_components(PSY.ACBus, sys)
+            ix = buses[PSY.get_number(b)]
+            if data.bus_type[ix, 1] in (ACBusTypes.PV, ACBusTypes.REF)
+                targets[ix] = data.bus_voltage_setpoint[ix, 1] + 0.01
+                PF.set_bus_voltage_setpoint!(data, b, [targets[ix]])
+            end
+        end
+        @test solve_power_flow!(data)
+        for (ix, vset) in targets
+            @test isapprox(data.bus_magnitude[ix, 1], vset; atol = 1e-6)
+        end
+    end
+end
+
+@testset "set_bus_voltage_setpoint! rejects a wrong length" begin
+    data =
+        PowerFlowData(ACPolarPowerFlow(), PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    bus = first(
+        PSY.get_components(PSY.ACBus, PSB.build_system(PSB.PSITestSystems, "c_sys14")),
+    )
+    @test_throws DimensionMismatch PF.set_bus_voltage_setpoint!(data, bus, [1.0, 1.0])
+end
+
+function _flipped_pv_bus(sys)
+    data = PowerFlowData(ACPolarPowerFlow(; check_reactive_power_limits = true), sys)
+    @test solve_power_flow!(data)
+    ix = first(findall(data.q_limit_flipped[:, 1]))
+    number = PF.get_bus_axis(data)[ix]
+    return first(
+        b for b in PSY.get_components(PSY.ACBus, sys) if PSY.get_number(b) == number
+    )
+end
+
+@testset "solve_and_store_power_flow! preserves PV setpoint when Q limit flips bus to PQ" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14")
+    bus = _flipped_pv_bus(sys)
+    @test PSY.get_bustype(bus) == ACBusTypes.PV
+    PSY.set_voltage_setpoint!(bus, nothing)
+    vset0 = PSY.get_magnitude(bus, u"CU")
+    pf = ACPolarPowerFlow(; check_reactive_power_limits = true)
+    @test solve_and_store_power_flow!(pf, sys)
+    @test PSY.get_magnitude(bus, u"CU") != vset0
+    @test PSY.get_voltage_setpoint(bus) == vset0
+end
+
+@testset "solve_and_store_power_flow! keeps explicit ACBus voltage_setpoint unchanged" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14")
+    bus = _flipped_pv_bus(sys)
+    vset0 = PSY.get_magnitude(bus, u"CU")
+    PSY.set_voltage_setpoint!(bus, vset0)
+    pf = ACPolarPowerFlow(; check_reactive_power_limits = true)
+    @test solve_and_store_power_flow!(pf, sys)
+    @test PSY.get_voltage_setpoint(bus) == vset0
 end

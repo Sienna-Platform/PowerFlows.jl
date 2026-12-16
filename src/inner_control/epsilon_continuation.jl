@@ -11,7 +11,6 @@ struct ControlStateSnapshot
     vang::Vector{Float64}
     btype::Vector{PSY.ACBusTypes.Value}
     q_flipped::Vector{Bool}
-    q_vset::Vector{Float64}
     pinj::Vector{Float64}
     qinj::Vector{Float64}
     dc_p::Vector{Float64}
@@ -49,7 +48,6 @@ end
         data.bus_angles[:, ts],
         data.bus_type[:, ts],
         data.q_limit_flipped[:, ts],
-        data.q_limit_vset[:, ts],
         data.bus_active_power_injections[:, ts],
         data.bus_reactive_power_injections[:, ts],
         dc_p, dc_q, dc_v,
@@ -62,7 +60,6 @@ end
     data.bus_angles[:, ts] .= snap.vang
     data.bus_type[:, ts] .= snap.btype
     data.q_limit_flipped[:, ts] .= snap.q_flipped
-    data.q_limit_vset[:, ts] .= snap.q_vset
     data.bus_active_power_injections[:, ts] .= snap.pinj
     data.bus_reactive_power_injections[:, ts] .= snap.qinj
     _invalidate_newton_factor!(data.polar_nr_cache[])
