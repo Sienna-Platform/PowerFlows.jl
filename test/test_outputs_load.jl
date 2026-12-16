@@ -25,6 +25,8 @@ function _test_load_round_trip(pf, sys)
 
     data2 = PowerFlowData(pf, sys)
     @test load_outputs!(data2, dir, sys) === data2
+    @test !any(PF.get_converged(data2))
+    @test all(iszero, PF.get_iterations(data2))
     for T in _LOADED_INPUT_TYPES
         @test PF.output_array(T, data2) == PF.output_array(T, data)
     end
@@ -207,8 +209,37 @@ end
     )
     @test PF.get_converged(divergent) == [true, false]
     dir_failed = write_outputs(mktempdir(), divergent, sys)
-    _test_failed_load_keeps_data(Regex("NaN.*$failed"), PowerFlowData(pf, sys),
+    _test_failed_load_keeps_data(Regex("did not converge.*$failed"), PowerFlowData(pf, sys),
         dir_failed, sys)
+    _test_failed_load_keeps_data(Regex("NaN.*$failed"), PowerFlowData(pf, sys),
+        dir_failed, sys; allow_unconverged = true)
+end
+
+@testset "load_outputs! rejects an artifact of data that was never solved" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    unsolved = PowerFlowData(pf, sys)
+    @test !any(PF.get_converged(unsolved))
+    dir = write_outputs(mktempdir(), unsolved, sys)
+    _test_failed_load_keeps_data(r"did not converge", PowerFlowData(pf, sys), dir, sys)
+    data = PowerFlowData(pf, sys)
+    load_outputs!(data, dir, sys; allow_unconverged = true)
+    @test PF.get_bus_active_power_withdrawals(data) ==
+          PF.get_bus_active_power_withdrawals(unsolved)
+end
+
+@testset "load_outputs! rejects injections for data with controlled susceptance" begin
+    sys = _make_tap_shunt_system()
+    pf = ACPowerFlow(; control_discrete_devices = true)
+    data = PowerFlowData(pf, sys)
+    @test !isempty(PF.get_controlled_devices(data).shunts)
+    solve_power_flow!(data)
+    @test all(PF.get_converged(data))
+    dir = write_outputs(mktempdir(), data, sys)
+
+    target = PowerFlowData(pf, sys)
+    _test_failed_load_keeps_data(r"switched shunts.*discrete control", target, dir, sys)
+    @test load_outputs!(target, dir, sys; injections = false) === target
 end
 
 @testset "load_outputs! errors when an input dataset misses a bus row" begin
@@ -305,7 +336,7 @@ end
           PF.get_bus_converter_active_power(dc_ref)
     dir_stepped = write_outputs(mktempdir(), stepped, sys)
     ac_stepped = PowerFlowData(pf_ac, sys)
-    load_outputs!(ac_stepped, dir_stepped, sys)
+    load_outputs!(ac_stepped, dir_stepped, sys; allow_unconverged = true)
     @test PF.output_array(row, ac_stepped)[non_ref, :] ≈
           PF.output_array(row, ac_ref)[non_ref, :]
 end
@@ -441,6 +472,30 @@ end
             @test PF.get_bus_magnitude(reduced)[row, t] ==
                   PF.get_bus_magnitude(full)[full_row, t]
         end
+    end
+end
+
+@testset "load_outputs! voltages skip a bus that is isolated or unavailable" begin
+    for make_inactive! in (
+        bus -> PSY.set_bustype!(bus, PSY.ACBusTypes.ISOLATED),
+        bus -> PSY.set_available!(bus, false),
+    )
+        sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+        anchor = first(PSY.get_components(PSY.ACBus, sys))
+        extra = _add_simple_bus!(sys, 999, PSY.ACBusTypes.PQ, PSY.get_base_voltage(anchor))
+        line = _add_simple_line!(sys, anchor, extra)
+        pf = ACPowerFlow(; time_steps = 2)
+        full = PowerFlowData(pf, sys)
+        @test haskey(PF.get_bus_lookup(full), 999)
+        solve_power_flow!(full)
+        @test all(PF.get_converged(full))
+        dir = write_outputs(mktempdir(), full, sys)
+
+        PSY.set_available!(line, false)
+        make_inactive!(extra)
+        target = PowerFlowData(pf, sys)
+        @test !haskey(PF.get_bus_lookup(target), 999)
+        @test load_outputs!(target, dir, sys; injections = false) === target
     end
 end
 

@@ -24,7 +24,8 @@ end
 """
 `PowerFlowData` rows of the buses that `labels` name (bus names or bus numbers). A bus that a
 network reduction merged into another bus maps to the row of that representative bus. Throw an
-error if a bus has no row, for example because a network reduction removed it.
+error if a bus has no row. A bus has no row when the power flow network does not include it: a network
+reduction removed it, or it is isolated or unavailable.
 """
 function bus_row_index(data::PowerFlowData, sys::PSY.System, labels::Vector{String})
     (rows, _, has_row) = _bus_rows(data, sys, labels)
@@ -39,7 +40,8 @@ function _no_row_message(data::PowerFlowData, sys::PSY.System, label::String)
     (_, names) = IS.resolve_ids_and_names(sys, PSY.ACBus, [label])
     number = PSY.get_number(PSY.get_bus(sys, only(names)))
     return "Bus label \"$label\" (bus $(only(names)), number $number) has no row in the " *
-           "power flow data: a network reduction removed it."
+           "power flow data: the power flow network does not include it (a network reduction removed " *
+           "it, or it is isolated or unavailable)."
 end
 
 # The rows of `bus_row_index`, per label whether the bus is the representative of its row, and
@@ -55,7 +57,7 @@ function _bus_rows(data::PowerFlowData, sys::PSY.System, labels::Vector{String})
         number = PSY.get_number(PSY.get_bus(sys, name))
         row_number = PNM.get_mapped_bus_number(nrd, number)
         has_row[i] = haskey(bus_lookup, row_number)
-        rows[i] = has_row[i] ? bus_lookup[row_number] : 0
+        rows[i] = get(bus_lookup, row_number, 0)
         is_representative[i] = has_row[i] && row_number == number
     end
     return (rows, is_representative, has_row)
