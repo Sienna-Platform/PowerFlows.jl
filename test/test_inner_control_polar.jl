@@ -1108,3 +1108,27 @@ end
         @test view(set.u, :, 1) == view(set.u_hold, :, 1)
     end
 end
+
+PF._control_step_ok(::Val{:ok}, _) = true
+
+@testset "inner control polar refresh keeps structural hold" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_facts_shunt!(sys, 13)
+    sa = _add_switched_shunt!(sys, 10; voltage_setpoint = 1.0, deadband = 0.0)
+    PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+    PSY.set_remote_regulated_bus!(sa, PSY.get_bus(sys, 13))
+    data = PF.PowerFlowData(_engine_pf(), sys)
+    set = data.inner_control
+    lookup = PF.get_bus_lookup(data)
+    data.bus_type[lookup[10], 1] = PSY.ACBusTypes.PV
+    pinned = [PF._hold_device_row(data, row, 1) for row in set.rows]
+    @test any(pinned) && !all(pinned)
+    set.pv_held[:, 1] .= pinned
+    PF._hold_without_authority!(data, set, findfirst(!, pinned), 0.0, 1)
+    @test all(view(set.no_authority, :, 1))
+    @test PF._try_refresh_kappa!(
+        data, (; Rv = zeros(1)), nothing, Val(:ok), PF.calculate_x0(data, 1), 1,
+    )
+    @test !any(view(set.no_authority, :, 1))
+    @test collect(view(set.pv_held, :, 1)) == pinned
+end

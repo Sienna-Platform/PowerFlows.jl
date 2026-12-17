@@ -1140,7 +1140,8 @@ function _try_refresh_kappa!(
     _write_control_tail!(set, x, ts)
     for k in eachindex(set.rows)
         if set.no_authority[k, ts]
-            set.pv_held[k, ts] = false
+            set.pv_held[k, ts] =
+                _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
             set.no_authority[k, ts] = false
         end
         if !set.pv_held[k, ts]
