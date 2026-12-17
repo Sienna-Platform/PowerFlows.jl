@@ -1200,11 +1200,12 @@ function _add_switched_shunt!(
     n_steps::Int = 60,
     mvar_per_step::Float64 = 1.0,
     deadband::Float64 = 0.001,
+    name::String = "shunt_$bus_number",
 )
     base_power = get_base_power(sys)
     b = get_bus(sys, bus_number)
     sa = SwitchedAdmittance(;
-        name = "shunt_$bus_number",
+        name = name,
         available = true,
         bus = b,
         number_engaged = [0],

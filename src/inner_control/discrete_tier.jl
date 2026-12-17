@@ -98,6 +98,11 @@ struct TierState
     group_pinned::Vector{Bool}
     group_pin::Vector{Float64}
     block_n::Vector{Vector{Int}}
+    pv_held::Vector{Bool}
+    held::Vector{Bool}
+    no_authority::Vector{Bool}
+    band_pinned::Vector{Bool}
+    band_pin::Vector{Float64}
 end
 
 function _save_tier(data, ts::Int)::TierState
@@ -111,6 +116,11 @@ function _save_tier(data, ts::Int)::TierState
         set.group_pinned[:, ts],
         set.group_pin[:, ts],
         [copy(d.block_n) for d in data.controlled_devices.shunts],
+        set.pv_held[:, ts],
+        set.held[:, ts],
+        set.no_authority[:, ts],
+        set.band_pinned[:, ts],
+        set.band_pin[:, ts],
     )
 end
 
@@ -119,6 +129,11 @@ function _restore_pins!(set::InnerControlSet, st::TierState, ts::Int)
     set.pin_level[:, ts] .= st.pin_level
     set.group_pinned[:, ts] .= st.group_pinned
     set.group_pin[:, ts] .= st.group_pin
+    set.pv_held[:, ts] .= st.pv_held
+    set.held[:, ts] .= st.held
+    set.no_authority[:, ts] .= st.no_authority
+    set.band_pinned[:, ts] .= st.band_pinned
+    set.band_pin[:, ts] .= st.band_pin
     return
 end
 
@@ -186,6 +201,7 @@ function _local_tier_factor!(Jv, data, ts::Int)
     symbolic_factor!(c, Jv)
     _count_sensitivity_refactor!(data, ts)
     numeric_refactor!(c, Jv)
+    PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
     return c
 end
 
@@ -203,16 +219,16 @@ function _discrete_sensitivities!(
     if isempty(rows)
         return true
     end
-    c = try
-        _tier_factor!(residual, Jv, data, ts)
+    m = length(rows)
+    X = Matrix{Float64}(undef, m, m)
+    d = try
+        c = _tier_factor!(residual, Jv, data, ts)
+        _adjoint_rows!(
+            X, residual, data, set, rows, c, _selected_cache(data, c), ts; full = true)
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
         return false
     end
-    m = length(rows)
-    X = Matrix{Float64}(undef, m, m)
-    d = _adjoint_rows!(
-        X, residual, data, set, rows, c, _selected_cache(data, c), ts; full = true)
     G .= transpose(X)
     for i in 1:m
         G[i, i] += d[i]
@@ -320,19 +336,22 @@ function _failure_trials!(
 )::Bool
     set = data.inner_control
     cd = data.controlled_devices
+    trial_rows = vcat(rows, members)
+    trial_p = vcat(p, start.u[members])
+    trial_levels = vcat(first_levels, start.pin_level[members])
     moved = Int[
-        i for (i, k) in enumerate(rows) if
-        _other_level(_row_device(cd, set.offsets, k), p[i], first_levels[i]) !=
-        first_levels[i]
+        i for (i, k) in enumerate(trial_rows) if
+        _other_level(_row_device(cd, set.offsets, k), trial_p[i], trial_levels[i]) !=
+        trial_levels[i]
     ]
-    gap = abs.(p .- first_levels)
-    order = Int[i for i in _tier_order(set, data, rows, gap) if i in moved]
+    gap = abs.(trial_p .- trial_levels)
+    order = Int[i for i in _tier_order(set, data, trial_rows, gap) if i in moved]
     for j in 1:min(length(order), CONTROL_SNAP_MAX_TRIALS)
         _restore_tier!(data, ts, start)
-        for (i, k) in enumerate(rows)
-            level = first_levels[i]
+        for (i, k) in enumerate(trial_rows)
+            level = trial_levels[i]
             if i in view(order, 1:j)
-                level = _other_level(_row_device(cd, set.offsets, k), p[i], level)
+                level = _other_level(_row_device(cd, set.offsets, k), trial_p[i], level)
             end
             _pin_row!(set, k, level, ts)
         end
@@ -342,7 +361,7 @@ function _failure_trials!(
     end
     _restore_tier!(data, ts, pre)
     _log_tier_failure(
-        data, vcat(rows, members), vcat(p, pre.u[members]),
+        data, trial_rows, vcat(p, pre.u[members]),
         "no on-grid level set converges", ts,
     )
     return false
@@ -467,6 +486,28 @@ function _settle_brackets!(
     return
 end
 
+"""Settle the brackets and solve. Keep the settled pins only when the solve converges and the
+band violation of the rows and members is not larger than before. Otherwise restore the saved
+state."""
+function _settle_tier!(
+    pf, set::InnerControlSet, rows::Vector{Int}, members::Vector{Int}, visited, data,
+    ts::Int; kwargs...,
+)::Nothing
+    scored = vcat(rows, members)
+    good = _save_tier(data, ts)
+    good_score = sum(k -> _pin_violation(data, set, k, ts), scored; init = 0.0)
+    before = Float64[set.pin_level[k, ts] for k in rows]
+    _settle_brackets!(set, rows, visited, data, ts)
+    if before == Float64[set.pin_level[k, ts] for k in rows]
+        return
+    end
+    if !_tier_solve!(pf, data, ts; kwargs...) ||
+       sum(k -> _pin_violation(data, set, k, ts), scored; init = 0.0) > good_score
+        _restore_tier!(data, ts, good)
+    end
+    return
+end
+
 function _warn_unreached_bands(data, rows::Vector{Int}, ts::Int)
     set = data.inner_control
     cd = data.controlled_devices
@@ -528,13 +569,7 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
     visited = [Dict{Float64, Float64}() for _ in rows]
     _correct_pins!(pf, set, rows, visited, data, ts; kwargs...) ||
         @debug "discrete tier: a correction pass failed; kept the last converged pins" ts
-    good = _save_tier(data, ts)
-    before = Float64[set.pin_level[k, ts] for k in rows]
-    _settle_brackets!(set, rows, visited, data, ts)
-    if before != Float64[set.pin_level[k, ts] for k in rows] &&
-       !_tier_solve!(pf, data, ts; kwargs...)
-        _restore_tier!(data, ts, good)
-    end
+    _settle_tier!(pf, set, rows, members, visited, data, ts; kwargs...)
     _warn_unreached_bands(data, vcat(rows, members), ts)
     return true
 end

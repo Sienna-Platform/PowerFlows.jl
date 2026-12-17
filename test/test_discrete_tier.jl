@@ -256,6 +256,44 @@ end
         @test maximum(abs, s1.u[:, 1] .- s2.u[:, 1]) < 1e-6
     end
 
+    @testset "stale pins from an earlier solve do not reach the next relaxed attempt" begin
+        function _solve_loaded(data, scale)
+            data.bus_reactive_power_withdrawals[:, 1] .*= scale
+            return with_logger(NullLogger()) do
+                solve_power_flow!(data)
+            end
+        end
+        data = PF.PowerFlowData(_tier_pf(), _q_limited_shunt_system())
+        @test _solve_loaded(data, 1.0)
+        set = data.inner_control
+        for k in PF._discrete_rows(set, data, 1)
+            d = PF._row_device(data.controlled_devices, set.offsets, k)
+            PF._pin_row!(set, k, last(PF._grid(d)), 1)
+        end
+        @test any(set.pinned[:, 1])
+        data2 = PF.PowerFlowData(_tier_pf(), _q_limited_shunt_system())
+        @test _solve_loaded(data2, 1.0)
+        @test _solve_loaded(data, 0.7)
+        @test _solve_loaded(data2, 0.7)
+        @test data.inner_control.u[:, 1] == data2.inner_control.u[:, 1]
+        @test data.bus_magnitude[:, 1] == data2.bus_magnitude[:, 1]
+    end
+
+    @testset "an off-grid held shunt value is written back unsnapped" begin
+        sys = _q_limited_shunt_system()
+        data = PF.PowerFlowData(_tier_pf(), sys)
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        d = only(data.controlled_devices.shunts)
+        d.current = 0.5 * minimum(abs, filter(!iszero, PF._grid(d)))
+        PF.snap_to_discrete(d, d.current)
+        PF.write_device_settings!(sys, data)
+        sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
+        @test PSY.get_number_engaged(sa) == zeros(Int, length(d.block_n))
+        @test PSY.get_solved_admittance(sa) == d.current
+    end
+
     @testset "a failed pinned solve restores the state" begin
         data = PF.PowerFlowData(_tier_pf(), _q_limited_shunt_system())
         @test with_logger(NullLogger()) do
@@ -495,6 +533,46 @@ end
         @test_logs (:warn, Regex(name)) PF._warn_unreached_bands(data, members, 1)
     end
 
+    @testset "_failure_trials! retries a group of only discrete shunts" begin
+        sys = _make_ieee14_scaled_load_system(1.4)
+        # Levels are 0 and 10 p.u.: the 10 p.u. level has no power flow solution.
+        for name in ("shunt_13_a", "shunt_13_b")
+            _add_switched_shunt!(
+                sys, 13; deadband = 0.0, n_steps = 1, mvar_per_step = 1000.0, name = name,
+            )
+        end
+        pf = _tier_pf()
+        data = PF.PowerFlowData(pf, sys)
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        set = data.inner_control
+        set.pv_held[:, 1] .= false
+        members = PF._discrete_members(set, data, 1)
+        @test length(members) == 2
+        @test isempty(PF._discrete_rows(set, data, 1))
+        k1, k2 = members
+        set.u[k1, 1] = 9.0
+        set.u[k2, 1] = 0.1
+        PF._clear_pins!(data, 1)
+        PF._pin_members!(set, data, members, 1)
+        @test set.group_pinned[1, 1]
+        @test isapprox(set.pin_level[k1, 1], 10.0; atol = 1e-9)
+        pre = PF._save_tier(data, 1)
+        @test !with_logger(NullLogger()) do
+            PF._tier_solve!(pf, data, 1)
+        end
+        PF._restore_tier!(data, 1, pre)
+        ok = with_logger(NullLogger()) do
+            PF._failure_trials!(
+                pf, data, Int[], members, Float64[], Float64[], pre, pre, 1,
+            )
+        end
+        @test ok
+        @test iszero(set.pin_level[k1, 1])
+        @test iszero(set.pin_level[k2, 1])
+    end
+
     @testset "_failure_trials! restarts every trial from the saved pin levels" begin
         pf = _tier_pf()
         data = _tier_ieee14_data(pf)
@@ -563,7 +641,8 @@ end
     function tier_error_log(f)
         tl = Test.TestLogger(; min_level = Logging.Error)
         ok = Logging.with_logger(f, tl)
-        return ok, join((string(r.message) for r in tl.logs if r.level == Logging.Error), "\n")
+        return ok,
+        join((string(r.message) for r in tl.logs if r.level == Logging.Error), "\n")
     end
 
     @testset "no level set converges: false, @error names every device, state restored" begin
@@ -677,5 +756,78 @@ end
         @test set.pin_level[k, 1] == other
         PF._settle_brackets!(set, rows, [Dict(cur => 0.1, other => 0.1)], data, 1)
         @test set.pin_level[k, 1] == other
+    end
+
+    @testset "_settle_tier! restores the saved state when the settled pins regulate worse" begin
+        pf = _tier_pf()
+        data = PF.PowerFlowData(pf, _q_limited_shunt_system())
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        set = data.inner_control
+        rows = PF._discrete_rows(set, data, 1)
+        k = only(rows)
+        cur = set.pin_level[k, 1]
+        saved = PF._save_tier(data, 1)
+        # Solved violation of each level.
+        solved = Dict{Float64, Float64}()
+        for l in PF._grid(only(data.controlled_devices.shunts))
+            PF._pin_row!(set, k, l, 1)
+            @test with_logger(NullLogger()) do
+                PF._tier_solve!(pf, data, 1)
+            end
+            solved[l] = PF._pin_violation(data, set, k, 1)
+            PF._restore_tier!(data, 1, saved)
+        end
+        other = argmax(l -> solved[l], collect(keys(solved)))
+        @test solved[other] > solved[cur]
+        # The stored scores claim `other` is perfect.
+        vm0 = copy(data.bus_magnitude[:, 1])
+        with_logger(NullLogger()) do
+            PF._settle_tier!(
+                pf,
+                set,
+                rows,
+                Int[],
+                [Dict(cur => 0.2, other => 0.0)],
+                data,
+                1,
+            )
+        end
+        @test set.pin_level[k, 1] == cur
+        @test data.bus_magnitude[:, 1] == vm0
+        @test only(data.controlled_devices.shunts).current == cur
+    end
+
+    @testset "_restore_tier! restores the row flags of the saved state" begin
+        pf, data = solved_ieee14()
+        set = data.inner_control
+        saved = PF._save_tier(data, 1)
+        flags = (:pv_held, :held, :no_authority, :band_pinned)
+        before = [copy(getfield(set, f)[:, 1]) for f in flags]
+        pin0 = copy(set.band_pin[:, 1])
+        for f in flags
+            getfield(set, f)[:, 1] .= .!getfield(set, f)[:, 1]
+        end
+        set.band_pin[:, 1] .= 7.0
+        PF._restore_tier!(data, 1, saved)
+        for (f, b) in zip(flags, before)
+            @test getfield(set, f)[:, 1] == b
+        end
+        @test set.band_pin[:, 1] == pin0
+    end
+
+    @testset "a numerically singular local factor returns false from _discrete_sensitivities!" begin
+        pf = PF.ACRectangularPowerFlow(; device_control = PF.DiscreteControl())
+        data = _tier_ieee14_data(pf)
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        set, rows = _pinned_tier_state(data)
+        residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
+        Jv = copy(J.Jv)
+        fill!(Jv.nzval, 0.0)
+        G = zeros(length(rows), length(rows))
+        @test !PF._discrete_sensitivities!(G, residual, Jv, data, set, rows, 1)
     end
 end
