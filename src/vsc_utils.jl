@@ -387,8 +387,17 @@ function _push_converter!(
     return length(b.ac_bus_ix)
 end
 
-# A converter has no active-power band of its own: its MVA rating bounds P in both directions.
-_symmetric_limits(rating::Float64) = (min = -rating, max = rating)
+# Band on each end's AC injection `p_c` (positive into the AC network), from the line's flow
+# band (positive from → to): that flow is withdrawn at the from end and injected at the to end.
+# Each end's MVA rating caps its own injection.
+function _vsc_line_p_limits(line::PSY.TwoTerminalVSCLine)
+    band = _operational_flow_band(PSY.get_operational_flow_limit(line, u"SU"), line)
+    from_band = (min = -band.max, max = -band.min)
+    return (
+        from = _cap_flow_band(from_band, PSY.get_rating_from(line, u"SU"), line, "from"),
+        to = _cap_flow_band(band, PSY.get_rating_to(line, u"SU"), line, "to"),
+    )
+end
 
 _required_setpoint(value::Float64, ::Any, ::Symbol) = value
 function _required_setpoint(::Nothing, device, field::Symbol)
@@ -485,6 +494,7 @@ function _lower_vsc_lines!(
         to_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, to_number)
         nf = _new_dc_node!(b, -1)
         nt = _new_dc_node!(b, -1)
+        p_limits = _vsc_line_p_limits(line)
         _push_converter!(
             b, "$(PSY.get_name(line)) (from)", from_ix, from_number, nf,
             PSY.get_dc_control_from(line), PSY.get_ac_control_from(line),
@@ -498,7 +508,7 @@ function _lower_vsc_lines!(
                 u"SU",
             ),
             PSY.get_rating_from(line, u"SU"),
-            _symmetric_limits(PSY.get_rating_from(line, u"SU")),
+            p_limits.from,
             PSY.get_reactive_power_limits_from(line, u"SU"),
             _vsc_dc_set_from(line),
             _vsc_ac_set_from(line), PSY.get_reactive_power_from(line, u"SU"),
@@ -516,7 +526,7 @@ function _lower_vsc_lines!(
                 u"SU",
             ),
             PSY.get_rating_to(line, u"SU"),
-            _symmetric_limits(PSY.get_rating_to(line, u"SU")),
+            p_limits.to,
             PSY.get_reactive_power_limits_to(line, u"SU"), _vsc_dc_set_to(line),
             _vsc_ac_set_to(line), PSY.get_reactive_power_to(line, u"SU"),
         )
