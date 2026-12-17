@@ -190,8 +190,11 @@ every per-device bookkeeping vector is `voltage_taps`, `flow_taps`, `phase_shift
 stamping `t = p·e^{iα}`. The field `fixed` holds the part of the tap that the actuator does not
 move: α for `TapRatio`, the ratio for `PhaseAngle`.
 
-A discrete shunt snaps onto the PSS/E cumulative block-activation chain. Blocks switch on in
-listed order, so the realizable totals are the prefix sums of the block steps. `block_n` records
+A discrete shunt snaps onto the PSS/E block-activation chains. Capacitor blocks (positive step)
+switch on in listed order, and reactor blocks (negative step) switch on in listed order in a
+separate chain. Both chains start from the all-off base. The realizable totals are zero, the
+prefix sums of the capacitor steps, and the prefix sums of the reactor steps. For blocks
+`[-0.1, +0.2]` with one step each, the totals are `0`, `-0.1` and `+0.2`. `block_n` records
 the per-block step counts of the pinned level, which `write_device_settings!` writes back.
 A continuous device (a continuous-mode shunt, a FACTS device) clamps instead of snapping.
 

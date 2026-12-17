@@ -26,9 +26,10 @@ _report_circuit_index(::ControlledFACTS) = missing
 """
     get_controlled_device_results(data) -> DataFrames.DataFrame
 
-Solved discrete-control device settings: one row per enrolled device per time step, with
-its family, actuator, name, time step, control band, enrollment-time (`initial`) and solved
-(`final`) parameter for that step. Every family reports its own per-time-step state.
+Solved control device settings: one row per enrolled device per time step, with its family,
+actuator, name, time step, actuator limits (`lower_limit`, `upper_limit`), enrollment-time
+(`initial`) and solved (`final`) parameter for that step. The limits are not the control band.
+Every family reports its own per-time-step state.
 
 The `actuator` column names the quantity that the device moves, which sets the unit of
 `lower_limit`, `upper_limit`, `initial` and `final`: `"TapRatio"` (ratio), `"PhaseAngle"`
@@ -45,8 +46,9 @@ which for a three-winding winding is suffixed per circuit. Non-transformer famil
 For a single-time-step solve (`time_steps == 1`), [`update_exporter!`](@ref) applies the
 solved settings to the PSS/E export. The system is never changed. For `time_steps > 1`, a PSY
 component cannot hold a per-time-step schedule, so this DataFrame is the only place the full
-per-step results are available. Returns an empty frame when the data was built without
-discrete control.
+per-step results are available. Returns an empty frame when the data was built with
+`LockedControl`. Under `ContinuousControl` or `DiscreteControl`, the frame holds the rows of
+every enrolled family, FACTS included.
 """
 function get_controlled_device_results(data)
     cols = (
