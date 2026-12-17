@@ -65,23 +65,10 @@ end
 _enrolled_facts_names(::Nothing) = Set{String}()
 _enrolled_facts_names(set::ControlledDeviceSet) = Set{String}(d.name for d in set.facts)
 
-# Other modes: the control set owns the FACTS.
+# A FACTS no control mode controls is a constant negative Q withdrawal, not generator Q. A FACTS
+# in the device set is a withdrawal there; counting it here too would double it.
 function _add_locked_facts_withdrawals!(
     ::DeviceControlMode,
-    bus_reactive_power_withdrawals,
-    bus_lookup,
-    reverse_bus_search_map,
-    removed_buses,
-    sys,
-    enrolled_facts,
-)
-    return
-end
-
-# A locked FACTS is a constant negative Q withdrawal, not generator Q. A FACTS in the device set
-# is a withdrawal there; counting it here too would double it.
-function _add_locked_facts_withdrawals!(
-    ::LockedControl,
     bus_reactive_power_withdrawals::Vector{Float64},
     bus_lookup::Dict{Int, Int},
     reverse_bus_search_map::Dict{Int, Int},

@@ -2519,3 +2519,109 @@ end
     )
     @test isnothing(PowerFlows.get_controlled_devices(data))
 end
+
+@testset "FACTS with a rejected setpoint injects the same Q in every control mode" begin
+    q_at_bus = Dict{String, Float64}()
+    for (label, mode) in (
+        ("locked", PF.LockedControl()),
+        ("continuous", PF.ContinuousControl()),
+        ("discrete", PF.DiscreteControl()),
+    )
+        sys = build_ieee14_facts_system(; vset = 5.0)
+        fd = only(get_components(PSY.FACTSControlDevice, sys))
+        PSY.set_reactive_power_required!(fd, 20.0)
+        data = PowerFlowData(ACPolarPowerFlow(; device_control = mode), sys)
+        bus_ix = PF.get_bus_lookup(data)[14]
+        q_at_bus[label] = PF.get_bus_reactive_power_withdrawals(data)[bus_ix, 1]
+    end
+    @test q_at_bus["continuous"] ≈ q_at_bus["locked"]
+    @test q_at_bus["discrete"] ≈ q_at_bus["locked"]
+end
+
+# REF(1) -PS- PQ(2) -line- PV(4) -line- PQ(3) -tap- REF(1). The PV generator at bus 4 has tight Q limits.
+function _make_flow_pv_system(; q_limits = (min = -0.05, max = 0.05))
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PV, 230, 1.0, 0.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    gen = _add_simple_thermal_standard!(sys, b4, 0.2, 0.0)
+    set_reactive_power_limits!(
+        gen,
+        (min = q_limits.min * u"SU", max = q_limits.max * u"SU"),
+    )
+    _add_mp_load!(sys, b2, 0.5, 0.25)
+    _add_mp_load!(sys, b3, 0.3, 0.2)
+    _add_simple_line!(sys, b2, b4, 1e-2, 5e-2, 0.0)
+    _add_simple_line!(sys, b3, b4, 1e-2, 5e-2, 0.0)
+    _add_simple_line!(sys, b2, b3, 1e-2, 1e-1, 0.0)
+    add_component!(
+        sys,
+        TwoWindingTransformer(;
+            name = "ps_1_2",
+            circuit = TransformerCircuit(;
+                available = true, arc = Arc(; from = b1, to = b2),
+                r = 0.01, x = 0.10, tap = 1.0, alpha = 0.0, rating = 1.0,
+                base_power = 100.0,
+                control_objective = PSY.TransformerControlObjective.ACTIVE_POWER_FLOW,
+                phase_angle_limits = (min = -pi / 6, max = pi / 6),
+                controlled_active_power_flow_limits = (min = 0.45, max = 0.55),
+                input_basis = u"CU",
+            ), input_basis = u"CU",
+        ),
+    )
+    add_component!(
+        sys,
+        TwoWindingTransformer(;
+            name = "tap_1_3",
+            circuit = TransformerCircuit(;
+                available = true, arc = Arc(; from = b1, to = b3),
+                r = 0.01, x = 0.10, tap = 1.0, rating = 1.0, base_power = 100.0,
+                control_objective = PSY.TransformerControlObjective.REACTIVE_POWER_FLOW,
+                tap_ratio_limits = (min = 0.9, max = 1.1),
+                controlled_reactive_power_flow_limits = (min = 0.14, max = 0.16),
+                input_basis = u"CU",
+            ), input_basis = u"CU",
+        ),
+    )
+    return sys
+end
+
+function _check_flow_pv_solve(mode, q_limits, binds, quantized)
+    pf = ACPolarPowerFlow(; device_control = mode, check_reactive_power_limits = true)
+    data = PowerFlowData(pf, _make_flow_pv_system(; q_limits = q_limits))
+    @test solve_power_flow!(data)
+    @test all(data.converged)
+    set = data.controlled_devices
+    ctx = PowerFlows._sensitivity_context(pf, data, 1)
+    for d in (only(set.phase_shifters), only(set.flow_taps))
+        y = PowerFlows.measured_value(d, data, 1)
+        dydp, ok = PowerFlows._linear_plant_sign(d, data, 1, ctx)
+        @test ok
+        slack = 1e-6
+        if quantized
+            slack += abs(dydp) * (d.p_max - d.p_min) / (length(d.levels) - 1)
+        end
+        @test d.band_lo - slack <= y <= d.band_hi + slack
+        @test d.p_min <= d.current <= d.p_max
+        @test d.current != d.initial
+    end
+    ix = PF.get_bus_lookup(data)[4]
+    q = data.bus_reactive_power_injections[ix, 1]
+    @test q_limits.min - PF.BOUNDS_TOLERANCE <= q <= q_limits.max + PF.BOUNDS_TOLERANCE
+    if binds
+        @test data.bus_type[ix, 1] == PSY.ACBusTypes.PQ
+        @test q ≈ q_limits.max atol = 1e-6
+    else
+        @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
+    end
+    return data
+end
+
+@testset "flow devices and a Q-limited PV bus solve together" begin
+    for (mode, quantized) in ((PF.ContinuousControl(), false), (PF.DiscreteControl(), true))
+        _check_flow_pv_solve(mode, (min = -0.05, max = 0.05), true, quantized)
+        _check_flow_pv_solve(mode, (min = -1.0, max = 1.0), false, quantized)
+    end
+end
