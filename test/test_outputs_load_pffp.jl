@@ -53,18 +53,42 @@ function _write_case(case::AbstractString)
     return (dir, sys)
 end
 
+# A fresh `PowerFlowData` takes its voltages from the System's buses, which the bundle already
+# sets to the file's values. The voltages are flattened first so that only the load can set them.
 function _test_case_loads(case::AbstractString)
     (dir, sys) = _write_case(case)
     data = PowerFlowData(ACPowerFlow(), sys)
-    @test load_outputs!(data, dir, sys; injections = false) === data
+    PF.get_bus_magnitude(data) .= 1.0
+    PF.get_bus_angles(data) .= 0.0
 
     reference = _file_bus_voltages(case)
     bus_lookup = PF.get_bus_lookup(data)
-    magnitudes = PF.get_bus_magnitude(data)
-    angles = PF.get_bus_angles(data)
+    bus_type = PF.get_bus_type(data)
+    seeded = Tuple{Int, Float64, Float64}[]
     for (number, (vm, va)) in reference
         if haskey(bus_lookup, number)
-            @test magnitudes[bus_lookup[number], 1] == vm
+            row = bus_lookup[number]
+            if bus_type[row, 1] == PSY.ACBusTypes.PQ
+                @test vm != 1.0
+                @test va != 0.0
+                push!(seeded, (row, vm, va))
+            end
+        end
+    end
+    @test !isempty(seeded)
+
+    @test load_outputs!(data, dir, sys; injections = false) === data
+
+    magnitudes = PF.get_bus_magnitude(data)
+    angles = PF.get_bus_angles(data)
+    for (row, vm, va) in seeded
+        @test magnitudes[row, 1] == vm
+        @test angles[row, 1] == va
+    end
+    # The loader seeds every angle but the REF bus's, and the magnitudes of PQ buses only.
+    for (number, (vm, va)) in reference
+        if haskey(bus_lookup, number) &&
+           bus_type[bus_lookup[number], 1] != PSY.ACBusTypes.REF
             @test angles[bus_lookup[number], 1] == va
         end
     end
@@ -74,8 +98,6 @@ end
 @testset "a parsed case loads" begin
     (sys, data, reference) = _test_case_loads(SOLVED_MATPOWER_CASE)
     @test Set(keys(PF.get_bus_lookup(data))) == Set(keys(reference))
-    # The reference is not the default state of a fresh data: it holds a nonzero angle.
-    @test any(!iszero, last.(values(reference)))
 end
 
 @testset "a parsed case with an isolated bus loads" begin
