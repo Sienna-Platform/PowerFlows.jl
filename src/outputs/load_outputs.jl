@@ -449,18 +449,23 @@ function _check_no_controlled_susceptance(set::ControlledDeviceSet)
     return
 end
 
-# A power flow model must hold the `solver_stats` table. A model of another type (a POM artifact)
-# makes no convergence claim, so there is nothing to check.
+# A power flow model that PowerFlows wrote must hold the `solver_stats` table; a missing one means
+# a damaged artifact. A power flow model from another producer (a parsed case) makes no
+# convergence claim, so a missing table is fine, but a table it holds is checked. A model of
+# another type (a POM artifact) makes no convergence claim either.
 function _check_converged(reader::IS.OutputsReader, model_name::String)
     model_type = IS.get_model_type(IS.get_model(reader, model_name))
     if model_type != POWER_FLOW_MODEL_TYPE
         return
     end
     if !(SOLVER_STATS_TABLE in IS.list_tables(reader, model_name))
-        error(
-            "Model $model_name of the artifact at $(IS.get_directory(reader)) has the type " *
-            "\"$POWER_FLOW_MODEL_TYPE\" but holds no `$SOLVER_STATS_TABLE` table.",
-        )
+        if IS.get_document(reader).producer.package == POWER_FLOW_PRODUCER
+            error(
+                "Model $model_name of the artifact at $(IS.get_directory(reader)) has the type " *
+                "\"$POWER_FLOW_MODEL_TYPE\" but holds no `$SOLVER_STATS_TABLE` table.",
+            )
+        end
+        return
     end
     stats = IS.read_table(reader, model_name, SOLVER_STATS_TABLE)
     failed = stats.time_step[.!stats.converged]
@@ -555,8 +560,10 @@ The call does not load or restore bus types. A PV bus that a solve with
 `check_reactive_power_limits` changed to PQ stays PQ.
 
 The call reads the `solver_stats` table first. It throws an error when any step did not converge.
-A model of type `\"power_flow\"` must hold the table, else the call throws an error. A model of
-another type (a POM artifact) makes no convergence claim and is not checked. `allow_unconverged = true`
+A model of type `\"power_flow\"` that PowerFlows wrote must hold the table, else the call throws an
+error. A `\"power_flow\"` model from another producer, such as a parsed case file, carries no
+convergence claim and needs no table, but a table it holds is checked. A model of another type (a
+POM artifact) makes no convergence claim and is not checked. `allow_unconverged = true`
 disables this check. A failed step has
 `PowerFlowConverged` false and can hold NaN.
 

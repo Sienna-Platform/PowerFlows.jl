@@ -1,5 +1,6 @@
 const OUTPUTS_MODEL_NAME = "model"
 const POWER_FLOW_MODEL_TYPE = "power_flow"
+const POWER_FLOW_PRODUCER = "PowerFlows"
 const WINDING_AXIS_NAME = "winding"
 const WINDING_LABELS = ["primary", "secondary", "tertiary"]
 const SOLVER_STATS_TABLE = "solver_stats"
@@ -362,7 +363,11 @@ function _write_outputs(
         tables = [_solver_stats_table(n_time_steps)],
     )
     producer =
-        IS.ProducerInfo("PowerFlows", string(pkgversion(PowerFlows)), "julia $(VERSION)")
+        IS.ProducerInfo(
+            POWER_FLOW_PRODUCER,
+            string(pkgversion(PowerFlows)),
+            "julia $(VERSION)",
+        )
     doc = IS.OutputsDocument("power_flow", producer, Dict(uuid => bundle), [model])
 
     if ispath(joinpath(dir, bundle))
