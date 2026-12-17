@@ -1593,48 +1593,11 @@ end
 # The end's band on the line flow (positive from → to), capped by the end rating;
 # `_compute_active_power_limits` flips it at the FROM end.
 function _hvdc_end_limits(hvdc_line::PSY.TwoTerminalGenericHVDCLine, suffix::String)
-    rating = _hvdc_end_rating(hvdc_line, suffix)
-    band = _hvdc_flow_band(PSY.get_operational_flow_limit(hvdc_line, u"SU"), hvdc_line)
-    limits = (min = max(band.min, -rating), max = min(band.max, rating))
-    if limits.min > limits.max
-        error(
-            "TwoTerminalGenericHVDCLine $(PSY.get_name(hvdc_line)): operational flow band " *
-            "[$(band.min), $(band.max)] lies outside the $(suffix) end rating $(rating).",
-        )
-    end
-    return limits
-end
-
-_hvdc_flow_band(::Nothing, ::PSY.TwoTerminalGenericHVDCLine) = (min = -Inf, max = Inf)
-
-# The signed interval [pmin, pmax] the parsers split into the four fields:
-# from_to = (max(pmin, 0), max(pmax, 0)), to_from = (max(-pmax, 0), max(-pmin, 0)). A nonzero
-# min with a nonzero max in the opposite direction is not one interval and has no PSS/E
-# [PB, PT]; its meaning is open (Sienna-Platform/SiennaSchemas#145).
-function _hvdc_flow_band(
-    limit::PSY.OperationalFlowLimit,
-    hvdc_line::PSY.TwoTerminalGenericHVDCLine,
-)
-    from_to = limit.from_to
-    to_from = limit.to_from
-    if (from_to.min > 0.0 && to_from.max > 0.0) || (to_from.min > 0.0 && from_to.max > 0.0)
-        error(
-            "TwoTerminalGenericHVDCLine $(PSY.get_name(hvdc_line)): operational_flow_limit " *
-            "$(limit) has a minimum flow in one direction and a nonzero maximum in the " *
-            "other, which is not one interval and cannot be exported as PSS/E PB/PT.",
-        )
-    end
-    if to_from.max > 0.0
-        lower = -to_from.max
-    else
-        lower = from_to.min
-    end
-    if from_to.max > 0.0
-        upper = from_to.max
-    else
-        upper = -to_from.min
-    end
-    return (min = lower, max = upper)
+    band = _operational_flow_band(
+        PSY.get_operational_flow_limit(hvdc_line, u"SU"),
+        hvdc_line,
+    )
+    return _cap_flow_band(band, _hvdc_end_rating(hvdc_line, suffix), hvdc_line, suffix)
 end
 
 """
