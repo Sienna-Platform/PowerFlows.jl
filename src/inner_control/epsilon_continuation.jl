@@ -38,16 +38,14 @@ function _control_epsilon_continuation!(
     for ε in CONTROL_EPS_SCHEDULE
         set.ε[ts] = ε
         set.ε_fixed[ts] = true
-        _count_inner_solve!(data, ts)
-        if !_newton_power_flow(pf, data, ts; stage_kwargs...)
+        if !_newton_with_release!(pf, data, ts; stage_kwargs...)
             return _fail_epsilon_continuation!(data, ts, pre, ε)
         end
         stage_kwargs = chained
     end
     set.ε_fixed[ts] = false
     set.ε[ts] = 0.0
-    _count_inner_solve!(data, ts)
-    if !_newton_power_flow(pf, data, ts; stage_kwargs...)
+    if !_newton_with_release!(pf, data, ts; stage_kwargs...)
         return _fail_epsilon_continuation!(data, ts, pre, 0.0)
     end
     return true

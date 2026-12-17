@@ -494,3 +494,146 @@ end
         end
     end
 end
+
+function _form_multikind_system()
+    sys = _form_fixture()
+    _add_control_tap!(sys, PSY.get_bus(sys, 6), PSY.get_bus(sys, 12))
+    return sys
+end
+
+@testset "inner control multi-kind parity with Q limits" begin
+    @testset "ContinuousControl: rect and mixed match polar, $(nameof(F))" for F in
+                                                                               (
+        PF.ACRectangularPowerFlow,
+        PF.ACMixedPowerFlow,
+    )
+        kw = (; correct_bustypes = true)
+        polar = PF.PowerFlowData(
+            _form_pf(PF.ACPolarPowerFlow; check = true, kw...), _form_multikind_system(),
+        )
+        other = PF.PowerFlowData(
+            _form_pf(F; check = true, kw...), _form_multikind_system(),
+        )
+        @test length(polar.controlled_devices.voltage_taps) == 1
+        @test PF.control_tail_length(other) == PF.control_tail_length(polar) > 0
+        @test PF.solve_power_flow!(polar; maxIterations = 200)
+        @test PF.solve_power_flow!(other; maxIterations = 200)
+        @test PF.get_q_limit_round_count(polar, 1) >= 2
+        @test PF.get_q_limit_round_count(other, 1) == PF.get_q_limit_round_count(polar, 1)
+        @test other.bus_type[:, 1] == polar.bus_type[:, 1]
+        @test maximum(abs, other.bus_magnitude[:, 1] .- polar.bus_magnitude[:, 1]) <= 1e-6
+        @test maximum(abs, other.bus_angles[:, 1] .- polar.bus_angles[:, 1]) <= 1e-6
+        @test maximum(abs, other.inner_control.u[:, 1] .- polar.inner_control.u[:, 1]) <=
+              1e-6
+        @test maximum(
+            abs,
+            other.bus_reactive_power_injections[:, 1] .-
+            polar.bus_reactive_power_injections[:, 1],
+        ) <= 1e-6
+        @test maximum(
+            abs,
+            other.arc_active_power_flow_from_to[:, 1] .-
+            polar.arc_active_power_flow_from_to[:, 1],
+        ) <= 1e-6
+        @test isempty(control_residual_violations(other, 1; tol = 1e-6))
+    end
+
+    @testset "DiscreteControl: rect and mixed match polar, $(nameof(F))" for F in (
+        PF.ACRectangularPowerFlow,
+        PF.ACMixedPowerFlow,
+    )
+        mk(G) = PF.PowerFlowData(
+            G{PF.NewtonRaphsonACPowerFlow}(;
+                device_control = PF.DiscreteControl(),
+                correct_bustypes = true,
+                solution_parameters = PF.SolutionParameters(;
+                    check_reactive_power_limits = true,
+                ),
+            ),
+            _form_multikind_system(),
+        )
+        polar = mk(PF.ACPolarPowerFlow)
+        other = mk(F)
+        @test PF.solve_power_flow!(polar; maxIterations = 200)
+        @test PF.solve_power_flow!(other; maxIterations = 200)
+        @test other.bus_type[:, 1] == polar.bus_type[:, 1]
+        @test maximum(abs, other.bus_magnitude[:, 1] .- polar.bus_magnitude[:, 1]) <= 1e-6
+        res_polar = PF.get_controlled_device_results(polar)
+        res_other = PF.get_controlled_device_results(other)
+        @test !isempty(res_polar)
+        @test isequal(res_other.device_name, res_polar.device_name)
+        @test maximum(abs, res_other.final .- res_polar.final) <= 1e-5
+    end
+end
+
+@testset "inner control Levenberg-Marquardt with branch rows" begin
+    cases = (
+        ("FACTS and shunt", _form_fixture, false),
+        ("multi-kind, Q limits", _form_multikind_system, true),
+        ("PSS/E 14 taps", _form_psse14_tap_system, false),
+        ("generator tap, Q limits", _form_generator_tap_system, true),
+    )
+    @testset "$label, $(nameof(F))" for (label, make_sys, check) in cases,
+        F in (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
+
+        kw = (; correct_bustypes = true)
+        ref = PF.PowerFlowData(
+            _form_pf(PF.ACPolarPowerFlow; check, kw...), make_sys(),
+        )
+        lm = PF.PowerFlowData(
+            _form_pf(F; solver = PF.LevenbergMarquardtACPowerFlow, check, kw...),
+            make_sys(),
+        )
+        @test PF.control_tail_length(lm) == PF.control_tail_length(ref) > 0
+        @test PF.solve_power_flow!(ref; maxIterations = 200)
+        # Known defect: LM with control rows on rectangular and mixed needs several hundred
+        # iterations on this system, while LockedControl LM converges in 200. The rectangular
+        # testset below checks the log; mixed returns false.
+        slow = label == "PSS/E 14 taps" && F != PF.ACPolarPowerFlow
+        logger = current_logger()
+        if slow
+            logger = NullLogger()
+        end
+        ok = with_logger(logger) do
+            return PF.solve_power_flow!(lm; maxIterations = 200)
+        end
+        if F == PF.ACMixedPowerFlow && slow
+            @test_broken ok
+            @test_broken maximum(
+                abs,
+                lm.inner_control.u[:, 1] .- ref.inner_control.u[:, 1],
+            ) <=
+                         1e-5
+        else
+            @test ok
+            @test lm.bus_type[:, 1] == ref.bus_type[:, 1]
+            dVm = maximum(abs, lm.bus_magnitude[:, 1] .- ref.bus_magnitude[:, 1])
+            du = maximum(abs, lm.inner_control.u[:, 1] .- ref.inner_control.u[:, 1])
+            @test dVm <= 1e-5
+            @test du <= 1e-5
+            @test sign.(lm.inner_control.κ[:, 1]) == sign.(ref.inner_control.κ[:, 1])
+        end
+    end
+end
+
+# LM has no usable factor inside its loop. A failed first solve then ran the ε-continuation with
+# the rows held, and the held solution counted as converged.
+@testset "inner control LM continuation releases the rows, rectangular" begin
+    kw = (; correct_bustypes = true)
+    ref = PF.PowerFlowData(
+        _form_pf(PF.ACPolarPowerFlow; kw...), _form_psse14_tap_system(),
+    )
+    lm = PF.PowerFlowData(
+        _form_pf(
+            PF.ACRectangularPowerFlow;
+            solver = PF.LevenbergMarquardtACPowerFlow, kw...,
+        ),
+        _form_psse14_tap_system(),
+    )
+    @test PF.solve_power_flow!(ref; maxIterations = 200)
+    @test_logs (:error, r"didn't coverge") match_mode = :any @test(
+        PF.solve_power_flow!(lm; maxIterations = 200)
+    )
+    @test maximum(abs, lm.bus_magnitude[:, 1] .- ref.bus_magnitude[:, 1]) <= 1e-5
+    @test maximum(abs, lm.inner_control.u[:, 1] .- ref.inner_control.u[:, 1]) <= 1e-5
+end

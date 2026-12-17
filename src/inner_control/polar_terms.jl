@@ -1279,8 +1279,31 @@ function _pin_band!(set::InnerControlSet, data, k::Int, ts::Int)
     return
 end
 
-"""Solve one time step with the inner control engine. All rows start held at `u0`. The Newton
-hook releases them once a usable factor gives `κ`."""
+"""Run one counted Newton solve. When it ends with the rows still held, no accepted step had a
+usable factor (always so for LM): compute `κ` at the solved state, release the rows and solve
+again. Return `false` when a solve fails, so a held solution never counts as a result."""
+function _newton_with_release!(pf, data, ts::Int; kwargs...)::Bool
+    set = data.inner_control
+    _count_inner_solve!(data, ts)
+    ok = _newton_power_flow(pf, data, ts; kwargs...)
+    if ok && set.release_pending[ts]
+        _fresh_control_kappa!(pf, data, ts; kwargs...) || return false
+        _release_held_rows!(set, ts)
+        set.release_pending[ts] = false
+        if !set.ε_fixed[ts]
+            set.ε[ts] = 0.0
+        end
+        _update_latches!(set.band_target, set, ts)
+        @debug "engine: rows not released; rerun with released rows" ts
+        _count_inner_solve!(data, ts)
+        ok = _newton_power_flow(pf, data, ts; kwargs...)
+    end
+    return ok
+end
+
+"""Solve one time step with the inner control engine. The rows start held at `u0`, or at the
+values of the last round in a later Q-limit round. The Newton hook releases them once a usable
+factor gives `κ`."""
 function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     set = data.inner_control
     cd = _engine_device_set(get_device_control(pf), data.controlled_devices)
@@ -1307,21 +1330,7 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     set.f_prev[ts] = Inf
     set.ε[ts] = _initial_eps(set.kernel)
     pre = _snapshot_state(data, ts)
-    _count_inner_solve!(data, ts)
-    ok = _newton_power_flow(pf, data, ts; kwargs...)
-    if ok && set.release_pending[ts]
-        # No accepted step with a usable factor ran: the solved state solves the held system.
-        _fresh_control_kappa!(pf, data, ts; kwargs...) || return false
-        _release_held_rows!(set, ts)
-        set.release_pending[ts] = false
-        if !set.ε_fixed[ts]
-            set.ε[ts] = 0.0
-        end
-        _update_latches!(set.band_target, set, ts)
-        @debug "engine: rows not released; rerun with released rows" ts
-        _count_inner_solve!(data, ts)
-        ok = _newton_power_flow(pf, data, ts; kwargs...)
-    end
+    ok = _newton_with_release!(pf, data, ts; kwargs...)
     if !ok
         ok = _control_epsilon_continuation!(pf, data, ts, pre; kwargs...)
     end
