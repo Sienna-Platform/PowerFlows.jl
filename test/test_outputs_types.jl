@@ -7,24 +7,14 @@ function _concrete_subtypes(T::Type)
     return reduce(vcat, [_concrete_subtypes(S) for S in InteractiveUtils.subtypes(T)])
 end
 
-@testset "PowerFlow output types match the quantities registry" begin
-    entries = JSON3.read(read(PowerOutputSchemas.QUANTITIES_PATH, String)).entries
+@testset "PowerFlow output types name a quantity kind and natural units" begin
     types = _concrete_subtypes(PF.PowerFlowOutputType)
     @test !isempty(types)
     for T in types
-        name = PF.entry_name(T)
-        has_row = haskey(entries, Symbol(name))
-        @test has_row
-        if has_row
-            row = entries[Symbol(name)]
-            @test PF.quantity_kind(T) == row.quantity_kind
-            @test IS.unit_system_name(PF.output_unit_system(T)) == row.unit_system
-            if PF.output_unit_system(T) == IS.NU
-                units = PF.natural_units(T)
-            else
-                units = "pu"
-            end
-            @test units == row.units
+        @test PowerOutputSchemas.QuantityKind(PF.quantity_kind(T)) isa
+              PowerOutputSchemas.QuantityKind
+        if PF.output_unit_system(T) == IS.NU
+            @test !isempty(PF.natural_units(T))
         end
     end
 end

@@ -29,8 +29,8 @@ TimeSeries = "9e3dc215-6440-5c97-bce1-76c03772f85e"
 
 [sources]
 PowerFlows = {path = ".."}
-PowerOutputSchemas = {url = "https://github.com/Sienna-Platform/PowerAnalytics.jl.git", rev = "jd/outputs-network-factors", subdir = "PowerOutputSchemas.jl"}
-InfrastructureSystems = {rev = "jd/outputs-network-factors", url = "https://github.com/Sienna-Platform/InfrastructureSystems.jl.git"}
+PowerOutputSchemas = {path = "/Users/mbossart/sienna/psy6/PowerAnalytics.jl-generic-outputs/PowerOutputSchemas.jl"}
+InfrastructureSystems = {url = "https://github.com/Sienna-Platform/InfrastructureSystems.jl.git", rev = "mb/generic-outputs-schema"}
 PowerSystemCaseBuilder = {url = "https://github.com/Sienna-Platform/PowerSystemCaseBuilder.jl.git", rev = "psy6"}
 PowerSystems = {url = "https://github.com/Sienna-Platform/PowerSystems.jl.git", rev = "jd/outputs-network-factors"}
 PowerFlowFileParser = {url = "https://github.com/Sienna-Platform/PowerFlowFileParser.jl.git", rev = "psy6"}

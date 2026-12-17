@@ -1,7 +1,40 @@
 import PowerOutputSchemas
 
-_branch_datasets(reader) =
-    [k for k in IS.list_datasets(reader, "model") if startswith(k[1], "PowerFlowBranch")]
+_outputs_model(reader) = IS.get_model(reader, "model")
+
+_dataset_entries(reader) = Set(IS.get_entry_type.(IS.get_datasets(_outputs_model(reader))))
+
+_dataset_name(entry::String, component_type) = "$(entry)__$(component_type)"
+_dataset_name(::Type{T}, component_type) where {T <: PF.PowerFlowOutputType} =
+    _dataset_name(PF.entry_name(T), component_type)
+
+_branch_datasets(reader) = [
+    d for d in IS.get_datasets(_outputs_model(reader)) if
+    startswith(IS.get_entry_type(d), "PowerFlowBranch")
+]
+
+# The slice of a branch dataset that holds circuit `circuit`.
+_circuit_slice(::Type{<:PSY.ThreeWindingTransformer}, values, circuit::Int) =
+    values[circuit, :, :]
+_circuit_slice(::Type{<:PSY.ACTransmission}, values, ::Int) = values
+
+# Every dataset is named `<entry type>__<component type>`, or by its entry type alone without a
+# component axis, and carries no qualifiers or annotations.
+function _test_dataset_identity(reader)
+    model = _outputs_model(reader)
+    for d in IS.get_datasets(model)
+        types = IS.component_column_types(model, d)
+        if IS.get_entry_type(d) == "PowerFlowConverged"
+            @test IS.get_name(d) == "PowerFlowConverged"
+            @test isempty(types)
+        else
+            @test length(types) == 1
+            @test IS.get_name(d) == _dataset_name(IS.get_entry_type(d), only(only(types)))
+        end
+        @test isempty(IS.get_qualifiers(d))
+        @test isempty(IS.get_annotations(d))
+    end
+end
 
 function _check_power_convention(dir)
     document = JSON3.read(read(joinpath(dir, "outputs.json"), String), Dict{String, Any})
@@ -17,25 +50,49 @@ function _test_branch_datasets(reader, data)
         component_type = string(nameof(U))
         labels = vec(IS.get_labels(IS.read_axis_data(reader, "model", component_type)))
         @test issorted(labels)
-        for circuit in PF._branch_circuits(U), T in PF.BRANCH_OUTPUT_TYPES
+        for T in PF.BRANCH_OUTPUT_TYPES
             if PF.has_output(T, data)
-                (values, _) = IS.read_dataset(
-                    reader, "model", PF.entry_name(T), component_type;
-                    meta = PF._branch_meta(U, circuit))
-                expected = zeros(size(values))
-                if haskey(groups, (U, circuit))
-                    group = groups[(U, circuit)]
-                    for (i, name) in enumerate(PF.get_names(group))
-                        expected[findfirst(==(name), labels), :] =
-                            PF.output_array(T, group)[i, :]
+                (values, _) =
+                    IS.read_dataset(reader, "model", _dataset_name(T, component_type))
+                for circuit in PF._branch_circuits(U)
+                    slice = _circuit_slice(U, values, circuit)
+                    expected = zeros(size(slice))
+                    if haskey(groups, (U, circuit))
+                        group = groups[(U, circuit)]
+                        for (i, name) in enumerate(PF.get_names(group))
+                            expected[findfirst(==(name), labels), :] =
+                                PF.output_array(T, group)[i, :]
+                        end
                     end
+                    @test slice == expected
                 end
-                @test values == expected
                 n_datasets += 1
             end
         end
     end
     @test n_datasets == length(_branch_datasets(reader))
+end
+
+# Each branch entry holds one `ThreeWindingTransformer` dataset on [time, transformer, winding],
+# and the model has one `winding` label axis.
+function _winding_axis_layout(reader)
+    model = _outputs_model(reader)
+    time_name = IS.axis_name(first(IS.get_axes(model)))
+    winding_axes = [a for a in IS.get_axes(model) if IS.axis_name(a) == "winding"]
+    length(winding_axes) == 1 || return false
+    IS.get_labels(only(winding_axes)) == ["primary", "secondary", "tertiary"] ||
+        return false
+    datasets = [
+        d for d in _branch_datasets(reader) if
+        ["ThreeWindingTransformer"] in IS.component_column_types(model, d)
+    ]
+    isempty(datasets) && return false
+    entries = IS.get_entry_type.(datasets)
+    allunique(entries) || return false
+    return all(
+        d -> IS.get_axis_names(d) == [time_name, "ThreeWindingTransformer", "winding"],
+        datasets,
+    )
 end
 
 function _divergent_step_data(sys)
@@ -63,16 +120,16 @@ end
     for T in PF.BUS_OUTPUT_TYPES
         if PF.has_output(T, data)
             (values, axis_names) =
-                IS.read_dataset(reader, "model", PF.entry_name(T), "ACBus")
+                IS.read_dataset(reader, "model", _dataset_name(T, "ACBus"))
             @test values == PF.output_array(T, data)
             @test axis_names == ["ACBus", "time_step"]
         end
     end
-    @test !any(
-        k -> k[1] in ("PowerFlowLossFactors", "PowerFlowVoltageStabilityFactors"),
-        IS.list_datasets(reader, "model"),
+    @test isdisjoint(
+        _dataset_entries(reader),
+        ("PowerFlowLossFactors", "PowerFlowVoltageStabilityFactors"),
     )
-    (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged", "")
+    (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged")
     @test converged == [true, true]
     stats = IS.read_table(reader, "model", "solver_stats")
     @test stats.iterations == PF.get_iterations(data)
@@ -87,6 +144,7 @@ end
     @test IS.get_status(IS.get_document(reader)) ==
           IS.Simulation.RunStatus.SUCCESSFULLY_FINALIZED
     _test_branch_datasets(reader, data)
+    _test_dataset_identity(reader)
 
     IS.validate_components(reader, "model", sys.data)
     source_data_uuid = IS.get_source_data_uuid(IS.get_model(reader, "model"))
@@ -107,7 +165,7 @@ end
     dir = write_outputs(mktempdir(), data, sys, start, Hour(1))
     reader = IS.open_outputs_reader(dir)
     (_, axis_names) =
-        IS.read_dataset(reader, "model", "PowerFlowVoltageAngle", "ACBus")
+        IS.read_dataset(reader, "model", "PowerFlowVoltageAngle__ACBus")
     @test axis_names == ["ACBus", "time"]
     @test IS.get_timestamps(IS.read_axis_data(reader, "model", "time")) ==
           [start, start + Hour(1)]
@@ -157,10 +215,10 @@ end
     dir = write_outputs(mktempdir(), data, sys)
     @test isnothing(_check_power_convention(dir))
     reader = IS.open_outputs_reader(dir)
-    (loss, _) = IS.read_dataset(reader, "model", "PowerFlowLossFactors", "ACBus")
+    (loss, _) = IS.read_dataset(reader, "model", "PowerFlowLossFactors__ACBus")
     @test loss == PF.get_loss_factors(data)
     (stability, _) =
-        IS.read_dataset(reader, "model", "PowerFlowVoltageStabilityFactors", "ACBus")
+        IS.read_dataset(reader, "model", "PowerFlowVoltageStabilityFactors__ACBus")
     @test stability == PF.get_voltage_stability_factors(data)
 end
 
@@ -186,7 +244,7 @@ end
 
     reader = IS.open_outputs_reader(dir)
     @test isnothing(_check_power_convention(dir))
-    entries = Set(first.(IS.list_datasets(reader, "model")))
+    entries = _dataset_entries(reader)
     for name in (
         "PowerFlowVoltageMagnitude",
         "PowerFlowReactivePowerInjection",
@@ -198,13 +256,13 @@ end
     )
         @test !(name in entries)
     end
-    (angles, _) = IS.read_dataset(reader, "model", "PowerFlowVoltageAngle", "ACBus")
+    (angles, _) = IS.read_dataset(reader, "model", "PowerFlowVoltageAngle__ACBus")
     @test angles == PF.get_bus_angles(data)
-    (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged", "")
+    (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged")
     @test converged == [true, true]
-    metas = [k[3] for k in _branch_datasets(reader) if k[2] == "ThreeWindingTransformer"]
-    @test sort(unique(metas)) == ["circuit_1", "circuit_2", "circuit_3"]
+    @test _winding_axis_layout(reader)
     _test_branch_datasets(reader, data)
+    _test_dataset_identity(reader)
     IS.validate_components(reader, "model", sys.data)
 end
 
@@ -228,14 +286,29 @@ end
         (PSY.ThreeWindingTransformer, 3),
     )
     reader_open = IS.open_outputs_reader(write_outputs(mktempdir(), data_open, sys_open))
-    metas = [
-        k[3] for k in _branch_datasets(reader_open) if k[2] == "ThreeWindingTransformer"
-    ]
-    @test sort(unique(metas)) == ["circuit_1", "circuit_2", "circuit_3"]
-    (flows, _) = IS.read_dataset(
-        reader_open, "model", "PowerFlowBranchActivePowerFromTo",
-        "ThreeWindingTransformer"; meta = "circuit_3")
-    @test all(iszero, flows)
+    @test _winding_axis_layout(reader_open)
+    for T in PF.BRANCH_OUTPUT_TYPES
+        if PF.has_output(T, data_open)
+            (values, axis_names) = IS.read_dataset(
+                reader_open, "model", _dataset_name(T, "ThreeWindingTransformer"))
+            @test axis_names == ["winding", "ThreeWindingTransformer", "time_step"]
+            @test all(iszero, values[3, :, :])
+            for circuit in 1:2
+                group =
+                    PF.branch_output_rows(data_open)[(PSY.ThreeWindingTransformer, circuit)]
+                labels = vec(
+                    IS.get_labels(
+                        IS.read_axis_data(reader_open, "model", "ThreeWindingTransformer"),
+                    ),
+                )
+                for (i, name) in enumerate(PF.get_names(group))
+                    @test values[circuit, findfirst(==(name), labels), :] ==
+                          PF.output_array(T, group)[i, :]
+                end
+            end
+        end
+    end
+    _test_dataset_identity(reader_open)
     _test_branch_datasets(reader_open, data_open)
 end
 
@@ -246,7 +319,7 @@ end
     dir = write_outputs(mktempdir(), data, sys)
 
     reader = IS.open_outputs_reader(dir)
-    (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged", "")
+    (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged")
     @test converged == [true, false]
     @test IS.read_table(reader, "model", "solver_stats").converged == [true, false]
     @test IS.get_status(IS.get_document(reader)) ==
@@ -286,10 +359,11 @@ end
     labels = vec(IS.get_labels(IS.read_axis_data(reader, "model", "TwoTerminalLCCLine")))
     @test labels == PF.get_lcc_names(data)
     for T in PF.LCC_OUTPUT_TYPES
-        (values, _) = IS.read_dataset(
-            reader, "model", PF.entry_name(T), "TwoTerminalLCCLine")
+        (values, _) =
+            IS.read_dataset(reader, "model", _dataset_name(T, "TwoTerminalLCCLine"))
         @test values == PF.output_array(T, data)
     end
+    _test_dataset_identity(reader)
 end
 
 @testset "write_outputs writes no LCC state for DC data" begin
@@ -298,7 +372,11 @@ end
     solve_power_flow!(data)
     reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
     @test !any(PF.has_output(T, data) for T in PF.LCC_OUTPUT_TYPES)
-    @test !any(k -> k[2] == "TwoTerminalLCCLine", IS.list_datasets(reader, "model"))
+    model = _outputs_model(reader)
+    @test !any(
+        d -> ["TwoTerminalLCCLine"] in IS.component_column_types(model, d),
+        IS.get_datasets(model),
+    )
 end
 
 # The recompute of a direct-branch row from the PSY component, as before the solved arc flows.
@@ -326,14 +404,14 @@ _recomputed_entries(data, time_step) =
         (PF.PowerFlowBranchReactivePowerToFrom,
             PF.get_arc_reactive_power_flow_to_from(data)),
     )
-        (values, _) = IS.read_dataset(
-            reader, "model", PF.entry_name(T), "TwoWindingTransformer")
+        (values, _) =
+            IS.read_dataset(reader, "model", _dataset_name(T, "TwoWindingTransformer"))
         labels =
             vec(IS.get_labels(IS.read_axis_data(reader, "model", "TwoWindingTransformer")))
         @test values[findfirst(==("tap_1_2"), labels), 1] == stored[ix, 1]
     end
     (losses, _) = IS.read_dataset(
-        reader, "model", "PowerFlowBranchActivePowerLoss", "TwoWindingTransformer")
+        reader, "model", "PowerFlowBranchActivePowerLoss__TwoWindingTransformer")
     @test only(losses) ==
           PF.get_arc_active_power_flow_from_to(data)[ix, 1] +
           PF.get_arc_active_power_flow_to_from(data)[ix, 1]

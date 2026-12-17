@@ -1,6 +1,7 @@
 const OUTPUTS_MODEL_NAME = "model"
 const POWER_FLOW_MODEL_TYPE = "power_flow"
-const OUTPUTS_CONTAINER = "aux_variables"
+const WINDING_AXIS_NAME = "winding"
+const WINDING_LABELS = ["primary", "secondary", "tertiary"]
 const SOLVER_STATS_TABLE = "solver_stats"
 
 const BUS_OUTPUT_TYPES = (
@@ -34,11 +35,13 @@ const LCC_OUTPUT_TYPES = (
     PowerFlowLCCInverterThyristorAngle,
 )
 
-_branch_meta(::Type{<:PSY.ThreeWindingTransformer}, circuit::Int) = "circuit_$circuit"
-_branch_meta(::Type{<:PSY.ACTransmission}, ::Int) = ""
-
 _branch_circuits(::Type{<:PSY.ThreeWindingTransformer}) = 1:3
 _branch_circuits(::Type{<:PSY.ACTransmission}) = 1:1
+
+# The `winding` axis follows the transformer axis of a three-winding transformer dataset.
+_winding_axes(::Type{<:PSY.ThreeWindingTransformer}) =
+    IS.OutputAxis[IS.LabelAxis(WINDING_AXIS_NAME, WINDING_LABELS)]
+_winding_axes(::Type{<:PSY.ACTransmission}) = IS.OutputAxis[]
 
 # Sorted union of the row names of every circuit group of each branch type, so that the axis
 # does not depend on the order of the PNM reduction maps.
@@ -100,6 +103,35 @@ function _aligned_branch_array(
     return aligned
 end
 
+# One slice per circuit along the first dimension, matching the `winding` axis, for a
+# three-winding transformer.
+function _branch_array(
+    ::Type{T},
+    sys::PSY.System,
+    groups,
+    ::Type{U},
+    names::Vector{String},
+    n_time_steps::Int,
+) where {T <: PowerFlowBranchOutputType, U <: PSY.ThreeWindingTransformer}
+    circuits = _branch_circuits(U)
+    array = zeros(length(circuits), length(names), n_time_steps)
+    for circuit in circuits
+        array[circuit, :, :] .=
+            _aligned_branch_array(T, sys, groups, (U, circuit), names, n_time_steps)
+    end
+    return array
+end
+
+_branch_array(
+    ::Type{T},
+    sys::PSY.System,
+    groups,
+    ::Type{U},
+    names::Vector{String},
+    n_time_steps::Int,
+) where {T <: PowerFlowBranchOutputType, U <: PSY.ACTransmission} =
+    _aligned_branch_array(T, sys, groups, (U, 1), names, n_time_steps)
+
 # `PowerFlowHVDCNetPower` holds the generic two-terminal HVDC power only. DC data also holds
 # the fixed LCC and VSC injections there; the target data rebuilds those from its own model.
 _written_bus_array(::Type{T}, data::PowerFlowData, ::PSY.System) where {T} =
@@ -144,17 +176,18 @@ end
 _solver_settings(pf::AbstractDCPowerFlow) =
     Dict{String, Any}("solver" => _solver_name(pf))
 
+_dataset_name(::Type{T}) where {T <: PowerFlowOutputType} = entry_name(T)
+_dataset_name(::Type{T}, component_type::String) where {T <: PowerFlowOutputType} =
+    "$(entry_name(T))__$(component_type)"
+
 function _output_descriptor(
     ::Type{T},
-    component_type::String,
-    meta::String,
+    name::String,
     axes::Vector{IS.OutputAxis},
 ) where {T <: PowerFlowOutputType}
     return IS.dataset_descriptor(
-        OUTPUTS_CONTAINER,
+        name,
         entry_name(T),
-        component_type,
-        meta,
         axes;
         quantity_kind = quantity_kind(T),
         unit_system = output_unit_system(T),
@@ -163,21 +196,16 @@ function _output_descriptor(
     )
 end
 
-# A type whose labels name no component, such as a three-winding transformer, resolves to no
-# ids, and its axis holds the labels only.
 function _component_axis(sys::PSY.System, ::Type{U}, labels::Vector{String}) where {U}
     (ids, _) = IS.resolve_ids_and_names(sys, U, labels)
-    has_ids = !isempty(ids)
-    component_type = string(nameof(U))
     axis = IS.ComponentAxis(
-        [IS.ComponentAxisColumn(component_type, has_ids)],
+        [IS.ComponentAxisColumn(string(nameof(U)))],
         length(labels),
     )
-    id_matrix = Matrix{Int64}(undef, 0, 0)
-    if has_ids
-        id_matrix = reshape(Vector{Int64}(ids), 1, :)
-    end
-    axis_data = IS.AxisData(id_matrix, reshape(copy(labels), 1, :))
+    axis_data = IS.AxisData(
+        reshape(Vector{Int64}(ids), 1, :),
+        reshape(copy(labels), 1, :),
+    )
     return (axis, axis_data)
 end
 
@@ -202,7 +230,10 @@ bundle of `sys`. The artifact has one model `"model"` of type `"power_flow"`. It
 voltages, the bus input rows, the branch flows per concrete branch type, the loss and voltage
 stability factors when `data` holds them, the LCC taps and thyristor angles of AC data with
 LCCs, the per-step `PowerFlowConverged` flag, and the
-`solver_stats` table. Power values are on the system base. `PowerFlowHVDCNetPower` holds the
+`solver_stats` table. Each dataset is named `<entry type>__<component type>`, and
+`PowerFlowConverged` by its entry type. The branch entries of a `ThreeWindingTransformer` are one
+dataset with a `winding` axis after the transformer axis, one slice per circuit. A slice of an
+unavailable circuit is zero. Power values are on the system base. `PowerFlowHVDCNetPower` holds the
 generic two-terminal HVDC power only, without the LCC and VSC power. `PowerFlowActivePowerInjection`
 excludes the InterconnectingConverter power. The model settings name
 the formulation and the solver, and for AC data the tolerance and the iteration cap.
@@ -260,12 +291,11 @@ function _write_outputs(
     model_axes = IS.OutputAxis[time_ax]
     axis_data = Dict{Tuple{String, String}, IS.AxisData}()
     datasets = IS.OutputDataset[]
-    dataset_values = Pair{Tuple{String, String, String}, AbstractArray}[]
+    dataset_values = Pair{String, AbstractArray}[]
 
-    function add_dataset!(T, component_type, meta, axes, array)
-        descriptor = _output_descriptor(T, component_type, meta, axes)
-        push!(datasets, descriptor)
-        push!(dataset_values, IS.dataset_key(descriptor) => array)
+    function add_dataset!(T, name, axes, array)
+        push!(datasets, _output_descriptor(T, name, axes))
+        push!(dataset_values, name => array)
         return
     end
 
@@ -278,13 +308,11 @@ function _write_outputs(
     (bus_axis, bus_axis_data) =
         _component_axis(sys, PSY.ACBus, bus_axis_labels(data, sys))
     add_component_axis!(bus_axis, bus_axis_data)
-    bus_type = string(nameof(PSY.ACBus))
     for T in BUS_OUTPUT_TYPES
         if has_output(T, data)
             add_dataset!(
                 T,
-                bus_type,
-                "",
+                _dataset_name(T, string(nameof(PSY.ACBus))),
                 IS.OutputAxis[time_ax, bus_axis],
                 _written_bus_array(T, data, sys),
             )
@@ -297,21 +325,19 @@ function _write_outputs(
     for (U, names) in _branch_axis_names(groups)
         (axis, axis_datum) = _component_axis(sys, U, names)
         add_component_axis!(axis, axis_datum)
-        for circuit in _branch_circuits(U), T in BRANCH_OUTPUT_TYPES
+        winding_axes = _winding_axes(U)
+        for winding_axis in winding_axes
+            if !any(a -> IS.axis_name(a) == IS.axis_name(winding_axis), model_axes)
+                push!(model_axes, winding_axis)
+            end
+        end
+        for T in BRANCH_OUTPUT_TYPES
             if has_output(T, data)
                 add_dataset!(
                     T,
-                    string(nameof(U)),
-                    _branch_meta(U, circuit),
-                    IS.OutputAxis[time_ax, axis],
-                    _aligned_branch_array(
-                        T,
-                        sys,
-                        groups,
-                        (U, circuit),
-                        names,
-                        n_time_steps,
-                    ),
+                    _dataset_name(T, string(nameof(U))),
+                    IS.OutputAxis[time_ax, axis, winding_axes...],
+                    _branch_array(T, sys, groups, U, names, n_time_steps),
                 )
             end
         end
@@ -324,8 +350,7 @@ function _write_outputs(
         for T in LCC_OUTPUT_TYPES
             add_dataset!(
                 T,
-                string(nameof(PSY.TwoTerminalLCCLine)),
-                "",
+                _dataset_name(T, string(nameof(PSY.TwoTerminalLCCLine))),
                 IS.OutputAxis[time_ax, lcc_axis],
                 output_array(T, data),
             )
@@ -335,8 +360,7 @@ function _write_outputs(
     converged = get_converged(data)
     add_dataset!(
         PowerFlowConverged,
-        "",
-        "",
+        _dataset_name(PowerFlowConverged),
         IS.OutputAxis[time_ax],
         Vector{Bool}(converged),
     )
@@ -375,8 +399,8 @@ function _write_outputs(
         check = PowerOutputSchemas.check_power_convention,
     )
     try
-        for (key, array) in dataset_values
-            IS.write_values!(writer, OUTPUTS_MODEL_NAME, key, array)
+        for (name, array) in dataset_values
+            IS.write_values!(writer, OUTPUTS_MODEL_NAME, name, array)
         end
         time_step_map = get_time_step_map(data)
         IS.write_table!(

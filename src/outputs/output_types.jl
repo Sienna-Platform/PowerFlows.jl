@@ -12,7 +12,7 @@ named by `entry_name`. The methods on the type give its descriptor and its value
 
 The subgroups set the axes: [`PowerFlowBusOutputType`](@ref) (time × bus),
 [`PowerFlowBusInputType`](@ref) (the bus inputs that `load_outputs!` reads back),
-[`PowerFlowBranchOutputType`](@ref) (time × branch, per circuit),
+[`PowerFlowBranchOutputType`](@ref) (time × branch, with a winding axis for a three-winding transformer),
 [`PowerFlowLCCOutputType`](@ref) (time × LCC), and
 [`PowerFlowStepOutputType`](@ref) (time only).
 """
@@ -30,8 +30,8 @@ data of a `PowerFlowData`.
 abstract type PowerFlowBusInputType <: PowerFlowBusOutputType end
 
 """
-Outputs with one value per branch and time step. A `ThreeWindingTransformer` has one dataset per
-circuit.
+Outputs with one value per branch and time step. A `ThreeWindingTransformer` has one dataset
+with a `winding` axis (primary, secondary, tertiary).
 """
 abstract type PowerFlowBranchOutputType <: PowerFlowOutputType end
 
