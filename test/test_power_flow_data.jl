@@ -394,6 +394,20 @@ end
     @test !any(l -> occursin("Active generators found", l.message), logs)
 end
 
+@testset "a regulated generator-free PV bus merged with a sourced bus stays PV" begin
+    DV = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE
+    pf_on = PF.ACPolarPowerFlow(; device_control = PF.DiscreteControl())
+    sys = _shunt_only_pv_system(; band = (min = 1.0, max = 1.04), mode = DV)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
+    _add_simple_thermal_standard!(sys, b3, 0.3, 0.0)
+    _add_simple_line!(sys, PSY.get_component(PSY.ACBus, sys, "b2"), b3, 0.0, 0.0, 0.0)
+    data = PF.PowerFlowData(pf_on, sys)
+    reduction = PF.get_network_reduction_data(data)
+    @test PNM.get_mapped_bus_number(reduction, 2) == PNM.get_mapped_bus_number(reduction, 3)
+    ix = PF.get_bus_lookup(data)[PNM.get_mapped_bus_number(reduction, 2)]
+    @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
+end
+
 @testset "an enrollment-rejected regulator does not hold a generator-free PV bus" begin
     DV = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE
     pf_on = PF.ACPolarPowerFlow(; device_control = PF.DiscreteControl())

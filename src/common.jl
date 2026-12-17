@@ -523,6 +523,18 @@ function _normalize_slack_bustype(
     return PSY.ACBusTypes.PQ
 end
 
+"""True if the reduced node of `bus_no` contains a bus with an eligible source."""
+function _merges_with_source(
+    bus_no::Int,
+    possible_PV::Set{Int},
+    bus_reduction_map::Dict{Int, Set{Int}},
+    reverse_bus_search_map::Dict{Int, Int},
+)
+    rep = get(reverse_bus_search_map, bus_no, bus_no)
+    merged = get(bus_reduction_map, rep, Set{Int}())
+    return rep in possible_PV || any(in(possible_PV), merged)
+end
+
 function _initialize_bus_data!(
     pf::PowerFlowEvaluationModel,
     bus_type::Vector{PSY.ACBusTypes.Value},
@@ -586,11 +598,16 @@ function _initialize_bus_data!(
                 )
         elseif bt == PSY.ACBusTypes.PV && !(bus_no in possible_PV) &&
                _has_matching_regulator(local_regulators, bus_vset)
-            label = _matching_regulator_label(local_regulators, bus_vset)
-            _considers_bustype(pf, bt) &&
-                @info "No available sources at bus $bus_name of bus type 2 (PV). " *
-                      "$label regulates it, so it is solved as PQ." maxlog = PF_MAX_LOG
-            bt = PSY.ACBusTypes.PQ
+            # A merged group with a source keeps PV regulation.
+            if !_merges_with_source(
+                bus_no, possible_PV, bus_reduction_map, reverse_bus_search_map,
+            )
+                label = _matching_regulator_label(local_regulators, bus_vset)
+                _considers_bustype(pf, bt) &&
+                    @info "No available sources at bus $bus_name of bus type 2 (PV). " *
+                          "$label regulates it, so it is solved as PQ." maxlog = PF_MAX_LOG
+                bt = PSY.ACBusTypes.PQ
+            end
         elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
                !(bus_no in possible_PV)
             if correct_bustypes
@@ -615,9 +632,9 @@ function _initialize_bus_data!(
     end
 
     for (bus_no, (bus_name, bus_vset)) in unsourced
-        rep = get(reverse_bus_search_map, bus_no, bus_no)
-        merged = get(bus_reduction_map, rep, Set{Int}())
-        (rep in possible_PV || any(in(possible_PV), merged)) && continue
+        _merges_with_source(
+            bus_no, possible_PV, bus_reduction_map, reverse_bus_search_map,
+        ) && continue
         note =
             _unsourced_regulator_note(sys, control_on, controlled_devices, bus_no, bus_vset)
         throw(
