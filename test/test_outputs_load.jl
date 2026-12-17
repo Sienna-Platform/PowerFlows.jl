@@ -90,6 +90,30 @@ end
     @test PF.get_bus_angles(data2)[non_ref, :] == PF.get_bus_angles(data)[non_ref, :]
 end
 
+@testset "load_outputs! resets the solve state of solved data" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    dir = write_outputs(mktempdir(), _solved_two_step_data(pf, sys), sys)
+    for injections in (true, false)
+        target = _solved_two_step_data(pf, sys)
+        @test all(>(0), PF.get_iterations(target))
+        load_outputs!(target, dir, sys; injections = injections)
+        @test !any(PF.get_converged(target))
+        @test all(iszero, PF.get_iterations(target))
+    end
+
+    # A load that changes no injections, voltages or LCC state keeps the solve state.
+    reader = IS.open_outputs_reader(dir)
+    model = only(IS.get_models(IS.get_document(reader)))
+    voltage_entries = ("PowerFlowVoltageAngle", "PowerFlowVoltageMagnitude")
+    filter!(d -> !(IS.get_entry_type(d) in voltage_entries), IS.get_datasets(model))
+    unchanged = _solved_two_step_data(pf, sys)
+    iterations = copy(PF.get_iterations(unchanged))
+    load_outputs!(unchanged, reader, sys; injections = false)
+    @test all(PF.get_converged(unchanged))
+    @test PF.get_iterations(unchanged) == iterations
+end
+
 @testset "load_outputs! round trip, DC" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = DCPowerFlow(; time_steps = 2)
