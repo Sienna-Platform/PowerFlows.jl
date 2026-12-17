@@ -387,26 +387,15 @@ function _push_converter!(
     return length(b.ac_bus_ix)
 end
 
-# Band on each end's AC injection `p_c` (positive into the AC network). The end's MVA rating
-# bounds both directions. An `operational_flow_limit` caps each direction by its `max`, as POM
-# reads it: flow from → to is withdrawn at the from end and injected at the to end.
-function _vsc_line_p_limits(rating_from::Float64, rating_to::Float64, ::Nothing)
+# Band on each end's AC injection `p_c` (positive into the AC network), from the line's flow
+# band (positive from → to): that flow is withdrawn at the from end and injected at the to end.
+# Each end's MVA rating caps its own injection.
+function _vsc_line_p_limits(line::PSY.TwoTerminalVSCLine)
+    band = _operational_flow_band(PSY.get_operational_flow_limit(line, u"SU"), line)
+    from_band = (min = -band.max, max = -band.min)
     return (
-        from = (min = -rating_from, max = rating_from),
-        to = (min = -rating_to, max = rating_to),
-    )
-end
-
-function _vsc_line_p_limits(
-    rating_from::Float64,
-    rating_to::Float64,
-    limit::PSY.OperationalFlowLimit,
-)
-    from_to = limit.from_to.max
-    to_from = limit.to_from.max
-    return (
-        from = (min = -min(rating_from, from_to), max = min(rating_from, to_from)),
-        to = (min = -min(rating_to, to_from), max = min(rating_to, from_to)),
+        from = _cap_flow_band(from_band, PSY.get_rating_from(line, u"SU"), line, "from"),
+        to = _cap_flow_band(band, PSY.get_rating_to(line, u"SU"), line, "to"),
     )
 end
 
@@ -505,11 +494,7 @@ function _lower_vsc_lines!(
         to_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, to_number)
         nf = _new_dc_node!(b, -1)
         nt = _new_dc_node!(b, -1)
-        p_limits = _vsc_line_p_limits(
-            PSY.get_rating_from(line, u"SU"),
-            PSY.get_rating_to(line, u"SU"),
-            PSY.get_operational_flow_limit(line, u"SU"),
-        )
+        p_limits = _vsc_line_p_limits(line)
         _push_converter!(
             b, "$(PSY.get_name(line)) (from)", from_ix, from_number, nf,
             PSY.get_dc_control_from(line), PSY.get_ac_control_from(line),
