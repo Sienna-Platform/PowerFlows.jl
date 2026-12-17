@@ -132,12 +132,8 @@ _branch_array(
 ) where {T <: PowerFlowBranchOutputType, U <: PSY.ACTransmission} =
     _aligned_branch_array(T, sys, groups, (U, 1), names, n_time_steps)
 
-# `PowerFlowHVDCNetPower` holds the generic two-terminal HVDC power only. DC data also holds
-# the fixed LCC and VSC injections there; the target data rebuilds those from its own model.
 _written_bus_array(::Type{T}, data::PowerFlowData, ::PSY.System) where {T} =
     output_array(T, data)
-_written_bus_array(T::Type{PowerFlowHVDCNetPower}, data::PowerFlowData, sys::PSY.System) =
-    output_array(T, data) .- _lcc_vsc_fixed_power(data, sys)
 # The artifact row `PowerFlowActivePowerInjection` excludes InterconnectingConverter power. The
 # data row holds it only when the model counts converters as injections.
 _written_bus_array(
@@ -145,21 +141,6 @@ _written_bus_array(
     data::PowerFlowData,
     sys::PSY.System,
 ) = output_array(T, data) .- get_bus_converter_active_power(data)
-
-# The fixed LCC and VSC bus injections that DC `data` holds in `bus_hvdc_net_power`. Zero for
-# AC data, which models LCC and VSC in the solve.
-function _lcc_vsc_fixed_power(data::PowerFlowData, sys::PSY.System)
-    fixed = zeros(size(get_bus_hvdc_net_power(data)))
-    lcc_vsc_fixed_injections!(
-        fixed,
-        data,
-        sys,
-        get_bus_lookup(data),
-        PNM.get_reverse_bus_search_map(get_network_reduction_data(data)),
-        _removed_buses(data, sys),
-    )
-    return fixed
-end
 
 _solver_name(::AbstractACPowerFlow{S}) where {S} = string(nameof(S))
 _solver_name(pf::AbstractDCPowerFlow) = string(nameof(typeof(pf)))
@@ -233,9 +214,9 @@ LCCs, the per-step `PowerFlowConverged` flag, and the
 `solver_stats` table. Each dataset is named `<entry type>__<component type>`, and
 `PowerFlowConverged` by its entry type. The branch entries of a `ThreeWindingTransformer` are one
 dataset with a `winding` axis after the transformer axis, one slice per circuit. A slice of an
-unavailable circuit is zero. Power values are on the system base. `PowerFlowHVDCNetPower` holds the
-generic two-terminal HVDC power only, without the LCC and VSC power. `PowerFlowActivePowerInjection`
-excludes the InterconnectingConverter power. The model settings name
+unavailable circuit is zero. Power values are on the system base. `PowerFlowHVDCNetPower` is
+`bus_generic_hvdc_power`: the generic two-terminal HVDC power only, without the LCC and VSC power.
+`PowerFlowActivePowerInjection` excludes the InterconnectingConverter power. The model settings name
 the formulation and the solver, and for AC data the tolerance and the iteration cap.
 
 Without `initial_timestamp` and `resolution`, the time axis is the label axis `"time_step"`
@@ -251,11 +232,6 @@ that was never solved writes the System state with `PowerFlowConverged` false. `
 refuses unconverged steps unless `allow_unconverged = true`, and errors on NaN values. A reader of
 this artifact for injections needs the nine bus input rows. DC data has no reactive power and no
 voltage magnitude outputs.
-
-The HVDC row holds the generic two-terminal HVDC power only. The write subtracts the fixed LCC
-power from build time and the VSC power from `sys` at write time. The row is correct only while
-`bus_hvdc_net_power` holds that same LCC and VSC power. A caller that refills it with other LCC or
-VSC values, for example optimized flows, gets a wrong row.
 
 AC `write_results` adds the fixed-admittance power into `bus_*_power_withdrawals` with `+=`. Do not
 call `write_outputs` on data that AC `write_results` already used.

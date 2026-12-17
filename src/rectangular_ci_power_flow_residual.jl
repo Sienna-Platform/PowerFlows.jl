@@ -83,7 +83,7 @@ function ACRectangularCIResidual(data::ACPowerFlowData, time_step::Int64)
         P_net_const[ix] =
             data.bus_active_power_injections[ix, time_step] -
             data.bus_active_power_withdrawals[ix, time_step] +
-            data.bus_hvdc_net_power[ix, time_step]
+            get_bus_total_hvdc_power(data, ix, time_step)
         Q_net_const[ix] =
             data.bus_reactive_power_injections[ix, time_step] -
             data.bus_reactive_power_withdrawals[ix, time_step]

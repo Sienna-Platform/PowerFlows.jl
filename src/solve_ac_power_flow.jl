@@ -218,6 +218,25 @@ function solve_power_flow(
     return df_results
 end
 
+# The AC solve models LCC and VSC lines through `data.lcc` and the DC network, so fixed LCC or
+# VSC power in the data would count them a second time.
+function _check_no_lcc_vsc_power(data::ACPowerFlowData)
+    power = get_bus_lcc_vsc_power(data)
+    for t in axes(power, 2), row in axes(power, 1)
+        value = power[row, t]
+        if !iszero(value)
+            bus = findfirst(==(row), get_bus_lookup(data))
+            error(
+                "ACPowerFlowData holds the fixed LCC/VSC power $value at bus $bus in time " *
+                "step \"$(get_time_step_map(data)[t])\". The AC solve models LCC and VSC " *
+                "lines itself, so bus_lcc_vsc_power must be zero for AC data. Generic HVDC " *
+                "power belongs in bus_generic_hvdc_power.",
+            )
+        end
+    end
+    return
+end
+
 """
     solve_power_flow!(data::ACPowerFlowData; kwargs...)
 
@@ -298,6 +317,7 @@ function solve_power_flow!(
     # preallocate results
     ts_converged = fill(false, length(sorted_time_steps))
     validate_device_store_width(get_controlled_devices(data), get_time_steps(data))
+    _check_no_lcc_vsc_power(data)
     n_work = min(get_n_threads(pf), length(sorted_time_steps))
     if n_work > 1
         _solve_columns_threaded!(

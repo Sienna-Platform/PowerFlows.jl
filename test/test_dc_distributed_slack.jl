@@ -61,7 +61,7 @@ end
         net = sum(
             data.bus_active_power_injections[buses, 1] .-
             data.bus_active_power_withdrawals[buses, 1] .+
-            data.bus_hvdc_net_power[buses, 1],
+            PF.get_bus_total_hvdc_power.(Ref(data), buses, 1),
         )
         @test isapprox(net, 0.0; atol = 1e-8)
     end

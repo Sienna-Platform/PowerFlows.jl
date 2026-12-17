@@ -931,19 +931,19 @@ function initialize_LCCParameters!(
 end
 
 """
-Adjust the power injections/withdrawal vectors to account for all HVDC lines of a given type,
-modeling those HVDC lines as a simple fixed injection/withdrawal at each terminal.
+Add the generic two-terminal HVDC lines to `bus_generic_hvdc_power`, modeling each line as a
+fixed injection/withdrawal at each terminal.
 """
 function hvdc_fixed_injections!(
     data::PowerFlowData,
-    hvdc_type::Type{<:PSY.TwoTerminalHVDC},
+    hvdc_type::Type{PSY.TwoTerminalGenericHVDCLine},
     sys::PSY.System,
     bus_lookup::Dict{Int, Int},
     reverse_bus_search_map::Dict{Int, Int},
     removed_buses::Set{Int},
 )
     return hvdc_fixed_injections!(
-        get_bus_hvdc_net_power(data),
+        get_bus_generic_hvdc_power(data),
         hvdc_type,
         sys,
         bus_lookup,
@@ -952,6 +952,10 @@ function hvdc_fixed_injections!(
     )
 end
 
+"""
+Add every available HVDC line of `hvdc_type` into `dest`, modeling each line as a fixed
+injection/withdrawal at each terminal.
+"""
 function hvdc_fixed_injections!(
     dest::Matrix{Float64},
     hvdc_type::Type{<:PSY.TwoTerminalHVDC},
@@ -983,15 +987,10 @@ lcc_vsc_fixed_injections!(
     ::Set{Int},
 ) = nothing
 
-lcc_vsc_fixed_injections!(
-    ::Matrix{Float64},
-    ::ACPowerFlowData,
-    ::PSY.System,
-    ::Dict{Int, Int},
-    ::Dict{Int, Int},
-    ::Set{Int},
-) = nothing
-
+"""
+Add the fixed LCC and two-terminal VSC bus injections of DC `data` to `bus_lcc_vsc_power`. AC
+data models LCC and VSC in the solve, so its method adds nothing.
+"""
 function lcc_vsc_fixed_injections!(
     data::Union{PTDFPowerFlowData, vPTDFPowerFlowData, ABAPowerFlowData},
     sys::PSY.System,
@@ -1007,29 +1006,7 @@ function lcc_vsc_fixed_injections!(
               "networks are not modeled in DC power flow, and each converter's active_power is " *
               "applied as a fixed bus injection. Use an AC power flow for joint AC-DC results."
     end
-    lcc_vsc_fixed_injections!(
-        get_bus_hvdc_net_power(data),
-        data,
-        sys,
-        bus_lookup,
-        reverse_bus_search_map,
-        removed_buses,
-    )
-    return
-end
-
-"""
-Add the fixed LCC and two-terminal VSC bus injections of DC `data` into `dest`. AC data models
-LCC and VSC in the solve, so its method adds nothing.
-"""
-function lcc_vsc_fixed_injections!(
-    dest::Matrix{Float64},
-    data::Union{PTDFPowerFlowData, vPTDFPowerFlowData, ABAPowerFlowData},
-    sys::PSY.System,
-    bus_lookup::Dict{Int, Int},
-    reverse_bus_search_map::Dict{Int, Int},
-    removed_buses::Set{Int},
-)
+    dest = get_bus_lcc_vsc_power(data)
     lcc = data.lcc
     for i in eachindex(lcc.bus_indices)
         (from_ix, to_ix) = lcc.bus_indices[i]

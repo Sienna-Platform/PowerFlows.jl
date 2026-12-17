@@ -148,7 +148,7 @@ output_array(
     data::PowerFlowData,
 ) = get_bus_reactive_power_constant_impedance_withdrawals(data)
 output_array(::Type{PowerFlowHVDCNetPower}, data::PowerFlowData) =
-    get_bus_hvdc_net_power(data)
+    get_bus_generic_hvdc_power(data)
 output_array(::Type{PowerFlowLCCRectifierTap}, data::PowerFlowData) =
     get_lcc_rectifier_tap(data)
 output_array(::Type{PowerFlowLCCInverterTap}, data::PowerFlowData) =

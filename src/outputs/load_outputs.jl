@@ -249,19 +249,9 @@ function _read_bus_input(
     return buffer
 end
 
-# Inverse of `_written_bus_array`: DC `data` also holds the fixed LCC and VSC injections in
-# `bus_hvdc_net_power`, from its own model. Data that counts converters as injections also
-# holds their power in the active injection row.
+# Inverse of `_written_bus_array`: data that counts converters as injections also holds their
+# power in the active injection row.
 _loaded_bus_array!(::Type, buffer::Matrix{Float64}, ::PowerFlowData, ::PSY.System) = buffer
-function _loaded_bus_array!(
-    ::Type{PowerFlowHVDCNetPower},
-    buffer::Matrix{Float64},
-    data::PowerFlowData,
-    sys::PSY.System,
-)
-    buffer .+= _lcc_vsc_fixed_power(data, sys)
-    return buffer
-end
 
 function _loaded_bus_array!(
     ::Type{PowerFlowActivePowerInjection},
@@ -531,8 +521,9 @@ that `data` uses must be in the model and must give a value for every bus row of
 on buses that one reduced row represents add. A bus of the dataset that the power flow network
 does not include (a network reduction removed it, or it is isolated or unavailable) has no row. Its
 value must be zero. A POM artifact needs the nine per-bus input rows
-for this. `PowerFlowHVDCNetPower` holds the generic two-terminal HVDC power only. The call adds
-the LCC and VSC power that `data` models as fixed injections (DC data) from `data` itself.
+for this. `PowerFlowHVDCNetPower` holds the generic two-terminal HVDC power only, and the call
+copies it into `bus_generic_hvdc_power`. The fixed LCC and VSC power of DC `data`
+(`bus_lcc_vsc_power`) does not change.
 When `data` counts InterconnectingConverters as injections, the call also adds their power
 to `PowerFlowActivePowerInjection`, because the artifact row excludes it.
 With `injections = true`, voltage columns of `data` that hold NaN also reset to a flat start

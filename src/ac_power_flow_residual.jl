@@ -111,7 +111,7 @@ function _refresh_residual_setpoints!(
         p =
             data.bus_active_power_injections[ix, time_step] -
             get_bus_active_power_total_withdrawals(data, ix, time_step) +
-            data.bus_hvdc_net_power[ix, time_step]
+            get_bus_total_hvdc_power(data, ix, time_step)
         residual.P_net[ix] = p
         residual.P_net_set[ix] = p
         residual.Q_net[ix] =
@@ -187,7 +187,7 @@ end
 )
     data.bus_active_power_injections[ix, time_step] =
         P_net[ix] + get_bus_active_power_total_withdrawals(data, ix, time_step) -
-        data.bus_hvdc_net_power[ix, time_step]
+        get_bus_total_hvdc_power(data, ix, time_step)
     data.bus_reactive_power_injections[ix, time_step] =
         Q_net[ix] + get_bus_reactive_power_total_withdrawals(data, ix, time_step)
 end

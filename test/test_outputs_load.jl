@@ -392,7 +392,7 @@ end
           PF.get_bus_active_power_withdrawals(data)
 end
 
-@testset "load_outputs! rebuilds LCC power from the target data" begin
+@testset "load_outputs! keeps the LCC power of the target data" begin
     sys = deepcopy(
         PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false),
     )
@@ -408,23 +408,28 @@ end
     )
     PSY.add_component!(sys, hvdc)
     dc = PowerFlowData(DCPowerFlow(), sys)
-    lcc_power = PF._lcc_vsc_fixed_power(dc, sys)
-    @test !all(iszero, lcc_power)
+    @test !all(iszero, PF.get_bus_lcc_vsc_power(dc))
+    # The lossless generic line at 0.3 per unit withdraws 0.3 at bus 4 and injects it at bus 5.
+    lookup = PF.get_bus_lookup(dc)
+    generic = zeros(size(PF.get_bus_lcc_vsc_power(dc)))
+    generic[lookup[4], :] .= -0.3
+    generic[lookup[5], :] .= 0.3
     solve_power_flow!(dc)
     dir = write_outputs(mktempdir(), dc, sys)
     reader = IS.open_outputs_reader(dir)
     (hvdc_row, _) = IS.read_dataset(reader, "model", "PowerFlowHVDCNetPower__ACBus")
-    @test hvdc_row == PF.get_bus_hvdc_net_power(dc) .- lcc_power
-    @test !all(iszero, hvdc_row)
+    @test isapprox(hvdc_row, generic; atol = 1e-12)
 
-    # DC → DC: the target adds its own LCC power back and solves to the same angles.
+    # DC → DC: the target keeps its own LCC power and solves to the same angles.
     dc2 = PowerFlowData(DCPowerFlow(), sys)
+    lcc_power = copy(PF.get_bus_lcc_vsc_power(dc2))
     load_outputs!(dc2, dir, sys)
-    @test PF.get_bus_hvdc_net_power(dc2) == PF.get_bus_hvdc_net_power(dc)
+    @test PF.get_bus_generic_hvdc_power(dc2) == hvdc_row
+    @test PF.get_bus_lcc_vsc_power(dc2) == lcc_power
     solve_power_flow!(dc2)
     @test isapprox(PF.get_bus_angles(dc2), PF.get_bus_angles(dc); atol = 1e-10)
 
-    # DC → AC: the AC solve models the LCC itself, so the row adds no LCC power. The DC
+    # DC → AC: the AC solve models the LCC itself, so the AC data holds no LCC power. The DC
     # artifact has no reactive rows; take them from the System so that the operating points
     # agree and REF P can be compared.
     ac_ref = PowerFlowData(ACPowerFlow(), sys)
@@ -432,8 +437,8 @@ end
     solve_power_flow!(ac_ref)
     ac = PowerFlowData(ACPowerFlow(), sys)
     @test_logs (:warn, r"guess") match_mode = :any load_outputs!(ac, dir, sys)
-    @test PF.get_bus_hvdc_net_power(ac) == PF.get_bus_hvdc_net_power(ac_ref)
-    @test !all(iszero, PF.get_bus_hvdc_net_power(ac))
+    @test PF.get_bus_generic_hvdc_power(ac) == hvdc_row
+    @test all(iszero, PF.get_bus_lcc_vsc_power(ac))
     for (T, values) in zip(PF.REACTIVE_INPUT_TYPES, reactive)
         PF.output_array(T, ac) .= values
     end
@@ -446,11 +451,11 @@ end
         atol = 1e-6,
     )
 
-    # AC → DC: the AC row has no LCC power; the DC target adds its own.
+    # AC → DC: the AC row holds the generic power only; the DC target keeps its own LCC power.
     dc3 = PowerFlowData(DCPowerFlow(), sys)
     load_outputs!(dc3, write_outputs(mktempdir(), ac_ref, sys), sys)
-    @test PF.get_bus_hvdc_net_power(dc3) ==
-          PF.get_bus_hvdc_net_power(PowerFlowData(DCPowerFlow(), sys))
+    @test isapprox(PF.get_bus_generic_hvdc_power(dc3), generic; atol = 1e-12)
+    @test PF.get_bus_lcc_vsc_power(dc3) == lcc_power
 end
 
 function _degree_two_pair()
