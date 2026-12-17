@@ -142,7 +142,7 @@ end
             @test IS.get_quantity_kind(pffp) == IS.get_quantity_kind(pf)
             @test IS.get_unit_system(pffp) == IS.get_unit_system(pf)
             @test IS.get_units(pffp) == IS.get_units(pf)
-            @test pffp.dtype == pf.dtype
+            @test IS.get_dtype(pffp) == IS.get_dtype(pf)
             @test IS.component_column_types(pffp_model, pffp) ==
                   IS.component_column_types(pf_model, pf)
         end
@@ -158,7 +158,7 @@ end
     # PowerFlows wrote the artifact, so a missing table means damage.
     reader = IS.open_outputs_reader(dir)
     model = only(IS.get_models(IS.get_document(reader)))
-    filter!(t -> IS.get_name(t) != "solver_stats", model.tables)
+    filter!(t -> IS.get_name(t) != "solver_stats", IS.get_tables(model))
     @test_throws r"holds no `solver_stats` table" load_outputs!(
         PowerFlowData(pf, sys), reader, sys,
     )

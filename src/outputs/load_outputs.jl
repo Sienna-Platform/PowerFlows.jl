@@ -459,7 +459,7 @@ function _check_converged(reader::IS.OutputsReader, model_name::String)
         return
     end
     if !(SOLVER_STATS_TABLE in IS.list_tables(reader, model_name))
-        if IS.get_document(reader).producer.package == POWER_FLOW_PRODUCER
+        if IS.get_package(IS.get_producer(IS.get_document(reader))) == POWER_FLOW_PRODUCER
             error(
                 "Model $model_name of the artifact at $(IS.get_directory(reader)) has the type " *
                 "\"$POWER_FLOW_MODEL_TYPE\" but holds no `$SOLVER_STATS_TABLE` table.",
