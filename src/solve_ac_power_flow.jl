@@ -921,6 +921,7 @@ function _ac_power_flow_with_area_relax!(
             end
             push!(relaxed_this_step, RelaxedAreaRecord(area.name, area.pdes[time_step]))
             _deenroll_area!(data, worst_ix)
+            data.q_limit_rounds[time_step] = 0
         end
         if !converged
             _report_area_interchange_failure(data, time_step)

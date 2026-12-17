@@ -75,7 +75,8 @@ end
 end
 
 """Number of inner solves of the Q-limit loop in time step `ts`, summed over every
-`_solve_with_q_limits!` call of the latest solve of `ts`. 0 with Q limits off."""
+`_solve_with_q_limits!` call of the last attempt of `ts`. An area-relax retry restarts the count.
+0 with Q limits off."""
 function get_q_limit_round_count(data, ts::Int)
     return data.q_limit_rounds[ts]
 end
