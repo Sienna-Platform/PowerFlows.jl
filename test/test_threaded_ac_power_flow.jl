@@ -49,11 +49,12 @@ function _solve_sequential_and_threaded(
     time_steps::Int,
     n_threads::Int = 4,
     ACSolver = NewtonRaphsonACPowerFlow,
+    F = ACPolarPowerFlow,
     params_kwargs = (;),
     pf_kwargs...,
 )
     return map((1, n_threads)) do n
-        pf = ACPolarPowerFlow{ACSolver}(;
+        pf = F{ACSolver}(;
             time_steps = time_steps,
             solution_parameters = _threaded_params(n; params_kwargs...),
             pf_kwargs...,
@@ -71,8 +72,21 @@ _matrix_fields(x) = [f for f in fieldnames(typeof(x)) if _is_real_matrix(getfiel
 
 """Every per-step output of `seq` and `thr` agrees: all real matrices at the top level, in
 `lcc` and in the area-interchange data, plus `converged` and the relaxed-area records."""
-function _test_threaded_parity(seq, thr; atol = THREADED_PARITY_ATOL)
+function _test_threaded_parity(seq, thr; atol = THREADED_PARITY_ATOL, counters = true)
     @test seq.converged == thr.converged
+    @test seq.bus_type == thr.bus_type
+    @test seq.q_limit_flipped == thr.q_limit_flipped
+    if counters
+        for f in fieldnames(typeof(seq.solve_counters))
+            a, b = getfield(seq.solve_counters, f), getfield(thr.solve_counters, f)
+            if f in (:symbolic_factors, :numeric_refactors)
+                # A worker that starts a chunk may factor once more than the serial solve.
+                @test (f, all(b .>= a)) == (f, true)
+            else
+                @test (f, b) == (f, a)
+            end
+        end
+    end
     for get_container in (
         d -> d,
         d -> d.lcc,
@@ -595,7 +609,8 @@ end
             @test !quiet_solve!(data)
         end
         @test seq.converged == thr.converged == [false; trues(T - 1)]
-        _test_threaded_parity(seq, thr)
+        # The failed head step changes which solves factor, so the counters differ.
+        _test_threaded_parity(seq, thr; counters = false)
         # The serial driver plans on the first converged step; the threaded tasks never plan.
         @test seq.ac_jacobian_structure_cache[].lean.tried
         @test !thr.ac_jacobian_structure_cache[].lean.tried
@@ -615,5 +630,90 @@ end
         @test quiet_solve!(thr)
         @test all(s -> s.polar_nr_cache[] in caches, thr.worker_slots)
         @test sum(c -> PF._lean_counts(c).attempts, caches) > attempts
+    end
+end
+
+_threaded_q_scale(t::Int) = 0.6 + 0.4 * t
+
+function _c_sys14_system()
+    return PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+end
+
+function _set_threaded_q_scaled_loads!(data, n::Int)
+    return _set_multiperiod_loads!(data, n, _threaded_q_scale)
+end
+
+# Each step has its own load, so a worker that reads another step's state gives a wrong
+# value, not only a wrong flag.
+function _solve_control_parity(build_sys, setup!, F, device_control; check_q, T = 5)
+    seq, thr = _solve_sequential_and_threaded(
+        build_sys, setup!;
+        time_steps = T, F = F, device_control = device_control,
+        check_reactive_power_limits = check_q, correct_bustypes = true,
+    )
+    @test all(seq.converged)
+    @test all(thr.converged)
+    _test_threaded_parity(seq, thr)
+    @test isequal(
+        PF.get_controlled_device_results(seq),
+        PF.get_controlled_device_results(thr),
+    )
+    return seq, thr
+end
+
+@testset "threaded parity: Q limits flip per step (polar and rectangular)" begin
+    for F in (ACPolarPowerFlow, ACRectangularPowerFlow)
+        seq, thr = _solve_control_parity(
+            _c_sys14_system, _set_threaded_q_scaled_loads!, F, PF.LockedControl();
+            check_q = true,
+        )
+        flips = vec(count(seq.q_limit_flipped; dims = 1))
+        @test flips == [1, 4, 4, 4, 4]
+        @test vec(count(thr.q_limit_flipped; dims = 1)) == flips
+        @test seq.bus_type != repeat(seq.bus_type[:, 1:1]; outer = (1, 5))
+        @test seq.iterations == thr.iterations
+    end
+end
+
+@testset "threaded parity: FACTS, per-step loads (polar, rectangular, discrete)" begin
+    cases = (
+        (ACPolarPowerFlow, PF.ContinuousControl()),
+        (ACRectangularPowerFlow, PF.ContinuousControl()),
+        (ACPolarPowerFlow, PF.DiscreteControl()),
+    )
+    for (F, control) in cases
+        seq, thr = _solve_control_parity(
+            _make_multiperiod_facts_system, _set_multiperiod_facts_loads!, F, control;
+            check_q = false,
+        )
+        final = PF.get_controlled_device_results(thr).final
+        # The SVC settles at its own, rising setting each step and holds the setpoint.
+        @test issorted(final; lt = <)
+        @test final[1] ≈ 0.2920 atol = 1e-3
+        @test final[end] ≈ 0.6520 atol = 1e-3
+        ix = PF.get_bus_lookup(thr)[2]
+        @test all(isapprox.(thr.bus_magnitude[ix, :], 1.0; atol = 1e-5))
+        @test seq.solve_counters.inner_solves == thr.solve_counters.inner_solves
+    end
+end
+
+@testset "threaded parity: shunt control with Q limits (polar, rectangular)" begin
+    for F in (ACPolarPowerFlow, ACRectangularPowerFlow)
+        seq, thr = _solve_control_parity(
+            _make_issue562_system, _set_threaded_q_scaled_loads!, F,
+            PF.ContinuousControl();
+            check_q = true,
+        )
+        final = PF.get_controlled_device_results(thr).final
+        @test length(final) == 5 * 3
+        @test all(isfinite, final)
+        @test seq.bus_magnitude == thr.bus_magnitude
+        for d in thr.controlled_devices.shunts, t in 1:5
+            ix = d.bus_ix
+            q_min, q_max = thr.bus_reactive_power_bounds[ix, t]
+            @test q_min - PF.BOUNDS_TOLERANCE <=
+                  thr.bus_reactive_power_injections[ix, t] <=
+                  q_max + PF.BOUNDS_TOLERANCE
+        end
     end
 end
