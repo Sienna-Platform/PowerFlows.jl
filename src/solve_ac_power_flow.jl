@@ -432,6 +432,15 @@ end
 )
     _, pv, pq = bus_type_idx(data, time_step)
     isempty(pq) && return
+    if !(
+        all(isfinite, view(data.bus_magnitude, :, time_step)) &&
+        all(isfinite, view(data.bus_angles, :, time_step))
+    )
+        @warn "Time step $time_step did not converge ($solver_name). The final voltages " *
+              "are not finite: the smallest singular value is not computed." maxlog =
+            PF_MAX_LOG
+        return
+    end
     residual = ACPowerFlowResidual(data, time_step)
     J = ACPowerFlowJacobian(data, residual, time_step)
     J(data, time_step)
