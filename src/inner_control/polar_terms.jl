@@ -1288,8 +1288,9 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     carry = !iszero(data.q_limit_rounds[ts])
     for k in eachindex(set.rows)
         set.pv_held[k, ts] = _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
-        # A row that a Q-limit round backed off keeps its value once its bus is PV again.
-        if carry && set.pv_held[k, ts]
+        # A later Q-limit round starts every row at the value of the last round. The row
+        # equation keeps `u0`, so the solution set does not change.
+        if carry
             set.u_hold[k, ts] = set.u[k, ts]
         else
             set.u_hold[k, ts] = set.u0[k, ts]

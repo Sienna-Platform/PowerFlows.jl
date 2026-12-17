@@ -480,6 +480,45 @@ function _limit_pf(; device_control = PF.LockedControl(), check = true)
     )
 end
 
+# Root check of the control rows at the final state of `data`: a free row with `y` strictly inside
+# its band sits at `u0`; a moved row off its rails has `y` at the band edge that its gain `κ`
+# points to. `κ` is computed again at the solved state with every row held, so a wrong stored
+# sign shows as a mismatch.
+function _control_root_violations(pf, data, ts::Int; tol = 1e-6)
+    set = data.inner_control
+    stored = PF._kkt_rows(data, ts)
+    saved = (copy(set.κ), copy(set.held), copy(set.pv_held), copy(set.no_authority))
+    set.held .= true
+    fresh = try
+        @test PF._fresh_control_kappa!(pf, data, ts)
+        PF._kkt_rows(data, ts)
+    finally
+        set.κ .= saved[1]
+        set.held .= saved[2]
+        set.pv_held .= saved[3]
+        set.no_authority .= saved[4]
+    end
+    bad = String[]
+    for (s, r) in zip(stored, fresh)
+        sign(s.κ) == sign(r.κ) || push!(bad, "$(r.name) κ sign")
+        moved = abs(r.u - r.u0) > tol
+        railed = abs(r.u - r.u_lo) <= tol || abs(r.u - r.u_hi) <= tol
+        inside = r.y_lo + tol < r.y < r.y_hi - tol
+        if inside && moved && !railed
+            push!(bad, r.name)
+        elseif moved && !railed
+            up = r.u > r.u0
+            edge = if (r.κ > 0.0) == up
+                r.y_lo
+            else
+                r.y_hi
+            end
+            abs(r.y - edge) <= tol || push!(bad, r.name)
+        end
+    end
+    return bad
+end
+
 @testset "inner control polar generator limits" begin
     function issue562(Y)
         sys = _make_issue562_system()
@@ -496,6 +535,21 @@ end
         data = PF.PowerFlowData(pf, issue562(1.0))
         @test PF.solve_power_flow!(data)
         @test PF.get_q_limit_round_count(data, 1) >= 1
+    end
+
+    @testset "engine: a Q-limit round starts at the settings of the last round" begin
+        sys = _engine_fixture(; facts_bus = 3, shunt_bus = 9)
+        pf = _limit_pf(; device_control = PF.ContinuousControl())
+        data = PF.PowerFlowData(pf, sys)
+        @test PF.solve_power_flow!(data)
+        @test PF.get_q_limit_round_count(data, 1) == 2
+        @test only(d.current for d in data.controlled_devices.shunts) ≈ 0.2894994811 atol =
+            1e-8
+        @test only(d.current for d in data.controlled_devices.facts) ≈ 0.2252536235 atol =
+            1e-8
+        @test PF.get_control_numeric_refactor_count(data) <= 8
+        @test !isempty(PF._kkt_rows(data, 1))
+        @test isempty(_control_root_violations(pf, data, 1))
     end
 
     @testset "engine: generators stay PV and the shunts back off" begin
@@ -954,6 +1008,42 @@ end
         @test data.inner_control.epsilon_continuations[1] == 2
         @test !data.inner_control.ε_fixed[1]
         @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+    end
+
+    @testset "engine: a solve that fails plain is rescued by the ε-continuation, $(nameof(typeof(kernel)))" for kernel in
+                                                                                                                (
+        PF.SmoothedBoxMCP(),
+        PF.SemismoothBoxMCP(),
+    )
+        # Fixture: load scale 1.4, FACTS at bus 13, switched shunt at bus 14. A cap of 5
+        # iterations is too tight for the plain solve; the continuation stages start warm.
+        function rescued(max_iter)
+            sys = _make_ieee14_scaled_load_system(1.4)
+            _add_facts_shunt!(sys, 13)
+            _add_switched_shunt!(sys, 14)
+            data = PF.PowerFlowData(_engine_pf(; kernel = kernel), sys)
+            ok = with_logger(NullLogger()) do
+                PF.solve_power_flow!(data; maxIterations = max_iter)
+            end
+            return ok, data
+        end
+        ok, data = rescued(5)
+        set = data.inner_control
+        @test ok
+        @test set.epsilon_continuations[1] == 1
+        @test !set.ε_fixed[1]
+        @test iszero(set.ε[1])
+        for (k, row) in enumerate(set.rows)
+            @test row.u_lo - 1e-9 <= set.u[k, 1] <= row.u_hi + 1e-9
+        end
+        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+        # A solve with a loose cap needs no continuation and reaches the same state.
+        ok_ref, ref = rescued(50)
+        @test ok_ref
+        @test iszero(ref.inner_control.epsilon_continuations[1])
+        @test data.bus_magnitude ≈ ref.bus_magnitude atol = 1e-6
+        @test data.bus_angles ≈ ref.bus_angles atol = 1e-6
+        @test set.u[:, 1] ≈ ref.inner_control.u[:, 1] atol = 1e-6
     end
 
     @testset "engine: ε-continuation start resets the group coordinator" begin

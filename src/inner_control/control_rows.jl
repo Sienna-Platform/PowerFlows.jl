@@ -40,7 +40,7 @@ fallbacks of the solve. `band_target` is fixed at build time. `latched[row, ts]`
 `BandMidpoint` moved to the band midpoint, and `latched_start` saves it for the cold restart.
 `band_pinned[row, ts]` marks a row whose regulated bus the Q-limit loop flipped. Its band is the
 point `band_pin[row, ts]`, the generator setpoint. `u_hold[row, ts]` is the value a held row keeps:
-`u0`, or the value of the last Q-limit round for a row that a flipped bus released.
+`u0`, or the value of the last Q-limit round in a later round.
 `kappa_refresh[ts]` is true from the release of the rows until the hook computes κ again near the
 solution, and `refresh_start` saves it for the cold restart. `f_prev[ts]` is the lowest residual
 norm of the solve, while the rows wait for release.
