@@ -17,8 +17,45 @@ const VOLTAGE_ANGLE_ENTRIES = ("PowerFlowVoltageAngle", "VoltageAngle")
 const VOLTAGE_MAGNITUDE_ENTRIES = ("PowerFlowVoltageMagnitude", "VoltageMagnitude")
 const LOADED_VOLTAGE_TOLERANCE = 1e-9
 
-_dataset_key(entry::String, ::Type{U}) where {U} = (entry, string(nameof(U)), "")
-_bus_dataset_key(entry::String) = _dataset_key(entry, PSY.ACBus)
+# Datasets are found by entry type and component axis, never by name or qualifier: the writers
+# of an artifact (PowerFlows, POM) each name their datasets by their own rule.
+_is_component_dataset(
+    model::IS.OutputsModel,
+    dataset::IS.OutputDataset,
+    entry::String,
+    ::Type{U},
+) where {U} =
+    IS.get_entry_type(dataset) == entry &&
+    IS.component_column_types(model, dataset) == [[string(nameof(U))]]
+
+_entry_datasets(model::IS.OutputsModel, entry::String, ::Type{U}) where {U} =
+    filter(
+        d -> _is_component_dataset(model, d, entry, U) && isempty(IS.get_qualifiers(d)),
+        IS.get_datasets(model),
+    )
+
+# True when the model has a dataset of `entry` on `U`, whatever its qualifiers.
+_declares_entry(model::IS.OutputsModel, entry::String, ::Type{U}) where {U} =
+    any(d -> _is_component_dataset(model, d, entry, U), IS.get_datasets(model))
+
+_has_entry_dataset(model::IS.OutputsModel, entry::String, ::Type{U}) where {U} =
+    !isempty(_entry_datasets(model, entry, U))
+
+function _entry_dataset_name(model::IS.OutputsModel, entry::String, ::Type{U}) where {U}
+    found = _entry_datasets(model, entry, U)
+    if isempty(found)
+        error(
+            "Model $(IS.get_name(model)) has no $entry dataset on $(nameof(U)) without " *
+            "qualifiers. The power flow data needs it.",
+        )
+    elseif length(found) > 1
+        error(
+            "Model $(IS.get_name(model)) has $(length(found)) $entry datasets on " *
+            "$(nameof(U)) without qualifiers: $(IS.get_name.(found)). Expected one.",
+        )
+    end
+    return IS.get_name(only(found))
+end
 
 _seeds_angle(bus_type::PSY.ACBusTypes.Value) = bus_type != PSY.ACBusTypes.REF
 _seeds_magnitude(bus_type::PSY.ACBusTypes.Value) = bus_type == PSY.ACBusTypes.PQ
@@ -36,17 +73,6 @@ function _outputs_model_name(reader::IS.OutputsReader, model::String)
         )
     end
     return only(models)
-end
-
-function _dataset_axis_names(
-    reader::IS.OutputsReader,
-    model_name::String,
-    entry::String,
-    ::Type{U} = PSY.ACBus,
-) where {U}
-    key = _dataset_key(entry, U)
-    datasets = IS.get_datasets(IS.get_model(reader, model_name))
-    return IS.get_axis_names(datasets[findfirst(d -> IS.dataset_key(d) == key, datasets)])
 end
 
 # The values are stored on the system base of the model, and the load does not convert them.
@@ -98,9 +124,11 @@ function _read_component_matrix(
     execution::Int,
 ) where {U}
     axis_of(name) = IS.get_axis(reader, model_name, name)
+    model = IS.get_model(reader, model_name)
+    dataset_name = _entry_dataset_name(model, entry, U)
     selection = Colon()
     if any(name -> IS.is_append_axis(axis_of(name)),
-        _dataset_axis_names(reader, model_name, entry, U))
+        IS.get_axis_names(IS.get_dataset(model, dataset_name)))
         selection = execution
     elseif execution != 1
         error(
@@ -109,7 +137,7 @@ function _read_component_matrix(
         )
     end
     (values, axis_names) = IS.read_dataset(
-        Float64, reader, model_name, entry, string(nameof(U));
+        Float64, reader, model_name, dataset_name;
         execution = selection,
     )
     component_dims = findall(name -> IS.takes_axis_data(axis_of(name)), axis_names)
@@ -183,7 +211,6 @@ end
 function _read_bus_input(
     ::Type{T},
     bus_axes::BusAxisCache,
-    declared,
     reader::IS.OutputsReader,
     model_name::String,
     data::PowerFlowData,
@@ -191,12 +218,6 @@ function _read_bus_input(
     execution::Int,
 ) where {T <: PowerFlowBusInputType}
     entry = entry_name(T)
-    if !(_bus_dataset_key(entry) in declared)
-        error(
-            "Model $model_name of the artifact at $(IS.get_directory(reader)) " *
-            "has no $entry dataset on ACBus. The power flow data needs it.",
-        )
-    end
     (values, labels, rows, _, has_row) =
         _read_bus_dataset(bus_axes, reader, model_name, entry, data, sys, execution)
     buffer = zeros(size(output_array(T, data)))
@@ -297,7 +318,7 @@ end
 # The LCC state buffers paired with their `data` arrays. Empty when `data` has no LCC state or
 # the model holds none of it. A model that holds only some of the four datasets throws.
 function _read_lcc_states(
-    declared,
+    model::IS.OutputsModel,
     reader::IS.OutputsReader,
     model_name::String,
     data::PowerFlowData,
@@ -307,7 +328,7 @@ function _read_lcc_states(
         return Pair{Matrix{Float64}, Matrix{Float64}}[]
     end
     missing_types = filter(
-        T -> !(_dataset_key(entry_name(T), PSY.TwoTerminalLCCLine) in declared),
+        T -> !_has_entry_dataset(model, entry_name(T), PSY.TwoTerminalLCCLine),
         LCC_OUTPUT_TYPES,
     )
     if length(missing_types) == length(LCC_OUTPUT_TYPES)
@@ -378,14 +399,14 @@ function _push_bus_voltage!(
     dest::Matrix{Float64},
     seeds::Function,
     entries,
-    declared,
+    model::IS.OutputsModel,
     reader,
     model_name,
     data,
     sys,
     execution,
 )
-    i = findfirst(entry -> _bus_dataset_key(entry) in declared, entries)
+    i = findfirst(entry -> _declares_entry(model, entry, PSY.ACBus), entries)
     if isnothing(i)
         return
     end
@@ -465,17 +486,20 @@ end
 
 # True when `data` needs the reactive rows and the model declares none of them. A model that
 # declares only some of them is malformed and throws.
-function _guesses_reactive(declared, data::PowerFlowData, model_name::String)
+function _guesses_reactive(model::IS.OutputsModel, data::PowerFlowData)
     if !all(T -> has_output(T, data), REACTIVE_INPUT_TYPES)
         return false
     end
     missing_types =
-        filter(T -> !(_bus_dataset_key(entry_name(T)) in declared), REACTIVE_INPUT_TYPES)
+        filter(
+            T -> !_has_entry_dataset(model, entry_name(T), PSY.ACBus),
+            REACTIVE_INPUT_TYPES,
+        )
     if isempty(missing_types)
         return false
     elseif length(missing_types) < length(REACTIVE_INPUT_TYPES)
         error(
-            "Model $model_name declares some but not all reactive input rows. " *
+            "Model $(IS.get_name(model)) declares some but not all reactive input rows. " *
             "It has no $(join(entry_name.(missing_types), ", ")) dataset on ACBus.",
         )
     end
@@ -490,6 +514,12 @@ Load the bus inputs and the start voltages of `data` from an outputs artifact. `
 artifact directory or an `IS.OutputsReader`. `model` names the model to load. With the default
 `""`, the artifact must hold exactly one model. The component axes of the model must agree with
 `sys` (`IS.validate_components`).
+
+The call finds each dataset by its entry type and its component axis, not by its name. It reads
+only a dataset with no qualifiers whose one component axis holds the component type (`ACBus` for
+bus rows, `TwoTerminalLCCLine` for LCC state). Throw an error when the model has no such dataset
+or more than one for an entry that the call needs. A voltage entry that the model holds only with
+qualifiers is an error, not a missing dataset.
 
 The time steps of the model must agree with the time steps of `data`. For a decision model,
 `execution` selects the execution, and its horizon steps become the time steps. The call does
@@ -518,9 +548,10 @@ all reactive rows, the call throws an error. If the model has all of them, the c
 
 The voltage angles (`PowerFlowVoltageAngle`, else `VoltageAngle`) go into the non-REF rows. The
 voltage magnitudes (`PowerFlowVoltageMagnitude`, else `VoltageMagnitude`) go into the PQ rows.
-Only the label of the representative bus of a reduced row sets its voltage. A voltage label of a
-bus that the power flow network does not include (a network reduction removed it, or it is isolated or
-unavailable) has no row and is skipped. When the model has
+Only the label of the representative bus of a reduced row sets its voltage. Voltage datasets may
+hold buses that the power flow network does not include (a network reduction removed them, or they
+are isolated or unavailable). Such a label has no row and is skipped. Input datasets keep their
+error for these buses unless the value is zero. When the model has
 no voltage dataset, the voltages of `data` do not change, except for the NaN reset above.
 
 An AC `data` with LCCs also takes the LCC taps and thyristor angles (`PowerFlowLCCRectifierTap`,
@@ -599,7 +630,7 @@ function load_outputs!(
     if !allow_unconverged
         _check_converged(reader, model_name)
     end
-    declared = Set(IS.list_datasets(reader, model_name))
+    outputs_model = IS.get_model(reader, model_name)
     # Read and check everything before the first change to `data`, so that an error leaves
     # `data` as it was.
     bus_axes = BusAxisCache()
@@ -608,7 +639,7 @@ function load_outputs!(
     if injections
         _check_no_off_area_loads(data)
         _check_no_controlled_susceptance(get_controlled_devices(data))
-        guess = _guesses_reactive(declared, data, model_name)
+        guess = _guesses_reactive(outputs_model, data)
         tan_angle = tan(acos(reactive_power_factor))
         active = Dict{DataType, Matrix{Float64}}()
         for T in BUS_INPUT_TYPES
@@ -619,7 +650,7 @@ function load_outputs!(
                 buffer = _reactive_guess(T, active, tan_angle)
             else
                 buffer = _read_bus_input(
-                    T, bus_axes, declared, reader, model_name, data, sys, execution)
+                    T, bus_axes, reader, model_name, data, sys, execution)
                 active[T] = buffer
             end
             push!(inputs, output_array(T, data) => _loaded_bus_array!(T, buffer, data, sys))
@@ -627,12 +658,13 @@ function load_outputs!(
     end
     voltages = Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Int}}[]
     _push_bus_voltage!(voltages, bus_axes, get_bus_angles(data), _seeds_angle,
-        VOLTAGE_ANGLE_ENTRIES, declared, reader, model_name, data, sys, execution)
+        VOLTAGE_ANGLE_ENTRIES, outputs_model, reader, model_name, data, sys, execution)
     if has_output(PowerFlowVoltageMagnitude, data)
         _push_bus_voltage!(voltages, bus_axes, get_bus_magnitude(data), _seeds_magnitude,
-            VOLTAGE_MAGNITUDE_ENTRIES, declared, reader, model_name, data, sys, execution)
+            VOLTAGE_MAGNITUDE_ENTRIES, outputs_model, reader, model_name, data, sys,
+            execution)
     end
-    lcc_states = _read_lcc_states(declared, reader, model_name, data, execution)
+    lcc_states = _read_lcc_states(outputs_model, reader, model_name, data, execution)
 
     if injections
         converter_power = copy(get_bus_converter_active_power(data))

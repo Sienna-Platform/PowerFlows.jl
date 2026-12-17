@@ -1,3 +1,5 @@
+import PowerOutputSchemas
+
 # POM-style decision artifact: Julia axes (horizon, ACBus, execution); angles (and optionally
 # magnitudes) in `variables`, the nine bus input rows in `aux_variables`.
 const _POM_EXECUTIONS = 2
@@ -36,7 +38,7 @@ function _write_pom_artifact(
     end
     position = Dict(name => i for (i, name) in enumerate(sorted))
     (ids, _) = IS.resolve_ids_and_names(sys, PSY.ACBus, names)
-    bus_axis = IS.ComponentAxis([IS.ComponentAxisColumn("ACBus", true)], length(names))
+    bus_axis = IS.ComponentAxis([IS.ComponentAxisColumn("ACBus")], length(names))
     exec_axis = IS.ExecutionAxis(Dates.DateTime(2024, 1, 1), Dates.Day(1), _POM_EXECUTIONS)
     horizon_axis = IS.HorizonAxis(Dates.Hour(1), _POM_HORIZON)
     # Descriptor axes are in file order, the reverse of the Julia order.
@@ -47,12 +49,14 @@ function _write_pom_artifact(
     end
 
     datasets = IS.OutputDataset[]
-    entries = Pair{Int, Tuple{String, String, String}}[]
+    entries = Pair{Int, String}[]
     function add!(k, container, entry, kind, unit_system, natural)
-        descriptor = IS.dataset_descriptor(container, entry, "ACBus", "", dataset_axes;
-            quantity_kind = kind, unit_system = unit_system, natural_units = natural)
+        name = "$(entry)__ACBus"
+        descriptor = IS.dataset_descriptor(name, entry, dataset_axes;
+            quantity_kind = kind, unit_system = unit_system, natural_units = natural,
+            annotations = Dict("container" => container))
         push!(datasets, descriptor)
-        push!(entries, k => IS.dataset_key(descriptor))
+        push!(entries, k => name)
         return
     end
     add!(0, "variables", "VoltageAngle", "Angle", IS.NU, "rad")
@@ -100,15 +104,16 @@ function _write_pom_artifact(
             reshape(copy(names), 1, :),
         ),
     )
-    writer = IS.open_outputs_writer(dir, doc; axis_data = axis_data)
+    writer = IS.open_outputs_writer(dir, doc; axis_data = axis_data,
+        check = PowerOutputSchemas.check_power_convention)
     try
-        for (k, key) in entries, e in 1:_POM_EXECUTIONS
+        for (k, name) in entries, e in 1:_POM_EXECUTIONS
             slice = [value(k, e, t, position[name]) for t in 1:_POM_HORIZON,
                      name in names]
             if reversed
                 slice = permutedims(slice)
             end
-            IS.write_execution!(writer, "decision_model", key, slice, e)
+            IS.write_execution!(writer, "decision_model", name, slice, e)
         end
         PSY.to_file(sys, joinpath(dir, bundle))
         IS.finalize!(writer; status = IS.Simulation.RunStatus.SUCCESSFULLY_FINALIZED)

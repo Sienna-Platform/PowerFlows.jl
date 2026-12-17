@@ -389,7 +389,7 @@ end
     solve_power_flow!(dc)
     dir = write_outputs(mktempdir(), dc, sys)
     reader = IS.open_outputs_reader(dir)
-    (hvdc_row, _) = IS.read_dataset(reader, "model", "PowerFlowHVDCNetPower", "ACBus")
+    (hvdc_row, _) = IS.read_dataset(reader, "model", "PowerFlowHVDCNetPower__ACBus")
     @test hvdc_row == PF.get_bus_hvdc_net_power(dc) .- lcc_power
     @test !all(iszero, hvdc_row)
 
@@ -481,7 +481,7 @@ end
         bus -> PSY.set_available!(bus, false),
     )
         sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-        anchor = first(PSY.get_components(PSY.ACBus, sys))
+        anchor = PSY.get_component(PSY.ACBus, sys, "Bus 1")
         extra = _add_simple_bus!(sys, 999, PSY.ACBusTypes.PQ, PSY.get_base_voltage(anchor))
         line = _add_simple_line!(sys, anchor, extra)
         pf = ACPowerFlow(; time_steps = 2)
@@ -497,6 +497,61 @@ end
         @test !haskey(PF.get_bus_lookup(target), 999)
         @test load_outputs!(target, dir, sys; injections = false) === target
     end
+end
+
+@testset "load_outputs! voltage rows outside the network" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    anchor = PSY.get_component(PSY.ACBus, sys, "Bus 1")
+    extra = _add_simple_bus!(sys, 999, PSY.ACBusTypes.PQ, PSY.get_base_voltage(anchor))
+    line = _add_simple_line!(sys, anchor, extra)
+    pf = ACPowerFlow(; time_steps = 2)
+    full = PowerFlowData(pf, sys)
+    PF.get_bus_active_power_withdrawals(full)[PF.get_bus_lookup(full)[999], :] .= 0.05
+    solve_power_flow!(full)
+    dir = write_outputs(mktempdir(), full, sys)
+
+    PSY.set_available!(line, false)
+    PSY.set_available!(extra, false)
+    target = PowerFlowData(pf, sys)
+    @test load_outputs!(target, dir, sys; injections = false) === target
+    lookup = PF.get_bus_lookup(target)
+    full_lookup = PF.get_bus_lookup(full)
+    bus_type = PF.get_bus_type(target)
+    for (number, row) in lookup, t in 1:2
+        if bus_type[row, t] != PSY.ACBusTypes.REF
+            @test PF.get_bus_angles(target)[row, t] ==
+                  PF.get_bus_angles(full)[full_lookup[number], t]
+        end
+    end
+
+    fresh = PowerFlowData(pf, sys)
+    _test_failed_load_keeps_data(
+        r"PowerFlowActivePowerWithdrawal .*nonzero value 0\.05.*bus \"[^\"]*\".*no row",
+        fresh, dir, sys,
+    )
+end
+
+@testset "load_outputs! does not read a qualified dataset" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    data = _solved_two_step_data(pf, sys)
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+    model = only(IS.get_models(IS.get_document(reader)))
+    angle = only(
+        d for d in IS.get_datasets(model) if
+        IS.get_entry_type(d) == "PowerFlowVoltageAngle"
+    )
+    IS.get_qualifiers(angle)["bound"] = "lower"
+    _test_failed_load_keeps_data(r"no PowerFlowVoltageAngle dataset on ACBus",
+        PowerFlowData(pf, sys), reader, sys; injections = false)
+
+    pq = only(
+        d for d in IS.get_datasets(model) if
+        IS.get_entry_type(d) == "PowerFlowActivePowerWithdrawal"
+    )
+    IS.get_qualifiers(pq)["power"] = "active"
+    _test_failed_load_keeps_data(r"no PowerFlowActivePowerWithdrawal dataset on ACBus",
+        PowerFlowData(pf, sys), reader, sys)
 end
 
 @testset "load_outputs! inputs at buses a reduction removed must be zero" begin
