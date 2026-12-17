@@ -400,6 +400,10 @@ function build_controlled_device_set(
     return set
 end
 
+_transformer_type(branch::PSY.ACTransmission) = typeof(branch)
+_transformer_type(winding::PNM.ThreeWindingTransformerCircuit) =
+    typeof(PNM.get_transformer(winding))
+
 # Enroll one regulating circuit into its device group. Any data problem de-enrolls the circuit
 # with a `@warn`; it stays at its current setting.
 function _enroll_circuit!(
@@ -473,6 +477,7 @@ function _enroll_circuit!(
             start.value,   # current
             device_name,
             circuit_index,
+            _transformer_type(branch),
         ),
     )
     return

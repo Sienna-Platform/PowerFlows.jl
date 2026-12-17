@@ -140,7 +140,9 @@ function _run_ptdf_solve!(
     power_injections = scratch.power_injections
     @. power_injections =
         data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+= data.bus_hvdc_net_power
+    power_injections .+=
+        get_bus_total_hvdc_power.(
+            Ref(data), axes(power_injections, 1), transpose(axes(power_injections, 2)))
     power_injections .+= data.bus_phase_shift_injections
     mul!(
         data.arc_active_power_flow_from_to,
@@ -174,7 +176,9 @@ function _run_vptdf_solve!(
     power_injections = scratch.power_injections
     @. power_injections =
         data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+= data.bus_hvdc_net_power
+    power_injections .+=
+        get_bus_total_hvdc_power.(
+            Ref(data), axes(power_injections, 1), transpose(axes(power_injections, 2)))
     power_injections .+= data.bus_phase_shift_injections
     valid_ix = scratch.valid_ix
     p_inj = scratch.p_inj
@@ -212,7 +216,9 @@ function _run_aba_solve!(
     power_injections = scratch.power_injections
     @. power_injections =
         data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+= data.bus_hvdc_net_power
+    power_injections .+=
+        get_bus_total_hvdc_power.(
+            Ref(data), axes(power_injections, 1), transpose(axes(power_injections, 2)))
     power_injections .+= data.bus_phase_shift_injections
     valid_ix = scratch.valid_ix
     p_inj = scratch.p_inj
@@ -295,7 +301,7 @@ function _distribute_dc_slack!(
                 imbalance +=
                     data.bus_active_power_injections[r, t] -
                     data.bus_active_power_withdrawals[r, t] +
-                    data.bus_hvdc_net_power[r, t]
+                    get_bus_total_hvdc_power(data, r, t)
             end
             for r in rows
                 f = spf[r, t]
@@ -317,8 +323,8 @@ After a DC power-flow solve, the reference bus of each subnetwork is excluded fr
 linear system and its injection is left at the original generator setpoint. This
 function closes the active-power balance per subnetwork by subtracting the total
 subnetwork imbalance from the reference-bus injection. The imbalance is computed from
-`bus_active_power_injections - bus_active_power_withdrawals + bus_hvdc_net_power` over
-all buses in the subnetwork (including the reference bus). The optional
+`bus_active_power_injections - bus_active_power_withdrawals + get_bus_total_hvdc_power`
+over all buses in the subnetwork (including the reference bus). The optional
 `power_injections` matrix is updated in lockstep so that downstream optional
 post-processing, such as DC loss factors, uses the balanced injection vector.
 """
@@ -338,14 +344,14 @@ function _adjust_dc_slack_injections!(
                 imbalance +=
                     data.bus_active_power_injections[row, t] -
                     data.bus_active_power_withdrawals[row, t] +
-                    data.bus_hvdc_net_power[row, t]
+                    get_bus_total_hvdc_power(data, row, t)
             end
             # Include the reference bus itself so the imbalance is the total subnetwork
             # imbalance; subtracting it from the reference-bus injection closes the balance.
             imbalance +=
                 data.bus_active_power_injections[ref_row, t] -
                 data.bus_active_power_withdrawals[ref_row, t] +
-                data.bus_hvdc_net_power[ref_row, t]
+                get_bus_total_hvdc_power(data, ref_row, t)
             data.bus_active_power_injections[ref_row, t] -= imbalance
             power_injections[ref_row, t] -= imbalance
         end

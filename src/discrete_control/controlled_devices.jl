@@ -48,6 +48,7 @@ mutable struct ControlledBranch{A <: BranchActuator, Q <: ControlledQuantity} <:
     # circuit for a 3W) cannot resolve it. `PSY.get_circuits(parent)[circuit_index]` can, for both.
     device_name::String
     circuit_index::Int
+    transformer_type::DataType       # concrete PSY type of the parent; names are unique per type
 end
 
 """Voltage-controlling tap transformer."""
@@ -342,6 +343,7 @@ end
 controlled_bus_ix(d::AbstractControlledDevice) = d.controlled_ix
 get_controlled_name(d::AbstractControlledDevice) = d.name
 get_transformer_name(d::ControlledBranch) = d.device_name
+get_transformer_type(d::ControlledBranch) = d.transformer_type
 get_circuit_index(d::ControlledBranch) = d.circuit_index
 
 # Results reporting reads the PERSISTED per-ts store, not the live device scalar (which

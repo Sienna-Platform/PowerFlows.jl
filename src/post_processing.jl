@@ -1515,16 +1515,23 @@ function _distribute_arc_flows!(
     arc_P_losses::Float64,
 )
     n_segments = length(arc_entry)
-    for (segment_ix, segment) in enumerate(arc_entry)
-        m = arc_entry.segment_orientations[segment_ix] == :ToFrom ? -1.0 : 1.0
+    for (segment, orientation) in zip(arc_entry, PNM.get_segment_orientations(arc_entry))
+        P_ft = P_from_to
+        Q_ft = Q_from_to
+        P_tf = P_to_from
+        Q_tf = Q_to_from
+        if orientation == :ToFrom
+            (P_ft, P_tf) = (P_tf, P_ft)
+            (Q_ft, Q_tf) = (Q_tf, Q_ft)
+        end
         _distribute_arc_flows!(
             entries,
             segment,
             nrd,
-            P_from_to * m,
-            Q_from_to * m,
-            P_to_from * m,
-            Q_to_from * m,
+            P_ft,
+            Q_ft,
+            P_tf,
+            Q_tf,
             arc_P_losses / n_segments,
         )
     end

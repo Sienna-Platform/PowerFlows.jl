@@ -31,7 +31,7 @@
             # Verify VSC is recognized
             @test !isempty(get_components(TwoTerminalVSCLine, sys))
 
-            # Check that bus_hvdc_net_power is populated correctly
+            # Check that bus_lcc_vsc_power is populated correctly
             # From bus (b2) should have negative injection (power withdrawn)
             # To bus (b3) should have positive injection minus losses (2x loss_coeff for both converters)
             expected_from = -P_flow
@@ -41,8 +41,10 @@
             bus2_ix = bus_lookup[2]
             bus3_ix = bus_lookup[3]
 
-            @test isapprox(data.bus_hvdc_net_power[bus2_ix, 1], expected_from; atol = 1e-6)
-            @test isapprox(data.bus_hvdc_net_power[bus3_ix, 1], expected_to; atol = 1e-6)
+            lcc_vsc_power = PF.get_bus_lcc_vsc_power(data)
+            @test isapprox(lcc_vsc_power[bus2_ix, 1], expected_from; atol = 1e-6)
+            @test isapprox(lcc_vsc_power[bus3_ix, 1], expected_to; atol = 1e-6)
+            @test all(iszero, PF.get_bus_generic_hvdc_power(data))
 
             # Power flow should converge
             solve_power_flow!(data)
@@ -252,7 +254,7 @@ function test_generic_hvdc_on_big_system(pf_type::Type{<:PF.PowerFlowEvaluationM
         rhs_original = (
             data_original.bus_active_power_injections .-
             data_original.bus_active_power_withdrawals .+
-            data_original.bus_hvdc_net_power
+            PF.get_bus_generic_hvdc_power(data_original)
         )
         rhs_modified = (
             data_modified.bus_active_power_injections .-
@@ -345,8 +347,9 @@ end
                 @test isapprox(data.lcc.arc_active_power_flow_from_to[1, 1], P_from_to)
                 @test isapprox(data.lcc.arc_active_power_flow_to_from[1, 1], P_to_from)
                 bus_lookup = PF.get_bus_lookup(data)
-                @test isapprox(data.bus_hvdc_net_power[bus_lookup[2], 1], -P_from_to)
-                @test isapprox(data.bus_hvdc_net_power[bus_lookup[3], 1], -P_to_from)
+                lcc_vsc_power = PF.get_bus_lcc_vsc_power(data)
+                @test isapprox(lcc_vsc_power[bus_lookup[2], 1], -P_from_to)
+                @test isapprox(lcc_vsc_power[bus_lookup[3], 1], -P_to_from)
 
                 results = solve_power_flow(pf, sys, PF.FlowReporting.ARC_FLOWS)
                 lcc_df = results["1"]["lcc_results"]
@@ -355,4 +358,13 @@ end
             end
         end
     end
+end
+
+@testset "AC solve refuses fixed LCC and VSC power" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test all(iszero, PF.get_bus_lcc_vsc_power(data))
+    PF.get_bus_lcc_vsc_power(data)[PF.get_bus_lookup(data)[2], 1] = -0.5
+    @test_throws r"bus 2 .*must be zero" solve_power_flow!(data)
+    @test !any(PF.get_converged(data))
 end

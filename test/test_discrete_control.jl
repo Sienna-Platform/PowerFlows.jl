@@ -388,10 +388,12 @@ end
     δ = 0.02
     tap = PowerFlows.ControlledVoltageTap("tp", 1, 2, 2, 1.0, 1.0, 1.0,
         1.0 / (0.01 + 0.1im), 0.0im, 0.0, 0.9, 1.1,
-        collect(range(0.9, 1.1; length = 33)), (1, 2, 3, 4), 1.0, 1.0, "tp", 1)
+        collect(range(0.9, 1.1; length = 33)), (1, 2, 3, 4), 1.0, 1.0, "tp", 1,
+        PSY.TwoWindingTransformer)
     remote = PowerFlows.ControlledVoltageTap("ts", 1, 2, 1, 1.0, 1.0, 1.0,
         1.0 / (0.01 + 0.1im), 0.0im, 0.0, 0.9, 1.1,
-        collect(range(0.9, 1.1; length = 33)), (1, 2, 3, 4), 1.0, 1.0, "ts", 1)
+        collect(range(0.9, 1.1; length = 33)), (1, 2, 3, 4), 1.0, 1.0, "ts", 1,
+        PSY.TwoWindingTransformer)
     shunt = PowerFlows.ControlledSwitchedShunt("sh", 3, 3, 1.0, 0.95, 1.05,
         [4], [0.05], 0.0, 0.2, zeros(Int, 1), false, 0.0, 0.0, false)
     for d in (tap, remote, shunt)
@@ -413,7 +415,7 @@ end
     # iterate alternate every step and tripped the oscillation-freeze detector.)
     d = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 1.0, 1.0, 1.0 / (0.01 + 0.1im),
         0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 33)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1)
+        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)
     lo, hi = PowerFlows.parameter_limits(d)
     for S in (1.0e2, 1.0e3, 5.0e3), dVdp in (-5.0, -1.0, -0.1, 0.1, 1.0, 5.0)
         ω = PowerFlows._relaxation(d, S, dVdp)
@@ -427,7 +429,7 @@ end
 @testset "discrete control: local relaxation" begin
     d = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 1.0, 1.0, 1.0 / (0.01 + 0.1im),
         0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 33)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1)
+        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)
     vset = PowerFlows.control_setpoint(d)
     # At the setpoint the sigmoid slope is at its maximum, so both functions agree.
     ω = PowerFlows._local_relaxation(d, 100.0, 1.0, vset, 1.0, 1.001)
@@ -479,7 +481,7 @@ end
 @testset "discrete control: snap" begin
     d = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 1.0, 1.0, 1.0 + 0im,
         0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 5)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1)  # levels: 0.9,0.95,1.0,1.05,1.1
+        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)  # levels: 0.9,0.95,1.0,1.05,1.1
     @test PowerFlows.snap_to_discrete(d, 1.03) == 1.05
     @test PowerFlows.snap_to_discrete(d, 1.20) == 1.1   # clamp
     block_dB_sh_snap = [0.05]
@@ -1035,7 +1037,7 @@ end
     # Taps carry a VMI/VMA band and are held anywhere inside it.
     tap = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 0.98, 1.02, 1.0 + 0im,
         0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 5)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1)
+        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)
     @test PowerFlows._in_deadband(tap, 1.0)
     @test PowerFlows._in_deadband(tap, 0.99)
     @test !PowerFlows._in_deadband(tap, 0.97)
@@ -1940,7 +1942,7 @@ end
     d = PowerFlows.ControlledBranch{PowerFlows.PhaseAngle, PowerFlows.ActivePowerFlow}(
         "ps", 1, 2, 1, 0.5, 0.4, 0.6, 1.0 / (0.01 + 0.1im), 0.0im, 1.0,
         -0.5, 0.5, collect(range(-0.5, 0.5; length = 5)), (1, 2, 3, 4),
-        0.0, 0.0, "ps", 1)
+        0.0, 0.0, "ps", 1, PSY.TwoWindingTransformer)
     @test PowerFlows.control_setpoint(d) == 0.5
     @test PowerFlows._in_deadband(d, 0.45)
     @test !PowerFlows._in_deadband(d, 0.61)
@@ -1950,7 +1952,7 @@ end
     t = PowerFlows.ControlledBranch{PowerFlows.TapRatio, PowerFlows.ReactivePowerFlow}(
         "ft", 1, 2, 1, 0.1, 0.0, 0.2, 1.0 / (0.01 + 0.1im), 0.0im, 0.3,
         0.9, 1.1, collect(range(0.9, 1.1; length = 5)), (1, 2, 3, 4),
-        1.0, 1.0, "ft", 1)
+        1.0, 1.0, "ft", 1, PSY.TwoWindingTransformer)
     @test PowerFlows._complex_tap(t, 1.05) ≈ 1.05 * cis(0.3)
     @test PowerFlows.regulated_quantity(t) === PowerFlows.ReactivePowerFlow()
 end

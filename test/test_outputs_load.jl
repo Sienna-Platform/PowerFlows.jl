@@ -25,6 +25,8 @@ function _test_load_round_trip(pf, sys)
 
     data2 = PowerFlowData(pf, sys)
     @test load_outputs!(data2, dir, sys) === data2
+    @test !any(PF.get_converged(data2))
+    @test all(iszero, PF.get_iterations(data2))
     for T in _LOADED_INPUT_TYPES
         @test PF.output_array(T, data2) == PF.output_array(T, data)
     end
@@ -62,6 +64,18 @@ end
     _test_load_round_trip(pf, sys)
 end
 
+@testset "load_outputs! rejects a document that breaks the power convention" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = _solved_two_step_data(ACPowerFlow(; time_steps = 2), sys)
+    dir = write_outputs(mktempdir(), data, sys)
+    path = joinpath(dir, "outputs.json")
+    text = read(path, String)
+    @test occursin("\"nodal\"", text)
+    write(path, replace(text, "\"nodal\"" => "\"bogus\""))
+    target = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
+    @test_throws Exception load_outputs!(target, dir, sys)
+end
+
 @testset "load_outputs! with injections = false keeps the injection arrays" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = ACPowerFlow(; time_steps = 2)
@@ -74,6 +88,30 @@ end
     @test all(==(7.0), PF.get_bus_active_power_withdrawals(data2))
     non_ref = PF.get_bus_type(data2)[:, 1] .!= PSY.ACBusTypes.REF
     @test PF.get_bus_angles(data2)[non_ref, :] == PF.get_bus_angles(data)[non_ref, :]
+end
+
+@testset "load_outputs! resets the solve state of solved data" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    dir = write_outputs(mktempdir(), _solved_two_step_data(pf, sys), sys)
+    for injections in (true, false)
+        target = _solved_two_step_data(pf, sys)
+        @test all(>(0), PF.get_iterations(target))
+        load_outputs!(target, dir, sys; injections = injections)
+        @test !any(PF.get_converged(target))
+        @test all(iszero, PF.get_iterations(target))
+    end
+
+    # A load that changes no injections, voltages or LCC state keeps the solve state.
+    reader = IS.open_outputs_reader(dir)
+    model = only(IS.get_models(IS.get_document(reader)))
+    voltage_entries = ("PowerFlowVoltageAngle", "PowerFlowVoltageMagnitude")
+    filter!(d -> !(IS.get_entry_type(d) in voltage_entries), IS.get_datasets(model))
+    unchanged = _solved_two_step_data(pf, sys)
+    iterations = copy(PF.get_iterations(unchanged))
+    load_outputs!(unchanged, reader, sys; injections = false)
+    @test all(PF.get_converged(unchanged))
+    @test PF.get_iterations(unchanged) == iterations
 end
 
 @testset "load_outputs! round trip, DC" begin
@@ -195,8 +233,37 @@ end
     )
     @test PF.get_converged(divergent) == [true, false]
     dir_failed = write_outputs(mktempdir(), divergent, sys)
-    _test_failed_load_keeps_data(Regex("NaN.*$failed"), PowerFlowData(pf, sys),
+    _test_failed_load_keeps_data(Regex("did not converge.*$failed"), PowerFlowData(pf, sys),
         dir_failed, sys)
+    _test_failed_load_keeps_data(Regex("NaN.*$failed"), PowerFlowData(pf, sys),
+        dir_failed, sys; allow_unconverged = true)
+end
+
+@testset "load_outputs! rejects an artifact of data that was never solved" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    unsolved = PowerFlowData(pf, sys)
+    @test !any(PF.get_converged(unsolved))
+    dir = write_outputs(mktempdir(), unsolved, sys)
+    _test_failed_load_keeps_data(r"did not converge", PowerFlowData(pf, sys), dir, sys)
+    data = PowerFlowData(pf, sys)
+    load_outputs!(data, dir, sys; allow_unconverged = true)
+    @test PF.get_bus_active_power_withdrawals(data) ==
+          PF.get_bus_active_power_withdrawals(unsolved)
+end
+
+@testset "load_outputs! rejects injections for data with controlled susceptance" begin
+    sys = _make_tap_shunt_system()
+    pf = ACPowerFlow(; control_discrete_devices = true)
+    data = PowerFlowData(pf, sys)
+    @test !isempty(PF.get_controlled_devices(data).shunts)
+    solve_power_flow!(data)
+    @test all(PF.get_converged(data))
+    dir = write_outputs(mktempdir(), data, sys)
+
+    target = PowerFlowData(pf, sys)
+    _test_failed_load_keeps_data(r"switched shunts.*discrete control", target, dir, sys)
+    @test load_outputs!(target, dir, sys; injections = false) === target
 end
 
 @testset "load_outputs! errors when an input dataset misses a bus row" begin
@@ -293,7 +360,7 @@ end
           PF.get_bus_converter_active_power(dc_ref)
     dir_stepped = write_outputs(mktempdir(), stepped, sys)
     ac_stepped = PowerFlowData(pf_ac, sys)
-    load_outputs!(ac_stepped, dir_stepped, sys)
+    load_outputs!(ac_stepped, dir_stepped, sys; allow_unconverged = true)
     @test PF.output_array(row, ac_stepped)[non_ref, :] ≈
           PF.output_array(row, ac_ref)[non_ref, :]
 end
@@ -325,7 +392,7 @@ end
           PF.get_bus_active_power_withdrawals(data)
 end
 
-@testset "load_outputs! rebuilds LCC power from the target data" begin
+@testset "load_outputs! keeps the LCC power of the target data" begin
     sys = deepcopy(
         PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false),
     )
@@ -341,23 +408,28 @@ end
     )
     PSY.add_component!(sys, hvdc)
     dc = PowerFlowData(DCPowerFlow(), sys)
-    lcc_power = PF._lcc_vsc_fixed_power(dc, sys)
-    @test !all(iszero, lcc_power)
+    @test !all(iszero, PF.get_bus_lcc_vsc_power(dc))
+    # The lossless generic line at 0.3 per unit withdraws 0.3 at bus 4 and injects it at bus 5.
+    lookup = PF.get_bus_lookup(dc)
+    generic = zeros(size(PF.get_bus_lcc_vsc_power(dc)))
+    generic[lookup[4], :] .= -0.3
+    generic[lookup[5], :] .= 0.3
     solve_power_flow!(dc)
     dir = write_outputs(mktempdir(), dc, sys)
     reader = IS.open_outputs_reader(dir)
-    (hvdc_row, _) = IS.read_dataset(reader, "model", "PowerFlowHVDCNetPower", "ACBus")
-    @test hvdc_row == PF.get_bus_hvdc_net_power(dc) .- lcc_power
-    @test !all(iszero, hvdc_row)
+    (hvdc_row, _) = IS.read_dataset(reader, "model", "PowerFlowHVDCNetPower__ACBus")
+    @test isapprox(hvdc_row, generic; atol = 1e-12)
 
-    # DC → DC: the target adds its own LCC power back and solves to the same angles.
+    # DC → DC: the target keeps its own LCC power and solves to the same angles.
     dc2 = PowerFlowData(DCPowerFlow(), sys)
+    lcc_power = copy(PF.get_bus_lcc_vsc_power(dc2))
     load_outputs!(dc2, dir, sys)
-    @test PF.get_bus_hvdc_net_power(dc2) == PF.get_bus_hvdc_net_power(dc)
+    @test PF.get_bus_generic_hvdc_power(dc2) == hvdc_row
+    @test PF.get_bus_lcc_vsc_power(dc2) == lcc_power
     solve_power_flow!(dc2)
     @test isapprox(PF.get_bus_angles(dc2), PF.get_bus_angles(dc); atol = 1e-10)
 
-    # DC → AC: the AC solve models the LCC itself, so the row adds no LCC power. The DC
+    # DC → AC: the AC solve models the LCC itself, so the AC data holds no LCC power. The DC
     # artifact has no reactive rows; take them from the System so that the operating points
     # agree and REF P can be compared.
     ac_ref = PowerFlowData(ACPowerFlow(), sys)
@@ -365,8 +437,8 @@ end
     solve_power_flow!(ac_ref)
     ac = PowerFlowData(ACPowerFlow(), sys)
     @test_logs (:warn, r"guess") match_mode = :any load_outputs!(ac, dir, sys)
-    @test PF.get_bus_hvdc_net_power(ac) == PF.get_bus_hvdc_net_power(ac_ref)
-    @test !all(iszero, PF.get_bus_hvdc_net_power(ac))
+    @test PF.get_bus_generic_hvdc_power(ac) == hvdc_row
+    @test all(iszero, PF.get_bus_lcc_vsc_power(ac))
     for (T, values) in zip(PF.REACTIVE_INPUT_TYPES, reactive)
         PF.output_array(T, ac) .= values
     end
@@ -379,11 +451,152 @@ end
         atol = 1e-6,
     )
 
-    # AC → DC: the AC row has no LCC power; the DC target adds its own.
+    # AC → DC: the AC row holds the generic power only; the DC target keeps its own LCC power.
     dc3 = PowerFlowData(DCPowerFlow(), sys)
     load_outputs!(dc3, write_outputs(mktempdir(), ac_ref, sys), sys)
-    @test PF.get_bus_hvdc_net_power(dc3) ==
-          PF.get_bus_hvdc_net_power(PowerFlowData(DCPowerFlow(), sys))
+    @test isapprox(PF.get_bus_generic_hvdc_power(dc3), generic; atol = 1e-12)
+    @test PF.get_bus_lcc_vsc_power(dc3) == lcc_power
+end
+
+function _degree_two_pair()
+    sys = PSB.build_system(PSB.PSITestSystems, "case10_radial_series_reductions")
+    full = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
+    reduced = PowerFlowData(
+        ACPowerFlow(;
+            time_steps = 2,
+            network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
+                reduce_reactive_power_injectors = false,
+            )],
+        ),
+        sys,
+    )
+    full_lookup = PF.get_bus_lookup(full)
+    removed = [n for n in keys(full_lookup) if !haskey(PF.get_bus_lookup(reduced), n)]
+    @test !isempty(removed)
+    return (sys, full, reduced, full_lookup, removed)
+end
+
+function _zero_rows!(data, rows)
+    for T in _LOADED_INPUT_TYPES
+        PF.output_array(T, data)[rows, :] .= 0.0
+    end
+    return
+end
+
+@testset "load_outputs! voltages from a full network skip buses a reduction removed" begin
+    (sys, full, reduced, full_lookup, removed) = _degree_two_pair()
+    solve_power_flow!(full)
+    @test all(PF.get_converged(full))
+    dir = write_outputs(mktempdir(), full, sys)
+
+    @test load_outputs!(reduced, dir, sys; injections = false) === reduced
+    lookup = PF.get_bus_lookup(reduced)
+    bus_type = PF.get_bus_type(reduced)
+    for (number, row) in lookup, t in 1:2
+        full_row = full_lookup[number]
+        if bus_type[row, t] != PSY.ACBusTypes.REF
+            @test PF.get_bus_angles(reduced)[row, t] == PF.get_bus_angles(full)[full_row, t]
+        end
+        if bus_type[row, t] == PSY.ACBusTypes.PQ
+            @test PF.get_bus_magnitude(reduced)[row, t] ==
+                  PF.get_bus_magnitude(full)[full_row, t]
+        end
+    end
+end
+
+@testset "load_outputs! voltages skip a bus that is isolated or unavailable" begin
+    for make_inactive! in (
+        bus -> PSY.set_bustype!(bus, PSY.ACBusTypes.ISOLATED),
+        bus -> PSY.set_available!(bus, false),
+    )
+        sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+        anchor = PSY.get_component(PSY.ACBus, sys, "Bus 1")
+        extra = _add_simple_bus!(sys, 999, PSY.ACBusTypes.PQ, PSY.get_base_voltage(anchor))
+        line = _add_simple_line!(sys, anchor, extra)
+        pf = ACPowerFlow(; time_steps = 2)
+        full = PowerFlowData(pf, sys)
+        @test haskey(PF.get_bus_lookup(full), 999)
+        solve_power_flow!(full)
+        @test all(PF.get_converged(full))
+        dir = write_outputs(mktempdir(), full, sys)
+
+        PSY.set_available!(line, false)
+        make_inactive!(extra)
+        target = PowerFlowData(pf, sys)
+        @test !haskey(PF.get_bus_lookup(target), 999)
+        @test load_outputs!(target, dir, sys; injections = false) === target
+    end
+end
+
+@testset "load_outputs! voltage rows outside the network" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    anchor = PSY.get_component(PSY.ACBus, sys, "Bus 1")
+    extra = _add_simple_bus!(sys, 999, PSY.ACBusTypes.PQ, PSY.get_base_voltage(anchor))
+    line = _add_simple_line!(sys, anchor, extra)
+    pf = ACPowerFlow(; time_steps = 2)
+    full = PowerFlowData(pf, sys)
+    PF.get_bus_active_power_withdrawals(full)[PF.get_bus_lookup(full)[999], :] .= 0.05
+    solve_power_flow!(full)
+    dir = write_outputs(mktempdir(), full, sys)
+
+    PSY.set_available!(line, false)
+    PSY.set_available!(extra, false)
+    target = PowerFlowData(pf, sys)
+    @test load_outputs!(target, dir, sys; injections = false) === target
+    lookup = PF.get_bus_lookup(target)
+    full_lookup = PF.get_bus_lookup(full)
+    bus_type = PF.get_bus_type(target)
+    for (number, row) in lookup, t in 1:2
+        if bus_type[row, t] != PSY.ACBusTypes.REF
+            @test PF.get_bus_angles(target)[row, t] ==
+                  PF.get_bus_angles(full)[full_lookup[number], t]
+        end
+    end
+
+    fresh = PowerFlowData(pf, sys)
+    _test_failed_load_keeps_data(
+        r"PowerFlowActivePowerWithdrawal .*nonzero value 0\.05.*bus \"[^\"]*\".*no row",
+        fresh, dir, sys,
+    )
+end
+
+@testset "load_outputs! does not read a qualified dataset" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    data = _solved_two_step_data(pf, sys)
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+    model = only(IS.get_models(IS.get_document(reader)))
+    angle = only(
+        d for d in IS.get_datasets(model) if
+        IS.get_entry_type(d) == "PowerFlowVoltageAngle"
+    )
+    IS.get_qualifiers(angle)["bound"] = "lower"
+    _test_failed_load_keeps_data(r"no PowerFlowVoltageAngle dataset on ACBus",
+        PowerFlowData(pf, sys), reader, sys; injections = false)
+
+    pq = only(
+        d for d in IS.get_datasets(model) if
+        IS.get_entry_type(d) == "PowerFlowActivePowerWithdrawal"
+    )
+    IS.get_qualifiers(pq)["power"] = "active"
+    _test_failed_load_keeps_data(r"no PowerFlowActivePowerWithdrawal dataset on ACBus",
+        PowerFlowData(pf, sys), reader, sys)
+end
+
+@testset "load_outputs! inputs at buses a reduction removed must be zero" begin
+    (sys, full, reduced, full_lookup, removed) = _degree_two_pair()
+    rows = [full_lookup[n] for n in removed]
+    _zero_rows!(full, rows)
+    solve_power_flow!(full)
+    dir = write_outputs(mktempdir(), full, sys)
+    @test load_outputs!(reduced, dir, sys) === reduced
+
+    PF.get_bus_active_power_withdrawals(full)[first(rows), 1] = 0.05
+    dir = write_outputs(mktempdir(), full, sys)
+    _test_failed_load_keeps_data(
+        r"PowerFlowActivePowerWithdrawal .*nonzero value .*no row",
+        reduced, dir, sys,
+    )
 end
 
 @testset "load_outputs! from a full network into radial-reduced data" begin

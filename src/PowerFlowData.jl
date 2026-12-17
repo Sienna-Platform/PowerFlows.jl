@@ -93,10 +93,15 @@ the respective type of power flow evaluations.
 - `generic_hvdc_flows::Dict{Tuple{Int, Int}, Tuple{Float64, Float64}}`:
         dictionary mapping each generic HVDC line (represented as a tuple of the from and to bus
         numbers) to a tuple of `(P_from_to, P_to_from)` active power flows.
-- `bus_hvdc_net_power::Matrix{Float64}`:
-        "(b, t)" matrix containing the net power injections from all HVDC lines at each bus.
-        b: number of buses, t: number of time period. Only contains HVDCs handled as
-        separate injection/withdrawal pairs: LCCs and generic for DC, or just generic for AC.
+- `bus_generic_hvdc_power::Matrix{Float64}`:
+        "(b, t)" matrix containing the net power injections of the generic two-terminal HVDC
+        lines (`TwoTerminalGenericHVDCLine`) at each bus, for every formulation.
+        b: number of buses, t: number of time period.
+- `bus_lcc_vsc_power::Matrix{Float64}`:
+        "(b, t)" matrix containing the fixed net power injections of the LCC and two-terminal
+        VSC lines at each bus. DC formulations hold these lines as fixed injections. It is zero
+        for AC data, whose solve models them; an AC solve throws when it is not.
+        The solve reads the sum of both arrays through [`get_bus_total_hvdc_power`](@ref).
 - `bus_converter_active_power::Matrix{Float64}`:
         "(b, t)" matrix containing the part of `bus_active_power_injections` that comes from
         InterconnectingConverters. It is zero when the model does not count converters as
@@ -149,7 +154,8 @@ struct PowerFlowData{
     arc_reactive_power_flow_to_from::Matrix{Float64}
     arc_angle_differences::Matrix{Float64}
     generic_hvdc_flows::Dict{Tuple{Int, Int}, Tuple{Float64, Float64}}
-    bus_hvdc_net_power::Matrix{Float64}
+    bus_generic_hvdc_power::Matrix{Float64}
+    bus_lcc_vsc_power::Matrix{Float64}
     bus_converter_active_power::Matrix{Float64}
     # DC phase-shifter terms (time-invariant: α is a stored circuit angle, not a per-step
     # control variable). `+b·α` at the from bus / `−b·α` at the to bus of each shifted arc;
@@ -257,7 +263,8 @@ get_bus_reactive_power_constant_current_withdrawals(pfd::PowerFlowData) =
 get_bus_reactive_power_constant_impedance_withdrawals(pfd::PowerFlowData) =
     pfd.bus_reactive_power_constant_impedance_withdrawals
 get_bus_reactive_power_bounds(pfd::PowerFlowData) = pfd.bus_reactive_power_bounds
-get_bus_hvdc_net_power(pfd::PowerFlowData) = pfd.bus_hvdc_net_power
+get_bus_generic_hvdc_power(pfd::PowerFlowData) = pfd.bus_generic_hvdc_power
+get_bus_lcc_vsc_power(pfd::PowerFlowData) = pfd.bus_lcc_vsc_power
 get_bus_converter_active_power(pfd::PowerFlowData) = pfd.bus_converter_active_power
 get_bus_phase_shift_injections(pfd::PowerFlowData) = pfd.bus_phase_shift_injections
 get_arc_phase_shift_flow_offsets(pfd::PowerFlowData) = pfd.arc_phase_shift_flow_offsets
@@ -460,7 +467,8 @@ function PowerFlowData(
         zeros(n_arcs, n_time_steps), # arc_reactive_power_flow_to_from
         zeros(n_arcs, n_time_steps), # arc_angle_differences
         Dict{Tuple{Int, Int}, Tuple{Float64, Float64}}(), # generic_hvdc_flows
-        zeros(n_buses, n_time_steps), # bus_hvdc_net_power
+        zeros(n_buses, n_time_steps), # bus_generic_hvdc_power
+        zeros(n_buses, n_time_steps), # bus_lcc_vsc_power
         zeros(n_buses, n_time_steps), # bus_converter_active_power
         zeros(n_buses), # bus_phase_shift_injections
         zeros(n_arcs), # arc_phase_shift_flow_offsets
@@ -499,6 +507,12 @@ function PowerFlowData(
         Base.RefValue{Union{Nothing, AbstractNRCache}}(nothing), # polar_nr_cache (lazily populated)
         WorkerSlot[], # worker_slots
     )
+end
+
+"""Total HVDC net power injection at a bus that the solve reads: the generic two-terminal HVDC
+power plus the fixed LCC and VSC power. The second term is zero for AC data."""
+@inline function get_bus_total_hvdc_power(pfd::PowerFlowData, ix::Int, time_step::Int)
+    return pfd.bus_generic_hvdc_power[ix, time_step] + pfd.bus_lcc_vsc_power[ix, time_step]
 end
 
 """Total active power withdrawn at a bus, including the ZIP terms: the constant-power

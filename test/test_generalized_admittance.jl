@@ -33,7 +33,8 @@ function ga_dense_problem(data::PF.PowerFlowData, ts::Int = 1)
     s = ComplexF64[
         complex(
             data.bus_active_power_withdrawals[ix, ts] -
-            data.bus_active_power_injections[ix, ts] - data.bus_hvdc_net_power[ix, ts],
+            data.bus_active_power_injections[ix, ts] -
+            PF.get_bus_total_hvdc_power(data, ix, ts),
             data.bus_reactive_power_withdrawals[ix, ts] -
             data.bus_reactive_power_injections[ix, ts],
         ) for ix in l_ix
@@ -332,7 +333,7 @@ end
                 sP = complex(
                     data.bus_active_power_withdrawals[ix, 1] -
                     data.bus_active_power_injections[ix, 1] -
-                    data.bus_hvdc_net_power[ix, 1],
+                    PF.get_bus_total_hvdc_power(data, ix, 1),
                     data.bus_reactive_power_withdrawals[ix, 1] -
                     data.bus_reactive_power_injections[ix, 1],
                 )

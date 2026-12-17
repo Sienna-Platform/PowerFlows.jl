@@ -181,7 +181,7 @@ function initialize_power_flow_data!(
     # VSC + multi-terminal DC: lower all DC components into the joint DCNetwork (AC path only;
     # the empty placeholder is left in place for DC power flow).
     initialize_DCNetwork!(data, sys, bus_lookup, reverse_bus_search_map, removed_buses)
-    # LCCs and VSCs, DC only: accumulate net power into bus_hvdc_net_power.
+    # LCCs and VSCs, DC only: accumulate net power into bus_lcc_vsc_power.
     lcc_vsc_fixed_injections!(data, sys, bus_lookup, reverse_bus_search_map, removed_buses)
     # generic HVDC lines: calculate fixed flows and save to generic_hvdc_flows.
     initialize_generic_hvdc_flows!(
@@ -189,7 +189,7 @@ function initialize_power_flow_data!(
         sys,
         reverse_bus_search_map,
     )
-    # generic HVDC lines: accumulate net power into bus_hvdc_net_power.
+    # generic HVDC lines: accumulate net power into bus_generic_hvdc_power.
     hvdc_fixed_injections!(
         data,
         PSY.TwoTerminalGenericHVDCLine,

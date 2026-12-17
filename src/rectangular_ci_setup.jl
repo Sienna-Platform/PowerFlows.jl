@@ -241,7 +241,7 @@ function rect_finalize_bus_injections!(
                 # subtracts `const_I * V_set` from them itself.
                 data.bus_active_power_injections[bus_k, time_step] =
                     P_net_cp + data.bus_active_power_withdrawals[bus_k, time_step] -
-                    data.bus_hvdc_net_power[bus_k, time_step]
+                    get_bus_total_hvdc_power(data, bus_k, time_step)
                 data.bus_reactive_power_injections[bus_k, time_step] =
                     Q_net_cp + data.bus_reactive_power_withdrawals[bus_k, time_step]
             elseif bt == PSY.ACBusTypes.PV
@@ -250,7 +250,7 @@ function rect_finalize_bus_injections!(
                 data.bus_active_power_injections[bus_k, time_step] =
                     P_eff +
                     get_bus_active_power_non_impedance_withdrawals(data, bus_k, time_step) -
-                    data.bus_hvdc_net_power[bus_k, time_step]
+                    get_bus_total_hvdc_power(data, bus_k, time_step)
                 Q_net =
                     f_state[bus_k] * residual.Ir_acc[bus_k] -
                     e_state[bus_k] * residual.Ii_acc[bus_k]

@@ -109,6 +109,15 @@ end
     @test !isempty(reduced)
     @test_throws ErrorException PF.bus_row_index(data, sys, [first(reduced)])
 
+    all_labels = sort!([PSY.get_name(b) for b in PSY.get_components(PSY.ACBus, sys)])
+    (rows, is_representative, has_row) = PF._bus_rows(data, sys, all_labels)
+    @test length(rows) == length(is_representative) == length(has_row) == length(all_labels)
+    for (i, label) in enumerate(all_labels)
+        @test has_row[i] == !(label in reduced)
+        @test iszero(rows[i]) == !has_row[i]
+    end
+    @test count(!, has_row) == length(reduced)
+
     solve_power_flow!(data)
     rows = PF.branch_output_rows(data)
     res = write_results(pf, sys, data, 1, PF.FlowReporting.BRANCH_FLOWS)
@@ -137,4 +146,14 @@ end
     data = PowerFlowData(pf, sys)
     solve_power_flow!(data)
     @test_throws "network-reduction equivalent" PF.branch_output_rows(data)
+end
+
+@testset "controlled branch circuits are keyed by transformer type" begin
+    sys = _make_flow_tap_system()
+    line = PSY.get_component(PSY.Line, sys, "line_1_3")
+    PSY.set_name!(sys, line, "flow_tap_1_2")
+    data = PowerFlowData(ACPowerFlow(; control_discrete_devices = true), sys)
+    controlled = PF._controlled_branch_circuits(data)
+    @test controlled == Set([((PSY.TwoWindingTransformer, 1), "flow_tap_1_2")])
+    @test !(((PSY.Line, 1), "flow_tap_1_2") in controlled)
 end

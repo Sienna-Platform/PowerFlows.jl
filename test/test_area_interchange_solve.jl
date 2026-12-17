@@ -1145,7 +1145,8 @@ end
     for area_tail in 1:3
         buses = [ix for (ix, a) in bus_area_map if a == area_tail]
         gen = sum(
-            data.bus_active_power_injections[ix, 1] + data.bus_hvdc_net_power[ix, 1]
+            data.bus_active_power_injections[ix, 1] +
+            PF.get_bus_total_hvdc_power(data, ix, 1)
             for ix in buses)
         load = sum(PF.get_bus_active_power_total_withdrawals(data, ix, 1) for ix in buses)
         area_name = area_name_of[area_tail]

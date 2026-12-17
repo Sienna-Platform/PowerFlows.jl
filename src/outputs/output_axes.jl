@@ -24,31 +24,43 @@ end
 """
 `PowerFlowData` rows of the buses that `labels` name (bus names or bus numbers). A bus that a
 network reduction merged into another bus maps to the row of that representative bus. Throw an
-error if a bus has no row, for example because a network reduction removed it.
+error if a bus has no row. A bus has no row when the power flow network does not include it: a network
+reduction removed it, or it is isolated or unavailable.
 """
-bus_row_index(data::PowerFlowData, sys::PSY.System, labels::Vector{String}) =
-    first(_bus_rows(data, sys, labels))
+function bus_row_index(data::PowerFlowData, sys::PSY.System, labels::Vector{String})
+    (rows, _, has_row) = _bus_rows(data, sys, labels)
+    i = findfirst(!, has_row)
+    if !isnothing(i)
+        error(_no_row_message(data, sys, labels[i]))
+    end
+    return rows
+end
 
-# The rows of `bus_row_index`, and per label whether the bus is the representative of its row.
+function _no_row_message(data::PowerFlowData, sys::PSY.System, label::String)
+    (_, names) = IS.resolve_ids_and_names(sys, PSY.ACBus, [label])
+    number = PSY.get_number(PSY.get_bus(sys, only(names)))
+    return "Bus label \"$label\" (bus $(only(names)), number $number) has no row in the " *
+           "power flow data: the power flow network does not include it (a network reduction removed " *
+           "it, or it is isolated or unavailable)."
+end
+
+# The rows of `bus_row_index`, per label whether the bus is the representative of its row, and
+# per label whether the bus has a row. The row of a bus without one is 0.
 function _bus_rows(data::PowerFlowData, sys::PSY.System, labels::Vector{String})
     (_, names) = IS.resolve_ids_and_names(sys, PSY.ACBus, labels)
     bus_lookup = get_bus_lookup(data)
     nrd = get_network_reduction_data(data)
     rows = Vector{Int}(undef, length(names))
     is_representative = Vector{Bool}(undef, length(names))
+    has_row = Vector{Bool}(undef, length(names))
     for (i, name) in enumerate(names)
         number = PSY.get_number(PSY.get_bus(sys, name))
         row_number = PNM.get_mapped_bus_number(nrd, number)
-        if !haskey(bus_lookup, row_number)
-            error(
-                "Bus label \"$(labels[i])\" (bus $name, number $number) has no row in the " *
-                "power flow data: a network reduction removed it.",
-            )
-        end
-        rows[i] = bus_lookup[row_number]
-        is_representative[i] = row_number == number
+        has_row[i] = haskey(bus_lookup, row_number)
+        rows[i] = get(bus_lookup, row_number, 0)
+        is_representative[i] = has_row[i] && row_number == number
     end
-    return (rows, is_representative)
+    return (rows, is_representative, has_row)
 end
 
 """
@@ -120,16 +132,20 @@ function _recomputed_branch_flow_entries(data::PowerFlowData, time_step::Int)
     )
 end
 
-# The (transformer name, circuit index) of each controlled branch circuit of AC data.
-_controlled_branch_circuits(::PowerFlowData) = Set{Tuple{String, Int}}()
+# The `_branch_output_key` of each controlled branch circuit of AC data.
+const _BranchOutputKey = Tuple{Tuple{DataType, Int}, String}
+_controlled_branch_circuits(::PowerFlowData) = Set{_BranchOutputKey}()
 function _controlled_branch_circuits(data::ACPowerFlowData)
-    circuits = Set{Tuple{String, Int}}()
+    circuits = Set{_BranchOutputKey}()
     set = get_controlled_devices(data)
     if isnothing(set)
         return circuits
     end
     for devices in (set.voltage_taps, set.flow_taps, set.phase_shifters), d in devices
-        push!(circuits, (get_transformer_name(d), get_circuit_index(d)))
+        push!(
+            circuits,
+            ((get_transformer_type(d), get_circuit_index(d)), get_transformer_name(d)),
+        )
     end
     return circuits
 end
@@ -151,8 +167,7 @@ function _output_branch_flow_entries(data::ACPowerFlowData, time_step::Int)
     arc_lookup = get_arc_lookup(data)
     for (k, arc) in enumerate(keys(PNM.get_direct_branch_map(nrd)))
         (entry, ix_arc) = entries[k]
-        ((_, circuit_index), name) = _branch_output_key(entry.segment)
-        if !((name, circuit_index) in controlled)
+        if !(_branch_output_key(entry.segment) in controlled)
             continue
         end
         IS.@assert_op ix_arc == arc_lookup[arc]
