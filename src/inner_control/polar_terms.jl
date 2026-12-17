@@ -1202,6 +1202,10 @@ function _save_inner_control_start!(data, ts::Int)
     set.ε_start[ts] = set.ε[ts]
     set.release_start[ts] = set.release_pending[ts]
     set.refresh_start[ts] = set.kappa_refresh[ts]
+    set.pv_held_start[:, ts] .= view(set.pv_held, :, ts)
+    set.no_authority_start[:, ts] .= view(set.no_authority, :, ts)
+    set.held_start[:, ts] .= view(set.held, :, ts)
+    set.u_hold_start[:, ts] .= view(set.u_hold, :, ts)
     return
 end
 
@@ -1211,11 +1215,10 @@ function _rearm_inner_control!(data, ts::Int)
         return
     end
     set = data.inner_control
-    if set.release_start[ts]
-        for k in eachindex(set.rows)
-            set.held[k, ts] = true
-        end
-    end
+    set.pv_held[:, ts] .= view(set.pv_held_start, :, ts)
+    set.no_authority[:, ts] .= view(set.no_authority_start, :, ts)
+    set.held[:, ts] .= view(set.held_start, :, ts)
+    set.u_hold[:, ts] .= view(set.u_hold_start, :, ts)
     set.release_pending[ts] = set.release_start[ts]
     set.kappa_refresh[ts] = set.refresh_start[ts]
     set.f_prev[ts] = Inf

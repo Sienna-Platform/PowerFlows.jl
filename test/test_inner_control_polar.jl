@@ -439,6 +439,26 @@ end
     end
 end
 
+@testset "inner control polar re-arm hold state" begin
+    pf = _engine_pf()
+    data = PF.PowerFlowData(pf, _engine_fixture())
+    set = data.inner_control
+    set.pv_held[:, 1] .= false
+    set.no_authority[:, 1] .= false
+    set.held[:, 1] .= true
+    set.u_hold[:, 1] .= 0.25
+    PF._save_inner_control_start!(data, 1)
+    set.pv_held[:, 1] .= true
+    set.no_authority[:, 1] .= true
+    set.held[:, 1] .= false
+    set.u_hold[:, 1] .= 0.75
+    PF._rearm_inner_control!(data, 1)
+    @test !any(view(set.pv_held, :, 1))
+    @test !any(view(set.no_authority, :, 1))
+    @test all(view(set.held, :, 1))
+    @test all(==(0.25), view(set.u_hold, :, 1))
+end
+
 @testset "inner control polar area relax" begin
     @testset "engine: κ survives an area relax" begin
         function relax_status(device_control)

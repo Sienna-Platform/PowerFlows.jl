@@ -42,8 +42,9 @@ fallbacks of the solve. `band_target` is fixed at build time. `latched[row, ts]`
 point `band_pin[row, ts]`, the generator setpoint. `u_hold[row, ts]` is the value a held row keeps:
 `u0`, or the value of the last Q-limit round in a later round.
 `kappa_refresh[ts]` is true from the release of the rows until the hook computes κ again near the
-solution, and `refresh_start` saves it for the cold restart. `f_prev[ts]` is the lowest residual
-norm of the solve, while the rows wait for release.
+solution, and `refresh_start` saves it for the cold restart. `pv_held_start`,
+`no_authority_start`, `held_start` and `u_hold_start` save the row hold state for the cold
+restart. `f_prev[ts]` is the lowest residual norm of the solve, while the rows wait for release.
 `tail_slot`, `groups`, `row_group` and `tap_held` are fixed at build time."""
 mutable struct InnerControlSet
     rows::Vector{ControlRow}
@@ -84,6 +85,10 @@ mutable struct InnerControlSet
     kappa_refresh::Vector{Bool}
     refresh_start::Vector{Bool}
     f_prev::Vector{Float64}
+    pv_held_start::Matrix{Bool}
+    no_authority_start::Matrix{Bool}
+    held_start::Matrix{Bool}
+    u_hold_start::Matrix{Float64}
 end
 
 """An empty set: the engine is off."""
@@ -127,6 +132,10 @@ function InnerControlSet()
         Bool[],
         Bool[],
         Float64[],
+        zeros(Bool, 0, 0),
+        zeros(Bool, 0, 0),
+        zeros(Bool, 0, 0),
+        zeros(0, 0),
     )
 end
 
@@ -272,6 +281,10 @@ function _size_inner_control_set!(
     set.kappa_refresh = zeros(Bool, n_ts)
     set.refresh_start = zeros(Bool, n_ts)
     set.f_prev = fill(Inf, n_ts)
+    set.pv_held_start = zeros(Bool, n_rows, n_ts)
+    set.no_authority_start = zeros(Bool, n_rows, n_ts)
+    set.held_start = zeros(Bool, n_rows, n_ts)
+    set.u_hold_start = zeros(n_rows, n_ts)
     return
 end
 
