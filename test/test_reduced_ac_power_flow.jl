@@ -182,12 +182,12 @@ end
     # PNM leaves both the bus and its shunt out of the Ybus, so the shunt's withdrawal must be
     # skipped when results are written, not KeyError in the bus lookup.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
-    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 1.0, 0.0)
+    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 1.0)
     y2 = 0.01 + 0.05im
     add_component!(sys, FixedAdmittance(; name = "sh2", available = true, bus = b2, Y = y2))
     add_component!(sys,
@@ -207,34 +207,33 @@ end
     # `update_exporter!` writes the solution back through `update_system!`, which must skip
     # the ISOLATED bus (removed by PNM) and leave its fields unchanged.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     # A second live island with its own REF: each REF's slack must reach its own source.
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.REF, 230, 1.0, 0.0)
-    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.REF, 230, 1.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b3, 0.0, 0.0)
     _add_simple_load!(sys, b4, 50, 20)
     _add_simple_line!(sys, b3, b4, 5e-3, 5e-3, 1e-3)
-    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 0.97, 0.1)
+    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 0.97)
     pf = PF.ACPowerFlow{NewtonRaphsonACPowerFlow}()
     exporter = PSSEExporter(sys, :v33, mktempdir())
     data = PF.PowerFlowData(pf, sys)
     @test PF.solve_power_flow!(data)
     update_exporter!(exporter, data)
     biso_exported = get_component(ACBus, exporter.system, "bus_99")
-    @test get_magnitude(biso_exported, u"CU") == 0.97
-    @test get_angle(biso_exported) == 0.1
+    @test get_voltage_setpoint(biso_exported) == 0.97
     b2_exported = get_component(ACBus, exporter.system, "bus_2")
-    @test get_magnitude(b2_exported, u"CU") ≈
+    @test get_voltage_setpoint(b2_exported) ≈
           PF.get_bus_magnitude(data)[PF.get_bus_lookup(data)[2], 1]
     for n in (1, 3)
         src = get_component(Source, exporter.system, "source_$n")
         p_ref = PF.get_bus_active_power_injections(data)[PF.get_bus_lookup(data)[n], 1]
         @test p_ref > 0.0
-        @test get_active_power(src, u"SU") ≈ p_ref
+        @test get_active_power_setpoint(src, u"SU") ≈ p_ref
     end
 end
 
@@ -242,9 +241,9 @@ end
     # Writing the node's solution back once per member bus is not supported yet (#564), so
     # `update_system!` names the merge instead of failing on the bus lookup.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_load!(sys, b3, 10, 5)
