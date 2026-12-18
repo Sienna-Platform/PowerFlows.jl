@@ -300,3 +300,44 @@ function convert_zip_to_constant_power!(p_load::AbstractArray{T, N},
     i_load .= zero(T)
     z_load .= zero(T)
 end
+
+# The signed band [pmin, pmax] on a two-terminal component's flow (positive from → to) that its
+# `operational_flow_limit` stores as four fields: from_to = (max(pmin, 0), max(pmax, 0)),
+# to_from = (max(-pmax, 0), max(-pmin, 0)). A nonzero min with a nonzero max in the opposite
+# direction is not one interval; its meaning is open (Sienna-Platform/SiennaSchemas#145).
+_operational_flow_band(::Nothing, ::PSY.Component) = (min = -Inf, max = Inf)
+
+function _operational_flow_band(limit::PSY.OperationalFlowLimit, component::PSY.Component)
+    from_to = limit.from_to
+    to_from = limit.to_from
+    if (from_to.min > 0.0 && to_from.max > 0.0) || (to_from.min > 0.0 && from_to.max > 0.0)
+        error(
+            "$(typeof(component)) $(PSY.get_name(component)): operational_flow_limit " *
+            "$(limit) has a minimum flow in one direction and a nonzero maximum in the " *
+            "other, which is not one interval of flows.",
+        )
+    end
+    if to_from.max > 0.0
+        lower = -to_from.max
+    else
+        lower = from_to.min
+    end
+    if from_to.max > 0.0
+        upper = from_to.max
+    else
+        upper = -to_from.min
+    end
+    return (min = lower, max = upper)
+end
+
+# `band` capped by one end's `rating`. A band that lies outside the rating errors.
+function _cap_flow_band(band, rating::Float64, component::PSY.Component, end_label::String)
+    limits = (min = max(band.min, -rating), max = min(band.max, rating))
+    if limits.min > limits.max
+        error(
+            "$(typeof(component)) $(PSY.get_name(component)): operational flow band " *
+            "[$(band.min), $(band.max)] lies outside the $(end_label) end rating $(rating).",
+        )
+    end
+    return limits
+end
