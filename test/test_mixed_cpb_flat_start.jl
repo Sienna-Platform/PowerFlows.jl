@@ -4,19 +4,15 @@
 const MIXED_FS_PARITY_ATOL = 1e-7
 _mixed_fs_settings() = SolutionParameters(; validate_voltage_magnitudes = false)
 
-# Perturb the stored bus voltages of `sys` far from a flat 1∠0 start. Only the
-# *initial guess* changes: PQ |V|/θ and PV θ are not physical unknowns'
-# set-points, so the converged solution is identical to the unperturbed system.
-# This drives the base flat-start residual well past the LARGE_RESIDUAL gate so
-# the enhanced flat start path is exercised, mirroring the polar/rect approach.
-function _mixed_perturb!(sys::PSY.System; vm = 0.7, apq = -0.7, apv = 0.6)
+# Perturb the PQ bus voltage setpoints of `sys` far from a flat 1∠0 start. Only the
+# *initial guess* changes: PQ |V| is not a physical unknown's set-point, so the converged
+# solution is identical to the unperturbed system. The System stores no bus angles, so the
+# angle guess stays 0. This drives the base flat-start residual well past the LARGE_RESIDUAL
+# gate so the enhanced flat start path is exercised, mirroring the polar/rect approach.
+function _mixed_perturb!(sys::PSY.System; vm = 0.7)
     for b in PSY.get_components(PSY.ACBus, sys)
-        bt = PSY.get_bustype(b)
-        if bt == PSY.ACBusTypes.PQ
-            PSY.set_magnitude!(b, vm * u"CU")
-            PSY.set_angle!(b, apq)
-        elseif bt == PSY.ACBusTypes.PV
-            PSY.set_angle!(b, apv)
+        if PSY.get_bustype(b) == PSY.ACBusTypes.PQ
+            PSY.set_voltage_setpoint!(b, vm)
         end
     end
     return sys

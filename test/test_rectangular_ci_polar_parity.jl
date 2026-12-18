@@ -176,8 +176,8 @@ end
 # carrying a 0.1 pu constant-current load drifted 0.398 → 0.296 → 0.194 over three solves.
 function _pv_zip_drift_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_thermal_standard!(sys, b2, 0.5, 0.0)
     # 1.0 pu on the load's own 10 MVA device base = 0.1 pu at the 100 MVA system base.

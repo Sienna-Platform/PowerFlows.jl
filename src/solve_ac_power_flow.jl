@@ -44,8 +44,8 @@ _write_actuator!(circuit::PSY.TransformerCircuit, d::ControlledBranch{PhaseAngle
 
 Write solved discrete-control device settings onto the components of `system`. These are tap
 ratios and phase-shift angles on the owning `PSY.TransformerCircuit` (of either transformer
-arity), and switched shunt and FACTS settings on their devices. Do nothing when `data` has no
-controlled devices.
+arity), and switched shunt settings on their devices. A FACTS device has no field for its solved
+reactive output, so none is written. Do nothing when `data` has no controlled devices.
 
 This function writes onto the private copy of the system that the PSS/E exporter holds. It is
 internal to the PSS/E export. Do not call it on a user system: the system is an input to
@@ -75,28 +75,17 @@ function write_device_settings!(system::PSY.System, data)
             continue
         end
         if d.psse_convention
-            PSY.set_solved_admittance!(sa, d.current)
+            PSY.set_admittance_setting!(sa, d.current)
         else
             realizable = sum(d.block_n .* d.block_dB; init = 0.0)
             if abs(realizable - d.current) <= BOUNDS_TOLERANCE
                 PSY.set_number_engaged!(sa, copy(d.block_n))
-                PSY.set_solved_admittance!(sa, nothing)
+                PSY.set_admittance_setting!(sa, nothing)
             else
                 PSY.set_number_engaged!(sa, zeros(Int, length(d.block_n)))
-                PSY.set_solved_admittance!(sa, d.current)
+                PSY.set_admittance_setting!(sa, d.current)
             end
         end
-    end
-    for d in set.facts
-        fd = PSY.get_component(PSY.FACTSControlDevice, system, d.name)
-        if isnothing(fd)
-            @warn "write_device_settings!: FACTSControlDevice \"$(d.name)\" not found in \
-                the system; its solved reactive output was NOT written back."
-            continue
-        end
-        # Delivered reactive power Q = b·|V_local|² (MVA) at the device's own bus.
-        PSY.set_reactive_power_required!(
-            fd, delivered_q_mvar(d, data.bus_magnitude[d.bus_ix, 1]))
     end
     return
 end

@@ -17,8 +17,6 @@ function _irreducible_test_system()
         PSY.DiscreteControlledACBranch(;
             name = "switch_3_15",
             available = true,
-            active_power_flow = 0.0,
-            reactive_power_flow = 0.0,
             arc = PSY.Arc(; from = bus3, to = bus15),
             r = 0.0,
             x = 0.0,
@@ -34,8 +32,6 @@ function _irreducible_test_system()
             PSY.Line(;
                 name = name,
                 available = true,
-                active_power_flow = 0.0,
-                reactive_power_flow = 0.0,
                 arc = PSY.Arc(; from = from, to = to),
                 r = 0.01,
                 x = 0.1,

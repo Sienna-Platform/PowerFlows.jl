@@ -19,10 +19,16 @@ end
     @test LinearAlgebra.norm(R.Rv, Inf) < 1e-7
 end
 
-function _rect_lcc_verify(sys::System; label::String, perturbation::Float64 = 0.02)
+function _rect_lcc_verify(
+    sys::System;
+    label::String,
+    perturbation::Float64 = 0.02,
+    configure! = identity,
+)
     pf_r = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
         correct_bustypes = true, solution_parameters = _rect_lcc_settings())
     data = PF.PowerFlowData(pf_r, sys)
+    configure!(data)
     R = PF.ACRectangularCIResidual(data, 1)
     J = PF.ACRectangularCIJacobian(data, R, 1)
     x = Vector{Float64}(undef, length(R.Rv))
@@ -41,16 +47,15 @@ end
     # moderate extinction angle. This is the regime where rect's old
     # α-approximation Jacobian disagreed with the true-ϕ residual.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1)
     _add_simple_load!(sys, b2, 10, 5)
     _add_simple_load!(sys, b3, 60, 20)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     _add_simple_line!(sys, b1, b3, 5e-3, 5e-3, 1e-3)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     lcc = _add_simple_lcc!(sys, b2, b3, 0.05, 0.05, 0.08)
-    PSY.set_inverter_extinction_angle!(lcc, 1.0)   # well clear of ϕ-clamp
     _rect_lcc_verify(sys; label = "rect CI LCC nonzero-xc interior")
 end
 
@@ -60,16 +65,15 @@ end
     # rather than the rectifier side. Exercises the widened lcc_nz cache
     # (rows 21–24) for the rect formulation.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1)
     _add_simple_load!(sys, b2, 10, 5)
     _add_simple_load!(sys, b3, 60, 20)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     _add_simple_line!(sys, b1, b3, 5e-3, 5e-3, 1e-3)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     lcc = _add_simple_lcc!(sys, b2, b3, 0.05, 0.05, 0.08)
-    PSY.set_inverter_extinction_angle!(lcc, 1.0)   # interior, off the ϕ clamp
     PSY.set_power_transfer_setpoint!(lcc, -0.5 * u"CU")          # setpoint at inverter
     _rect_lcc_verify(sys; label = "rect CI LCC inverter-side setpoint")
 end
@@ -79,19 +83,18 @@ end
     # extinction angle pushes raw_i < -1 and clamps ϕ_i at π. Exercises the
     # sin(ϕ) → 0 boundary guards in the ∂ϕ helpers.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1)
     _add_simple_load!(sys, b2, 10, 5)
     _add_simple_load!(sys, b3, 60, 20)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     _add_simple_line!(sys, b1, b3, 5e-3, 5e-3, 1e-3)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     lcc = _add_simple_lcc!(sys, b2, b3, 0.05, 0.05, 0.20)
-    PSY.set_inverter_extinction_angle!(lcc, 0.1)
-    PSY.set_rectifier_delay_angle!(lcc, 0.1)
     _rect_lcc_verify(sys; label = "rect CI LCC inverter ϕ-clamp",
-        perturbation = 0.01)
+        perturbation = 0.01,
+        configure! = d -> _set_lcc_start_angles!(d; rectifier = 0.1, inverter = 0.1))
 end
 
 @testset "Rectangular CI LCC: asymptotic verification at REF and PV terminals" begin
@@ -99,9 +102,9 @@ end
     # PV bus, and the setpoint is on either side.
     for (from, to) in ((1, 2), (2, 1)), setpoint in (0.5, -0.5)
         sys = System(100.0)
-        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.05, 0.0)
-        b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1, 0.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.05)
+        b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1)
         _add_simple_load!(sys, b2, 10, 5)
         _add_simple_load!(sys, b3, 60, 20)
         _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
@@ -110,7 +113,6 @@ end
         _add_simple_thermal_standard!(sys, b2, 0.2, 0.0)
         terminals = (b1, b2)
         lcc = _add_simple_lcc!(sys, terminals[from], terminals[to], 0.05, 0.05, 0.08)
-        PSY.set_inverter_extinction_angle!(lcc, 1.0)
         PSY.set_power_transfer_setpoint!(lcc, setpoint * u"CU")
         _rect_lcc_verify(sys; label = "rect CI LCC $from→$to, setpoint $setpoint")
     end

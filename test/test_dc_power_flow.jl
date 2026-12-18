@@ -101,10 +101,9 @@ end
 
 @testset "DC power flow with an LCC" begin
     # DC holds the LCC at the schedule AC solves to (transfer_setpoint), so its terminal
-    # powers equal AC's. The stored active_power_flow is an output and must not size it.
+    # powers equal AC's.
     sys, lcc = simple_lcc_system()
     @assert get_base_power(sys, u"NU") == 100.0 "Test system base power changed."
-    set_active_power_flow!(lcc, 0.1 * u"SU")
     ac = PowerFlowData(ACPowerFlow(; correct_bustypes = true), sys)
     @test solve_power_flow!(ac)
     @test ac.lcc.arc_active_power_flow_from_to[1, 1] ≈

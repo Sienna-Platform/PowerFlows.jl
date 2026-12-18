@@ -325,7 +325,7 @@ function _converter_mtdc_system()
     sys = _build_mtdc_system()
     for (name, p) in (("ic2", 0.3), ("ic3", 0.2))
         ic = PSY.get_component(PSY.InterconnectingConverter, sys, name)
-        PSY.set_active_power!(ic, p * u"SU")
+        PSY.set_dc_power_setpoint!(ic, p * u"SU")
     end
     return sys
 end
@@ -399,7 +399,7 @@ end
     hvdc = PSY.TwoTerminalGenericHVDCLine(;
         name = "generic_hvdc_4_5",
         available = true,
-        active_power_flow = 0.3,
+        active_power_setpoint = 0.3,
         arc = PSY.Arc(PSY.get_bus(sys, 4), PSY.get_bus(sys, 5)),
         rating = 100.0,
         reactive_power_limits_from = (min = 0.0, max = 0.0),

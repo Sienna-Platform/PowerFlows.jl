@@ -11,7 +11,6 @@ _conv_ix_by_bus_number(dcn, number::Int) =
     )
     sys = _build_vsc_pq_system(;
         name = "vsc_results",
-        active_power_flow = 0.0,
         set_system_base = true,
     )
     data = PowerFlowData(pf, sys)
@@ -47,8 +46,13 @@ _conv_ix_by_bus_number(dcn, number::Int) =
     @test isfinite(Idc)
     i_base_ka = PF._vsc_current_base_ka(vsc, base)
     @test isapprox(
-        Idc,
-        -PF._vsc_pdc(dcn, cf, Vm_from, 1) / Vdc_from * i_base_ka;
+        PSY.get_reactive_power_setpoint_from(vsc, u"SU"),
+        dcn.q_c[cf, 1];
+        atol = 1e-6,
+    )
+    @test isapprox(
+        PSY.get_reactive_power_setpoint_to(vsc, u"SU"),
+        dcn.q_c[ct, 1];
         atol = 1e-6,
     )
     @test Idc > 0.0

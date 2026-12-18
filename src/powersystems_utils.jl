@@ -5,18 +5,18 @@ exports. Redirects to `PSY.get_reactive_power_limits` in all but special cases.
 get_reactive_power_limits_for_power_flow(gen::PSY.Device, units = u"SU") =
     PSY.get_reactive_power_limits(gen, units)
 
+_zero_if_nothing(x::Float64) = x
+_zero_if_nothing(::Nothing) = 0.0
+
 function get_reactive_power_limits_for_power_flow(
     gen::PSY.RenewableNonDispatch,
     units = u"SU",
 )
-    val = PSY.get_reactive_power(gen, units)
+    val = _zero_if_nothing(PSY.get_reactive_power_setpoint(gen, units))
     return (min = val, max = val)
 end
 
-function get_reactive_power_limits_for_power_flow(
-    gen::Union{PSY.Storage, PSY.HybridSystem},
-    units = u"SU",
-)
+function get_reactive_power_limits_for_power_flow(gen::PSY.Storage, units = u"SU")
     limits = PSY.get_reactive_power_limits(gen, units)
     isnothing(limits) && return (min = -Inf, max = Inf)  # TODO decide on proper behavior in this case
     return limits
@@ -43,7 +43,7 @@ function get_active_power_limits_for_power_flow(
     gen::PSY.RenewableNonDispatch,
     units = u"SU",
 )
-    val = PSY.get_active_power(gen, units)
+    val = _zero_if_nothing(PSY.get_active_power_setpoint(gen, units))
     return (min = val, max = val)
 end
 
@@ -51,35 +51,59 @@ get_active_power_limits_for_power_flow(gen::PSY.RenewableDispatch, units = u"SU"
     (min = 0.0, max = PSY.get_rating(gen, units))
 
 # TODO verify whether this is the correct behavior for Storage, (a) for redistribution and (b) for exporting
-get_active_power_limits_for_power_flow(
-    gen::Union{PSY.Storage, PSY.HybridSystem},
-    units = u"SU",
-) =
-    (
-        min = 0.0,
-        max = _output_active_power_max(PSY.get_output_active_power_limits(gen, units)),
+get_active_power_limits_for_power_flow(gen::PSY.Storage, units = u"SU") =
+    (min = 0.0, max = PSY.get_output_active_power_limits(gen, units).max)
+
+# A setpoint is the input; an unset one (`nothing`) defaults to 0.0 clamped into the limits.
+_setpoint_or_clamped(x::Float64, ::Any) = x
+_setpoint_or_clamped(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, limits.max)
+_setpoint_or_clamped(::Nothing, ::Nothing) = 0.0
+
+"""
+Return the active power input of an injector: its `active_power_setpoint`, or 0.0 clamped into
+its power flow limits when the setpoint is `nothing`.
+"""
+get_active_power_input(gen::PSY.StaticInjection, units = u"SU") =
+    _setpoint_or_clamped(
+        PSY.get_active_power_setpoint(gen, units),
+        get_active_power_limits_for_power_flow(gen, units),
     )
 
-# A HybridSystem without output limits is unbounded, like its missing reactive limits.
-_output_active_power_max(::Nothing) = Inf
-_output_active_power_max(limits) = limits.max
+# A synchronous condenser has no active power field.
+get_active_power_input(::PSY.SynchronousCondenser, units = u"SU") = 0.0
+
+# The DC side power of an `InterconnectingConverter` is its active power input.
+get_active_power_input(ic::PSY.InterconnectingConverter, units = u"SU") =
+    _setpoint_or_clamped(
+        PSY.get_dc_power_setpoint(ic, units),
+        PSY.get_active_power_limits(ic, units),
+    )
+
+"""
+Return the reactive power input of an injector: its `reactive_power_setpoint`, or 0.0 clamped
+into its power flow limits when the setpoint is `nothing`.
+"""
+get_reactive_power_input(gen::PSY.StaticInjection, units = u"SU") =
+    _setpoint_or_clamped(
+        PSY.get_reactive_power_setpoint(gen, units),
+        get_reactive_power_limits_for_power_flow(gen, units),
+    )
+
+set_active_power_input!(gen::PSY.StaticInjection, p::Float64) =
+    PSY.set_active_power_setpoint!(gen, p * u"SU")
+
+set_active_power_input!(ic::PSY.InterconnectingConverter, p::Float64) =
+    PSY.set_dc_power_setpoint!(ic, p * u"SU")
+
+set_reactive_power_input!(gen::PSY.StaticInjection, q::Float64) =
+    PSY.set_reactive_power_setpoint!(gen, q * u"SU")
 
 """
 Return the active and reactive power generation from a generator component.
-It's pg=0 as default for synchronous condensers since there's no field in the component for active power.
 """
-function get_active_and_reactive_power_from_generator(
-    gen::PSY.SynchronousCondenser,
-    units = u"SU",
-)
-    pg = 0.0
-    qg = PSY.get_reactive_power(gen, units)
-    return pg, qg
-end
-
 function get_active_and_reactive_power_from_generator(gen, units = u"SU")
-    pg = PSY.get_active_power(gen, units)
-    qg = PSY.get_reactive_power(gen, units)
+    pg = get_active_power_input(gen, units)
+    qg = get_reactive_power_input(gen, units)
     return pg, qg
 end
 
@@ -110,11 +134,27 @@ function can_be_PV(sys::System)
     for gen in PSY.get_available_components(PSY.Storage, sys)
         push!(pv_buses, PSY.get_number(PSY.get_bus(gen)))
     end
-    for hybrid in PSY.get_available_components(PSY.HybridSystem, sys)
-        push!(pv_buses, PSY.get_number(PSY.get_bus(hybrid)))
-    end
     return pv_buses
 end
+
+# The scheduled from→to DC flow of a line, from its setpoints.
+_hvdc_flow_input(hvdc::PSY.TwoTerminalGenericHVDCLine, units) =
+    PSY.get_active_power_setpoint(hvdc, units)
+
+_hvdc_flow_input(hvdc::PSY.TwoTerminalLCCLine, units) =
+    _zero_if_nothing(PSY.get_power_transfer_setpoint(hvdc, units))
+
+# The setpoints are AC-side injections (positive supplies the AC network), so the from→to flow
+# is minus the from order. With only a to order, the flow is that order; converter losses are
+# not undone.
+_vsc_flow_input(from::Float64, ::Any) = -from
+_vsc_flow_input(::Nothing, to::Float64) = to
+_vsc_flow_input(::Nothing, ::Nothing) = 0.0
+
+_hvdc_flow_input(hvdc::PSY.TwoTerminalVSCLine, units) = _vsc_flow_input(
+    PSY.get_dc_power_setpoint_from(hvdc, units),
+    PSY.get_dc_power_setpoint_to(hvdc, units),
+)
 
 error_if_reversed(::PSY.TwoTerminalHVDC, ::Float64) = nothing
 
@@ -122,7 +162,7 @@ function error_if_reversed(hvdc::PSY.TwoTerminalLCCLine, P_dc::Float64)
     P_dc < 0 && throw(
         ArgumentError(
             "Power flow in $(PSY.summary(hvdc)) is reversed: active power flow " *
-            "is $(PSY.get_active_power_flow(hvdc, u"NU")), negative. Please check your inputs.",
+            "is $(P_dc), negative. Please check your inputs.",
         ),
     )
 end
@@ -172,7 +212,7 @@ end
 
 # returns the tuple (P_dc, P_loss, flow_reversed), first two in natural units
 function hvdc_power_loss_natural_units(hvdc::PSY.TwoTerminalHVDC, sys_base::Float64)
-    P_dc = PSY.get_active_power_flow(hvdc, u"NU")
+    P_dc = _hvdc_flow_input(hvdc, u"NU")
     error_if_reversed(hvdc, P_dc)
     flow_reversed = P_dc < 0
     P_dc = abs(P_dc)
@@ -189,7 +229,7 @@ end
 
 # VSC lines have separate converter losses on each end
 function hvdc_power_loss_natural_units(hvdc::PSY.TwoTerminalVSCLine, sys_base::Float64)
-    P_dc = PSY.get_active_power_flow(hvdc, u"NU")
+    P_dc = _hvdc_flow_input(hvdc, u"NU")
     flow_reversed = P_dc < 0
     P_dc = abs(P_dc)
     # Sum losses from both converters

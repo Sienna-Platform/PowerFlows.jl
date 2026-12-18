@@ -118,8 +118,8 @@ end
                 available = true,
                 status = OperationalStates.ONLINE,
                 bus = get_bus(g1),
-                active_power = 0.1,
-                reactive_power = 0.1,
+                active_power_setpoint = 0.1,
+                reactive_power_setpoint = 0.1,
                 rating = 1.0,
                 active_power_limits = (min = 0.0, max = 1.0),
                 reactive_power_limits = (min = -1.0, max = 1.0),
@@ -158,7 +158,7 @@ end
                     sys,
                 ),
             )
-            set_active_power!(g, 20.0 * u"MW")
+            set_active_power_setpoint!(g, 20.0 * u"MW")
 
             pf = ACPowerFlow(; correct_bustypes = true)
             data = PowerFlowData(pf, sys)
@@ -310,7 +310,7 @@ end
                     sys,
                 ),
             )
-            set_active_power!(g, 20.0 * u"MW")
+            set_active_power_setpoint!(g, 20.0 * u"MW")
 
             pf = ACPowerFlow{ACSolver}(;
                 correct_bustypes = true,
@@ -358,8 +358,8 @@ end
                 available = true,
                 status = OperationalStates.ONLINE,
                 bus = get_bus(g1),
-                active_power = 0.1,
-                reactive_power = 0.05,
+                active_power_setpoint = 0.1,
+                reactive_power_setpoint = 0.05,
                 rating = 1.0,
                 active_power_limits = (min = 0.0, max = 0.8),
                 reactive_power_limits = (min = -1.0, max = 1.0),
@@ -383,7 +383,7 @@ end
                     sys,
                 ),
             )
-            set_active_power!(ref_gen, 20.0 * u"MW")
+            set_active_power_setpoint!(ref_gen, 20.0 * u"MW")
 
             pf = ACPowerFlow{ACSolver}(;
                 correct_bustypes = true,

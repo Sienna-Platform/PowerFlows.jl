@@ -37,12 +37,7 @@ function _calculate_fixed_admittance_powers(
     busIxToFAPower = Dict{Int64, Tuple{Float64, Float64}}()
     for l in PSY.get_available_components(PSY.FixedAdmittance, sys)
         _with_bus_ix(data, l) do bus_ix
-            Vm_squared =
-                if get_bus_type(data)[bus_ix, time_step] == PSY.ACBusTypes.PQ
-                    get_bus_magnitude(data)[bus_ix, time_step]^2
-                else # PV/REF bus, so V is known.
-                    PSY.get_magnitude(PSY.get_bus(l), u"CU")^2
-                end
+            Vm_squared = get_bus_magnitude(data)[bus_ix, time_step]^2
             sumSoFar = get(busIxToFAPower, bus_ix, (0.0, 0.0))
             y1, y2 = real(PSY.get_Y(l)), imag(PSY.get_Y(l))
             busIxToFAPower[bus_ix] =
@@ -79,7 +74,7 @@ function _assign_residual!(
         room <= BOUNDS_TOLERANCE && break
         d = devices[i]
         share = copysign(min(abs(remaining), room), residual)
-        set_power!(d, (get_power(d, u"SU") + share) * u"SU")
+        set_power!(d, get_power(d, u"SU") + share)
         remaining -= share
         isapprox(remaining, 0.0; atol = ISAPPROX_ZERO_TOLERANCE) && return
     end
@@ -87,7 +82,7 @@ function _assign_residual!(
     # with no room.
     device = argmax(d -> get_limits(d).max - get_limits(d).min, devices)
     set_point = get_power(device, u"SU") + remaining
-    set_power!(device, set_point * u"SU")
+    set_power!(device, set_point)
     limits = get_limits(device)
     if !(limits.min - BOUNDS_TOLERANCE <= set_point <= limits.max + BOUNDS_TOLERANCE)
         @warn "Bus $(PSY.get_name(bus)): $quantity residual $remaining exceeds the devices' " *
@@ -111,12 +106,12 @@ function _power_redistribution_ref(
     sources = filter(x -> x isa PSY.Source, collect(devices_))
     non_source_devices = filter(x -> typeof(x) !== PSY.Source, collect(devices_))
     if length(sources) > 0 && length(non_source_devices) > 0
-        P_gen -= sum(PSY.get_active_power.(sources, (u"SU",)))
+        P_gen -= sum(get_active_power_input.(sources, (u"SU",)))
         devices_ = setdiff(devices_, sources)
         @warn "Found sources and non-source devices at the same bus. Active power re-distribution is not well defined for this case. Source active power will remain unchanged and remaining active power will be re-distributed among non-source devices."
     elseif length(sources) > 1 && length(non_source_devices) == 0
-        Psources = sum(PSY.get_active_power.(sources, (u"SU",)))
-        Qsources = sum(PSY.get_reactive_power.(sources, (u"SU",)))
+        Psources = sum(get_active_power_input.(sources, (u"SU",)))
+        Qsources = sum(get_reactive_power_input.(sources, (u"SU",)))
         if isapprox(Psources, P_gen; atol = 0.001) &&
            isapprox(Qsources, Q_gen; atol = 0.001)
             @warn "Only sources found at reference bus --- no redistribution of active or reactive power will take place"
@@ -128,7 +123,7 @@ function _power_redistribution_ref(
     end
     if length(devices_) == 1
         device = first(devices_)
-        PSY.set_active_power!(device, P_gen * u"SU")
+        set_active_power_input!(device, P_gen)
         _reactive_power_redistribution_pv(sys, Q_gen, bus, max_iterations, bus_injectors)
         return
     elseif length(devices_) > 1
@@ -169,7 +164,7 @@ function _power_redistribution_ref(
             push!(units_at_limit, ix)
             @warn "Unit $(PSY.get_name(d)) set at the limit $(p_set_point). P_max = $(p_limits.max) P_min = $(p_limits.min)"
         end
-        PSY.set_active_power!(d, p_set_point * u"SU")
+        set_active_power_input!(d, p_set_point)
         p_residual -= p_set_point
     end
 
@@ -195,7 +190,7 @@ function _power_redistribution_ref(
                 ix ∈ units_at_limit && continue
                 p_limits = get_active_power_limits_for_power_flow(d)
                 part_factor = p_limits.max / free_capacity
-                current_p = PSY.get_active_power(d, u"SU")
+                current_p = get_active_power_input(d, u"SU")
                 p_target = p_residual * part_factor + current_p
                 p_set_point = clamp(p_target, p_limits.min, p_limits.max)
                 if (p_target >= p_limits.max - BOUNDS_TOLERANCE) ||
@@ -203,7 +198,7 @@ function _power_redistribution_ref(
                     push!(units_at_limit, ix)
                     @warn "Unit $(PSY.get_name(d)) set at the limit $(p_set_point). P_max = $(p_limits.max) P_min = $(p_limits.min)"
                 end
-                PSY.set_active_power!(d, p_set_point * u"SU")
+                set_active_power_input!(d, p_set_point)
                 reallocated_p += p_set_point - current_p
             end
             p_residual -= reallocated_p
@@ -217,8 +212,8 @@ function _power_redistribution_ref(
             _assign_residual!(
                 devices,
                 p_residual,
-                PSY.get_active_power,
-                PSY.set_active_power!,
+                get_active_power_input,
+                set_active_power_input!,
                 get_active_power_limits_for_power_flow,
                 bus,
                 "P",
@@ -242,11 +237,11 @@ function _reactive_power_redistribution_pv(
     sources = filter(x -> typeof(x) == PSY.Source, collect(devices_))
     non_source_devices = filter(x -> typeof(x) !== PSY.Source, collect(devices_))
     if length(sources) > 0 && length(non_source_devices) > 0
-        Q_gen -= sum(PSY.get_reactive_power.(sources, (u"SU",)))
+        Q_gen -= sum(get_reactive_power_input.(sources, (u"SU",)))
         devices_ = setdiff(devices_, sources)
         @warn "Found sources and non-source devices at the same bus. Reactive power re-distribution is not well defined for this case. Source reactive power will remain unchanged and remaining reactive power will be re-distributed among non-source devices."
     elseif length(sources) > 1 && length(non_source_devices) == 0
-        Qsources = sum(PSY.get_reactive_power.(sources, (u"SU",)))
+        Qsources = sum(get_reactive_power_input.(sources, (u"SU",)))
         if isapprox(Qsources, Q_gen; atol = 0.001)
             @warn "Only sources found at PV bus --- no redistribution of reactive power will take place"
             return
@@ -261,7 +256,7 @@ function _reactive_power_redistribution_pv(
         if !(q_limits.min - BOUNDS_TOLERANCE <= Q_gen <= q_limits.max + BOUNDS_TOLERANCE)
             @warn "Reactive power at ref bus is outside limits."
         end
-        PSY.set_reactive_power!(first(devices_), Q_gen * u"SU")
+        set_reactive_power_input!(first(devices_), Q_gen)
         return
     elseif length(devices_) > 1
         devices = sort(collect(devices_); by = x -> PSY.get_max_reactive_power(x, u"SU"))
@@ -271,7 +266,7 @@ function _reactive_power_redistribution_pv(
     total_active_power = 0.0
     for d in devices
         if PSY.get_available(d) && !isa(d, PSY.SynchronousCondenser)
-            total_active_power += PSY.get_active_power(d, u"SU")
+            total_active_power += get_active_power_input(d, u"SU")
         end
     end
 
@@ -280,7 +275,7 @@ function _reactive_power_redistribution_pv(
         sum_basepower = sum(PSY.get_base_power.(devices, (u"NU",)))
         for d in devices
             part_factor = PSY.get_base_power(d, u"NU") / sum_basepower
-            PSY.set_reactive_power!(d, Q_gen * part_factor * u"SU")
+            set_reactive_power_input!(d, Q_gen * part_factor)
         end
         return
     end
@@ -297,10 +292,10 @@ function _reactive_power_redistribution_pv(
             continue
         end
 
-        fraction = PSY.get_active_power(d, u"SU") / total_active_power
+        fraction = get_active_power_input(d, u"SU") / total_active_power
 
         if fraction == 0.0
-            PSY.set_reactive_power!(d, 0.0 * u"SU")
+            set_reactive_power_input!(d, 0.0)
             continue
         else
             @assert fraction > 0
@@ -315,7 +310,7 @@ function _reactive_power_redistribution_pv(
             @warn "Unit $(PSY.get_name(d)) set at the limit $(q_set_point). Q_max = $(q_limits.max) Q_min = $(q_limits.min)"
         end
 
-        PSY.set_reactive_power!(d, q_set_point * u"SU")
+        set_reactive_power_input!(d, q_set_point)
         q_residual -= q_set_point
     end
 
@@ -326,7 +321,7 @@ function _reactive_power_redistribution_pv(
                 @debug "At most one device not at the limit in Bus"
                 break
             end
-            removed_power = sum(PSY.get_active_power.(devices[units_at_limit], (u"SU",)))
+            removed_power = sum(get_active_power_input.(devices[units_at_limit], (u"SU",)))
             n_free = length(devices) - length(units_at_limit)
             reallocated_q = 0.0
             for (ix, d) in enumerate(devices)
@@ -335,7 +330,7 @@ function _reactive_power_redistribution_pv(
 
                 if removed_power < total_active_power
                     fraction =
-                        PSY.get_active_power(d, u"SU") /
+                        get_active_power_input(d, u"SU") /
                         (total_active_power - removed_power)
                 elseif isapprox(removed_power, total_active_power)
                     fraction = 1 / n_free
@@ -348,7 +343,7 @@ function _reactive_power_redistribution_pv(
                 else
                     PSY.InfrastructureSystems.@assert_op fraction > 0
                 end
-                current_q = PSY.get_reactive_power(d, u"SU")
+                current_q = get_reactive_power_input(d, u"SU")
                 q_frac = q_residual * fraction
                 q_set_point = clamp(q_frac + current_q, q_limits.min, q_limits.max)
                 # Assign new capacity based on the limits and the fraction
@@ -359,7 +354,7 @@ function _reactive_power_redistribution_pv(
                     @warn "Unit $(PSY.get_name(d)) set at the limit $(q_set_point). Q_max = $(q_limits.max) Q_min = $(q_limits.min)"
                 end
 
-                PSY.set_reactive_power!(d, q_set_point * u"SU")
+                set_reactive_power_input!(d, q_set_point)
             end
             q_residual -= reallocated_q
             if isapprox(q_residual, 0; atol = ISAPPROX_ZERO_TOLERANCE)
@@ -377,8 +372,8 @@ function _reactive_power_redistribution_pv(
         _assign_residual!(
             devices,
             q_residual,
-            PSY.get_reactive_power,
-            PSY.set_reactive_power!,
+            get_reactive_power_input,
+            set_reactive_power_input!,
             get_reactive_power_limits_for_power_flow,
             bus,
             "Q",
@@ -386,7 +381,7 @@ function _reactive_power_redistribution_pv(
     end
 
     @assert isapprox(
-        sum(PSY.get_reactive_power.(devices, (u"SU",))),
+        sum(get_reactive_power_input.(devices, (u"SU",))),
         Q_gen;
         atol = ISAPPROX_ZERO_TOLERANCE,
     )
@@ -1780,7 +1775,7 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
                 bus_injectors,
             )
         elseif bus_type == PSY.ACBusTypes.PV
-            # For PV bus, active and voltage are fixed; update reactive and angle
+            # For PV bus, active and voltage are fixed; update reactive
             Q_gen = data.bus_reactive_power_injections[bus_index, time_step]
             _reactive_power_redistribution_pv(
                 sys,
@@ -1789,12 +1784,9 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
                 DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
                 bus_injectors,
             )
-            PSY.set_angle!(bus, data.bus_angles[bus_index, time_step])
         elseif bus_type == PSY.ACBusTypes.PQ
-            # For PQ bus, active and reactive are fixed; update voltage and angle
-            Vm = data.bus_magnitude[bus_index, time_step]
-            PSY.set_magnitude!(bus, Vm * u"CU")
-            PSY.set_angle!(bus, data.bus_angles[bus_index, time_step])
+            # For PQ bus, active and reactive are fixed; update voltage
+            PSY.set_voltage_setpoint!(bus, data.bus_magnitude[bus_index, time_step])
             # if it used to be a PV bus, also set the Q value -- unless correct_bustypes
             # demoted it to PQ for having no available source, in which case there is no
             # device left to redistribute reactive power onto.
@@ -1803,7 +1795,7 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
                 Q_gen = data.bus_reactive_power_injections[bus_index, time_step]
                 _reactive_power_redistribution_pv(sys, Q_gen, bus,
                     DEFAULT_MAX_REDISTRIBUTION_ITERATIONS, bus_injectors)
-                # now both the Q and the Vm, Va are correct for this kind of buses
+                # now both the Q and the Vm are correct for this kind of buses
             end
         end
     end

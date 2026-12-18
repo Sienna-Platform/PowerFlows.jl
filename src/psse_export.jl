@@ -761,8 +761,8 @@ function write_to_buffers!(
             md["zone_mapping"][PSY.get_name(PSY.get_load_zone(bus))]
         end
         OWNER = PSSE_DEFAULT
-        VM = PSY.get_magnitude(bus, u"CU")
-        VA = rad2deg(PSY.get_angle(bus))
+        VM = _voltage_or_flat(PSY.get_voltage_setpoint(bus))
+        VA = 0.0
         NVHI = PSY.get_voltage_limits(bus, u"CU").max
         NVLO = PSY.get_voltage_limits(bus, u"CU").min
         EVHI = PSSE_DEFAULT
@@ -1089,8 +1089,8 @@ function _write_3w_transformer_record2!(
     X3_1 = _value_or_default(PSY.get_x_31(transformer, u"SU"), PSSE_DEFAULT)
     SBAS3_1 = _value_or_default(PSY.get_base_power_31(transformer), PSSE_DEFAULT)
     star_bus = PSY.get_star_bus(transformer)
-    VMSTAR = PSY.get_magnitude(star_bus, u"CU")
-    ANSTAR = rad2deg(PSY.get_angle(star_bus))
+    VMSTAR = _voltage_or_flat(PSY.get_voltage_setpoint(star_bus))
+    ANSTAR = 0.0
 
     @fastprintdelim_unroll(io, true, R1_2, X1_2, SBASE1_2, R2_3,
         X2_3, SBAS2_3, R3_1, X3_1, SBAS3_1, VMSTAR, ANSTAR
@@ -1255,7 +1255,7 @@ _psse_load_scale(::PSY.HydroPumpTurbine) = 0
 
 # The pump of a pump turbine is a constant power load. The turbine side is a generator record.
 _psse_get_load_data(exporter::PSSEExporter, pt::PSY.HydroPumpTurbine) = (
-    PSY.get_active_power_pump(pt, u"NU"),
+    PSY.get_active_power_pump_setpoint(pt, u"NU"),
     0.0,
     PSSE_DEFAULT,
     PSSE_DEFAULT,
@@ -1564,8 +1564,8 @@ function _make_gens_from_hvdc(
         available = PSY.get_available(hvdc_line) ? 1 : 0,
         status = PSY.OperationalStates.ONLINE,
         bus = bus,
-        active_power = active_power,
-        reactive_power = 0.0,
+        active_power_setpoint = active_power,
+        reactive_power_setpoint = 0.0,
         rating = rating,
         active_power_limits = active_power_limits,
         reactive_power_limits = reactive_power_limits,
@@ -1626,7 +1626,7 @@ function _update_gens_from_hvdc!(
             PSY.set_status!(gen, PSY.OperationalStates.OFFLINE)
         end
         gen.bus = bus
-        gen.active_power = PSY.get_active_power_flow(hvdc_line, u"SU")
+        gen.active_power_setpoint = PSY.get_active_power_setpoint(hvdc_line, u"SU")
         gen.rating = _hvdc_end_rating(hvdc_line, suffix)
         gen.active_power_limits = _hvdc_end_limits(hvdc_line, suffix)
         gen.reactive_power_limits = if suffix == "FR"
@@ -1680,7 +1680,7 @@ function _build_generator_list(exporter::PSSEExporter, md::OrderedDict{String, A
 
             gen_fr = _make_gens_from_hvdc(
                 hvdc_line, "FR", from_bus,
-                PSY.get_active_power_flow(hvdc_line, u"SU"),
+                PSY.get_active_power_setpoint(hvdc_line, u"SU"),
                 _hvdc_end_rating(hvdc_line, "FR"),
                 _hvdc_end_limits(hvdc_line, "FR"),
                 PSY.get_reactive_power_limits_from(hvdc_line, u"SU"),
@@ -1688,7 +1688,7 @@ function _build_generator_list(exporter::PSSEExporter, md::OrderedDict{String, A
             )
             gen_to = _make_gens_from_hvdc(
                 hvdc_line, "TO", to_bus,
-                PSY.get_active_power_flow(hvdc_line, u"SU"),
+                PSY.get_active_power_setpoint(hvdc_line, u"SU"),
                 _hvdc_end_rating(hvdc_line, "TO"),
                 _hvdc_end_limits(hvdc_line, "TO"),
                 PSY.get_reactive_power_limits_to(hvdc_line, u"SU"),
@@ -1805,7 +1805,7 @@ function write_to_buffers!(
         # Get common fields
         gen_bus = PSY.get_bus(generator)
         VS = _psse_voltage_setpoint(
-            PSY.get_voltage_setpoint(gen_bus), PSY.get_magnitude(gen_bus, u"CU"),
+            PSY.get_voltage_setpoint(gen_bus), 1.0,
         )
         MBASE = PSY.get_base_power(generator, u"NU")
         STAT = 0
@@ -2615,13 +2615,8 @@ function _vsc_export_dcset(
 )
     if side == :from
         dc_control = PSY.get_dc_control_from(vscline)
-        flow_sign = -1.0
     else
         dc_control = PSY.get_dc_control_to(vscline)
-        flow_sign = 1.0
-    end
-    if dc_control == PSY.VSCDCControlModes.DC_VOLTAGE_DROOP
-        return flow_sign * PSY.get_active_power_flow(vscline, u"SU") * base_power
     end
     if dc_control == PSY.VSCDCControlModes.DC_VOLTAGE
         dc_setpoint = _vsc_dc_voltage_setpoint(vscline, side)
@@ -2630,9 +2625,9 @@ function _vsc_export_dcset(
         return dc_setpoint * vdc_base
     end
     if side == :from
-        return PSY.get_dc_power_setpoint_from(vscline, u"NU")
+        return _zero_if_nothing(PSY.get_dc_power_setpoint_from(vscline, u"NU"))
     end
-    return PSY.get_dc_power_setpoint_to(vscline, u"NU")
+    return _zero_if_nothing(PSY.get_dc_power_setpoint_to(vscline, u"NU"))
 end
 
 function _vsc_dc_voltage_setpoint(vscline::PSY.TwoTerminalVSCLine, side::Symbol)
@@ -3119,7 +3114,7 @@ function write_to_buffers!(
         (md["facts_name_mapping"] = serialize_component_ids(facts_name_mapping))
 end
 
-# Total switched-shunt susceptance for BINIT: `solved_admittance` when the case was read in
+# Total switched-shunt susceptance for BINIT: `admittance_setting` when the case was read in
 # as solved, else the currently engaged blocks.
 _switched_shunt_binit(solved, engaged::Vector{Int}, y_increase::Vector{Complex{Float64}}) =
     imag(_switched_admittance(solved, engaged, y_increase))
@@ -3255,7 +3250,7 @@ function write_to_buffers!(
         RMIDNT = _psse_quote_string("")
         BINIT =
             _switched_shunt_binit(
-                PSY.get_solved_admittance(shunt),
+                PSY.get_admittance_setting(shunt),
                 PSY.get_number_engaged(shunt),
                 PSY.get_Y_increase(shunt),
             ) * base_power

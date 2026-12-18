@@ -62,9 +62,14 @@ end
     ) match_mode = :any min_level = Logging.Debug PF.solve_power_flow(tr_pf, sys)
 end
 
+# The System stores no bus angles, so a bad start is a PQ voltage at the upper cut-off, which
+# the flat start clamps to 1.2 p.u.
 function bad_x0!(sys::PSY.System)
     for comp in get_components(PSY.PowerLoad, sys)
-        set_angle!(PSY.get_bus(comp), 1.0)
+        bus = PSY.get_bus(comp)
+        if PSY.get_bustype(bus) == PSY.ACBusTypes.PQ
+            set_voltage_setpoint!(bus, 1.2)
+        end
     end
 end
 

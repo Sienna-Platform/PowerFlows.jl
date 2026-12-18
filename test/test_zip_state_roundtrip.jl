@@ -7,9 +7,9 @@ const ZIP_ROUNDTRIP_ATOL = 1e-7
 # ZIP fixtures only load REF/PQ buses, which is how the PV-slot bugs hid.
 function _build_zip_3bus_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.02, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.01, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.02)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.01)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-2, 1e-2)
     _add_simple_line!(sys, b2, b3, 5e-3, 5e-2, 1e-2)
     _add_simple_source!(sys, b1, 0.0, 0.0)
@@ -113,16 +113,15 @@ end
 # silently returning a partial answer.
 @testset "non-bus tail: update_data! and partition_state warn" begin
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1)
     _add_simple_load!(sys, b2, 10, 5)
     _add_simple_load!(sys, b3, 60, 20)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     _add_simple_line!(sys, b1, b3, 5e-3, 5e-3, 1e-3)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     lcc = _add_simple_lcc!(sys, b2, b3, 0.05, 0.05, 0.08)
-    PSY.set_inverter_extinction_angle!(lcc, 1.0)
 
     data = PowerFlowData(ACPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
     @test PF.solve_power_flow!(data)

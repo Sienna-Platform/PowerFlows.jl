@@ -167,9 +167,8 @@ end
         @test vm1 ≈ 1.06 atol = 1e-6
         @test va1 ≈ 0.0 atol = 1e-6
         @test vm2 ≈ 1.05 atol = 1e-6
-        @test va2 ≈ 0.05 atol = 1e-6
-        # The fixture is asymmetric (swing 2 leads by 0.05 rad, driving circulating
-        # flow), so assert net P > load rather than a per-swing split.
+        @test va2 ≈ 0.0 atol = 1e-6
+        # Assert net P > load rather than a per-swing split.
         p1 = bus_res[bus_res.bus_number .== 1, :P_gen][1]
         p2 = bus_res[bus_res.bus_number .== 2, :P_gen][1]
         @test p1 + p2 > 40.0

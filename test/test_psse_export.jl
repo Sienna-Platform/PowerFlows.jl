@@ -604,10 +604,11 @@ end
     PSY.add_component!(
         sys,
         PSY.TwoTerminalVSCLine(;
+            reactive_power_setpoint_from = 0.0,
+            reactive_power_setpoint_to = 0.0,
             name = "vsc_no_ext",
             available = true,
             arc = arc,
-            active_power_flow = 0.2,
             rating = 1.5,
             g = 40.0,
             ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
@@ -641,8 +642,8 @@ end
     # RMPCT, so the field is written blank — the exporter must not fall back to `ext`. FCREG/REMOT
     # come from the first-class `remote_regulated_bus` field.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b7 = _add_simple_bus!(sys, 7, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b7 = _add_simple_bus!(sys, 7, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_line!(sys, b1, b7, 0.01, 0.10, 0.0)
     PSY.set_voltage_setpoint!(b7, 1.0)
@@ -652,7 +653,6 @@ end
         bus = b1,
         control_mode = PSY.FACTSOperationModes.NML,
         remote_regulated_bus = b7,
-        reactive_power_required = 42.0,  # solved output; must NOT be written as RMPCT
         ext = Dict{String, Any}("RMPCT" => 55.0), input_basis = u"CU",  # stale ext; the exporter must ignore it
     )
     # `max_shunt_current` is stored in device base; the constructor kwarg takes a raw CU
@@ -687,8 +687,8 @@ end
     # MODSW/SWREM must survive export + reimport so parsed switched shunts keep
     # regulating instead of silently defaulting to FIXED (control_mode = 0).
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b7 = _add_simple_bus!(sys, 7, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b7 = _add_simple_bus!(sys, 7, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_line!(sys, b1, b7, 0.01, 0.10, 0.0)
     shunt = PSY.SwitchedAdmittance(;
@@ -717,7 +717,7 @@ end
 
 @testset "PSSE Exporter: v35 switched shunt Si is a 0/1 block status" begin
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
     shunt = PSY.SwitchedAdmittance(;
         name = "shunt_1",
         available = true,
@@ -741,8 +741,8 @@ end
     # `control_limits` in radians for those objectives. The exporter must write degrees, and
     # the raw file must NOT contain the stored radian values.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     arc = Arc(; from = b1, to = b2)
     tx = TwoWindingTransformer(;
@@ -878,18 +878,18 @@ end
     sys = System(100.0)
     b1 = ACBus(; input_basis = u"CU", number = 1, name = "b1", available = true,
         bustype = ACBusTypes.REF,
-        angle = 0.0, magnitude = 1.0, voltage_limits = (min = 0.0, max = 2.0),
+        voltage_setpoint = 1.0, voltage_limits = (min = 0.0, max = 2.0),
         base_voltage = 138.0,
     )
     b2 = ACBus(; input_basis = u"CU", number = 2, name = "b2", available = true,
         bustype = ACBusTypes.PV,
-        angle = 0.0, magnitude = 1.0, voltage_limits = (min = 0.0, max = 2.0),
+        voltage_setpoint = 1.0, voltage_limits = (min = 0.0, max = 2.0),
         base_voltage = 138.0,
     )
     add_component!(sys, b1)
     add_component!(sys, b2)
-    line = Line(; name = "L", available = true, active_power_flow = 0.0,
-        reactive_power_flow = 0.0, arc = Arc(; from = b1, to = b2), r = 0.01, x = 0.1,
+    line = Line(; name = "L", available = true,
+        arc = Arc(; from = b1, to = b2), r = 0.01, x = 0.1,
         b = (from = 0.0, to = 0.0), rating = 1.0,
         angle_limits = (min = -pi / 2, max = pi / 2), input_basis = u"CU")
     add_component!(sys, line)
@@ -928,7 +928,7 @@ end
     sys = System(100.0)
     b1 = ACBus(; input_basis = u"CU", number = 1, name = "b1", available = true,
         bustype = ACBusTypes.REF,
-        angle = 0.0, magnitude = 1.0, voltage_limits = (min = 0.0, max = 2.0),
+        voltage_setpoint = 1.0, voltage_limits = (min = 0.0, max = 2.0),
         base_voltage = 138.0,
     )
     add_component!(sys, b1)
@@ -1208,7 +1208,7 @@ end
     hvdc = TwoTerminalGenericHVDCLine(;
         name = "hvdc_1_2",
         available = true,
-        active_power_flow = 30.0,
+        active_power_setpoint = 30.0,
         arc = Arc(b1, b2),
         rating = 100.0,
         reactive_power_limits_from = (min = 0.0, max = 0.0),
@@ -1242,8 +1242,8 @@ end
                 sys2,
             ),
         )
-    @test PSY.get_active_power(gen_from, u"SU") ≈ P_from
-    @test PSY.get_active_power(gen_to, u"SU") ≈ P_to
+    @test PSY.get_active_power_setpoint(gen_from, u"SU") ≈ P_from
+    @test PSY.get_active_power_setpoint(gen_to, u"SU") ≈ P_to
 end
 
 function _generic_hvdc_ofl_system(operational_flow_limit, active_power_flow)
@@ -1367,6 +1367,7 @@ end
     PSY.set_rated_dc_voltage!(vsc, 300.0)
     PSY.set_dc_voltage_setpoint_from!(vsc, 1.0)
     PSY.set_dc_control_to!(vsc, PSY.VSCDCControlModes.DC_VOLTAGE_DROOP)
+    PSY.set_dc_power_setpoint_to!(vsc, 0.2 * u"SU")
 
     export_location = joinpath(test_psse_export_dir, "v35", "vsc_droop_dcset")
     exporter = PSSEExporter(sys, :v35, export_location; overwrite = true)
@@ -1391,8 +1392,6 @@ function _single_switch_system(branch_type, rating, rating_b, rating_c)
     sw = DiscreteControlledACBranch(;
         name = "sw_1_2",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = arc,
         r = 0.001,
         x = 0.01,

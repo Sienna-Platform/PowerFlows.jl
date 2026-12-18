@@ -63,7 +63,7 @@ end
     sys, _ = simple_lcc_system()
     b2 = PSY.get_component(ACBus, sys, "bus_2")
     PSY.set_bustype!(b2, ACBusTypes.PV)
-    PSY.set_magnitude!(b2, 1.05 * u"CU")
+    PSY.set_voltage_setpoint!(b2, 1.05)
     _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
     nrm = _mixed_lcc_residual_norm(sys)
     @test nrm < 1e-6

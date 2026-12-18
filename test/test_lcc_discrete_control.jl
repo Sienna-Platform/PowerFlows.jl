@@ -126,19 +126,15 @@ _parity(x, y; atol = LCC_PARITY_ATOL) = all(isapprox.(x, y; atol = atol))
 
 """Rebuild the fixture with both controlled devices hard-locked at the settings `results`
 reports for time step `ts`, so it can be solved with control off. The shunt locks through its
-own `solved_admittance`; the FACTS device needs a `FixedAdmittance` because its Q is
+own `admittance_setting`; the FACTS device needs a `FixedAdmittance` because its Q is
 reporting-only."""
 function build_locked_twin(results, ts::Int)
     step_results = results[results.time_step .== ts, :]
     shunt_final = only(step_results.final[step_results.family .== "SwitchedAdmittance"])
     facts_b = only(step_results.final[step_results.family .== "FACTSControlDevice"])
-    facts_q =
-        only(step_results.delivered_q_mvar[step_results.family .== "FACTSControlDevice"])
     sys = build_lcc_control_system()
     sa = get_component(SwitchedAdmittance, sys, "ctrl_shunt_101")
-    set_solved_admittance!(sa, shunt_final)
-    set_reactive_power_required!(
-        get_component(FACTSControlDevice, sys, "ctrl_facts_101"), facts_q)
+    set_admittance_setting!(sa, shunt_final)
     add_component!(
         sys,
         FixedAdmittance(;

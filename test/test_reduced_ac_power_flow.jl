@@ -1,8 +1,3 @@
-# Select three-winding windings out of the merged direct branch map by dispatch; the house
-# rule forbids an `isa` gate even in tests.
-_is_3wt_winding(::PNM.ThreeWindingTransformerCircuit) = true
-_is_3wt_winding(::PSY.ACTransmission) = false
-
 const UNSUPPORTED =
     Set(
         [
@@ -276,12 +271,12 @@ end
     # (no in-service branch → excluded from the reduced Ybus, no merge representative). Its
     # withdrawal must be skipped, not KeyError in the device-bus lookup.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
-    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 1.0, 0.0)
+    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 1.0)
     _add_simple_load!(sys, biso, 5, 2)
     pf = PF.ACPowerFlow{NewtonRaphsonACPowerFlow}(; correct_bustypes = false)
     data = PF.PowerFlowData(pf, sys)   # must not throw (isolated-bus load skipped)
@@ -293,12 +288,12 @@ end
     # PNM leaves both the bus and its shunt out of the Ybus, so the shunt's withdrawal must be
     # skipped when results are written, not KeyError in the bus lookup.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
-    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 1.0, 0.0)
+    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 1.0)
     y2 = 0.01 + 0.05im
     add_component!(sys, FixedAdmittance(; name = "sh2", available = true, bus = b2, Y = y2))
     add_component!(sys,
@@ -318,34 +313,33 @@ end
     # `update_exporter!` writes the solution back through `update_system!`, which must skip
     # the ISOLATED bus (removed by PNM) and leave its fields unchanged.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     # A second live island with its own REF: each REF's slack must reach its own source.
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.REF, 230, 1.0, 0.0)
-    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.REF, 230, 1.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b3, 0.0, 0.0)
     _add_simple_load!(sys, b4, 50, 20)
     _add_simple_line!(sys, b3, b4, 5e-3, 5e-3, 1e-3)
-    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 0.97, 0.1)
+    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 0.97)
     pf = PF.ACPowerFlow{NewtonRaphsonACPowerFlow}()
     exporter = PSSEExporter(sys, :v33, mktempdir())
     data = PF.PowerFlowData(pf, sys)
     @test PF.solve_power_flow!(data)
     update_exporter!(exporter, data)
     biso_exported = get_component(ACBus, exporter.system, "bus_99")
-    @test get_magnitude(biso_exported, u"CU") == 0.97
-    @test get_angle(biso_exported) == 0.1
+    @test get_voltage_setpoint(biso_exported) == 0.97
     b2_exported = get_component(ACBus, exporter.system, "bus_2")
-    @test get_magnitude(b2_exported, u"CU") ≈
+    @test get_voltage_setpoint(b2_exported) ≈
           PF.get_bus_magnitude(data)[PF.get_bus_lookup(data)[2], 1]
     for n in (1, 3)
         src = get_component(Source, exporter.system, "source_$n")
         p_ref = PF.get_bus_active_power_injections(data)[PF.get_bus_lookup(data)[n], 1]
         @test p_ref > 0.0
-        @test get_active_power(src, u"SU") ≈ p_ref
+        @test get_active_power_setpoint(src, u"SU") ≈ p_ref
     end
 end
 
@@ -353,9 +347,9 @@ end
     # Writing the node's solution back once per member bus is not supported yet (#564), so
     # `update_system!` names the merge instead of failing on the bus lookup.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_load!(sys, b3, 10, 5)
@@ -380,12 +374,12 @@ end
 # recurse through both aggregate kinds.
 function _sibling_degree_two_chains_sys()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b5 = _add_simple_bus!(sys, 5, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b6 = _add_simple_bus!(sys, 6, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
+    b5 = _add_simple_bus!(sys, 5, ACBusTypes.PQ, 230, 1.0)
+    b6 = _add_simple_bus!(sys, 6, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_line!(sys, b1, b2, 0.01, 0.05, 0.002)
     # Chain 2-3-5 and chain 2-4-5: buses 3 and 4 are the only degree-two buses.
@@ -457,7 +451,7 @@ function _zir_merge_test_sys(lines, nbus)
     for n in 1:nbus
         b = ACBus(; input_basis = u"CU", number = n, name = "zbus_$n", available = true,
             bustype = n == 1 ? ACBusTypes.REF : ACBusTypes.PQ,
-            angle = 0.0, magnitude = 1.0, voltage_limits = (min = 0.9, max = 1.1),
+            voltage_setpoint = 1.0, voltage_limits = (min = 0.9, max = 1.1),
             base_voltage = 230.0)
         add_component!(sys, b)
         buses[n] = b
@@ -468,7 +462,7 @@ function _zir_merge_test_sys(lines, nbus)
         add_component!(
             sys,
             Line(; name = name, available = true,
-                active_power_flow = 0.0, reactive_power_flow = 0.0, arc = arc, r = r, x = x,
+                arc = arc, r = r, x = x,
                 b = (from = 0.0, to = 0.0), rating = 4.0,
                 angle_limits = (min = -pi, max = pi), input_basis = u"CU"),
         )
@@ -482,8 +476,8 @@ function _zir_merge_test_sys(lines, nbus)
     add_component!(
         sys,
         ThermalStandard(; name = "zgen1", available = true,
-            status = OperationalStates.ONLINE, bus = buses[1], active_power = 1.05,
-            reactive_power = 0.25, rating = 5.0,
+            status = OperationalStates.ONLINE, bus = buses[1], active_power_setpoint = 1.05,
+            reactive_power_setpoint = 0.25, rating = 5.0,
             active_power_limits = (min = 0.0, max = 5.0),
             reactive_power_limits = (min = -5.0, max = 5.0), ramp_limits = nothing,
             operation_cost = ThermalGenerationCost(nothing), base_power = 100.0,

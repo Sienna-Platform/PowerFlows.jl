@@ -16,8 +16,12 @@ function _find_tie(ties::Vector{PF.AreaTie}, fix::Int, tix::Int)
     )
 end
 
-_set_slack!(sys, bus_name) =
-    PSY.set_bustype!(PSY.get_component(PSY.ACBus, sys, bus_name), PSY.ACBusTypes.SLACK)
+function _set_slack!(sys, bus_name)
+    bus = PSY.get_component(PSY.ACBus, sys, bus_name)
+    PSY.set_bustype!(bus, PSY.ACBusTypes.SLACK)
+    PSY.set_voltage_setpoint!(bus, 1.0)
+    return
+end
 
 function _set_schedule!(sys, area_name::String, value::Float64)
     PSY.set_scheduled_net_interchange!(
@@ -39,8 +43,8 @@ function _three_area_transfer_fixture(; slack_area3::Bool = true)
         available = true,
         status = PSY.OperationalStates.ONLINE,
         bus = bus9,
-        active_power = 0.1,
-        reactive_power = 0.0,
+        active_power_setpoint = 0.1,
+        reactive_power_setpoint = 0.0,
         rating = 1.0,
         active_power_limits = (min = 0.0, max = 1.0),
         reactive_power_limits = (min = -1.0, max = 1.0),
@@ -102,6 +106,35 @@ end
 # --- jacobian (test_jacobian, test_rectangular_ci_jacobian, test_mixed_cpb_power_flow,
 # test_rectangular_ci_power_flow) ---
 
+# The System stores no solved state, so a "start at the polar solution" test copies it from a polar `PowerFlowData` into a fresh one.
+function _start_at_solution!(data::PF.PowerFlowData, solved::PF.PowerFlowData)
+    data.bus_magnitude .= solved.bus_magnitude
+    data.bus_angles .= solved.bus_angles
+    data.bus_active_power_injections .= solved.bus_active_power_injections
+    data.bus_reactive_power_injections .= solved.bus_reactive_power_injections
+    for side in (:rectifier, :inverter)
+        c = getfield(data.lcc, side)
+        s = getfield(solved.lcc, side)
+        c.tap .= s.tap
+        c.thyristor_angle .= s.thyristor_angle
+        c.phi .= s.phi
+    end
+    data.lcc.i_dc .= solved.lcc.i_dc
+    return data
+end
+
+"""Set the LCC firing-angle start values of `data`. The System stores no firing angles, so
+the data starts at the middle of each limit band."""
+function _set_lcc_start_angles!(
+    data::PF.PowerFlowData;
+    rectifier::Float64,
+    inverter::Float64,
+)
+    data.lcc.rectifier.thyristor_angle .= rectifier
+    data.lcc.inverter.thyristor_angle .= inverter
+    return
+end
+
 function verify_jacobian(
     sys::PSY.System;
     pf::PF.ACPowerFlow = PF.ACPowerFlow{NewtonRaphsonACPowerFlow}(;
@@ -110,8 +143,10 @@ function verify_jacobian(
     label::String = "",
     perturbation::Float64 = 0.02,
     seed::Int = 42,
+    configure! = identity,
 )
     data = PF.PowerFlowData(pf, sys)
+    configure!(data)
     time_step = 1
     residual = PF.ACPowerFlowResidual(data, time_step)
     J = PF.ACPowerFlowJacobian(data, residual, time_step)
@@ -135,9 +170,9 @@ end
 # second swing has a nonzero fixed angle so the check exercises real off-diagonal ∂P/∂θ terms.
 function _two_swing_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.06, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.REF, 230, 1.05, 0.05)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.06)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.REF, 230, 1.05)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_source!(sys, b2, 0.0, 0.0)
     _add_simple_load!(sys, b3, 40, 15)
@@ -292,9 +327,9 @@ end
 
 function _two_swing_mixed_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.06, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.REF, 230, 1.05, 0.05)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.06)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.REF, 230, 1.05)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_source!(sys, b2, 0.0, 0.0)
     _add_simple_load!(sys, b3, 40, 15)
@@ -373,8 +408,8 @@ function _build_zip_2bus_system(;
     zip_on_ref::Bool = false,
 )
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     zip_bus = zip_on_ref ? b1 : b2
@@ -399,9 +434,9 @@ end
 
 function _rect_two_swing_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230, 1.06, 0.0)
-    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.REF, 230, 1.05, 0.05)
-    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230, 1.06)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.REF, 230, 1.05)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_source!(sys, b2, 0.0, 0.0)
     _add_simple_load!(sys, b3, 40, 15)
@@ -423,10 +458,11 @@ function _build_vsc_system(; g = 1 / 32.0, rated_dc_voltage = 400.0)
     to_bus = buses[4]
     arc = _get_or_make_arc(sys, from_bus, to_bus)
     vsc = PSY.TwoTerminalVSCLine(;
+        reactive_power_setpoint_from = 0.0,
+        reactive_power_setpoint_to = 0.0,
         name = "vsc_test",
         available = true,
         arc = arc,
-        active_power_flow = 0.5,
         rating = 1.0,
         g = g,
         # from converter: DC-voltage control (DC slack), no AC-voltage control
@@ -466,7 +502,6 @@ function _vsc_system_pv_terminal(; g = 1 / 36.0, rated_dc_voltage = 400.0)
         name = "vsc_pv",
         available = true,
         arc = arc,
-        active_power_flow = 0.3,
         rating = 2.0,
         g = g,
         dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
@@ -474,12 +509,12 @@ function _vsc_system_pv_terminal(; g = 1 / 36.0, rated_dc_voltage = 400.0)
         power_factor_setpoint_from = 1.0,
         dc_voltage_setpoint_from = 1.03,
         rated_dc_voltage = rated_dc_voltage,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         power_factor_setpoint_to = 1.0,
         dc_power_setpoint_to = 0.35,
-        reactive_power_to = 0.05,
+        reactive_power_setpoint_to = 0.05,
         converter_loss_to = PSY.LossCurve(
             PSY.QuadraticCurve(0.01, 0.02, 0.005),
             PSY.NaturalUnit(),
@@ -530,13 +565,13 @@ end
 function _make_two_island_system()
     sys = System(100.0)
 
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.05, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.05)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
 
-    b4 = _add_simple_bus!(sys, 4, ACBusTypes.REF, 230, 1.02, 0.0)
-    b5 = _add_simple_bus!(sys, 5, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b6 = _add_simple_bus!(sys, 6, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.REF, 230, 1.02)
+    b5 = _add_simple_bus!(sys, 5, ACBusTypes.PQ, 230, 1.0)
+    b6 = _add_simple_bus!(sys, 6, ACBusTypes.PQ, 230, 1.0)
 
     _add_simple_source!(sys, b1, 0.5, 0.1)
     _add_simple_source!(sys, b4, 0.4, 0.08)

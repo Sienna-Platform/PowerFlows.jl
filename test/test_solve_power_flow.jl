@@ -216,7 +216,7 @@ end
 
 function test_ac_multiple_sources_at_ref(ACSolver)
     sys = System(100.0)
-    b = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
+    b = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
 
     #Test two sources with equal and opposite P and Q
     s1 = _add_simple_source!(sys, b, 0.5, 0.1)
@@ -242,8 +242,8 @@ end
 
 function test_ac_multiple_sources_at_pv(ACSolver)
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.1)
 
     l = _add_simple_line!(sys, b1, b2, 1e-3, 1e-3, 0.0)
 
@@ -275,7 +275,7 @@ end
 function test_ac_source_and_non_source_at_ref(ACSolver)
     sys = System(100.0)
 
-    b = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
+    b = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
 
     #Test two sources with equal and opposite P and Q
     s1 = _add_simple_source!(sys, b, 0.5, 0.1)
@@ -297,8 +297,8 @@ end
 function test_ac_source_and_non_source_at_pv(ACSolver)
     sys = System(100.0)
 
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.1)
     l = _add_simple_line!(sys, b1, b2, 1e-3, 1e-3, 0.0)
 
     #Test two sources with equal and opposite P and Q
@@ -516,8 +516,8 @@ end
 
 @testset "Test ZIP loads: constant current" begin
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
     l = _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     s1 = _add_simple_source!(sys, b1, 0.0, 0.0)
     lc = _add_simple_zip_load!(
@@ -568,8 +568,8 @@ end
 
 @testset "Test ZIP loads: constant impedance" begin
     sys = System(100.0)
-    b_1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b_1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
     l = _add_simple_line!(sys, b_1, b2, 5e-3, 5e-3, 1e-3)
     s1 = _add_simple_source!(sys, b_1, 0.0, 0.0)
     lz = _add_simple_zip_load!(
@@ -643,8 +643,8 @@ end
 
 @testset "Test phase shift in transformers" begin
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 110, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 110, 1.1)
 
     _add_simple_source!(sys, b1, 0.0, 0.0)
 
@@ -678,8 +678,8 @@ end
 
 @testset "Test SwitchedAdmittance" begin
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
     l = _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     s1 = _add_simple_source!(sys, b1, 0.0, 0.0)
 
@@ -941,8 +941,9 @@ end
     foreach(test_ac_arc_angle_differences, AC_SOLVERS_TO_TEST)
 end
 
-# c_sys5_hybrid: every source is a HybridSystem, and REF bus 4 (nodeD) hosts one.
-@testset "HybridSystem buses solve as PV/REF" begin
+# c_sys5_hybrid: every source is a member of a HybridPowerPlant, and REF bus 4 (nodeD)
+# hosts one plant. The members inject as the ordinary components they are.
+@testset "HybridPowerPlant member buses solve as PV/REF" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys5_hybrid"; add_forecasts = false)
     ybus = PNM.Ybus(sys)
     ybus_lookup = PNM.get_bus_lookup(ybus)
@@ -953,7 +954,7 @@ end
             sign = -1.0
         end
         s_set[ybus_lookup[get_number(get_bus(d))]] +=
-            sign * (get_active_power(d, u"SU") + im * get_reactive_power(d, u"SU"))
+            sign * (_input_active_power(d) + im * _input_reactive_power(d))
     end
     for F in (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
         data = PowerFlowData(F{NewtonRaphsonACPowerFlow}(; correct_bustypes = true), sys)
