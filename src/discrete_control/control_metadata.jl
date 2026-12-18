@@ -261,7 +261,7 @@ _actuator_state(::TapRatio, adm) = (value = adm.tap, fixed = adm.shift)
 _actuator_state(::PhaseAngle, adm) = (value = adm.shift, fixed = adm.tap)
 
 # Susceptance model of a switched shunt. `SwitchedAdmittance` has no fixed base admittance:
-# total is `number_engaged .* Y_increase`, unless `solved_admittance` is set, in which case
+# total is `number_engaged .* Y_increase`, unless `admittance_setting` is set, in which case
 # that value is the effective admittance directly (PSS/E BINIT, a case read in as solved).
 _solved_flag(::Nothing) = false
 _solved_flag(::Float64) = true
@@ -359,7 +359,7 @@ function build_controlled_device_set(
             PSY.get_voltage_limits(sa), "SwitchedAdmittance $name", :voltage_limits)
         vset = (lims.min + lims.max) / 2.0
         _validate_vset("ControlledSwitchedShunt", name, vset) || continue
-        solved = PSY.get_solved_admittance(sa)
+        solved = PSY.get_admittance_setting(sa)
         steps = PSY.get_number_of_steps(sa)
         y_increase = PSY.get_Y_increase(sa)
         dB = imag.(y_increase)
@@ -399,6 +399,10 @@ function build_controlled_device_set(
     capture_tap_baseline!(set, ybus)
     return set
 end
+
+_transformer_type(branch::PSY.ACTransmission) = typeof(branch)
+_transformer_type(winding::PNM.ThreeWindingTransformerCircuit) =
+    typeof(PNM.get_transformer(winding))
 
 # Enroll one regulating circuit into its device group. Any data problem de-enrolls the circuit
 # with a `@warn`; it stays at its current setting.
@@ -473,6 +477,7 @@ function _enroll_circuit!(
             start.value,   # current
             device_name,
             circuit_index,
+            _transformer_type(branch),
         ),
     )
     return

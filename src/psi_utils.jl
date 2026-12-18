@@ -60,7 +60,7 @@ contributes_reactive_power(::Union{PSY.StandardLoad, PSY.InterruptibleStandardLo
 # interconnecting converters do not support reactive power
 contributes_reactive_power(::PSY.InterconnectingConverter) = false
 contributes_reactive_power(::PSY.ExponentialLoad) = false
-# not fully supported yet.
+# not fully supported yet: a FACTS device has no reactive power input field.
 contributes_reactive_power(::PSY.FACTSControlDevice) = false
 # loads withdraw reactive power
 reactive_power_contribution_type(::PSY.ElectricLoad) = PowerContributionType.WITHDRAWAL

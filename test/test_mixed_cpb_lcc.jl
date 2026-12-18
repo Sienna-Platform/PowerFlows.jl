@@ -15,12 +15,14 @@ function _mixed_lcc_residual_norm(
         correct_bustypes = correct_bustypes,
         solution_parameters = _mixed_lcc_settings(),
     )
-    @test PF.solve_and_store_power_flow!(pf_polar, sys)
+    solved = PF.PowerFlowData(pf_polar, sys)
+    @test solve_power_flow!(solved)
     pf_mixed = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(;
         correct_bustypes = correct_bustypes,
         solution_parameters = _mixed_lcc_settings(),
     )
     data = PF.PowerFlowData(pf_mixed, sys)
+    _start_at_solution!(data, solved)
     R = PF.ACMixedCPBResidual(data, 1)
     x = Vector{Float64}(undef, length(R.Rv))
     PF.mixed_initial_state!(x, data, R.bus_state_offset, 1)
@@ -61,7 +63,7 @@ end
     sys, _ = simple_lcc_system()
     b2 = PSY.get_component(ACBus, sys, "bus_2")
     PSY.set_bustype!(b2, ACBusTypes.PV)
-    PSY.set_magnitude!(b2, 1.05 * u"CU")
+    PSY.set_voltage_setpoint!(b2, 1.05)
     _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
     nrm = _mixed_lcc_residual_norm(sys)
     @test nrm < 1e-6

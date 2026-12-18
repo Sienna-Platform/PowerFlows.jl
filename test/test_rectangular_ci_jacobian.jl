@@ -37,8 +37,8 @@
 
     @testset "ZIP constant-current load at perturbed state" begin
         sys = System(100.0)
-        b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230, 1.1, 0.0)
-        b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230, 1.1, 0.0)
+        b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230, 1.1)
+        b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230, 1.1)
         _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
         _add_simple_source!(sys, b1, 0.0, 0.0)
         _add_simple_zip_load!(

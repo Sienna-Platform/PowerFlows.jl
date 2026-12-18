@@ -44,9 +44,9 @@ constant-impedance (`∝ |V|²`) terms are distinguishable from the constant-pow
 term. Used to pin `update_state!` / `update_data!` against issue #431."""
 function _zip_state_indexing_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0, 1.02, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230.0, 1.03, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230.0, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0, 1.02)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230.0, 1.03)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230.0, 1.0)
     _add_simple_line!(sys, b1, b2, 0.01, 0.08, 0.0)
     _add_simple_line!(sys, b2, b3, 0.01, 0.08, 0.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)

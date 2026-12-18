@@ -1,8 +1,3 @@
-# Select three-winding windings out of the merged direct branch map by dispatch; the house
-# rule forbids an `isa` gate even in tests.
-_is_3wt_winding(::PNM.ThreeWindingTransformerCircuit) = true
-_is_3wt_winding(::PSY.ACTransmission) = false
-
 const UNSUPPORTED =
     Set(
         [
@@ -99,62 +94,8 @@ end
             end
             @assert !isempty(PSY.get_components(PSY.ThreeWindingTransformer, sys))
             if supported
-                arc_flows = results["flow_results"]
-                # Look up 3WT winding flows by bus_from/bus_to (arc endpoints).
-                # The branch index exists because the matrix exists; no populate step.
-                temp_catalog = PNM.get_branch_catalog(
-                    PNM.Ybus(sys; network_reductions = deepcopy(v)))
-                test_trf =
-                    first(collect(PSY.get_components(PSY.ThreeWindingTransformer, sys)))
-                trf_arc_flows = zeros(ComplexF32, 3)
-                # 3WT circuits share the direct branch map with ordinary branches, so gate on
-                # a dispatched predicate rather than a type check.
-                for (arc, winding) in
-                    PNM.get_direct_branch_map(PNM.get_network_reduction_data(temp_catalog))
-                    _is_3wt_winding(winding) || continue
-                    PNM.get_transformer(winding) !== test_trf && continue
-                    wnum = PNM.get_winding_number(winding)
-                    ix =
-                        (arc_flows[!, "bus_from"] .== arc[1]) .&
-                        (arc_flows[!, "bus_to"] .== arc[2])
-                    @assert sum(ix) > 0 "could not find arc ($arc) in results dataframe"
-                    trf_arc_flows[wnum] =
-                        sum(arc_flows[ix, "P_from_to"]) +
-                        im * sum(arc_flows[ix, "Q_from_to"])
-                end
+                @test !isempty(results["flow_results"])
                 @test solve_and_store_power_flow!(pf, sys)
-                base_power = PSY.get_base_power(sys, u"NU")
-                # check that transformer bus-to-star entries are there.
-                @test isapprox(
-                    PSY.get_active_power_flow(PSY.get_circuits(test_trf)[1], u"SU"),
-                    real(trf_arc_flows[1]) / base_power;
-                    atol = 1e-5,
-                )
-                @test isapprox(
-                    PSY.get_reactive_power_flow(PSY.get_circuits(test_trf)[1], u"SU"),
-                    imag(trf_arc_flows[1]) / base_power;
-                    atol = 1e-5,
-                )
-                @test isapprox(
-                    PSY.get_active_power_flow(PSY.get_circuits(test_trf)[2], u"SU"),
-                    real(trf_arc_flows[2]) / base_power;
-                    atol = 1e-5,
-                )
-                @test isapprox(
-                    PSY.get_reactive_power_flow(PSY.get_circuits(test_trf)[2], u"SU"),
-                    imag(trf_arc_flows[2]) / base_power;
-                    atol = 1e-5,
-                )
-                @test isapprox(
-                    PSY.get_active_power_flow(PSY.get_circuits(test_trf)[3], u"SU"),
-                    real(trf_arc_flows[3]) / base_power;
-                    atol = 1e-5,
-                )
-                @test isapprox(
-                    PSY.get_reactive_power_flow(PSY.get_circuits(test_trf)[3], u"SU"),
-                    imag(trf_arc_flows[3]) / base_power;
-                    atol = 1e-5,
-                )
             else
                 @warn "Skipping testing AC post-processing with unsupported reduction $k"
             end
@@ -170,101 +111,13 @@ function compare_voltages(
 )
     bus_lookup = PF.get_bus_lookup(unreduced)
     unreduced_Vm = unreduced.bus_magnitude[bus_lookup[bus_no], 1]
-    unreduced_Va = unreduced.bus_angles[bus_lookup[bus_no], 1]
     bus_name = temp_bus_map[bus_no]
     bus = PSY.get_component(PSY.ACBus, sys, bus_name)
-    reduced_Vm = PSY.get_magnitude(bus, u"CU")
-    reduced_Va = PSY.get_angle(bus)
+    reduced_Vm = PSY.get_voltage_setpoint(bus)
     @test isapprox(unreduced_Vm, reduced_Vm; atol = 1e-6)
-    @test isapprox(unreduced_Va, reduced_Va; atol = 1e-6)
 end
 
-function compare_power_flows(
-    unreduced::PF.PowerFlowData,
-    sys::PSY.System,
-    branch::PSY.Branch,
-)
-    name = PSY.get_name(branch)
-    arc_lookup = PF.get_arc_lookup(unreduced)
-    arc_ix = arc_lookup[PNM.get_arc_tuple(branch)]
-    unreduced_active_flow = unreduced.arc_active_power_flow_from_to[arc_ix, 1]
-    unreduced_reactive_flow = unreduced.arc_reactive_power_flow_from_to[arc_ix, 1]
-    reduced_active_flow =
-        PSY.get_active_power_flow(
-            flow_holder(PSY.get_component(PSY.Branch, sys, name)),
-            u"SU",
-        )
-    reduced_reactive_flow =
-        PSY.get_reactive_power_flow(
-            flow_holder(PSY.get_component(PSY.Branch, sys, name)),
-            u"SU",
-        )
-    @test isapprox(unreduced_active_flow, reduced_active_flow; atol = 1e-3)
-    @test isapprox(unreduced_reactive_flow, reduced_reactive_flow; atol = 1e-3)
-end
-
-@testset "parallel branches: recovering flows" begin
-    # we can't run an unreduced power flow and compare: parallel branches are always reduced.
-    # instead, do a sanity check: flows over the parallel branches should add up to
-    # the net flow across the equivalent branch.
-
-    sys = build_system(MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
-    pf_unreduced = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(; correct_bustypes = true)
-    unreduced = PF.PowerFlowData(pf_unreduced, sys)
-    pf = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(;
-        skip_redistribution = true,
-        correct_bustypes = true,
-        # Keep reactive-injector hosts so the reduced network is physics-equivalent
-        # to the unreduced one; the default drops their shunts (intentional PNM
-        # approximation), which breaks reduced-vs-unreduced parity at the
-        # MW/MVAr-scale tolerances below. Same rationale as test_post_processing.jl.
-        network_reductions = PNM.NetworkReduction[
-            PNM.DegreeTwoReduction(; reduce_reactive_power_injectors = false),
-        ],
-    )
-    PF.solve_power_flow!(unreduced)
-    PF.solve_and_store_power_flow!(pf, sys)
-    temp_ybus = PNM.Ybus(
-        sys;
-        network_reductions = PNM.NetworkReduction[
-            PNM.DegreeTwoReduction(; reduce_reactive_power_injectors = false),
-        ],
-    )
-    nrd = PNM.get_network_reduction_data(temp_ybus)
-    temp_bus_map = Dict{Int, String}(
-        PSY.get_number(b) => PSY.get_name(b) for b in PSY.get_components(PSY.ACBus, sys)
-    )
-    parallel_br_map = PNM.get_parallel_branch_map(nrd)
-    arc_lookup = PF.get_arc_lookup(unreduced)
-    for (equiv_arc, branches) in parallel_br_map
-        equiv_arc_ix = arc_lookup[equiv_arc]
-        net_flow_from_to =
-            unreduced.arc_active_power_flow_from_to[equiv_arc_ix, 1] +
-            im * unreduced.arc_reactive_power_flow_from_to[equiv_arc_ix, 1]
-        net_flow_to_from =
-            unreduced.arc_active_power_flow_to_from[equiv_arc_ix, 1] +
-            im * unreduced.arc_reactive_power_flow_to_from[equiv_arc_ix, 1]
-        total_flow = zero(ComplexF32)
-        expected_from_bus = equiv_arc[1]
-        (from_bus_no, to_bus_no) = PNM.get_arc_tuple(first(branches))
-        @assert equiv_arc == (from_bus_no, to_bus_no) ||
-                equiv_arc == (to_bus_no, from_bus_no)
-        reversed = from_bus_no != expected_from_bus
-        for br in branches
-            @assert PNM.get_arc_tuple(br) == (from_bus_no, to_bus_no)
-            total_flow +=
-                PSY.get_active_power_flow(flow_holder(br), u"SU") +
-                im * PSY.get_reactive_power_flow(flow_holder(br), u"SU")
-        end
-        if reversed
-            @test isapprox(net_from_to_from, total_flow; atol = 1e-3)
-        else
-            @test isapprox(net_flow_from_to, total_flow; atol = 1e-3)
-        end
-    end
-end
-
-@testset "degree 2 reduction: recovering flows/voltages" begin
+@testset "degree 2 reduction: recovering voltages" begin
     sys = build_system(MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
     pf_unreduced = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(; correct_bustypes = true)
     unreduced = PF.PowerFlowData(pf_unreduced, sys)
@@ -305,14 +158,6 @@ end
             end
         end
     end
-    for (equivalent_arc, segments) in PNM.get_series_branch_map(nrd)
-        for segment in segments
-            # skip parallel branches
-            if !(segment isa PNM.BranchesParallel)
-                compare_power_flows(unreduced, sys, segment)
-            end
-        end
-    end
 end
 
 @testset "Load on a topologically isolated bus does not break PowerFlowData build" begin
@@ -320,12 +165,12 @@ end
     # (no in-service branch → excluded from the reduced Ybus, no merge representative). Its
     # withdrawal must be skipped, not KeyError in the device-bus lookup.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
-    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 1.0, 0.0)
+    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 1.0)
     _add_simple_load!(sys, biso, 5, 2)
     pf = PF.ACPowerFlow{NewtonRaphsonACPowerFlow}(; correct_bustypes = false)
     data = PF.PowerFlowData(pf, sys)   # must not throw (isolated-bus load skipped)
@@ -337,12 +182,12 @@ end
     # PNM leaves both the bus and its shunt out of the Ybus, so the shunt's withdrawal must be
     # skipped when results are written, not KeyError in the bus lookup.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
-    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 1.0, 0.0)
+    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 1.0)
     y2 = 0.01 + 0.05im
     add_component!(sys, FixedAdmittance(; name = "sh2", available = true, bus = b2, Y = y2))
     add_component!(sys,
@@ -362,34 +207,33 @@ end
     # `update_exporter!` writes the solution back through `update_system!`, which must skip
     # the ISOLATED bus (removed by PNM) and leave its fields unchanged.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     # A second live island with its own REF: each REF's slack must reach its own source.
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.REF, 230, 1.0, 0.0)
-    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.REF, 230, 1.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b3, 0.0, 0.0)
     _add_simple_load!(sys, b4, 50, 20)
     _add_simple_line!(sys, b3, b4, 5e-3, 5e-3, 1e-3)
-    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 0.97, 0.1)
+    biso = _add_simple_bus!(sys, 99, ACBusTypes.ISOLATED, 230, 0.97)
     pf = PF.ACPowerFlow{NewtonRaphsonACPowerFlow}()
     exporter = PSSEExporter(sys, :v33, mktempdir())
     data = PF.PowerFlowData(pf, sys)
     @test PF.solve_power_flow!(data)
     update_exporter!(exporter, data)
     biso_exported = get_component(ACBus, exporter.system, "bus_99")
-    @test get_magnitude(biso_exported, u"CU") == 0.97
-    @test get_angle(biso_exported) == 0.1
+    @test get_voltage_setpoint(biso_exported) == 0.97
     b2_exported = get_component(ACBus, exporter.system, "bus_2")
-    @test get_magnitude(b2_exported, u"CU") ≈
+    @test get_voltage_setpoint(b2_exported) ≈
           PF.get_bus_magnitude(data)[PF.get_bus_lookup(data)[2], 1]
     for n in (1, 3)
         src = get_component(Source, exporter.system, "source_$n")
         p_ref = PF.get_bus_active_power_injections(data)[PF.get_bus_lookup(data)[n], 1]
         @test p_ref > 0.0
-        @test get_active_power(src, u"SU") ≈ p_ref
+        @test get_active_power_setpoint(src, u"SU") ≈ p_ref
     end
 end
 
@@ -397,9 +241,9 @@ end
     # Writing the node's solution back once per member bus is not supported yet (#564), so
     # `update_system!` names the merge instead of failing on the bus lookup.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 30, 10)
     _add_simple_load!(sys, b3, 10, 5)
@@ -425,12 +269,12 @@ end
 # their solved voltages written back.
 function _sibling_degree_two_chains_sys()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b5 = _add_simple_bus!(sys, 5, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b6 = _add_simple_bus!(sys, 6, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
+    b5 = _add_simple_bus!(sys, 5, ACBusTypes.PQ, 230, 1.0)
+    b6 = _add_simple_bus!(sys, 6, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_line!(sys, b1, b2, 0.01, 0.05, 0.002)
     # Chain 2-3-5 and chain 2-4-5: buses 3 and 4 are the only degree-two buses.
@@ -503,11 +347,10 @@ end
         expected = get_component(ACBus, sys_unreduced, "bus_$bus_number")
         actual = get_component(ACBus, sys_reduced, "bus_$bus_number")
         @test isapprox(
-            get_magnitude(actual, u"CU"),
-            get_magnitude(expected, u"CU");
+            get_voltage_setpoint(actual),
+            get_voltage_setpoint(expected);
             atol = 1e-5,
         )
-        @test isapprox(get_angle(actual), get_angle(expected); atol = 1e-5)
     end
 end
 
@@ -522,7 +365,7 @@ function _zir_merge_test_sys(lines, nbus)
     for n in 1:nbus
         b = ACBus(; input_basis = u"CU", number = n, name = "zbus_$n", available = true,
             bustype = n == 1 ? ACBusTypes.REF : ACBusTypes.PQ,
-            angle = 0.0, magnitude = 1.0, voltage_limits = (min = 0.9, max = 1.1),
+            voltage_setpoint = 1.0, voltage_limits = (min = 0.9, max = 1.1),
             base_voltage = 230.0)
         add_component!(sys, b)
         buses[n] = b
@@ -533,7 +376,7 @@ function _zir_merge_test_sys(lines, nbus)
         add_component!(
             sys,
             Line(; name = name, available = true,
-                active_power_flow = 0.0, reactive_power_flow = 0.0, arc = arc, r = r, x = x,
+                arc = arc, r = r, x = x,
                 b = (from = 0.0, to = 0.0), rating = 4.0,
                 angle_limits = (min = -pi, max = pi), input_basis = u"CU"),
         )
@@ -547,8 +390,8 @@ function _zir_merge_test_sys(lines, nbus)
     add_component!(
         sys,
         ThermalStandard(; name = "zgen1", available = true,
-            status = OperationalStates.ONLINE, bus = buses[1], active_power = 1.05,
-            reactive_power = 0.25, rating = 5.0,
+            status = OperationalStates.ONLINE, bus = buses[1], active_power_setpoint = 1.05,
+            reactive_power_setpoint = 0.25, rating = 5.0,
             active_power_limits = (min = 0.0, max = 5.0),
             reactive_power_limits = (min = -5.0, max = 5.0), ramp_limits = nothing,
             operation_cost = ThermalGenerationCost(nothing), base_power = 100.0,

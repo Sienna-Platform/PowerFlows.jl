@@ -61,7 +61,7 @@ end
         net = sum(
             data.bus_active_power_injections[buses, 1] .-
             data.bus_active_power_withdrawals[buses, 1] .+
-            data.bus_hvdc_net_power[buses, 1],
+            PF.get_bus_total_hvdc_power.(Ref(data), buses, 1),
         )
         @test isapprox(net, 0.0; atol = 1e-8)
     end
@@ -95,7 +95,7 @@ end
         bus_gen = 0.0
         for g in generators
             if get_number(get_bus(g)) == row.bus_number
-                bus_gen += get_active_power(g, u"SU") * get_base_power(sys)
+                bus_gen += get_active_power_setpoint(g, u"SU") * get_base_power(sys)
             end
         end
         if !iszero(bus_gen)

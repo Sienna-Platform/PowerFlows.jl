@@ -1,0 +1,176 @@
+import PowerOutputSchemas
+
+const SOLVED_MATPOWER_CASE = joinpath(TEST_DATA_DIR, "matpower_solved_antiparallel.m")
+
+function _file_base_mva(path::AbstractString)
+    for line in eachline(path)
+        m = match(r"^\s*mpc\.baseMVA\s*=\s*([0-9.eE+-]+)\s*;", line)
+        if !isnothing(m)
+            return parse(Float64, m.captures[1])
+        end
+    end
+    error("No baseMVA in $path")
+end
+
+# The case file's bus rows read as text: bus number => (VM, VA in radians).
+function _file_bus_voltages(path::AbstractString)
+    voltages = Dict{Int, Tuple{Float64, Float64}}()
+    in_bus_block = false
+    for line in eachline(path)
+        if occursin(r"^\s*mpc\.bus\s*=\s*\[", line)
+            in_bus_block = true
+        elseif in_bus_block && occursin("]", line)
+            break
+        elseif in_bus_block
+            columns = split(strip(rstrip(strip(line), ';')))
+            voltages[parse(Int, columns[1])] =
+                (parse(Float64, columns[8]), deg2rad(parse(Float64, columns[9])))
+        end
+    end
+    return voltages
+end
+
+# A copy of the case with bus 3 declared isolated (Matpower bus type 4).
+function _isolated_bus_case(dir::AbstractString)
+    path = joinpath(dir, "matpower_isolated_bus.m")
+    lines = readlines(SOLVED_MATPOWER_CASE)
+    i = findfirst(l -> occursin(r"^\s*3\s+1\s", l), lines)
+    @test !isnothing(i)
+    lines[i] = replace(lines[i], r"^(\s*3\s+)1(\s)" => s"\g<1>4\2")
+    write(path, join(lines, "\n") * "\n")
+    return path
+end
+
+function _write_case(case::AbstractString)
+    dir = joinpath(mktempdir(), "artifact")
+    PFP.write_power_flow_case(dir, case)
+    reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
+    uuid = IS.get_source_data_uuid(only(IS.get_models(IS.get_document(reader))))
+    sys = PSY.from_file(
+        joinpath(dir, IS.system_bundle_dirname(uuid));
+        base_power = _file_base_mva(case),
+    )
+    return (dir, sys)
+end
+
+# A fresh `PowerFlowData` takes its voltages from the System's buses, which the bundle already
+# sets to the file's values. The voltages are flattened first so that only the load can set them.
+function _test_case_loads(case::AbstractString)
+    (dir, sys) = _write_case(case)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    PF.get_bus_magnitude(data) .= 1.0
+    PF.get_bus_angles(data) .= 0.0
+
+    reference = _file_bus_voltages(case)
+    bus_lookup = PF.get_bus_lookup(data)
+    bus_type = PF.get_bus_type(data)
+    seeded = Tuple{Int, Float64, Float64}[]
+    for (number, (vm, va)) in reference
+        if haskey(bus_lookup, number)
+            row = bus_lookup[number]
+            if bus_type[row, 1] == PSY.ACBusTypes.PQ
+                @test vm != 1.0
+                @test va != 0.0
+                push!(seeded, (row, vm, va))
+            end
+        end
+    end
+    @test !isempty(seeded)
+
+    @test load_outputs!(data, dir, sys; injections = false) === data
+
+    magnitudes = PF.get_bus_magnitude(data)
+    angles = PF.get_bus_angles(data)
+    for (row, vm, va) in seeded
+        @test magnitudes[row, 1] == vm
+        @test angles[row, 1] == va
+    end
+    # The loader seeds every angle but the REF bus's, and the magnitudes of PQ buses only.
+    for (number, (vm, va)) in reference
+        if haskey(bus_lookup, number) &&
+           bus_type[bus_lookup[number], 1] != PSY.ACBusTypes.REF
+            @test angles[bus_lookup[number], 1] == va
+        end
+    end
+    return (sys, data, reference)
+end
+
+@testset "a parsed case loads" begin
+    (sys, data, reference) = _test_case_loads(SOLVED_MATPOWER_CASE)
+    @test Set(keys(PF.get_bus_lookup(data))) == Set(keys(reference))
+end
+
+@testset "a parsed case with an isolated bus loads" begin
+    case = _isolated_bus_case(mktempdir())
+    (sys, data, reference) = _test_case_loads(case)
+    isolated = [
+        b for b in PSY.get_components(PSY.ACBus, sys) if
+        PSY.get_bustype(b) == PSY.ACBusTypes.ISOLATED
+    ]
+    @test PSY.get_number.(isolated) == [3]
+    @test Set(keys(PF.get_bus_lookup(data))) == Set([1, 2])
+    @test haskey(reference, 3)
+end
+
+@testset "PFFP and PowerFlows describe the same entries alike" begin
+    (dir, sys) = _write_case(SOLVED_MATPOWER_CASE)
+    pffp_reader =
+        IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
+    pffp_model = only(IS.get_models(IS.get_document(pffp_reader)))
+
+    data = PowerFlowData(ACPowerFlow(), sys)
+    solve_power_flow!(data)
+    pf_dir = write_outputs(joinpath(mktempdir(), "artifact"), data, sys)
+    pf_reader =
+        IS.open_outputs_reader(pf_dir; check = PowerOutputSchemas.check_power_convention)
+    pf_model = only(IS.get_models(IS.get_document(pf_reader)))
+
+    time_axis_name(model) = IS.axis_name(first(IS.get_axes(model)))
+    @test time_axis_name(pffp_model) == time_axis_name(pf_model)
+
+    for pffp in IS.get_datasets(pffp_model)
+        entry = IS.get_entry_type(pffp)
+        types = only(IS.component_column_types(pffp_model, pffp))
+        matches = [
+            d for d in IS.get_datasets(pf_model) if IS.get_entry_type(d) == entry &&
+            only(IS.component_column_types(pf_model, d)) == types
+        ]
+        @test length(matches) == 1
+        pf = only(matches)
+        @testset "$(IS.get_name(pffp))" begin
+            @test IS.get_entry_type(pffp) == IS.get_entry_type(pf)
+            @test IS.get_quantity_kind(pffp) == IS.get_quantity_kind(pf)
+            @test IS.get_unit_system(pffp) == IS.get_unit_system(pf)
+            @test IS.get_units(pffp) == IS.get_units(pf)
+            @test IS.get_dtype(pffp) == IS.get_dtype(pf)
+            @test IS.component_column_types(pffp_model, pffp) ==
+                  IS.component_column_types(pf_model, pf)
+        end
+    end
+end
+
+@testset "the solver_stats rule follows the producer" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    unsolved = PowerFlowData(pf, sys)
+    dir = write_outputs(mktempdir(), unsolved, sys)
+
+    # PowerFlows wrote the artifact, so a missing table means damage.
+    reader = IS.open_outputs_reader(dir)
+    model = only(IS.get_models(IS.get_document(reader)))
+    filter!(t -> IS.get_name(t) != "solver_stats", IS.get_tables(model))
+    @test_throws r"holds no `solver_stats` table" load_outputs!(
+        PowerFlowData(pf, sys), reader, sys,
+    )
+
+    # Another producer's power_flow model makes no claim, but a table it holds is checked.
+    path = joinpath(dir, "outputs.json")
+    text = read(path, String)
+    other = replace(text, r"(\"package\"\s*:\s*)\"PowerFlows\"" => s"\1\"SomeOtherTool\"")
+    @test other != text
+    write(path, other)
+    @test_throws r"did not converge" load_outputs!(PowerFlowData(pf, sys), dir, sys)
+    @test load_outputs!(
+        PowerFlowData(pf, sys), dir, sys; allow_unconverged = true,
+    ) isa PowerFlowData
+end

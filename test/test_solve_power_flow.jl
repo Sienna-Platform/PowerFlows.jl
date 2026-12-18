@@ -57,7 +57,10 @@ _solved_value_matches(a, b) = isequal(a, b)
     solved2 = deepcopy(sys)
     @test solve_and_store_power_flow!(pf, solved2)
     @test IS.compare_values(_solved_value_matches, solved1, solved2)
-    @test get_reactive_power(get_component(ThermalStandard, solved2, "Bus8"), u"SU") >
+    @test get_reactive_power_setpoint(
+        get_component(ThermalStandard, solved2, "Bus8"),
+        u"SU",
+    ) >
           get_reactive_power_limits(
         get_component(ThermalStandard, solved2, "Bus8"),
         u"SU",
@@ -66,7 +69,10 @@ _solved_value_matches(a, b) = isequal(a, b)
     # Test that passing check_reactive_power_limits=true fixes that
     solved3 = deepcopy(sys)
     @test solve_and_store_power_flow!(pf_w_limits, solved3)
-    @test get_reactive_power(get_component(ThermalStandard, solved3, "Bus8"), u"SU") <=
+    @test get_reactive_power_setpoint(
+        get_component(ThermalStandard, solved3, "Bus8"),
+        u"SU",
+    ) <=
           get_reactive_power_limits(
         get_component(ThermalStandard, solved3, "Bus8"),
         u"SU",
@@ -90,9 +96,8 @@ function test_ac_line_configurations(ACSolver)
     line = get_component(Line, sys, "Line4")
     PSY.set_available!(line, false)
     solve_and_store_power_flow!(pf, sys)
-    @test PSY.get_active_power_flow(line, u"SU") == 0.0
     test_bus = get_component(PSY.ACBus, sys, "Bus 4")
-    @test isapprox(PSY.get_magnitude(test_bus, u"CU"), 1.002; atol = 1e-3, rtol = 0)
+    @test isapprox(PSY.get_voltage_setpoint(test_bus), 1.002; atol = 1e-3, rtol = 0)
 
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = ACPowerFlow{ACSolver}(; correct_bustypes = true)
@@ -232,7 +237,7 @@ end
 
 function test_ac_multiple_sources_at_ref(ACSolver)
     sys = System(100.0)
-    b = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
+    b = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
 
     #Test two sources with equal and opposite P and Q
     s1 = _add_simple_source!(sys, b, 0.5, 0.1)
@@ -242,7 +247,7 @@ function test_ac_multiple_sources_at_ref(ACSolver)
     @test solve_and_store_power_flow!(pf, sys)
 
     #Create power mismatch, test for error
-    set_active_power!(s1, -0.4 * u"SU")
+    set_active_power_setpoint!(s1, -0.4 * u"SU")
     @test_throws ErrorException(
         "Sources do not match P and/or Q requirements for reference bus.",
     ) solve_and_store_power_flow!(ACPowerFlow{ACSolver}(), sys)
@@ -254,8 +259,8 @@ end
 
 function test_ac_multiple_sources_at_pv(ACSolver)
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.1)
 
     l = _add_simple_line!(sys, b1, b2, 1e-3, 1e-3, 0.0)
 
@@ -269,7 +274,7 @@ function test_ac_multiple_sources_at_pv(ACSolver)
     @test solve_and_store_power_flow!(pf, sys)
 
     #Create power mismatch, test for error
-    set_reactive_power!(s3, -0.5 * u"SU")
+    set_reactive_power_setpoint!(s3, -0.5 * u"SU")
     @test_throws ErrorException("Sources do not match Q requirements for PV bus.") solve_and_store_power_flow!(
         pf,
         sys,
@@ -283,7 +288,7 @@ end
 function test_ac_source_and_non_source_at_ref(ACSolver)
     sys = System(100.0)
 
-    b = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
+    b = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
 
     #Test two sources with equal and opposite P and Q
     s1 = _add_simple_source!(sys, b, 0.5, 0.1)
@@ -292,8 +297,8 @@ function test_ac_source_and_non_source_at_ref(ACSolver)
     pf = ACPowerFlow{ACSolver}()
 
     @test solve_and_store_power_flow!(pf, sys)
-    @test isapprox(get_active_power(s1, u"SU"), 0.5; atol = 0.001)
-    @test isapprox(get_reactive_power(s1, u"SU"), 0.1; atol = 0.001)
+    @test isapprox(get_active_power_setpoint(s1, u"SU"), 0.5; atol = 0.001)
+    @test isapprox(get_reactive_power_setpoint(s1, u"SU"), 0.1; atol = 0.001)
 end
 
 @testset "AC PowerFlow Source + non-source at Ref" begin
@@ -303,8 +308,8 @@ end
 function test_ac_source_and_non_source_at_pv(ACSolver)
     sys = System(100.0)
 
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.1)
     l = _add_simple_line!(sys, b1, b2, 1e-3, 1e-3, 0.0)
 
     #Test two sources with equal and opposite P and Q
@@ -315,8 +320,8 @@ function test_ac_source_and_non_source_at_pv(ACSolver)
     pf = ACPowerFlow{ACSolver}(; correct_bustypes = true)
 
     @test solve_and_store_power_flow!(pf, sys)
-    @test isapprox(get_active_power(s2, u"SU"), 0.5; atol = 0.001)
-    @test isapprox(get_reactive_power(s2, u"SU"), 1.1; atol = 0.001)
+    @test isapprox(get_active_power_setpoint(s2, u"SU"), 0.5; atol = 0.001)
+    @test isapprox(get_reactive_power_setpoint(s2, u"SU"), 1.1; atol = 0.001)
 end
 
 @testset "AC PowerFlow Source + non-source at PV" begin
@@ -520,8 +525,8 @@ end
 
 @testset "Test ZIP loads: constant current" begin
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
     l = _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     s1 = _add_simple_source!(sys, b1, 0.0, 0.0)
     lc = _add_simple_zip_load!(
@@ -572,8 +577,8 @@ end
 
 @testset "Test ZIP loads: constant impedance" begin
     sys = System(100.0)
-    b_1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b_1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
     l = _add_simple_line!(sys, b_1, b2, 5e-3, 5e-3, 1e-3)
     s1 = _add_simple_source!(sys, b_1, 0.0, 0.0)
     lz = _add_simple_zip_load!(
@@ -647,8 +652,8 @@ end
 
 @testset "Test phase shift in transformers" begin
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 110, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 110, 1.1)
 
     _add_simple_source!(sys, b1, 0.0, 0.0)
 
@@ -682,8 +687,8 @@ end
 
 @testset "Test SwitchedAdmittance" begin
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
     l = _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     s1 = _add_simple_source!(sys, b1, 0.0, 0.0)
 
@@ -745,13 +750,8 @@ function check_lcc_consistency(
     @test lcc_results[1, :bus_to] == lcc_arc[2]
     @test lcc_results[1, :line_name] == PSY.get_name(lcc)
 
-    @test lcc_results[1, :rectifier_delay_angle] ==
-          PSY.get_rectifier_delay_angle(lcc)
-    @test lcc_results[1, :inverter_extinction_angle] ==
-          PSY.get_inverter_extinction_angle(lcc)
     @test lcc_results[1, :rectifier_tap] == PSY.get_rectifier_tap_setting(lcc)
     @test lcc_results[1, :inverter_tap] == PSY.get_inverter_tap_setting(lcc)
-    @test lcc_results[1, :P_from_to] == base_power .* PSY.get_active_power_flow(lcc, u"SU")
     return
 end
 
@@ -817,10 +817,7 @@ function test_lcc_ac_solver(ACSolver)
         data.bus_reactive_power_injections[1];
         atol = 1e-5, rtol = 0,
     )
-    solve_and_store_power_flow!(pf, sys)
-
-    @test get_active_power_flow(lcc, u"SU") ==
-          data.lcc.arc_active_power_flow_from_to[1, 1]
+    @test solve_and_store_power_flow!(pf, sys)
 
     # The reverse-flow (p_set = -25) and zero-flow (p_set = 0) sub-cases
     # are skipped for RobustHomotopyPowerFlow.
@@ -857,10 +854,7 @@ function test_lcc_ac_solver(ACSolver)
         atol = 1e-6, rtol = 0,
     )
 
-    solve_and_store_power_flow!(pf, sys)
-
-    @test get_active_power_flow(lcc, u"SU") ==
-          data.lcc.arc_active_power_flow_from_to[1, 1]
+    @test solve_and_store_power_flow!(pf, sys)
 
     PSY.set_power_transfer_setpoint!(lcc, 0.0 * u"CU")
     data = PowerFlowData(pf, sys)
@@ -942,8 +936,9 @@ end
     foreach(test_ac_arc_angle_differences, AC_SOLVERS_TO_TEST)
 end
 
-# c_sys5_hybrid: every source is a HybridSystem, and REF bus 4 (nodeD) hosts one.
-@testset "HybridSystem buses solve as PV/REF" begin
+# c_sys5_hybrid: every source is a member of a HybridPowerPlant, and REF bus 4 (nodeD)
+# hosts one plant. The members inject as the ordinary components they are.
+@testset "HybridPowerPlant member buses solve as PV/REF" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys5_hybrid"; add_forecasts = false)
     ybus = PNM.Ybus(sys)
     ybus_lookup = PNM.get_bus_lookup(ybus)
@@ -954,7 +949,7 @@ end
             sign = -1.0
         end
         s_set[ybus_lookup[get_number(get_bus(d))]] +=
-            sign * (get_active_power(d, u"SU") + im * get_reactive_power(d, u"SU"))
+            sign * (_input_active_power(d) + im * _input_reactive_power(d))
     end
     for F in (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
         data = PowerFlowData(F{NewtonRaphsonACPowerFlow}(; correct_bustypes = true), sys)
@@ -982,9 +977,6 @@ end
         distribute_slack_proportional_to_headroom = true,
     )
     @test solve_and_store_power_flow!(pf, sys)
-    hybrid = PSY.get_component(PSY.HybridSystem, sys, "all_hybrid")
-    PSY.set_output_active_power_limits!(hybrid, nothing)
-    @test_throws r"all_hybrid" PowerFlowData(pf, sys)
 end
 
 @testset "polar enhanced flat start: multiple islands, PV-less island" begin

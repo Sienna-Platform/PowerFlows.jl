@@ -116,10 +116,11 @@ end
     buses = sort!(collect(PSY.get_components(PSY.ACBus, sys)); by = PSY.get_number)
     arc = _get_or_make_arc(sys, buses[2], buses[3])
     vsc = PSY.TwoTerminalVSCLine(;
+        reactive_power_setpoint_from = 0.0,
+        reactive_power_setpoint_to = 0.0,
         name = "vsc_droop",
         available = true,
         arc = arc,
-        active_power_flow = 0.2,
         rating = 1.0,
         g = 1 / 40.0,
         ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
@@ -224,6 +225,7 @@ end
 # through as keyword args.
 function _vsc_system(;
     g = 1 / 32.0, ac_voltage_setpoint_from = nothing, ac_voltage_setpoint_to = nothing,
+    reactive_power_setpoint_from = 0.0, reactive_power_setpoint_to = 0.0,
     vsc_kwargs...,
 )
     sys = deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
@@ -240,10 +242,11 @@ function _vsc_system(;
     _set_vsc_ac_targets!(pq[1], pq[2]; ac_voltage_setpoint_from, ac_voltage_setpoint_to)
     arc = _get_or_make_arc(sys, pq[1], pq[2])
     vsc = PSY.TwoTerminalVSCLine(;
+        reactive_power_setpoint_from,
+        reactive_power_setpoint_to,
         name = "vsc",
         available = true,
         arc = arc,
-        active_power_flow = 0.3,
         rating = 2.0,
         g = g,
         ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
@@ -263,11 +266,11 @@ end
         dc_voltage_droop_from = 0.08, # kV/MW: 0.02 pu on 400 kV, 100 MVA
         dc_voltage_setpoint_from = 1.05,
         rated_dc_voltage = 400.0,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_VOLTAGE_DROOP,
         dc_voltage_droop_to = 0.12, # kV/MW: 0.03 pu
         dc_voltage_setpoint_to = 1.03,
-        reactive_power_to = 0.0,
+        reactive_power_setpoint_to = 0.0,
     )
     data = PowerFlowData(
         ACPowerFlow{NewtonRaphsonACPowerFlow}(;
@@ -332,11 +335,11 @@ end
         ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_voltage_setpoint_from = 1.03,
         rated_dc_voltage = 400.0,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_power_setpoint_to = 0.35,
-        reactive_power_to = 0.05,
+        reactive_power_setpoint_to = 0.05,
         converter_loss_to = PSY.LossCurve(
             PSY.QuadraticCurve(0.01, 0.02, 0.005),
             PSY.NaturalUnit(),
@@ -462,11 +465,11 @@ end
         ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_voltage_setpoint_from = 1.03,
         rated_dc_voltage = 400.0,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_power_setpoint_to = 0.35,
-        reactive_power_to = 0.05,
+        reactive_power_setpoint_to = 0.05,
         converter_loss_to = PSY.LossCurve(
             PSY.QuadraticCurve(0.01, 0.02, 0.005),
             PSY.NaturalUnit(),
@@ -490,11 +493,11 @@ end
         ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_voltage_setpoint_from = 1.03,
         rated_dc_voltage = 400.0,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_power_setpoint_to = 0.35,
-        reactive_power_to = 0.05,
+        reactive_power_setpoint_to = 0.05,
         converter_loss_to = PSY.LossCurve(
             PSY.QuadraticCurve(0.01, 0.02, 0.005),
             PSY.NaturalUnit(),
@@ -529,11 +532,11 @@ function _vsc_droop_system()
         dc_voltage_droop_from = 0.08, # kV/MW: 0.02 pu on 400 kV, 100 MVA
         dc_voltage_setpoint_from = 1.05,
         rated_dc_voltage = 400.0,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_VOLTAGE_DROOP,
         dc_voltage_droop_to = 0.12, # kV/MW: 0.03 pu
         dc_voltage_setpoint_to = 1.03,
-        reactive_power_to = 0.0,
+        reactive_power_setpoint_to = 0.0,
         converter_loss_to = PSY.LossCurve(
             PSY.QuadraticCurve(0.01, 0.02, 0.005),
             PSY.NaturalUnit(),
@@ -647,11 +650,11 @@ end
         ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_voltage_setpoint_from = 1.04,
         rated_dc_voltage = 400.0,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_power_setpoint_to = 0.3,
-        reactive_power_to = 0.05,
+        reactive_power_setpoint_to = 0.05,
     )
     pf = PF_T(; time_steps = time_steps, solution_parameters = VSC_SOLUTION_PARAMETERS)
     data = PowerFlowData(pf, sys)
@@ -823,15 +826,16 @@ end
         dc_control_to = PSY.VSCDCControlModes.DC_VOLTAGE_DROOP,
         dc_voltage_droop_to = 0.2, # kV/MW: 0.05 pu on 400 kV, 100 MVA
         dc_voltage_setpoint_to = 1.0,
+        dc_power_setpoint_to = 0.4,
     )
     vsc = first(PSY.get_components(PSY.TwoTerminalVSCLine, sys))
     base = PSY.get_base_power(sys)
     # strict DC_VOLTAGE terminal writes its voltage setpoint as DCSET, in kV
     @test PF._vsc_export_dcset(vsc, :from, base) ≈ 1.04 * 400.0
-    # droop terminal's DCSET is its MW feed into the AC network: +P_flow on the `to` side
+    # droop terminal's DCSET is its MW feed into the AC network: its `dc_power_setpoint`
     @test isapprox(
         PF._vsc_export_dcset(vsc, :to, base),
-        PSY.get_active_power_flow(vsc, u"SU") * base;
+        PSY.get_dc_power_setpoint_to(vsc, u"SU") * base;
         atol = 1.0,
     )
 end
@@ -858,7 +862,7 @@ function _build_parallel_ic_system(; shared_ac::Bool = true)
             number = 100 + k,
             name = "dc$k",
             available = true,
-            magnitude = 1.0,
+            voltage_setpoint = 1.0,
             voltage_limits = (min = 0.8, max = 1.2),
             base_voltage = 230.0,
         )
@@ -883,14 +887,14 @@ function _build_parallel_ic_system(; shared_ac::Bool = true)
             available = true,
             bus = cfg.ac,
             dc_bus = cfg.dc,
-            active_power = 0.0,
             rating = 3.0,
             active_power_limits = (min = -3.0, max = 3.0),
             base_power = 100.0,
             dc_control = cfg.mode,
             ac_control = PSY.VSCACControlModes.AC_REACTIVE_POWER,
             power_factor_setpoint = 1.0,
-            _ic_dc_setpoint_kwargs(cfg.mode, cfg.set, cfg.dc)...,
+            reactive_power_setpoint = 0.0,
+            _ic_dc_setpoint_kwargs(cfg.mode, cfg.set)...,
             loss_function = PSY.LossCurve(
                 PSY.QuadraticCurve(0.005, 0.01, 0.002),
                 PSY.NaturalUnit(),
@@ -904,7 +908,6 @@ function _build_parallel_ic_system(; shared_ac::Bool = true)
     dcl = PSY.TModelHVDCLine(;
         name = "dcline12",
         available = true,
-        active_power_flow = 0.0,
         arc = arc,
         base_current = 100.0,
         r = 0.01 * 230.0^2 / 100.0, # 0.01 pu on the 230 kV DC base and 100 MVA
@@ -952,7 +955,6 @@ function _vsc_system_ref_terminal(; g = 1 / 36.0, rated_dc_voltage = 400.0)
         name = "vsc_ref",
         available = true,
         arc = arc,
-        active_power_flow = 0.3,
         rating = 2.0,
         g = g,
         dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
@@ -960,12 +962,12 @@ function _vsc_system_ref_terminal(; g = 1 / 36.0, rated_dc_voltage = 400.0)
         power_factor_setpoint_from = 1.0,
         dc_voltage_setpoint_from = 1.03,
         rated_dc_voltage = rated_dc_voltage,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         power_factor_setpoint_to = 1.0,
         dc_power_setpoint_to = 0.35,
-        reactive_power_to = 0.05,
+        reactive_power_setpoint_to = 0.05,
         converter_loss_to = PSY.LossCurve(
             PSY.QuadraticCurve(0.01, 0.02, 0.005),
             PSY.NaturalUnit(),
@@ -1119,10 +1121,11 @@ end
     PSY.set_voltage_setpoint!(target_bus, 1.0)
     arc = _get_or_make_arc(sys_pv, pick(sys_pv, PSY.ACBusTypes.PQ), pv_bus)
     vsc = PSY.TwoTerminalVSCLine(;
+        reactive_power_setpoint_from = 0.0,
+        reactive_power_setpoint_to = 0.0,
         name = "vsc_bad_pv",
         available = true,
         arc = arc,
-        active_power_flow = 0.3,
         rating = 2.0,
         g = 1 / 36.0,
         dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
@@ -1160,10 +1163,11 @@ end
         arc_k = _get_or_make_arc(sys_dup, pq[1], to_bus)
         PSY.set_voltage_setpoint!(pq[1], 1.0)
         vsc_k = PSY.TwoTerminalVSCLine(;
+            reactive_power_setpoint_from = 0.0,
+            reactive_power_setpoint_to = 0.0,
             name = "vsc_dup$k",
             available = true,
             arc = arc_k,
-            active_power_flow = 0.2,
             rating = 2.0,
             g = 1 / 36.0,
             dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
@@ -1194,7 +1198,7 @@ end
             by = PSY.get_number,
         )
         pv = first(buses(PSY.ACBusTypes.PV))
-        v_pv = PSY.get_magnitude(pv, u"SU")
+        v_pv = PSY.get_voltage_setpoint(pv)
         # `vac_set(v_pv)` equal to `v_pv` is the bus's own setpoint. A different value sits on a
         # remote PQ bus the converter regulates, conflicting with the PV terminal magnitude.
         target = vac_set(v_pv)
@@ -1209,10 +1213,10 @@ end
         PSY.add_component!(
             sys,
             PSY.TwoTerminalVSCLine(;
+                reactive_power_setpoint_from = 0.0,
                 name = "vsc_pv",
                 available = true,
                 arc = arc,
-                active_power_flow = 0.3,
                 rating = 2.0,
                 g = 1 / 32.0,
                 dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
@@ -1224,7 +1228,7 @@ end
                 ac_control_to = PSY.VSCACControlModes.AC_VOLTAGE,
                 dc_power_setpoint_to = 0.3,
                 remote_regulated_bus_to = remote,
-                reactive_power_to = 0.05,
+                reactive_power_setpoint_to = 0.05,
                 input_basis = u"CU",
             ),
         )
@@ -1242,7 +1246,7 @@ end
     @test all(data.converged)
     @test data.bus_magnitude[PF.get_bus_lookup(data)[pv_number], 1] ≈ v_pv
     vsc = PSY.get_component(PSY.TwoTerminalVSCLine, sys, "vsc_pv")
-    @test dcn.q_c[2, 1] ≈ PSY.get_reactive_power_to(vsc, u"SU")
+    @test dcn.q_c[2, 1] ≈ PSY.get_reactive_power_setpoint_to(vsc, u"SU")
     @test !iszero(dcn.q_c[2, 1])
 
     sys_bad, pf_bad, pv_bad, v_bad = vac_at_pv(v -> v + 0.02)
@@ -1273,12 +1277,12 @@ end
     )
     ic = PSY.get_component(PSY.InterconnectingConverter, sys, "ic2")
     PSY.set_bus!(ic, pv)
-    PSY.set_active_power!(ic, 0.3 * u"SU")
+    PSY.set_dc_power_setpoint!(ic, 0.3 * u"SU")
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
         solution_parameters = SolutionParameters(; model_dc_network = false),
     )
     @test solve_and_store_power_flow!(pf, sys)
-    @test PSY.get_active_power(ic, u"SU") ≈ 0.3
+    @test PSY.get_dc_power_setpoint(ic, u"SU") ≈ 0.3
 end
 
 # Solver guards: RobustHomotopy has no DC-tail (VSC/MTDC) support (must reject at construction);
@@ -1324,11 +1328,11 @@ end
         ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_voltage_setpoint_from = 1.03,
         rated_dc_voltage = 400.0,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_power_setpoint_to = 0.35,
-        reactive_power_to = 0.05,
+        reactive_power_setpoint_to = 0.05,
         converter_loss_to = PSY.LossCurve(
             PSY.QuadraticCurve(0.01, 0.02, 0.005),
             PSY.NaturalUnit(),
@@ -1364,11 +1368,11 @@ end
         ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_voltage_setpoint_from = 1.04,
         rated_dc_voltage = 400.0,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_power_setpoint_to = 0.3,
-        reactive_power_to = 0.05,
+        reactive_power_setpoint_to = 0.05,
     )
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
         time_steps = time_steps, solution_parameters = VSC_SOLUTION_PARAMETERS)

@@ -2,8 +2,9 @@
     solve_and_store_power_flow!(pf::AbstractACPowerFlow{<:ACPowerFlowSolverType}, system::PSY.System; kwargs...)
 
 Solves the power flow in the system and writes the solution into the relevant structs.
-Updates active and reactive power setpoints for generators and active and reactive
-power flows for branches (calculated in the From - To direction and in the To - From direction).
+Updates the active and reactive power setpoints of generators and the voltage setpoints of PQ
+buses. The system does not store bus angles and branch flows; read them from the `PowerFlowData`
+or from `solve_power_flow`.
 
 Configuration options like `time_steps`, `time_step_names`, `network_reductions`, and
 `correct_bustypes` should be set on the `ACPowerFlow` object.
@@ -121,7 +122,8 @@ _write_actuator!(circuit::PSY.TransformerCircuit, d::ControlledBranch{PhaseAngle
 
 Write solved discrete-control device settings back onto the components of `system`: tap
 ratios and phase-shift angles onto the owning `PSY.TransformerCircuit` (of either transformer
-arity), and switched shunt and FACTS settings onto their devices. A no-op when `data` carries no controlled
+arity), and switched shunt settings onto their devices. A FACTS device has no field for its solved
+reactive output, so none is written. A no-op when `data` carries no controlled
 devices.
 
 Skips with a warning when `get_time_steps(data) > 1`: a PSY component holds a single scalar
@@ -149,28 +151,17 @@ function write_device_settings!(system::PSY.System, data)
             continue
         end
         if d.psse_convention
-            PSY.set_solved_admittance!(sa, d.current)
+            PSY.set_admittance_setting!(sa, d.current)
         else
             realizable = sum(d.block_n .* d.block_dB; init = 0.0)
             if abs(realizable - d.current) <= BOUNDS_TOLERANCE
                 PSY.set_number_engaged!(sa, copy(d.block_n))
-                PSY.set_solved_admittance!(sa, nothing)
+                PSY.set_admittance_setting!(sa, nothing)
             else
                 PSY.set_number_engaged!(sa, zeros(Int, length(d.block_n)))
-                PSY.set_solved_admittance!(sa, d.current)
+                PSY.set_admittance_setting!(sa, d.current)
             end
         end
-    end
-    for d in set.facts
-        fd = PSY.get_component(PSY.FACTSControlDevice, system, d.name)
-        if isnothing(fd)
-            @warn "write_device_settings!: FACTSControlDevice \"$(d.name)\" not found in \
-                the system; its solved reactive output was NOT written back."
-            continue
-        end
-        # Delivered reactive power Q = b·|V_local|² (MVA) at the device's own bus.
-        PSY.set_reactive_power_required!(
-            fd, delivered_q_mvar(d, data.bus_magnitude[d.bus_ix, 1]))
     end
     return
 end
@@ -216,6 +207,25 @@ function solve_power_flow(
     end
 
     return df_results
+end
+
+# The AC solve models LCC and VSC lines through `data.lcc` and the DC network, so fixed LCC or
+# VSC power in the data would count them a second time.
+function _check_no_lcc_vsc_power(data::ACPowerFlowData)
+    power = get_bus_lcc_vsc_power(data)
+    for t in axes(power, 2), row in axes(power, 1)
+        value = power[row, t]
+        if !iszero(value)
+            bus = findfirst(==(row), get_bus_lookup(data))
+            error(
+                "ACPowerFlowData holds the fixed LCC/VSC power $value at bus $bus in time " *
+                "step \"$(get_time_step_map(data)[t])\". The AC solve models LCC and VSC " *
+                "lines itself, so bus_lcc_vsc_power must be zero for AC data. Generic HVDC " *
+                "power belongs in bus_generic_hvdc_power.",
+            )
+        end
+    end
+    return
 end
 
 """
@@ -298,6 +308,7 @@ function solve_power_flow!(
     # preallocate results
     ts_converged = fill(false, length(sorted_time_steps))
     validate_device_store_width(get_controlled_devices(data), get_time_steps(data))
+    _check_no_lcc_vsc_power(data)
     n_work = min(get_n_threads(pf), length(sorted_time_steps))
     if n_work > 1
         _solve_columns_threaded!(
