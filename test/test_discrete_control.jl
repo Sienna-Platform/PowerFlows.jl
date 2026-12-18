@@ -1078,7 +1078,7 @@ end
     @test PowerFlows._settle_tol(placeholder) ≈ 0.025
     tap = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 0.98, 1.02, 1.0 + 0im,
         0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 5)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1)
+        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)
     @test PowerFlows._settle_tol(tap) == PowerFlows._param_tol(tap)
 end
 
