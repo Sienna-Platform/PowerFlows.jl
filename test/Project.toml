@@ -31,15 +31,19 @@ TimeSeries = "9e3dc215-6440-5c97-bce1-76c03772f85e"
 PowerFlows = {path = ".."}
 PowerOutputSchemas = {url = "https://github.com/Sienna-Platform/PowerAnalytics.jl.git", rev = "mb/generic-outputs-schema", subdir = "PowerOutputSchemas.jl"}
 InfrastructureSystems = {url = "https://github.com/Sienna-Platform/InfrastructureSystems.jl.git", rev = "mb/generic-outputs-schema"}
-PowerSystemCaseBuilder = {url = "https://github.com/Sienna-Platform/PowerSystemCaseBuilder.jl.git", rev = "psy6"}
+# Commit pins for PowerSystemCaseBuilder, PowerFlowFileParser and PowerTableDataParser: their
+# branch heads moved to the OpenAPI 0.6 models, which the PowerSystems pin does not use yet.
+# The PowerFlowFileParser commit is mb/outputs-artifact at its last 0.5 commit plus the
+# transformer ext metadata commit.
+PowerSystemCaseBuilder = {url = "https://github.com/Sienna-Platform/PowerSystemCaseBuilder.jl.git", rev = "911e2077a28b6bf2ef27c9de23c3fa6786e7aa19"}
 PowerSystems = {url = "https://github.com/Sienna-Platform/PowerSystems.jl.git", rev = "jd/outputs-network-factors"}
-PowerFlowFileParser = {url = "https://github.com/Sienna-Platform/PowerFlowFileParser.jl.git", rev = "mb/outputs-artifact"}
+PowerFlowFileParser = {url = "https://github.com/Sienna-Platform/PowerFlowFileParser.jl.git", rev = "c2ca55d3fcc31d7007394d43f0a8deac13e33ad7"}
 # Pinned to the branch rather than the registry: registry PNM v0.24 requires PowerSystems
 # 5.11, which this line (5.10.0) does not satisfy.
 PowerNetworkMatrices = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "psy6", subdir = "PowerNetworkMatrices.jl"}
 # PSCB's own [sources] pin for this is ignored once PSCB is a dependency rather than the root
 # project; the test env needs its own pin so Pkg can resolve PSCB's unregistered parser dep.
-PowerTableDataParser = {url = "https://github.com/NLR-Sienna/PowerTableDataParser.jl.git", rev = "psy6"}
+PowerTableDataParser = {url = "https://github.com/NLR-Sienna/PowerTableDataParser.jl.git", rev = "09b95f9f7a70946b8a5a6014f7683e906a828097"}
 
 
 [compat]
