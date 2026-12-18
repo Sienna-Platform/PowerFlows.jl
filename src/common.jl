@@ -65,30 +65,6 @@ end
 _enrolled_facts_names(::Nothing) = Set{String}()
 _enrolled_facts_names(set::ControlledDeviceSet) = Set{String}(d.name for d in set.facts)
 
-# A FACTS no control mode controls is a constant negative Q withdrawal, not generator Q. A FACTS
-# in the device set is a withdrawal there; counting it here too would double it.
-function _add_locked_facts_withdrawals!(
-    ::DeviceControlMode,
-    bus_reactive_power_withdrawals::Vector{Float64},
-    bus_lookup::Dict{Int, Int},
-    reverse_bus_search_map::Dict{Int, Int},
-    removed_buses::Set{Int},
-    sys::PSY.System,
-    enrolled_facts::Set{String},
-)
-    base_power = PSY.get_base_power(sys, u"NU")
-    for facts in PSY.get_available_components(PSY.FACTSControlDevice, sys)
-        number = PSY.get_number(PSY.get_bus(facts))
-        number in removed_buses && continue
-        PSY.get_name(facts) in enrolled_facts && continue
-        _is_voltage_mode(facts) || continue
-        bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, number)
-        bus_reactive_power_withdrawals[bus_ix] -=
-            PSY.get_reactive_power_required(facts) / base_power
-    end
-    return
-end
-
 function _has_finite_headroom(::PSY.Source, range_k::Float64)
     return isfinite(range_k)
 end
@@ -341,17 +317,6 @@ function _get_withdrawals!(
         (p_sa, q_sa) = _switched_admittance_withdrawal(sa)
         bus_active_power_constant_impedance_withdrawals[bus_ix] += p_sa
         bus_reactive_power_constant_impedance_withdrawals[bus_ix] += q_sa
-    end
-    if considers_reactive_power(pf)
-        _add_locked_facts_withdrawals!(
-            get_device_control(pf),
-            bus_reactive_power_withdrawals,
-            bus_lookup,
-            reverse_bus_search_map,
-            removed_buses,
-            sys,
-            _enrolled_facts_names(controlled_devices),
-        )
     end
     for sc in PSY.get_available_components(PSY.SynchronousCondenser, sys)
         bus = PSY.get_bus(sc)

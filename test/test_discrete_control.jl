@@ -2529,7 +2529,6 @@ end
     )
         sys = build_ieee14_facts_system(; vset = 5.0)
         fd = only(get_components(PSY.FACTSControlDevice, sys))
-        PSY.set_reactive_power_required!(fd, 20.0)
         data = PowerFlowData(ACPolarPowerFlow(; device_control = mode), sys)
         bus_ix = PF.get_bus_lookup(data)[14]
         q_at_bus[label] = PF.get_bus_reactive_power_withdrawals(data)[bus_ix, 1]

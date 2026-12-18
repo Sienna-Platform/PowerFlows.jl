@@ -335,9 +335,9 @@ end
 Add the locked reactive power of a FACTS device to `data` for every time step.
 
 `q[t]` is the reactive power that `fd` injects at time step `t`, in p.u. on the system base. The
-function subtracts `q` from `bus_reactive_power_withdrawals`, as the System build does for
-`reactive_power_required`. It does this in every control mode, for a device that the control set
-does not hold. When the control set holds `fd`, the function checks the length of `q` and adds
+function subtracts `q` from `bus_reactive_power_withdrawals`. The `FACTSControlDevice` has no
+reactive power field, so this is the only path that gives a locked FACTS a reactive power. It does
+this in every control mode, for a device that the control set does not hold. When the control set holds `fd`, the function checks the length of `q` and adds
 nothing. The control set owns the FACTS device then.
 """
 function add_reactive_power!(

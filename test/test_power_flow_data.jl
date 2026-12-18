@@ -388,7 +388,7 @@ end
     @test !any(l -> occursin("Active generators found", l.message), logs)
 end
 
-function _c_sys14_with_facts(q_required::Float64, bus_number::Int = 13)
+function _c_sys14_with_facts(bus_number::Int = 13)
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     PSY.set_voltage_setpoint!(PSY.get_bus(sys, bus_number), 1.0)
     facts = PSY.FACTSControlDevice(;
@@ -396,7 +396,6 @@ function _c_sys14_with_facts(q_required::Float64, bus_number::Int = 13)
         available = true,
         bus = PSY.get_bus(sys, bus_number),
         control_mode = PSY.FACTSOperationModes.NML,
-        reactive_power_required = q_required,
         input_basis = u"CU",
     )
     PSY.add_component!(sys, facts)
@@ -409,16 +408,14 @@ _facts_q_diff(data, data0, ix) = (
     data0.bus_reactive_power_withdrawals[ix, 1],
 )
 
-@testset "locked FACTS withdraws reactive_power_required" begin
+# The FACTSControlDevice has no reactive power field, so the System gives a locked FACTS no Q.
+@testset "locked FACTS adds no reactive power from the System" begin
     sys0 = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    sys = _c_sys14_with_facts(50.0)
+    sys = _c_sys14_with_facts()
     data0 = PowerFlowData(ACPowerFlow(), sys0)
     data = PowerFlowData(ACPowerFlow(), sys)
     ix = PF.get_bus_lookup(data)[13]
-    # A negative withdrawal, never generator Q in the injection array.
-    d_inj, d_wd = _facts_q_diff(data, data0, ix)
-    @test d_inj ≈ 0.0 atol = 1e-12
-    @test d_wd ≈ -0.5 atol = 1e-12
+    @test all(_facts_q_diff(data, data0, ix) .≈ 0.0)
 
     # DiscreteControl: the control set owns the FACTS.
     data_dc = PowerFlowData(ACPowerFlow(; device_control = DiscreteControl()), sys)
@@ -436,7 +433,7 @@ _facts_q_diff(data, data0, ix) = (
     )
     @test all(_facts_q_diff(data_set, data0, ix) .≈ 0.0)
 
-    # The update path gives the same result as the build.
+    # The update path adds a given locked Q as a negative withdrawal, never as generator Q.
     PF.clear_injection_data!(data)
     PF.add_reactive_power!(
         data,
@@ -447,26 +444,9 @@ _facts_q_diff(data, data0, ix) = (
     @test iszero(data.bus_reactive_power_injections[ix, 1])
 end
 
-@testset "locked FACTS at a PV bus stays out of generator Q" begin
-    sys0 = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    sys = _c_sys14_with_facts(50.0, 6)
-    PSY.set_voltage_setpoint!(PSY.get_bus(sys0, 6), 1.0)
-    data0 = PowerFlowData(ACPowerFlow(), sys0)
-    data = PowerFlowData(ACPowerFlow(), sys)
-    ix = PF.get_bus_lookup(data)[6]
-    d_inj, d_wd = _facts_q_diff(data, data0, ix)
-    @test d_inj ≈ 0.0 atol = 1e-12
-    @test d_wd ≈ -0.5 atol = 1e-12
-    @test solve_power_flow!(data)
-    @test solve_power_flow!(data0)
-    ix0 = PF.get_bus_lookup(data0)[6]
-    @test data.bus_reactive_power_injections[ix, 1] ≈
-          data0.bus_reactive_power_injections[ix0, 1] - 0.5 atol = 1e-4
-end
-
 @testset "locked FACTS that is out of service adds no withdrawal" begin
     sys0 = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    sys = _c_sys14_with_facts(50.0)
+    sys = _c_sys14_with_facts()
     facts = PSY.get_component(PSY.FACTSControlDevice, sys, "facts_13")
     PSY.set_control_mode!(facts, PSY.FACTSOperationModes.OOS)
     data0 = PowerFlowData(ACPowerFlow(), sys0)
