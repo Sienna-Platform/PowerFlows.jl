@@ -1246,6 +1246,114 @@ end
     @test PSY.get_active_power(gen_to, u"SU") ≈ P_to
 end
 
+function _generic_hvdc_ofl_system(operational_flow_limit, active_power_flow)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 0.0, 0.0)
+    hvdc = TwoTerminalGenericHVDCLine(;
+        name = "hvdc_1_2",
+        available = true,
+        active_power_flow = active_power_flow,
+        arc = Arc(b1, b2),
+        rating = 1.0,
+        reactive_power_limits_from = (min = 0.0, max = 0.0),
+        reactive_power_limits_to = (min = 0.0, max = 0.0),
+        operational_flow_limit = operational_flow_limit,
+        base_power = 100.0, input_basis = u"CU",
+    )
+    add_component!(sys, hvdc)
+    return sys
+end
+
+function _export_generic_hvdc(sys, label)
+    export_location = joinpath(test_psse_export_dir, "v35", "generic_hvdc_ofl_$label")
+    exporter = PSSEExporter(sys, :v35, export_location; overwrite = true)
+    write_export(exporter, label; overwrite = true)
+    return read_system_with_metadata(joinpath(export_location, label))
+end
+
+# Each limit is how the parsers store a signed band [pmin, pmax] on the line flow:
+# from_to = (max(pmin, 0), max(pmax, 0)), to_from = (max(-pmax, 0), max(-pmin, 0)).
+@testset "PSSE Exporter: generic HVDC end limits follow operational_flow_limit ($label)" for (
+    label,
+    from_to,
+    to_from,
+    flow,
+    band,
+) in (
+    # to_from exceeds the rating 1.0, so the rating binds that direction.
+    ("rating_binds", (min = 0.0, max = 0.6), (min = 0.0, max = 1.5), 0.3, (-1.0, 0.6)),
+    # A minimum flow from → to, as in MATPOWER case5_dc.
+    ("min_flow", (min = 0.1, max = 0.6), (min = 0.0, max = 0.0), 0.3, (0.1, 0.6)),
+    # A fixed transfer, PMIN = PMAX, as in MATPOWER case_SyntheticUSA.
+    ("fixed", (min = 0.5, max = 0.5), (min = 0.0, max = 0.0), 0.5, (0.5, 0.5)),
+    ("reverse_only", (min = 0.0, max = 0.0), (min = 0.2, max = 0.8), -0.5, (-0.8, -0.2)),
+)
+    sys = _generic_hvdc_ofl_system((from_to = from_to, to_from = to_from), flow)
+    sys2 = _export_generic_hvdc(sys, label)
+    end_gen(suffix) = only(
+        PSY.get_components(g -> endswith(PSY.get_name(g), suffix), ThermalStandard, sys2),
+    )
+    # TO injects the line flow; FROM injects its negative.
+    limits_to = PSY.get_active_power_limits(end_gen("_TO"), u"SU")
+    limits_from = PSY.get_active_power_limits(end_gen("_FR"), u"SU")
+    @test limits_to.min ≈ band[1] && limits_to.max ≈ band[2]
+    @test limits_from.min ≈ -band[2] && limits_from.max ≈ -band[1]
+end
+
+@testset "PSSE Exporter: generic HVDC limit that is not one band errors ($label)" for (
+    label,
+    from_to,
+    to_from,
+) in (
+    # A minimum from → to alongside a nonzero maximum to → from: two intervals.
+    ("disjoint", (min = 0.1, max = 0.6), (min = 0.0, max = 0.4)),
+    # A minimum flow above the rating 1.0.
+    ("min_above_rating", (min = 1.2, max = 1.5), (min = 0.0, max = 0.0)),
+)
+    sys = _generic_hvdc_ofl_system((from_to = from_to, to_from = to_from), 0.0)
+    @test_throws ErrorException _export_generic_hvdc(sys, label)
+end
+
+@testset "PSSE Exporter: transformer NMETR/VECGRP/ZCOD round-trip through ext ($version)" for (
+    sys_name,
+    version,
+) in (
+    ("pti_case16_complete_sys", :v33),
+    ("pti_modified_case25_v35_sys", :v35),
+)
+    sys = deepcopy(load_test_system(sys_name))
+    transformers = vcat(
+        collect(PSY.get_components(TwoWindingTransformer, sys)),
+        collect(PSY.get_components(ThreeWindingTransformer, sys)),
+    )
+    # NMETR = 1 is not the PSS/E default (2), so a dropped field would re-read as 2.
+    for T in (TwoWindingTransformer, ThreeWindingTransformer)
+        PSY.get_ext(first(PSY.get_components(T, sys)))["NMETR"] = 1
+    end
+
+    export_location = joinpath(test_psse_export_dir, string(version), "xfmr_ext_metadata")
+    exporter =
+        PSSEExporter(sys, version, export_location; write_comments = true, overwrite = true)
+    write_export(exporter, "xfmr_ext"; overwrite = true)
+    sys2 = read_system_with_metadata(joinpath(export_location, "xfmr_ext"))
+
+    for xfmr in transformers
+        ext = PSY.get_ext(xfmr)
+        ext2 = PSY.get_ext(PSY.get_component(typeof(xfmr), sys2, PSY.get_name(xfmr)))
+        for key in ("NMETR", "VECGRP", "ZCOD")
+            if haskey(ext, key)
+                @test ext2[key] == ext[key]
+            end
+        end
+        # v33 has no ZCOD field.
+        @test version == :v35 || !haskey(ext2, "ZCOD")
+    end
+    @test any(t -> get(PSY.get_ext(t), "NMETR", 2) == 1, transformers)
+end
+
 @testset "PSSE Exporter: droop VSC DCSET follows the AC-supply sign convention" begin
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
