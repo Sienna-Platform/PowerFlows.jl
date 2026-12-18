@@ -1870,20 +1870,28 @@ end
 @testset "FastDecoupled flat start on ACTIVSg10k keeps |V| in band" begin
     sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_ACTIVSg10k_sys")
     pf = ACPolarPowerFlow{PF.FastDecoupledXB}(;
-        correct_bustypes = true, enhanced_flat_start = false)
+        correct_bustypes = true, dc_warm_start = false)
     data = PowerFlowData(pf, sys)
     data.bus_magnitude[data.bus_type[:, 1] .== PSY.ACBusTypes.PQ, 1] .= 1.0
     data.bus_angles .= 0.0
     @test solve_power_flow!(data)
     @test minimum(data.bus_magnitude[:, 1]) >= PF.DEFAULT_FD_VM_ABORT
-    # The fixed-Jacobian stage stalls, and its NR handoff reaches a low-voltage root.
-    pf = ACPolarPowerFlow{PF.FastDecoupledFixed}(; correct_bustypes = true,
-        solution_parameters = SolutionParameters(;
-            handoff_solver = NewtonRaphsonACPowerFlow,
-        ))
+    # Without the DC warm start, the fixed-Jacobian stage stalls, and its NR handoff reaches a
+    # low-voltage root.
+    sp = SolutionParameters(; handoff_solver = NewtonRaphsonACPowerFlow)
+    pf = ACPolarPowerFlow{PF.FastDecoupledFixed}(;
+        correct_bustypes = true, dc_warm_start = false, solution_parameters = sp)
     data = PowerFlowData(pf, sys)
     data.bus_magnitude[data.bus_type[:, 1] .== PSY.ACBusTypes.PQ, 1] .= 1.0
     data.bus_angles .= 0.0
     ok = @test_logs (:warn, r"handoff converged") match_mode = :any solve_power_flow!(data)
     @test !ok
+    # The DC warm start puts the same solve on the operable root.
+    pf = ACPolarPowerFlow{PF.FastDecoupledFixed}(;
+        correct_bustypes = true, solution_parameters = sp)
+    data = PowerFlowData(pf, sys)
+    data.bus_magnitude[data.bus_type[:, 1] .== PSY.ACBusTypes.PQ, 1] .= 1.0
+    data.bus_angles .= 0.0
+    @test solve_power_flow!(data)
+    @test minimum(data.bus_magnitude[:, 1]) > 0.9
 end
