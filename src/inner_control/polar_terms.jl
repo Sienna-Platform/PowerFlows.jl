@@ -147,11 +147,13 @@ function _refresh_member_rails!(set::InnerControlSet, cd::ControlledDeviceSet, V
     return
 end
 
-# Summed range of the free members: all, the higher tiers of member `k`, and its own tier.
+# Summed range of the free members: all, the higher tiers of member `k`, its own tier, and the
+# lower tiers.
 function _group_range_sums(g::ControlGroup, k::Int, set::InnerControlSet, ts::Int, up::Bool)
     total = 0.0
     before = 0.0
     in_tier = 0.0
+    after = 0.0
     for j in eachindex(g.members)
         mj = g.members[j]
         if !set.pv_held[mj, ts]
@@ -161,10 +163,12 @@ function _group_range_sums(g::ControlGroup, k::Int, set::InnerControlSet, ts::In
                 before += r
             elseif g.tiers[j] == g.tiers[k]
                 in_tier += r
+            else
+                after += r
             end
         end
     end
-    return total, before, in_tier
+    return total, before, in_tier, after
 end
 
 # `ξ` above 0.5 raises the members; at exactly 0.5 the curve starts up when any member can rise.
@@ -186,7 +190,12 @@ end
 member is at `u0`. Moving away from 0.5, the tiers move in priority order, and each tier takes a
 segment of width proportional to its summed range. Inside a tier the members move in proportion
 to their range. A member that `pv_held` holds stays at `u0`. The slope at a segment end belongs
-to the next segment."""
+to the next segment.
+
+The last tier that has range in the direction of motion continues with its slope past `ξ = 0`
+and `ξ = 1`. The group row holds `ξ` in [0, 1] at a solution, so the members end inside their
+rails. A clamp here would give the `ξ` column of the Jacobian no entry when a saturated group
+must back off."""
 function _group_member_actuator(
     g::ControlGroup, k::Int, ξ::Float64, set::InnerControlSet, ts::Int,
 )::Tuple{Float64, Float64}
@@ -196,7 +205,7 @@ function _group_member_actuator(
     end
     u0 = _member_u0(set, m, ts)
     up = _group_moves_up(g, ξ, set, ts)
-    total, before, in_tier = _group_range_sums(g, k, set, ts, up)
+    total, before, in_tier, after = _group_range_sums(g, k, set, ts, up)
     range_k = _member_range(set, m, ts, up)
     if iszero(range_k)
         return u0, 0.0
@@ -204,9 +213,13 @@ function _group_member_actuator(
     start = 0.5 * before / total
     width = 0.5 * in_tier / total
     p = abs(ξ - 0.5)
-    f = clamp((p - start) / width, 0.0, 1.0)
+    last_tier = iszero(after)
+    f = max((p - start) / width, 0.0)
+    if !last_tier
+        f = min(f, 1.0)
+    end
     slope = 0.0
-    if start <= p < start + width
+    if start <= p && (last_tier || p < start + width)
         slope = range_k / width
     end
     if up
@@ -217,15 +230,15 @@ end
 
 _member_position(g::ControlGroup, k::Int) = searchsortedfirst(g.members, k)
 
-"""Direction and range sums of member `k` at `ξ`: `(up, total, before, in_tier)`. They do not
-depend on the member `j` of `_group_member_voltage_slope`, so the caller computes them once per
-member `k`."""
+"""Direction and range sums of member `k` at `ξ`: `(up, total, before, in_tier, after)`. They do
+not depend on the member `j` of `_group_member_voltage_slope`, so the caller computes them once
+per member `k`."""
 function _group_slope_sums(
     g::ControlGroup, k::Int, ξ::Float64, set::InnerControlSet, ts::Int,
-)::Tuple{Bool, Float64, Float64, Float64}
+)::Tuple{Bool, Float64, Float64, Float64, Float64}
     up = _group_moves_up(g, ξ, set, ts)
-    total, before, in_tier = _group_range_sums(g, k, set, ts, up)
-    return up, total, before, in_tier
+    total, before, in_tier, after = _group_range_sums(g, k, set, ts, up)
+    return up, total, before, in_tier, after
 end
 
 """`∂u_k/∂Vt_j`: slope of the actuator of member `k` with respect to the terminal voltage of
@@ -233,14 +246,14 @@ member `j`, through the voltage-dependent rail of `j`. Same segment rule as
 `_group_member_actuator`. `sums` is `_group_slope_sums(g, k, ξ, set, ts)`."""
 function _group_member_voltage_slope(
     g::ControlGroup, k::Int, j::Int, ξ::Float64, set::InnerControlSet, ts::Int,
-    sums::Tuple{Bool, Float64, Float64, Float64},
+    sums::Tuple{Bool, Float64, Float64, Float64, Float64},
 )::Float64
     m = g.members[k]
     mj = g.members[j]
     if set.pv_held[m, ts] || set.pv_held[mj, ts]
         return 0.0
     end
-    up, total, before, in_tier = sums
+    up, total, before, in_tier, after = sums
     range_k = _member_range(set, m, ts, up)
     base = 0.0
     if j == k
@@ -251,11 +264,15 @@ function _group_member_voltage_slope(
     end
     p = abs(ξ - 0.5)
     a = 2 * p * total - before
+    last_tier = iszero(after)
     dc = 0.0
     if j == k
-        dc = clamp(a / in_tier, 0.0, 1.0)
+        dc = max(a / in_tier, 0.0)
+        if !last_tier
+            dc = min(dc, 1.0)
+        end
     end
-    if 0.0 <= a < in_tier
+    if 0.0 <= a && (last_tier || a < in_tier)
         dbefore = 0.0
         din = 0.0
         if g.tiers[j] < g.tiers[k]

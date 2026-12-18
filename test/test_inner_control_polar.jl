@@ -770,32 +770,37 @@ end
         end
     end
 
+    # ξ past 0 or 1 is where a saturated group backs off: its column must not be zero.
     @testset "engine: group Jacobian matches finite differences" begin
-        data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
-        set = data.inner_control
-        set.held[:, 1] .= false
-        set.ε[1] = 1e-3
-        x0 = PF.calculate_x0(data, 1)
-        x0[set.tail_offset + 1] = 0.7
-        residual = PF.ACPowerFlowResidual(data, 1)
-        J = PF.ACPowerFlowJacobian(data, residual, 1)
-        h = 1e-6
-        n = length(x0)
-        Jfd = zeros(n, n)
-        for j in 1:n
-            xp = copy(x0)
-            xm = copy(x0)
-            xp[j] += h
-            xm[j] -= h
-            residual(data, xp, 1)
-            Rp = copy(residual.Rv)
-            residual(data, xm, 1)
-            Rm = copy(residual.Rv)
-            Jfd[:, j] = (Rp - Rm) / (2h)
+        @testset "ξ = $ξ" for ξ in (0.7, 1.05, -0.05)
+            data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
+            set = data.inner_control
+            set.held[:, 1] .= false
+            set.ε[1] = 1e-3
+            x0 = PF.calculate_x0(data, 1)
+            slot = set.tail_offset + 1
+            x0[slot] = ξ
+            residual = PF.ACPowerFlowResidual(data, 1)
+            J = PF.ACPowerFlowJacobian(data, residual, 1)
+            h = 1e-6
+            n = length(x0)
+            Jfd = zeros(n, n)
+            for j in 1:n
+                xp = copy(x0)
+                xm = copy(x0)
+                xp[j] += h
+                xm[j] -= h
+                residual(data, xp, 1)
+                Rp = copy(residual.Rv)
+                residual(data, xm, 1)
+                Rm = copy(residual.Rv)
+                Jfd[:, j] = (Rp - Rm) / (2h)
+            end
+            residual(data, x0, 1)
+            J(data, 1)
+            @test maximum(abs.(Matrix(J.Jv) - Jfd)) / max(1.0, maximum(abs.(Jfd))) <= 1e-5
+            @test any(!iszero, J.Jv[:, slot])
         end
-        residual(data, x0, 1)
-        J(data, 1)
-        @test maximum(abs.(Matrix(J.Jv) - Jfd)) / max(1.0, maximum(abs.(Jfd))) <= 1e-5
     end
 
     @testset "engine: group Jacobian repeats on non-adjacent terminals" begin
@@ -866,6 +871,40 @@ end
             @test PF._group_member_actuator(grp, kf, ξ, set, 1) == (set.u0[rf, 1], 0.0)
         end
         @test PF._group_member_actuator(grp, ks, 1.0, set, 1)[1] ≈ set.rows[rs].u_hi
+    end
+
+    @testset "engine: the last tier continues past the ends of ξ" begin
+        sys = _make_ieee14_scaled_load_system(1.4)
+        _add_facts_shunt!(sys, 13)
+        _add_switched_shunt!(sys, 13; voltage_setpoint = 1.0, deadband = 0.0)
+        sa = PSY.get_component(PSY.SwitchedAdmittance, sys, "shunt_13")
+        PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+        data = PF.PowerFlowData(_engine_pf(), sys)
+        set = data.inner_control
+        rs, rf = set.offsets.shunts + 1, set.offsets.facts + 1
+        grp = only(set.groups)
+        ks, kf = 1, 2
+        up_f = set.rows[rf].u_hi - set.u0[rf, 1]
+        up_s = set.rows[rs].u_hi - set.u0[rs, 1]
+        # The shunt tier moves last: its segment ends at ξ = 1 and continues with its slope.
+        slope_s = up_s / (0.5 * up_s / (up_f + up_s))
+        u_s, du_s = PF._group_member_actuator(grp, ks, 1.0, set, 1)
+        @test u_s ≈ set.rows[rs].u_hi
+        @test du_s ≈ slope_s
+        u_s, du_s = PF._group_member_actuator(grp, ks, 1.05, set, 1)
+        @test u_s ≈ set.rows[rs].u_hi + 0.05 * slope_s
+        @test du_s ≈ slope_s
+        # The FACTS tier ends before ξ = 1, so it stays at its rail.
+        u_f, du_f = PF._group_member_actuator(grp, kf, 1.05, set, 1)
+        @test u_f ≈ set.rows[rf].u_hi
+        @test iszero(du_f)
+        for k in (ks, kf)
+            u_end, du_end = PF._group_member_actuator(grp, k, 0.0, set, 1)
+            u_past, du_past = PF._group_member_actuator(grp, k, -0.05, set, 1)
+            @test du_past ≈ du_end
+            @test u_past ≈ u_end - 0.05 * du_end
+        end
+        @test any(k -> !iszero(PF._group_member_actuator(grp, k, 0.0, set, 1)[2]), (ks, kf))
     end
 
     @testset "engine: a tap that shares a band with a shunt is held" begin
