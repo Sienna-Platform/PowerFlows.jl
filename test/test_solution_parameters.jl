@@ -49,10 +49,10 @@ end
         check_reactive_power_limits = true,
         device_control = PF.DiscreteControl(),
         dc_warm_start = false,
-    @test !PF.get_dc_warm_start(pf)
     )
     @test PF.get_check_reactive_power_limits(pf)
     @test PF.get_device_control(pf) === PF.DiscreteControl()
+    @test !PF.get_dc_warm_start(pf)
 
     # An explicit keyword wins over `solution_parameters`.
     pf_mixed = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
