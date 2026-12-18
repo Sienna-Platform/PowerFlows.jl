@@ -291,7 +291,7 @@ end
         PF.write_device_settings!(sys, data)
         sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
         @test PSY.get_number_engaged(sa) == zeros(Int, length(d.block_n))
-        @test PSY.get_solved_admittance(sa) == d.current
+        @test PSY.get_admittance_setting(sa) == d.current
     end
 
     @testset "a failed pinned solve restores the state" begin
