@@ -3,14 +3,14 @@
         sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
         pf_rect = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
             solution_parameters = _rect_pf_settings())
-        @test PF.solve_and_store_power_flow!(pf_rect, sys)
+        @test PF.solve_power_flow!(PF.PowerFlowData(pf_rect, sys))
     end
 
     @testset "c_sys14 converges" begin
         sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
         pf_rect = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
             solution_parameters = _rect_pf_settings())
-        @test PF.solve_and_store_power_flow!(pf_rect, sys)
+        @test PF.solve_power_flow!(PF.PowerFlowData(pf_rect, sys))
     end
 end
 

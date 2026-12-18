@@ -1,17 +1,16 @@
 @testset "Mixed CPB Residual: zero at polar solution" begin
     # Mirrors `test_rectangular_ci_residual.jl`'s "residual zero at polar-
-    # converged state": converge with polar NR (writes Vm/θ and injections
-    # back into sys), build a FRESH mixed PowerFlowData, map the converged
-    # polar solution into the mixed x via `mixed_initial_state!`, and assert
-    # the MCPB residual is ~0 there.
+    # converged state": converge with polar NR, load the solved state into a
+    # fresh mixed PowerFlowData, map it into the mixed x via `mixed_initial_state!`,
+    # and assert the MCPB residual is ~0 there.
     @testset "c_sys5" begin
         sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}()
-        solved = PF.PowerFlowData(pf_polar, sys)
-        @test solve_power_flow!(solved)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_mixed = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}()
         data = PF.PowerFlowData(pf_mixed, sys)
-        _start_at_solution!(data, solved)
+        _load_solved_state!(data, data_polar)
         R = PF.ACMixedCPBResidual(data, 1)
         x = Vector{Float64}(undef, length(R.Rv))
         PF.mixed_initial_state!(x, data, R.bus_state_offset, 1)
@@ -23,11 +22,11 @@
     @testset "c_sys14" begin
         sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}()
-        solved = PF.PowerFlowData(pf_polar, sys)
-        @test solve_power_flow!(solved)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_mixed = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}()
         data = PF.PowerFlowData(pf_mixed, sys)
-        _start_at_solution!(data, solved)
+        _load_solved_state!(data, data_polar)
         R = PF.ACMixedCPBResidual(data, 1)
         x = Vector{Float64}(undef, length(R.Rv))
         PF.mixed_initial_state!(x, data, R.bus_state_offset, 1)
@@ -47,12 +46,12 @@
             impedance_pq = (1.5, 0.8),
         )
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}(; correct_bustypes = true)
-        solved = PF.PowerFlowData(pf_polar, sys)
-        @test solve_power_flow!(solved)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_mixed = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(;
             correct_bustypes = true)
         data = PF.PowerFlowData(pf_mixed, sys)
-        _start_at_solution!(data, solved)
+        _load_solved_state!(data, data_polar)
         R = PF.ACMixedCPBResidual(data, 1)
         x = Vector{Float64}(undef, length(R.Rv))
         PF.mixed_initial_state!(x, data, R.bus_state_offset, 1)

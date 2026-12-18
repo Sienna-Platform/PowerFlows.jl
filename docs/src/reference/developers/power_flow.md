@@ -47,22 +47,26 @@ same arc basis as the rest of the package:
 keys(solve_power_flow(DCPowerFlow(), sys, FlowReporting.ARC_FLOWS))
 ```
 
-### 2. Solve and write back into the system (`solve_and_store_power_flow!`)
+### 2. Solve a `PowerFlowData` and write outputs
 
-[`solve_and_store_power_flow!`](@ref) solves the same problem and, on success,
-updates bus voltages, branch flows, and generator setpoints in `sys`. It returns
-`true` or `false` for convergence — useful in scripts and validation loops.
+`solve_power_flow` builds a [`PowerFlowData`](@ref) from `sys`
+for each call. To reuse the data, or to keep the solved state, build it yourself.
+`solve_power_flow!` solves it in place and returns `true` or `false` for convergence,
+which is useful in scripts and validation loops. [`write_outputs`](@ref) saves the
+solved data, and [`load_outputs!`](@ref) reads it back.
 
 ```@example dev_pf
-converged = solve_and_store_power_flow!(pf, sys)
+data = PowerFlows.PowerFlowData(pf, sys)
+converged = PowerFlows.solve_power_flow!(data)
 ```
 
 Solver tolerances and iteration limits can be passed as keyword arguments (for example
 `tol`, `maxIterations`); configuration such as `time_steps`, `network_reductions`,
-and `correct_bustypes` belongs on the evaluation model constructor.
+and `correct_bustypes` belongs on the evaluation model constructor. PowerFlows never
+writes results into `sys`.
 
-Typical uses: initializing a case before export, checking AC feasibility after a
-scheduling step, or batch validation when you already have a `System` in memory.
+Typical uses: checking AC feasibility after a scheduling step, or batch validation
+when you already have a `System` in memory.
 
 ## Capabilities relevant to developers
 

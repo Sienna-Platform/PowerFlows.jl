@@ -90,6 +90,4 @@ end
     lcc_df = results["lcc_results"]
     @test lcc_df.P_from_to[findfirst(==("LCC_a"), lcc_df.line_name)] ≈ 50.0 rtol = 1e-6
     @test lcc_df.P_from_to[findfirst(==("LCC_b"), lcc_df.line_name)] ≈ 20.0 rtol = 1e-6
-
-    @test solve_and_store_power_flow!(pf, sys)
 end

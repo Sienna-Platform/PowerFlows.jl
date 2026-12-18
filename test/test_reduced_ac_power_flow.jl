@@ -1,3 +1,6 @@
+_is_3wt_winding(::PNM.ThreeWindingTransformerCircuit) = true
+_is_3wt_winding(::PSY.ACTransmission) = false
+
 const UNSUPPORTED =
     Set(
         [
@@ -94,8 +97,50 @@ end
             end
             @assert !isempty(PSY.get_components(PSY.ThreeWindingTransformer, sys))
             if supported
-                @test !isempty(results["flow_results"])
-                @test solve_and_store_power_flow!(pf, sys)
+                arc_flows = results["flow_results"]
+                # Look up 3WT winding flows by bus_from/bus_to (arc endpoints).
+                # The branch index exists because the matrix exists; no populate step.
+                temp_catalog = PNM.get_branch_catalog(
+                    PNM.Ybus(sys; network_reductions = deepcopy(v)))
+                test_trf =
+                    first(collect(PSY.get_components(PSY.ThreeWindingTransformer, sys)))
+                trf_arc_flows = zeros(ComplexF32, 3)
+                # 3WT circuits share the direct branch map with ordinary branches, so gate on
+                # a dispatched predicate rather than a type check.
+                for (arc, winding) in
+                    PNM.get_direct_branch_map(PNM.get_network_reduction_data(temp_catalog))
+                    _is_3wt_winding(winding) || continue
+                    PNM.get_transformer(winding) !== test_trf && continue
+                    wnum = PNM.get_winding_number(winding)
+                    ix =
+                        (arc_flows[!, "bus_from"] .== arc[1]) .&
+                        (arc_flows[!, "bus_to"] .== arc[2])
+                    @assert sum(ix) > 0 "could not find arc ($arc) in results dataframe"
+                    trf_arc_flows[wnum] =
+                        sum(arc_flows[ix, "P_from_to"]) +
+                        im * sum(arc_flows[ix, "Q_from_to"])
+                end
+                data = PF.PowerFlowData(pf, sys)
+                @test PF.solve_power_flow!(data)
+                base_power = PSY.get_base_power(sys, u"NU")
+                arc_lookup = PF.get_arc_lookup(data)
+                for (arc, winding) in
+                    PNM.get_direct_branch_map(PNM.get_network_reduction_data(temp_catalog))
+                    _is_3wt_winding(winding) || continue
+                    PNM.get_transformer(winding) !== test_trf && continue
+                    wnum = PNM.get_winding_number(winding)
+                    ix = arc_lookup[arc]
+                    @test isapprox(
+                        PF.get_arc_active_power_flow_from_to(data)[ix, 1],
+                        real(trf_arc_flows[wnum]) / base_power;
+                        atol = 1e-5,
+                    )
+                    @test isapprox(
+                        PF.get_arc_reactive_power_flow_from_to(data)[ix, 1],
+                        imag(trf_arc_flows[wnum]) / base_power;
+                        atol = 1e-5,
+                    )
+                end
             else
                 @warn "Skipping testing AC post-processing with unsupported reduction $k"
             end
@@ -103,26 +148,33 @@ end
     end
 end
 
-function compare_voltages(
-    unreduced::PF.PowerFlowData,
-    sys::PSY.System,
-    temp_bus_map::Dict{Int, String},
-    bus_no::Int,
-)
-    bus_lookup = PF.get_bus_lookup(unreduced)
-    unreduced_Vm = unreduced.bus_magnitude[bus_lookup[bus_no], 1]
-    bus_name = temp_bus_map[bus_no]
-    bus = PSY.get_component(PSY.ACBus, sys, bus_name)
-    reduced_Vm = PSY.get_voltage_setpoint(bus)
-    @test isapprox(unreduced_Vm, reduced_Vm; atol = 1e-6)
+function _branch_flow_row(flow_df, branch)
+    return only(eachrow(filter(:flow_name => ==(PNM.get_name(branch)), flow_df)))
 end
 
-@testset "degree 2 reduction: recovering voltages" begin
+function compare_power_flows(
+    unreduced::PF.PowerFlowData,
+    flow_df,
+    base_power::Float64,
+    branch,
+)
+    arc_ix = PF.get_arc_lookup(unreduced)[PNM.get_arc_tuple(branch)]
+    unreduced_active_flow = unreduced.arc_active_power_flow_from_to[arc_ix, 1]
+    unreduced_reactive_flow = unreduced.arc_reactive_power_flow_from_to[arc_ix, 1]
+    row = _branch_flow_row(flow_df, branch)
+    @test isapprox(unreduced_active_flow, row.P_from_to / base_power; atol = 1e-3)
+    @test isapprox(unreduced_reactive_flow, row.Q_from_to / base_power; atol = 1e-3)
+end
+
+@testset "parallel branches: recovering flows" begin
+    # we can't run an unreduced power flow and compare: parallel branches are always reduced.
+    # instead, do a sanity check: flows over the parallel branches should add up to
+    # the net flow across the equivalent branch.
+
     sys = build_system(MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
     pf_unreduced = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(; correct_bustypes = true)
     unreduced = PF.PowerFlowData(pf_unreduced, sys)
     pf = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(;
-        skip_redistribution = true,
         correct_bustypes = true,
         # Keep reactive-injector hosts so the reduced network is physics-equivalent
         # to the unreduced one; the default drops their shunts (intentional PNM
@@ -133,7 +185,8 @@ end
         ],
     )
     PF.solve_power_flow!(unreduced)
-    PF.solve_and_store_power_flow!(pf, sys)
+    flow_df = solve_power_flow(pf, sys, PF.FlowReporting.BRANCH_FLOWS)["flow_results"]
+    base_power = PSY.get_base_power(sys, u"NU")
     temp_ybus = PNM.Ybus(
         sys;
         network_reductions = PNM.NetworkReduction[
@@ -141,20 +194,76 @@ end
         ],
     )
     nrd = PNM.get_network_reduction_data(temp_ybus)
-    temp_bus_map = Dict{Int, String}(
-        PSY.get_number(b) => PSY.get_name(b) for b in PSY.get_components(PSY.ACBus, sys)
+    parallel_br_map = PNM.get_parallel_branch_map(nrd)
+    arc_lookup = PF.get_arc_lookup(unreduced)
+    for (equiv_arc, branches) in parallel_br_map
+        equiv_arc_ix = arc_lookup[equiv_arc]
+        net_flow_from_to =
+            unreduced.arc_active_power_flow_from_to[equiv_arc_ix, 1] +
+            im * unreduced.arc_reactive_power_flow_from_to[equiv_arc_ix, 1]
+        net_flow_to_from =
+            unreduced.arc_active_power_flow_to_from[equiv_arc_ix, 1] +
+            im * unreduced.arc_reactive_power_flow_to_from[equiv_arc_ix, 1]
+        total_flow = zero(ComplexF32)
+        expected_from_bus = equiv_arc[1]
+        (from_bus_no, to_bus_no) = PNM.get_arc_tuple(first(branches))
+        @assert equiv_arc == (from_bus_no, to_bus_no) ||
+                equiv_arc == (to_bus_no, from_bus_no)
+        reversed = from_bus_no != expected_from_bus
+        for br in branches
+            @assert PNM.get_arc_tuple(br) == (from_bus_no, to_bus_no)
+            row = _branch_flow_row(flow_df, br)
+            total_flow += (row.P_from_to + im * row.Q_from_to) / base_power
+        end
+        if reversed
+            @test isapprox(net_from_to_from, total_flow; atol = 1e-3)
+        else
+            @test isapprox(net_flow_from_to, total_flow; atol = 1e-3)
+        end
+    end
+end
+
+@testset "degree 2 reduction: recovering flows" begin
+    sys = build_system(MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
+    pf_unreduced = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(; correct_bustypes = true)
+    unreduced = PF.PowerFlowData(pf_unreduced, sys)
+    pf = PF.ACPowerFlow{PF.TrustRegionACPowerFlow}(;
+        correct_bustypes = true,
+        # Keep reactive-injector hosts so the reduced network is physics-equivalent
+        # to the unreduced one; the default drops their shunts (intentional PNM
+        # approximation), which breaks reduced-vs-unreduced parity at the
+        # MW/MVAr-scale tolerances below. Same rationale as test_post_processing.jl.
+        network_reductions = PNM.NetworkReduction[
+            PNM.DegreeTwoReduction(; reduce_reactive_power_injectors = false),
+        ],
     )
+    PF.solve_power_flow!(unreduced)
+    flow_df = solve_power_flow(pf, sys, PF.FlowReporting.BRANCH_FLOWS)["flow_results"]
+    base_power = PSY.get_base_power(sys, u"NU")
+    temp_ybus = PNM.Ybus(
+        sys;
+        network_reductions = PNM.NetworkReduction[
+            PNM.DegreeTwoReduction(; reduce_reactive_power_injectors = false),
+        ],
+    )
+    nrd = PNM.get_network_reduction_data(temp_ybus)
     bus_lookup = PF.get_bus_lookup(unreduced)
     for (equivalent_arc, segments) in PNM.get_series_branch_map(nrd)
         for segment in segments
             (from_bus_no, to_bus_no) = PNM.get_arc_tuple(segment)
-            compare_voltages(unreduced, sys, temp_bus_map, from_bus_no)
-            compare_voltages(unreduced, sys, temp_bus_map, to_bus_no)
             if !(from_bus_no in equivalent_arc)
                 @assert unreduced.bus_type[bus_lookup[from_bus_no]] == PSY.ACBusTypes.PQ
             end
             if !(to_bus_no in equivalent_arc)
                 @assert unreduced.bus_type[bus_lookup[to_bus_no]] == PSY.ACBusTypes.PQ
+            end
+        end
+    end
+    for (equivalent_arc, segments) in PNM.get_series_branch_map(nrd)
+        for segment in segments
+            # skip parallel branches
+            if !(segment isa PNM.BranchesParallel)
+                compare_power_flows(unreduced, flow_df, base_power, segment)
             end
         end
     end
@@ -265,8 +374,7 @@ end
 # Two degree-two chains that share an endpoint pair are electrically parallel, so the
 # reduction groups them onto one arc: `parallel_branch_map` holds a group whose members are
 # `BranchesSeries` rather than physical branches. Per-branch reporting therefore has to
-# recurse through both aggregate kinds, and the interior buses of a grouped chain still need
-# their solved voltages written back.
+# recurse through both aggregate kinds.
 function _sibling_degree_two_chains_sys()
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
@@ -332,25 +440,6 @@ end
             reduced_row = only(eachrow(filter(:flow_name => ==(row.flow_name), reduced)))
             @test isapprox(reduced_row.P_from_to, row.P_from_to; atol = 1e-3)
         end
-    end
-
-    # Buses 3 and 4 live only inside the grouped chains; their voltages must still be solved
-    # and written back, not left at the flat start.
-    sys_unreduced = _sibling_degree_two_chains_sys()
-    solve_and_store_power_flow!(PF.ACPowerFlow{NewtonRaphsonACPowerFlow}(), sys_unreduced)
-    sys_reduced = _sibling_degree_two_chains_sys()
-    solve_and_store_power_flow!(
-        PF.ACPowerFlow{NewtonRaphsonACPowerFlow}(; network_reductions = reductions),
-        sys_reduced,
-    )
-    for bus_number in 1:6
-        expected = get_component(ACBus, sys_unreduced, "bus_$bus_number")
-        actual = get_component(ACBus, sys_reduced, "bus_$bus_number")
-        @test isapprox(
-            get_voltage_setpoint(actual),
-            get_voltage_setpoint(expected);
-            atol = 1e-5,
-        )
     end
 end
 

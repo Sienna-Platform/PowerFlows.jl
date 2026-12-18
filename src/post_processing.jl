@@ -100,14 +100,8 @@ function _power_redistribution_ref(
     bus::PSY.ACBus,
     max_iterations::Int,
     bus_injectors::Dict{Int, Vector{PSY.StaticInjection}},
-    generator_slack_participation_factors::Union{
-        Nothing,
-        Dict{Tuple{DataType, String}, Float64},
-    } = nothing;
-    skip_reactive::Bool = false,
 )
     devices_ = _bus_sources(bus, bus_injectors)
-    all_devices = devices_
 
     sources = filter(x -> x isa PSY.Source, collect(devices_))
     non_source_devices = filter(x -> typeof(x) !== PSY.Source, collect(devices_))
@@ -130,56 +124,13 @@ function _power_redistribution_ref(
     if length(devices_) == 1
         device = first(devices_)
         set_active_power_input!(device, P_gen)
-        skip_reactive ||
-            _reactive_power_redistribution_pv(
-                sys,
-                Q_gen,
-                bus,
-                max_iterations,
-                bus_injectors,
-            )
+        _reactive_power_redistribution_pv(sys, Q_gen, bus, max_iterations, bus_injectors)
         return
     elseif length(devices_) > 1
         devices =
             sort(collect(devices_); by = x -> get_active_power_limits_for_power_flow(x).max)
     else
         error("No devices in bus $(PSY.get_name(bus))")
-    end
-
-    if !isnothing(generator_slack_participation_factors)
-        devices_gspf = Dict()
-        for ((t, n), f) in generator_slack_participation_factors
-            c = PSY.get_component(t, sys, n)
-            PSY.get_bus(c) == bus && c ∈ all_devices && (devices_gspf[c] = f)
-        end
-
-        if isempty(devices_gspf)
-            @debug "No devices with slack factors for bus $(PSY.get_name(bus))"
-        else
-            to_redistribute = P_gen - sum(get_active_power_input.(all_devices, (u"SU",)))
-            sum_bus_gspf = sum(values(devices_gspf))
-            if iszero(sum_bus_gspf)
-                error(
-                    "Generator slack participation factors at REF bus $(PSY.get_name(bus)) " *
-                    "sum to zero across $(length(devices_gspf)) device(s) " *
-                    "($(join(PSY.get_name.(keys(devices_gspf)), ", "))); cannot absorb " *
-                    "$(to_redistribute) MW of slack with zero total participation.",
-                )
-            end
-
-            for (device, factor) in devices_gspf
-                set_active_power_input!(
-                    device,
-                    get_active_power_input(device, u"SU") +
-                    to_redistribute * factor / sum_bus_gspf,
-                )
-            end
-            skip_reactive ||
-                _reactive_power_redistribution_pv(
-                    sys, Q_gen, bus, max_iterations, bus_injectors,
-                )
-            return
-        end
     end
 
     sum_basepower = sum([g.max for g in get_active_power_limits_for_power_flow.(devices)])
@@ -269,8 +220,7 @@ function _power_redistribution_ref(
             )
         end
     end
-    skip_reactive ||
-        _reactive_power_redistribution_pv(sys, Q_gen, bus, max_iterations, bus_injectors)
+    _reactive_power_redistribution_pv(sys, Q_gen, bus, max_iterations, bus_injectors)
     return
 end
 
@@ -444,8 +394,40 @@ end
 
 Solve for the complex voltages at the interior nodes of a series chain by constructing and
 solving the tridiagonal system. Returns a `Vector{ComplexF64}` of length `n-1` where `n`
-is the number of segments (i.e. one voltage per interior node). See the docstring of
-[`_set_series_interior_voltages!`](@ref) for the mathematical derivation.
+is the number of segments (i.e. one voltage per interior node).
+
+# Method
+
+Number the nodes in the series segment 0, 1, ..., n. Number the segments by
+their concluding node: 1, 2, ... n. The currents in the segments are given by:
+
+```math
+\\begin{bmatrix} y^i_{ff} & y^i_{ft} \\\\ y^i_{tf} & y^i_{tt} \\end{bmatrix}
+\\begin{bmatrix} V_{i-1} \\\\ V_i \\end{bmatrix} =
+\\begin{bmatrix} I_{i-1, i} \\\\ I_{i, i-1} \\end{bmatrix}
+```
+
+where upper indices denote the segment number.
+
+There are no loads or generators at the internal nodes, so ``I_{i, i+1} + I_{i, i-1} = 0``.
+Substitute the above expressions for the currents and group by ``V_i``:
+
+```math
+y^i_{tf} V_{i-1} + (y_{tt}^i + y_{ff}^{i+1}) V_i + y_{ft}^{i+1} V_{i+1} = 0
+```
+
+For ``i = 1`` and ``i = n-1``, move the terms involving ``V_0`` and ``V_n`` (known) to
+the other side. This gives a tridiagonal system for ``x = [V_1, \\ldots, V_{n-1}]``:
+
+```math
+A x = [-y^1_{tf} V_0, 0, \\ldots, 0, -y^{n}_{ft} V_n]
+```
+
+where ``A`` has diagonal entries ``y_{tt}^i + y_{ff}^{i+1}``, subdiagonal
+entries ``y_{tf}^{i+1}``, and superdiagonal entries ``y_{ft}^i``.
+
+In the implementation, ``y_{11}`` is used instead of ``y_{ff}``, ``y_{12}`` instead of
+``y_{ft}``, etc.
 """
 function _solve_series_interior_voltages(
     segment_sequence::PNM.BranchesSeries,
@@ -490,77 +472,6 @@ function _solve_series_interior_voltages(
     b[1] -= y21_first * V_endpoints[1]
     b[end] -= y12_last * V_endpoints[2]
     return A \ b
-end
-
-"""
-    _set_series_interior_voltages!(sys, segment_sequence, equivalent_arc, V_endpoints, temp_bus_map)
-
-Set the voltages at interior buses of a series chain from the solved interior voltages.
-
-# Method
-
-Number the nodes in the series segment 0, 1, ..., n. Number the segments by
-their concluding node: 1, 2, ... n. The currents in the segments are given by:
-
-```math
-\\begin{bmatrix} y^i_{ff} & y^i_{ft} \\\\ y^i_{tf} & y^i_{tt} \\end{bmatrix}
-\\begin{bmatrix} V_{i-1} \\\\ V_i \\end{bmatrix} =
-\\begin{bmatrix} I_{i-1, i} \\\\ I_{i, i-1} \\end{bmatrix}
-```
-
-where upper indices denote the segment number.
-
-There are no loads or generators at the internal nodes, so ``I_{i, i+1} + I_{i, i-1} = 0``.
-Substitute the above expressions for the currents and group by ``V_i``:
-
-```math
-y^i_{tf} V_{i-1} + (y_{tt}^i + y_{ff}^{i+1}) V_i + y_{ft}^{i+1} V_{i+1} = 0
-```
-
-For ``i = 1`` and ``i = n-1``, move the terms involving ``V_0`` and ``V_n`` (known) to
-the other side. This gives a tridiagonal system for ``x = [V_1, \\ldots, V_{n-1}]``:
-
-```math
-A x = [-y^1_{tf} V_0, 0, \\ldots, 0, -y^{n}_{ft} V_n]
-```
-
-where ``A`` has diagonal entries ``y_{tt}^i + y_{ff}^{i+1}``, subdiagonal
-entries ``y_{tf}^{i+1}``, and superdiagonal entries ``y_{ft}^i``.
-
-In the implementation, ``y_{11}`` is used instead of ``y_{ff}``, ``y_{12}`` instead of
-``y_{ft}``, etc.
-"""
-function _set_series_interior_voltages!(
-    sys::PSY.System,
-    segment_sequence::PNM.BranchesSeries,
-    equivalent_arc::Tuple{Int, Int},
-    V_endpoints::Tuple{ComplexF64, ComplexF64},
-    temp_bus_map::Dict{Int, String},
-    nrd::PNM.NetworkReductionData,
-)
-    x = _solve_series_interior_voltages(
-        segment_sequence,
-        equivalent_arc,
-        V_endpoints,
-        nrd,
-    )
-    prev_bus_no = equivalent_arc[1]
-    for (i, segment) in enumerate(segment_sequence)
-        (segment_from, segment_to) = PNM.get_arc_tuple(segment)
-        reversed = segment_from != prev_bus_no
-        current_bus_no = if reversed
-            segment_from
-        else
-            segment_to
-        end
-        if i < length(segment_sequence)
-            # Interior bus — set its voltage.
-            current_bus = PSY.get_component(PSY.ACBus, sys, temp_bus_map[current_bus_no])
-            PSY.set_voltage_setpoint!(current_bus, abs(x[i]))
-        end
-        prev_bus_no = current_bus_no
-    end
-    return
 end
 
 """
@@ -628,60 +539,6 @@ function _segment_flow_entry(
         segment,
     ))
 end
-
-"""
-    _set_group_interior_voltages!(sys, group, arc, V_endpoints, temp_bus_map, nrd)
-
-Set interior bus voltages for every series chain held inside a parallel group. All members of
-a group span the same bus pair, so each chain is solved from the group's endpoint voltages,
-swapped for a member keyed the other way. A group of physical branches has no interior buses
-and is a no-op.
-"""
-function _set_group_interior_voltages!(
-    sys::PSY.System,
-    group::PNM.AbstractBranchesParallel,
-    arc::Tuple{Int, Int},
-    V_endpoints::Tuple{ComplexF64, ComplexF64},
-    temp_bus_map::Dict{Int, String},
-    nrd::PNM.NetworkReductionData,
-)
-    for member in group
-        member_arc = PNM.get_arc_tuple(member, nrd)
-        V_member =
-            member_arc[1] == arc[1] ? V_endpoints : (V_endpoints[2], V_endpoints[1])
-        _set_group_interior_voltages!(
-            sys,
-            member,
-            member_arc,
-            V_member,
-            temp_bus_map,
-            nrd,
-        )
-    end
-    return
-end
-
-function _set_group_interior_voltages!(
-    sys::PSY.System,
-    chain::PNM.BranchesSeries,
-    arc::Tuple{Int, Int},
-    V_endpoints::Tuple{ComplexF64, ComplexF64},
-    temp_bus_map::Dict{Int, String},
-    nrd::PNM.NetworkReductionData,
-)
-    _set_series_interior_voltages!(sys, chain, arc, V_endpoints, temp_bus_map, nrd)
-    return
-end
-
-# A physical branch has no interior buses.
-_set_group_interior_voltages!(
-    ::PSY.System,
-    ::PSY.ACTransmission,
-    ::Tuple{Int, Int},
-    ::Tuple{ComplexF64, ComplexF64},
-    ::Dict{Int, String},
-    ::PNM.NetworkReductionData,
-) = nothing
 
 """
     _append_segment_entries!(entries, member, V_from, V_to, from_bus, nrd)
@@ -778,21 +635,6 @@ function _get_arc_endpoint_voltages(
     return (V_from, V_to)
 end
 
-"""Absolute tolerance between a recomputed and a stored from-side arc flow. The stored flow
-multiplies by PNM's ComplexF32 arc admittances, so on a near-zero-impedance branch
-(|y| ~ 1e6) their rounding alone exceeds a fixed 1e-3."""
-function _stored_flow_atol(
-    branch::PSY.ACTransmission,
-    data::ACPowerFlowData,
-    arc::Tuple{Int, Int},
-    time_step::Int,
-    nrd::PNM.NetworkReductionData,
-)
-    (V_from, V_to) = _get_arc_endpoint_voltages(data, arc, time_step)
-    (y11, y12, _, _) = PNM.ybus_branch_entries(branch, nrd)
-    return 1e-3 + eps(Float32) * abs(V_from) * (abs(y11 * V_from) + abs(y12 * V_to))
-end
-
 """
     _compute_segment_flows(arc_entry, data, arc, time_step) -> Vector{BranchFlowEntry}
 
@@ -878,22 +720,6 @@ function _compute_segment_flows(
     return entries
 end
 
-# Write the solved VSC / MTDC state back to the PSY components. VSC lines are keyed by
-# reduction-mapped arc tuple, ICs by (AC bus number, DC bus number); parallel components sharing a
-# key are consumed positionally (lowering and write-back iterate the same collections).
-function _write_vsc_solution!(
-    sys::PSY.System,
-    data::ACPowerFlowData,
-    nrd::PNM.NetworkReductionData,
-    time_step::Int,
-)
-    dcn = get_dc_network(data)
-    has_dc_network(dcn) || return
-    _write_vsc_line_solution!(sys, data, dcn, nrd, time_step)
-    _write_interconnecting_converter_solution!(sys, data, dcn, time_step)
-    return
-end
-
 # The DC network works per unit on the system base and the line's DC voltage base, so its
 # currents are per unit of `sys_base / V_dc` (MVA / kV = kA).
 function _vsc_current_base_ka(line::PSY.TwoTerminalVSCLine, sys_base::Float64)
@@ -905,280 +731,6 @@ function _vsc_current_base_ka(line::PSY.TwoTerminalVSCLine, sys_base::Float64)
         ),
     )
     return sys_base / v_dc_kv
-end
-
-function _write_vsc_line_solution!(
-    sys::PSY.System,
-    data::ACPowerFlowData,
-    dcn::DCNetwork,
-    nrd::PNM.NetworkReductionData,
-    time_step::Int,
-)
-    arc_to_lines = Dict{Tuple{Int, Int}, Vector{PSY.TwoTerminalVSCLine}}()
-    for vsc in PSY.get_available_components(PSY.TwoTerminalVSCLine, sys)
-        # g == 0 lines are open DC links, not lowered into the DC network
-        iszero(PSY.get_g(vsc)) && continue
-        key = PNM.get_arc_tuple(PSY.get_arc(vsc), nrd)
-        push!(get!(() -> PSY.TwoTerminalVSCLine[], arc_to_lines, key), vsc)
-    end
-    conv_at_node = Dict{Int, Int}()
-    for c in 1:n_vsc_converters(dcn)
-        node = dcn.converter_dc_node_ix[c]
-        if dcn.node_number[node] == -1
-            conv_at_node[node] = c
-        end
-    end
-    # remap the recorded (raw) terminal numbers like `get_arc_tuple` remaps the arc key
-    rmap = PNM.get_reverse_bus_search_map(nrd)
-    for b in 1:n_dc_branches(dcn)
-        nf = dcn.branch_from[b]
-        nt = dcn.branch_to[b]
-        # MTDC (`TModelHVDCLine`) branches join real-numbered `DCBus` nodes; skip them here
-        (dcn.node_number[nf] == -1 && dcn.node_number[nt] == -1) || continue
-        cf = conv_at_node[nf]
-        ct = conv_at_node[nt]
-        from_number = dcn.converter_ac_bus_number[cf]
-        to_number = dcn.converter_ac_bus_number[ct]
-        arc = (get(rmap, from_number, from_number), get(rmap, to_number, to_number))
-        vsc = popfirst!(arc_to_lines[arc])
-        PSY.set_reactive_power_setpoint_from!(vsc, dcn.q_c[cf, time_step] * u"SU")
-        PSY.set_reactive_power_setpoint_to!(vsc, dcn.q_c[ct, time_step] * u"SU")
-    end
-    return
-end
-
-function _write_interconnecting_converter_solution!(
-    sys::PSY.System,
-    data::ACPowerFlowData,
-    dcn::DCNetwork,
-    time_step::Int,
-)
-    key_to_convs = Dict{Tuple{Int, Int}, Vector{Int}}()
-    for c in 1:n_vsc_converters(dcn)
-        node = dcn.converter_dc_node_ix[c]
-        number = dcn.node_number[node]
-        # point-to-point converters have no DCBus; handled via their DC branch above
-        number == -1 && continue
-        key = (dcn.converter_ac_bus_number[c], number)
-        push!(get!(() -> Int[], key_to_convs, key), c)
-    end
-    isempty(key_to_convs) && return
-    for ic in PSY.get_available_components(PSY.InterconnectingConverter, sys)
-        key = (PSY.get_number(PSY.get_bus(ic)), PSY.get_number(PSY.get_dc_bus(ic)))
-        # an IC whose AC bus was removed by network reduction is not lowered
-        haskey(key_to_convs, key) || continue
-        c = popfirst!(key_to_convs[key])
-        set_active_power_input!(ic, dcn.p_c[c, time_step])
-    end
-    return
-end
-
-"""
-Updates system voltages and powers with power flow results
-"""
-function write_power_flow_solution!(
-    sys::PSY.System,
-    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
-    data::ACPowerFlowData,
-    max_iterations::Int,
-    time_step::Int = 1,
-)
-    nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
-
-    # getting bus by number is slow, O(n), so use names instead.
-    temp_bus_map = Dict{Int, String}(
-        PSY.get_number(b) => PSY.get_name(b) for b in PSY.get_components(PSY.ACBus, sys)
-    )
-
-    gspf = if isempty(get_computed_gspf(data))
-        nothing
-    else
-        get_computed_gspf(data)[time_step]
-    end
-    bus_injectors = _build_bus_injector_map(pf, sys)
-
-    # once redistribution is working again, could remove skip_redistribution.
-    bus_lookup = get_bus_lookup(data)
-    for (bus_number, reduced_buses) in PNM.get_bus_reduction_map(nrd)
-        if length(reduced_buses) == 0
-            # no reduction.
-            bus_name = temp_bus_map[bus_number]
-            bus = PSY.get_component(PSY.ACBus, sys, bus_name)
-            ix = bus_lookup[bus_number]
-            bustype = data.bus_type[ix, time_step] # may not be the same as bus.bustype!
-            if _bustype_write_back_needed(PSY.get_bustype(bus), bustype)
-                @warn "Changing system bus type at bus $(PSY.get_name(bus)) to match " *
-                      "power flow bus type." maxlog = PF_MAX_LOG
-                PSY.set_bustype!(bus, bustype)
-            end
-            if bustype == PSY.ACBusTypes.REF && !pf.skip_redistribution
-                P_gen = data.bus_active_power_injections[ix, time_step]
-                Q_gen = data.bus_reactive_power_injections[ix, time_step]
-                _power_redistribution_ref(
-                    sys,
-                    P_gen,
-                    Q_gen,
-                    bus,
-                    max_iterations,
-                    bus_injectors,
-                    gspf,
-                )
-            elseif bustype == PSY.ACBusTypes.PV
-                Q_gen = data.bus_reactive_power_injections[ix, time_step]
-                # If the PV bus has a nonzero slack participation factor,
-                # then not only reactive power but also active power could have been changed
-                # in the power flow calculation. This requires the same
-                # active and reactive power redistribution step as for the REF bus.
-                if data.bus_slack_participation_factors[ix, time_step] != 0.0 &&
-                   !pf.skip_redistribution
-                    P_gen = data.bus_active_power_injections[ix, time_step]
-                    _power_redistribution_ref(
-                        sys,
-                        P_gen,
-                        Q_gen,
-                        bus,
-                        max_iterations,
-                        bus_injectors,
-                        gspf,
-                    )
-                elseif !pf.skip_redistribution
-                    _reactive_power_redistribution_pv(
-                        sys, Q_gen, bus, max_iterations, bus_injectors,
-                    )
-                end
-            elseif bustype == PSY.ACBusTypes.PQ
-                PSY.set_voltage_setpoint!(bus, data.bus_magnitude[ix, time_step])
-            end
-        else
-            @warn "Buses $reduced_buses were reduced into bus $bus_number: skipping reactive" *
-                  " power redistribution and leaving voltage fields unchanged for those" *
-                  " buses" maxlog = PF_MAX_LOG
-        end
-    end
-
-    nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
-    arc_lookup = get_arc_lookup(data)
-
-    # Assert that voltage-recomputed flows match pre-computed arc-level flows. This covers direct
-    # branches, which include each 3WT circuit on its star-point arc.
-    for (arc, branch) in PNM.get_direct_branch_map(nrd)
-        flow_entries = _compute_segment_flows(branch, data, arc, time_step)
-        @assert length(flow_entries) == 1
-        flow_entry = flow_entries[1]
-        arc_ix = arc_lookup[arc]
-        p_arc = data.arc_active_power_flow_from_to[arc_ix, time_step]
-        q_arc = data.arc_reactive_power_flow_from_to[arc_ix, time_step]
-        if !(
-            isapprox(flow_entry.P_from_to, p_arc; atol = 1e-3) &&
-            isapprox(flow_entry.Q_from_to, q_arc; atol = 1e-3)
-        )
-            atol = _stored_flow_atol(branch, data, arc, time_step, nrd)
-            @assert isapprox(flow_entry.P_from_to, p_arc; atol) "Flow mismatch at " *
-                                                                "arc $arc: recomputed P=$(flow_entry.P_from_to), stored P=$p_arc"
-            @assert isapprox(flow_entry.Q_from_to, q_arc; atol) "Flow mismatch at " *
-                                                                "arc $arc: recomputed Q=$(flow_entry.Q_from_to), stored Q=$q_arc"
-        end
-    end
-
-    if get_lcc_count(data) > 0
-        for (i, name) in enumerate(get_lcc_names(data))
-            lcc = PSY.get_component(PSY.TwoTerminalLCCLine, sys, name)
-            PSY.set_rectifier_tap_setting!(lcc, data.lcc.rectifier.tap[i, time_step])
-            PSY.set_inverter_tap_setting!(lcc, data.lcc.inverter.tap[i, time_step])
-        end
-    end
-
-    _write_vsc_solution!(sys, data, nrd, time_step)
-
-    # Series branches: set interior bus voltages.
-    bus_lookup = get_bus_lookup(data)
-    for (equivalent_arc, segments) in PNM.get_series_branch_map(nrd)
-        V_endpoints = _get_arc_endpoint_voltages(data, equivalent_arc, time_step)
-        _set_series_interior_voltages!(
-            sys,
-            segments,
-            equivalent_arc,
-            V_endpoints,
-            temp_bus_map,
-            nrd,
-        )
-    end
-
-    # Parallel branches: a group whose members are series chains owns interior buses.
-    for (equiv_arc, parallel_branches) in PNM.get_parallel_branch_map(nrd)
-        _set_group_interior_voltages!(
-            sys,
-            parallel_branches,
-            equiv_arc,
-            _get_arc_endpoint_voltages(data, equiv_arc, time_step),
-            temp_bus_map,
-            nrd,
-        )
-    end
-    return
-end
-
-"""
-Store a DC power-flow solution into the system: bus types, unit voltage
-setpoints, and redistributed active generation at REF buses and any bus with
-a nonzero slack participation factor. Bus angles and branch flows are not
-stored in the system; read them from the `PowerFlowData` or the
-`solve_power_flow` DataFrame output.
-"""
-function write_power_flow_solution!(
-    sys::PSY.System,
-    pf::AbstractDCPowerFlow,
-    data::Union{PTDFPowerFlowData, vPTDFPowerFlowData, ABAPowerFlowData},
-    max_iterations::Int,
-    time_step::Int = 1,
-)
-    nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
-    temp_bus_map = Dict{Int, String}(
-        PSY.get_number(b) => PSY.get_name(b) for b in PSY.get_components(PSY.ACBus, sys)
-    )
-    if isempty(get_computed_gspf(data))
-        gspf = nothing
-    else
-        gspf = get_computed_gspf(data)[time_step]
-    end
-    bus_injectors = _build_bus_injector_map(pf, sys)
-    bus_lookup = get_bus_lookup(data)
-    for (bus_number, reduced_buses) in PNM.get_bus_reduction_map(nrd)
-        if !iszero(length(reduced_buses))
-            @warn "Buses $reduced_buses were reduced into bus $bus_number: leaving " *
-                  "their fields unchanged." maxlog = PF_MAX_LOG
-            continue
-        end
-        bus_name = temp_bus_map[bus_number]
-        bus = PSY.get_component(PSY.ACBus, sys, bus_name)
-        ix = bus_lookup[bus_number]
-        bustype = data.bus_type[ix, time_step]
-        if _bustype_write_back_needed(PSY.get_bustype(bus), bustype)
-            @warn "Changing system bus type at bus $(PSY.get_name(bus)) to match " *
-                  "power flow bus type." maxlog = PF_MAX_LOG
-            PSY.set_bustype!(bus, bustype)
-        end
-        PSY.set_voltage_setpoint!(bus, 1.0)
-        participates = !iszero(data.bus_slack_participation_factors[ix, time_step])
-        redistribute =
-            !pf.skip_redistribution &&
-            (bustype == PSY.ACBusTypes.REF || participates)
-        if redistribute
-            P_gen = data.bus_active_power_injections[ix, time_step]
-            Q_gen = data.bus_reactive_power_injections[ix, time_step]
-            _power_redistribution_ref(
-                sys,
-                P_gen,
-                Q_gen,
-                bus,
-                max_iterations,
-                bus_injectors,
-                gspf;
-                skip_reactive = true,
-            )
-        end
-    end
-    return
 end
 
 # returns list of bus numbers: ABA case (use aux matrix to include reference bus)
@@ -1343,8 +895,8 @@ function area_interchange_results_dataframe(
     return df
 end
 
-# Point-to-point `TwoTerminalVSCLine` results, one row per line. Mirrors the dcn→component mapping
-# in `_write_vsc_line_solution!`: a line is the DC branch joining its two point-to-point nodes.
+# Point-to-point `TwoTerminalVSCLine` results, one row per line. A line is the DC branch joining its two
+# point-to-point nodes of the DC network.
 # `P_losses` = P_from_to + P_to_from (converter + DC-line loss). Powers in MW/MVAr.
 function vsc_results_dataframe(
     sys::PSY.System,
@@ -1410,9 +962,8 @@ function vsc_results_dataframe(
     return df
 end
 
-# `InterconnectingConverter` (true MTDC AC↔DC interface) results, one row per converter. Mirrors
-# `_write_interconnecting_converter_solution!`. `P_dc` = DC-side power drawn (AC power + converter
-# loss); powers in MW/MVAr, voltages in p.u.
+# `InterconnectingConverter` (true MTDC AC↔DC interface) results, one row per converter.
+# `P_dc` = DC-side power drawn (AC power + converter loss); powers in MW/MVAr, voltages in p.u.
 function mtdc_results_dataframe(
     sys::PSY.System,
     data::ACPowerFlowData,
@@ -2179,11 +1730,11 @@ end
 """
      update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
 
-Modify the values in the given [`PowerSystems.System`](@extref) to correspond to the
-given `PowerFlowData` such that if a new `PowerFlowData` is constructed from the resulting
-system it is the same as `data`. See also [`write_power_flow_solution!`](@ref). NOTE this
-assumes that `data` was initialized from `sys` and then solved with no further
-modifications.
+Write the solved `data` onto `sys`, so that a new `PowerFlowData` built from `sys` equals
+`data`. This function writes onto the private copy of the system that the PSS/E exporter
+holds. It is internal to the PSS/E export. Do not call it on a user system: the system is
+an input to PowerFlows. Use [`write_outputs`](@ref) to store results. This function assumes
+that `data` was initialized from `sys` and solved with no further modification.
 """
 function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
     nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
