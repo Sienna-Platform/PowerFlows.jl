@@ -1255,7 +1255,7 @@ function _generic_hvdc_ofl_system(operational_flow_limit, active_power_flow)
     hvdc = TwoTerminalGenericHVDCLine(;
         name = "hvdc_1_2",
         available = true,
-        active_power_flow = active_power_flow,
+        active_power_setpoint = active_power_flow,
         arc = Arc(b1, b2),
         rating = 1.0,
         reactive_power_limits_from = (min = 0.0, max = 0.0),
