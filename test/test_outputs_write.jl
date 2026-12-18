@@ -326,17 +326,21 @@ end
           IS.Simulation.RunStatus.SUCCESSFULLY_FINALIZED
 end
 
+# On Windows `ispath` is true for a dangling link, so the bundle guard throws first.
 @testset "write_outputs marks the run FAILED when the bundle write throws" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    data = PowerFlowData(ACPowerFlow(), sys)
-    solve_power_flow!(data)
-    dir = mktempdir()
-    bundle = joinpath(dir, IS.system_bundle_dirname(string(PSY.get_system_uuid(sys))))
-    # A dangling link passes the bundle guard (`ispath` is false) and makes `mkpath` fail.
-    symlink(joinpath(dir, "missing"), bundle)
-    @test_throws Base.IOError write_outputs(dir, data, sys)
-    doc = IS.read_outputs_document(joinpath(dir, "outputs.json"))
-    @test IS.get_status(doc) == IS.Simulation.RunStatus.FAILED
+    if !Sys.iswindows()
+        sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+        data = PowerFlowData(ACPowerFlow(), sys)
+        solve_power_flow!(data)
+        dir = mktempdir()
+        bundle =
+            joinpath(dir, IS.system_bundle_dirname(string(PSY.get_system_uuid(sys))))
+        # A dangling link passes the bundle guard (`ispath` is false) and makes `mkpath` fail.
+        symlink(joinpath(dir, "missing"), bundle)
+        @test_throws Base.IOError write_outputs(dir, data, sys)
+        doc = IS.read_outputs_document(joinpath(dir, "outputs.json"))
+        @test IS.get_status(doc) == IS.Simulation.RunStatus.FAILED
+    end
 end
 
 @testset "write_outputs errors when the system bundle directory already exists" begin
