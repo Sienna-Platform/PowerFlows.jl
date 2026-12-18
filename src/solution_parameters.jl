@@ -81,8 +81,6 @@ take effect.
   limits after the final Q-limit solve. [`IgnoreViolation`](@ref) returns the result,
   [`WarnViolation`](@ref) (the default) also logs a warning, and [`StrictViolation`](@ref)
   throws an error that names the buses and the reason. Two kinds count: a PV bus with Q outside its limits, and a held bus on the wrong side of its voltage setpoint. The REF bus is not checked.
-  throws an error that names the buses.
-  logs an error and reports the solve as not converged.
 - `dc_warm_start::Bool`: factor the DC ABA matrix when `PowerFlowData` is built. A bad start
   always runs the DC stage, with this setting or not: a cold start (no converged earlier time
   step) takes the flat-start magnitudes (PV and REF at their setpoints, PQ at the mean setpoint
