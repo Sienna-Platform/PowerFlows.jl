@@ -25,7 +25,7 @@ PowerFlows = {path = ".."}
 InfrastructureSystems = {url = "https://github.com/Sienna-Platform/InfrastructureSystems.jl.git", rev = "mb/generic-outputs-schema"}
 # Pinned to the branch rather than the registry: registry PNM v0.24 requires PowerSystems
 # 5.11, which this line (5.10.0) does not satisfy.
-PowerNetworkMatrices = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "psy6", subdir = "PowerNetworkMatrices.jl"}
+PowerNetworkMatrices = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "05c104cfae028c2426fe885db110f070ef874586", subdir = "PowerNetworkMatrices.jl"}
 # Commit pins for PowerSystemCaseBuilder, PowerFlowFileParser and PowerTableDataParser: their
 # branch heads moved to the OpenAPI 0.6 models, which the PowerSystems pin does not use yet.
 # The PowerFlowFileParser commit is mb/outputs-artifact at its last 0.5 commit plus the
