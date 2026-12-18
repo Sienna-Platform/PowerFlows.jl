@@ -169,11 +169,7 @@ function _regulates_own_bus(
            _can_move_reactive_power(device)
 end
 
-function _bus_voltage_setpoint(bus::PSY.ACBus)
-    return _bus_voltage_setpoint(bus, PSY.get_voltage_setpoint(bus))
-end
-_bus_voltage_setpoint(bus::PSY.ACBus, ::Nothing) = PSY.get_magnitude(bus, u"CU")
-_bus_voltage_setpoint(::PSY.ACBus, vset::Float64) = vset
+_bus_voltage_setpoint(bus::PSY.ACBus) = _voltage_or_flat(PSY.get_voltage_setpoint(bus))
 
 """Return the buses that have a voltage regulator (`_regulates_own_bus`) among the switched
 shunts and FACTS devices, each with its device, and a description of each device that is in voltage
