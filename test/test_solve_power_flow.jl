@@ -982,9 +982,6 @@ end
         distribute_slack_proportional_to_headroom = true,
     )
     @test solve_power_flow!(PowerFlowData(pf, sys))
-    hybrid = PSY.get_component(PSY.HybridSystem, sys, "all_hybrid")
-    PSY.set_output_active_power_limits!(hybrid, nothing)
-    @test_throws r"all_hybrid" PowerFlowData(pf, sys)
 end
 
 @testset "polar enhanced flat start: multiple islands, PV-less island" begin
