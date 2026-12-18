@@ -226,9 +226,9 @@ end
 # impedance, so the reduction merges bus 3 into bus 2.
 function _pv_without_source_system(; zero_impedance::Bool = true)
     sys = PSY.System(100.0)
-    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PV, 230.0, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PV, 230.0, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
     _add_simple_load!(sys, b3, 15.0, 6.0)
