@@ -2540,10 +2540,10 @@ end
 # REF(1) -PS- PQ(2) -line- PV(4) -line- PQ(3) -tap- REF(1). The PV generator at bus 4 has tight Q limits.
 function _make_flow_pv_system(; q_limits = (min = -0.05, max = 0.05))
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PV, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PV, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     gen = _add_simple_thermal_standard!(sys, b4, 0.2, 0.0)
     set_reactive_power_limits!(
