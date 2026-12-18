@@ -417,7 +417,8 @@ function _set_bus_angles_and_magnitudes!(
         bus_name = temp_bus_map[bus_no]
         bus = PSY.get_component(PSY.ACBus, sys, bus_name)
         bus_angles[ix] = 0.0
-        bus_vm = _initial_bus_magnitude(PSY.get_voltage_setpoint(bus), bus, bus_type[ix])
+        vset = _node_voltage_setpoint(bus, bus_reduction_map[bus_no], temp_bus_map, sys)
+        bus_vm = _initial_bus_magnitude(vset, bus, bus_type[ix])
         # prevent unfeasible starting values for voltage magnitude at PQ buses (for PV and REF buses we cannot do this):
         if bus_type[ix] == PSY.ACBusTypes.PQ &&
            bus_vm < BUS_VOLTAGE_MAGNITUDE_CUTOFF_MIN
@@ -434,11 +435,33 @@ function _set_bus_angles_and_magnitudes!(
             )
             bus_vm = BUS_VOLTAGE_MAGNITUDE_CUTOFF_MAX
         end
-        bus_magnitude[ix] = _scheduled_magnitude(
-            bus_type[ix], bus_vm, PSY.get_voltage_setpoint(bus),
-        )
+        bus_magnitude[ix] = _scheduled_magnitude(bus_type[ix], bus_vm, vset)
     end
     return
+end
+
+# A reduced node takes the setpoint of its representative bus. When that bus has none, it takes
+# the setpoint of the member bus that sets the node type: REF before PV, then the lowest number.
+function _node_voltage_setpoint(
+    bus::PSY.ACBus,
+    reduced_bus_nos::Set{Int},
+    temp_bus_map::Dict{Int, String},
+    sys::PSY.System,
+)
+    vset = PSY.get_voltage_setpoint(bus)
+    isnothing(vset) || return vset
+    best_key = (typemin(Int), typemin(Int))
+    for bus_no in reduced_bus_nos
+        member = PSY.get_component(PSY.ACBus, sys, temp_bus_map[bus_no])
+        member_vset = PSY.get_voltage_setpoint(member)
+        isnothing(member_vset) && continue
+        key = (get(BUS_TYPE_PRIORITIES, PSY.get_bustype(member), 0), -bus_no)
+        if key > best_key
+            best_key = key
+            vset = member_vset
+        end
+    end
+    return vset
 end
 
 # A PV or REF bus holds its `voltage_setpoint` when set; `magnitude` stays the initial guess
