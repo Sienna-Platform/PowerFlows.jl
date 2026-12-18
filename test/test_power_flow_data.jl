@@ -398,7 +398,7 @@ end
     DV = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE
     pf_on = PF.ACPolarPowerFlow(; device_control = PF.DiscreteControl())
     sys = _shunt_only_pv_system(; band = (min = 1.0, max = 1.04), mode = DV)
-    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0)
     _add_simple_thermal_standard!(sys, b3, 0.3, 0.0)
     _add_simple_line!(sys, PSY.get_component(PSY.ACBus, sys, "b2"), b3, 0.0, 0.0, 0.0)
     data = PF.PowerFlowData(pf_on, sys)
