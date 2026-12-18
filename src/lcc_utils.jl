@@ -805,9 +805,8 @@ function initialize_LCCParameters!(
     return
 end
 
-# The DC formulations hold an LCC at the schedule the AC model solves to, not its stored
-# `active_power_flow` (an output, 0 in most data). Losses are the DC-line R·i_dc² only, as in AC;
-# neither model uses the LCC `loss` curve.
+# The DC formulations hold an LCC at the schedule the AC model solves to. Losses are the
+# DC-line R·i_dc² only, as in AC; neither model uses the LCC `loss` curve.
 function _lcc_scheduled_flows(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
     (at_rectifier, p_set) = _lcc_schedule(lcc, base_power)
     r = _lcc_dc_resistance(lcc, base_power)
@@ -905,8 +904,6 @@ function initialize_LCCParameters!(
     data.lcc.inverter.tap_setpoint .= PSY.get_inverter_tap_setting.(lccs)
     lcc_dc_line_resistance .= _lcc_dc_resistance.(lccs, base_power)
     lcc_i_dc .= _lcc_i_dc_from_p_set.(lcc_dc_line_resistance, lcc_p_set)
-    lcc_rectifier_delay_angle .= PSY.get_rectifier_delay_angle.(lccs)
-    lcc_inverter_extinction_angle .= PSY.get_inverter_extinction_angle.(lccs)
     lcc_rectifier_bus .= [
         _get_bus_ix(bus_lookup, reverse_bus_search_map, x) for
         x in PSY.get_number.(PSY.get_from.(lcc_arcs))
@@ -927,6 +924,11 @@ function initialize_LCCParameters!(
         [x.min for x in PSY.get_rectifier_delay_angle_limits.(lccs)]
     lcc_inverter_min_gamma .=
         [x.min for x in PSY.get_inverter_extinction_angle_limits.(lccs)]
+    # The System stores no firing angles; start at the middle of each limit band.
+    lcc_rectifier_delay_angle .=
+        [(x.min + x.max) / 2 for x in PSY.get_rectifier_delay_angle_limits.(lccs)]
+    lcc_inverter_extinction_angle .=
+        [(x.min + x.max) / 2 for x in PSY.get_inverter_extinction_angle_limits.(lccs)]
     return
 end
 

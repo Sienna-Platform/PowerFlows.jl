@@ -21,11 +21,11 @@ Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 
 [sources]
-InfrastructureSystems = {url = "https://github.com/Sienna-Platform/InfrastructureSystems.jl.git", rev = "mb/generic-outputs-schema"}
-PowerNetworkMatrices = {rev = "05c104cfae028c2426fe885db110f070ef874586", url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", subdir = "PowerNetworkMatrices.jl"}
-PowerMatricesCore = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "05c104cfae028c2426fe885db110f070ef874586", subdir = "PowerMatricesCore.jl"}
+InfrastructureSystems = {url = "https://github.com/Sienna-Platform/InfrastructureSystems.jl.git", rev = "IS4"}
+PowerNetworkMatrices = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "psy6", subdir = "PowerNetworkMatrices.jl"}
+PowerMatricesCore = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "psy6", subdir = "PowerMatricesCore.jl"}
 PowerOutputSchemas = {url = "https://github.com/Sienna-Platform/PowerAnalytics.jl.git", rev = "mb/generic-outputs-schema", subdir = "PowerOutputSchemas.jl"}
-PowerSystems = {rev = "jd/outputs-network-factors", url = "https://github.com/Sienna-Platform/PowerSystems.jl.git"}
+PowerSystems = {url = "https://github.com/Sienna-Platform/PowerSystems.jl.git", rev = "jd/openapi-0.6.0"}
 
 [compat]
 DataFrames = "1"

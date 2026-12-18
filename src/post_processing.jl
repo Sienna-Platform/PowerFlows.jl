@@ -37,12 +37,7 @@ function _calculate_fixed_admittance_powers(
     busIxToFAPower = Dict{Int64, Tuple{Float64, Float64}}()
     for l in PSY.get_available_components(PSY.FixedAdmittance, sys)
         _with_bus_ix(data, l) do bus_ix
-            Vm_squared =
-                if get_bus_type(data)[bus_ix, time_step] == PSY.ACBusTypes.PQ
-                    get_bus_magnitude(data)[bus_ix, time_step]^2
-                else # PV/REF bus, so V is known.
-                    PSY.get_magnitude(PSY.get_bus(l), u"CU")^2
-                end
+            Vm_squared = get_bus_magnitude(data)[bus_ix, time_step]^2
             sumSoFar = get(busIxToFAPower, bus_ix, (0.0, 0.0))
             y1, y2 = real(PSY.get_Y(l)), imag(PSY.get_Y(l))
             busIxToFAPower[bus_ix] =
@@ -79,7 +74,7 @@ function _assign_residual!(
         room <= BOUNDS_TOLERANCE && break
         d = devices[i]
         share = copysign(min(abs(remaining), room), residual)
-        set_power!(d, (get_power(d, u"SU") + share) * u"SU")
+        set_power!(d, get_power(d, u"SU") + share)
         remaining -= share
         isapprox(remaining, 0.0; atol = ISAPPROX_ZERO_TOLERANCE) && return
     end
@@ -87,7 +82,7 @@ function _assign_residual!(
     # with no room.
     device = argmax(d -> get_limits(d).max - get_limits(d).min, devices)
     set_point = get_power(device, u"SU") + remaining
-    set_power!(device, set_point * u"SU")
+    set_power!(device, set_point)
     limits = get_limits(device)
     if !(limits.min - BOUNDS_TOLERANCE <= set_point <= limits.max + BOUNDS_TOLERANCE)
         @warn "Bus $(PSY.get_name(bus)): $quantity residual $remaining exceeds the devices' " *
@@ -117,12 +112,12 @@ function _power_redistribution_ref(
     sources = filter(x -> x isa PSY.Source, collect(devices_))
     non_source_devices = filter(x -> typeof(x) !== PSY.Source, collect(devices_))
     if length(sources) > 0 && length(non_source_devices) > 0
-        P_gen -= sum(PSY.get_active_power.(sources, (u"SU",)))
+        P_gen -= sum(get_active_power_input.(sources, (u"SU",)))
         devices_ = setdiff(devices_, sources)
         @warn "Found sources and non-source devices at the same bus. Active power re-distribution is not well defined for this case. Source active power will remain unchanged and remaining active power will be re-distributed among non-source devices."
     elseif length(sources) > 1 && length(non_source_devices) == 0
-        Psources = sum(PSY.get_active_power.(sources, (u"SU",)))
-        Qsources = sum(PSY.get_reactive_power.(sources, (u"SU",)))
+        Psources = sum(get_active_power_input.(sources, (u"SU",)))
+        Qsources = sum(get_reactive_power_input.(sources, (u"SU",)))
         if isapprox(Psources, P_gen; atol = 0.001) &&
            isapprox(Qsources, Q_gen; atol = 0.001)
             @warn "Only sources found at reference bus --- no redistribution of active or reactive power will take place"
@@ -134,7 +129,7 @@ function _power_redistribution_ref(
     end
     if length(devices_) == 1
         device = first(devices_)
-        PSY.set_active_power!(device, P_gen * u"SU")
+        set_active_power_input!(device, P_gen)
         skip_reactive ||
             _reactive_power_redistribution_pv(
                 sys,
@@ -161,7 +156,7 @@ function _power_redistribution_ref(
         if isempty(devices_gspf)
             @debug "No devices with slack factors for bus $(PSY.get_name(bus))"
         else
-            to_redistribute = P_gen - sum(PSY.get_active_power.(all_devices, (u"SU",)))
+            to_redistribute = P_gen - sum(get_active_power_input.(all_devices, (u"SU",)))
             sum_bus_gspf = sum(values(devices_gspf))
             if iszero(sum_bus_gspf)
                 error(
@@ -173,12 +168,10 @@ function _power_redistribution_ref(
             end
 
             for (device, factor) in devices_gspf
-                PSY.set_active_power!(
+                set_active_power_input!(
                     device,
-                    (
-                        PSY.get_active_power(device, u"SU") +
-                        to_redistribute * factor / sum_bus_gspf
-                    ) * u"SU",
+                    get_active_power_input(device, u"SU") +
+                    to_redistribute * factor / sum_bus_gspf,
                 )
             end
             skip_reactive ||
@@ -220,7 +213,7 @@ function _power_redistribution_ref(
             push!(units_at_limit, ix)
             @warn "Unit $(PSY.get_name(d)) set at the limit $(p_set_point). P_max = $(p_limits.max) P_min = $(p_limits.min)"
         end
-        PSY.set_active_power!(d, p_set_point * u"SU")
+        set_active_power_input!(d, p_set_point)
         p_residual -= p_set_point
     end
 
@@ -246,7 +239,7 @@ function _power_redistribution_ref(
                 ix ∈ units_at_limit && continue
                 p_limits = get_active_power_limits_for_power_flow(d)
                 part_factor = p_limits.max / free_capacity
-                current_p = PSY.get_active_power(d, u"SU")
+                current_p = get_active_power_input(d, u"SU")
                 p_target = p_residual * part_factor + current_p
                 p_set_point = clamp(p_target, p_limits.min, p_limits.max)
                 if (p_target >= p_limits.max - BOUNDS_TOLERANCE) ||
@@ -254,7 +247,7 @@ function _power_redistribution_ref(
                     push!(units_at_limit, ix)
                     @warn "Unit $(PSY.get_name(d)) set at the limit $(p_set_point). P_max = $(p_limits.max) P_min = $(p_limits.min)"
                 end
-                PSY.set_active_power!(d, p_set_point * u"SU")
+                set_active_power_input!(d, p_set_point)
                 reallocated_p += p_set_point - current_p
             end
             p_residual -= reallocated_p
@@ -268,8 +261,8 @@ function _power_redistribution_ref(
             _assign_residual!(
                 devices,
                 p_residual,
-                PSY.get_active_power,
-                PSY.set_active_power!,
+                get_active_power_input,
+                set_active_power_input!,
                 get_active_power_limits_for_power_flow,
                 bus,
                 "P",
@@ -294,11 +287,11 @@ function _reactive_power_redistribution_pv(
     sources = filter(x -> typeof(x) == PSY.Source, collect(devices_))
     non_source_devices = filter(x -> typeof(x) !== PSY.Source, collect(devices_))
     if length(sources) > 0 && length(non_source_devices) > 0
-        Q_gen -= sum(PSY.get_reactive_power.(sources, (u"SU",)))
+        Q_gen -= sum(get_reactive_power_input.(sources, (u"SU",)))
         devices_ = setdiff(devices_, sources)
         @warn "Found sources and non-source devices at the same bus. Reactive power re-distribution is not well defined for this case. Source reactive power will remain unchanged and remaining reactive power will be re-distributed among non-source devices."
     elseif length(sources) > 1 && length(non_source_devices) == 0
-        Qsources = sum(PSY.get_reactive_power.(sources, (u"SU",)))
+        Qsources = sum(get_reactive_power_input.(sources, (u"SU",)))
         if isapprox(Qsources, Q_gen; atol = 0.001)
             @warn "Only sources found at PV bus --- no redistribution of reactive power will take place"
             return
@@ -313,7 +306,7 @@ function _reactive_power_redistribution_pv(
         if !(q_limits.min - BOUNDS_TOLERANCE <= Q_gen <= q_limits.max + BOUNDS_TOLERANCE)
             @warn "Reactive power at ref bus is outside limits."
         end
-        PSY.set_reactive_power!(first(devices_), Q_gen * u"SU")
+        set_reactive_power_input!(first(devices_), Q_gen)
         return
     elseif length(devices_) > 1
         devices = sort(collect(devices_); by = x -> PSY.get_max_reactive_power(x, u"SU"))
@@ -323,7 +316,7 @@ function _reactive_power_redistribution_pv(
     total_active_power = 0.0
     for d in devices
         if PSY.get_available(d) && !isa(d, PSY.SynchronousCondenser)
-            total_active_power += PSY.get_active_power(d, u"SU")
+            total_active_power += get_active_power_input(d, u"SU")
         end
     end
 
@@ -332,7 +325,7 @@ function _reactive_power_redistribution_pv(
         sum_basepower = sum(PSY.get_base_power.(devices, (u"NU",)))
         for d in devices
             part_factor = PSY.get_base_power(d, u"NU") / sum_basepower
-            PSY.set_reactive_power!(d, Q_gen * part_factor * u"SU")
+            set_reactive_power_input!(d, Q_gen * part_factor)
         end
         return
     end
@@ -349,10 +342,10 @@ function _reactive_power_redistribution_pv(
             continue
         end
 
-        fraction = PSY.get_active_power(d, u"SU") / total_active_power
+        fraction = get_active_power_input(d, u"SU") / total_active_power
 
         if fraction == 0.0
-            PSY.set_reactive_power!(d, 0.0 * u"SU")
+            set_reactive_power_input!(d, 0.0)
             continue
         else
             @assert fraction > 0
@@ -367,7 +360,7 @@ function _reactive_power_redistribution_pv(
             @warn "Unit $(PSY.get_name(d)) set at the limit $(q_set_point). Q_max = $(q_limits.max) Q_min = $(q_limits.min)"
         end
 
-        PSY.set_reactive_power!(d, q_set_point * u"SU")
+        set_reactive_power_input!(d, q_set_point)
         q_residual -= q_set_point
     end
 
@@ -378,7 +371,7 @@ function _reactive_power_redistribution_pv(
                 @debug "At most one device not at the limit in Bus"
                 break
             end
-            removed_power = sum(PSY.get_active_power.(devices[units_at_limit], (u"SU",)))
+            removed_power = sum(get_active_power_input.(devices[units_at_limit], (u"SU",)))
             n_free = length(devices) - length(units_at_limit)
             reallocated_q = 0.0
             for (ix, d) in enumerate(devices)
@@ -387,7 +380,7 @@ function _reactive_power_redistribution_pv(
 
                 if removed_power < total_active_power
                     fraction =
-                        PSY.get_active_power(d, u"SU") /
+                        get_active_power_input(d, u"SU") /
                         (total_active_power - removed_power)
                 elseif isapprox(removed_power, total_active_power)
                     fraction = 1 / n_free
@@ -400,7 +393,7 @@ function _reactive_power_redistribution_pv(
                 else
                     PSY.InfrastructureSystems.@assert_op fraction > 0
                 end
-                current_q = PSY.get_reactive_power(d, u"SU")
+                current_q = get_reactive_power_input(d, u"SU")
                 q_frac = q_residual * fraction
                 q_set_point = clamp(q_frac + current_q, q_limits.min, q_limits.max)
                 # Assign new capacity based on the limits and the fraction
@@ -411,7 +404,7 @@ function _reactive_power_redistribution_pv(
                     @warn "Unit $(PSY.get_name(d)) set at the limit $(q_set_point). Q_max = $(q_limits.max) Q_min = $(q_limits.min)"
                 end
 
-                PSY.set_reactive_power!(d, q_set_point * u"SU")
+                set_reactive_power_input!(d, q_set_point)
             end
             q_residual -= reallocated_q
             if isapprox(q_residual, 0; atol = ISAPPROX_ZERO_TOLERANCE)
@@ -429,8 +422,8 @@ function _reactive_power_redistribution_pv(
         _assign_residual!(
             devices,
             q_residual,
-            PSY.get_reactive_power,
-            PSY.set_reactive_power!,
+            get_reactive_power_input,
+            set_reactive_power_input!,
             get_reactive_power_limits_for_power_flow,
             bus,
             "Q",
@@ -438,7 +431,7 @@ function _reactive_power_redistribution_pv(
     end
 
     @assert isapprox(
-        sum(PSY.get_reactive_power.(devices, (u"SU",))),
+        sum(get_reactive_power_input.(devices, (u"SU",))),
         Q_gen;
         atol = ISAPPROX_ZERO_TOLERANCE,
     )
@@ -563,7 +556,7 @@ function _set_series_interior_voltages!(
         if i < length(segment_sequence)
             # Interior bus — set its voltage.
             current_bus = PSY.get_component(PSY.ACBus, sys, temp_bus_map[current_bus_no])
-            set_voltage!(current_bus, x[i])
+            PSY.set_voltage_setpoint!(current_bus, abs(x[i]))
         end
         prev_bus_no = current_bus_no
     end
@@ -948,18 +941,8 @@ function _write_vsc_line_solution!(
         to_number = dcn.converter_ac_bus_number[ct]
         arc = (get(rmap, from_number, from_number), get(rmap, to_number, to_number))
         vsc = popfirst!(arc_to_lines[arc])
-        # from→to link flow = AC power drawn at the from terminal: −p_c_from
-        PSY.set_active_power_flow!(vsc, -dcn.p_c[cf, time_step] * u"SU")
-        PSY.set_reactive_power_from!(vsc, dcn.q_c[cf, time_step] * u"SU")
-        PSY.set_reactive_power_to!(vsc, dcn.q_c[ct, time_step] * u"SU")
-        Vm_from = data.bus_magnitude[dcn.converter_ac_bus_ix[cf], time_step]
-        Vdc_from = dcn.node_vdc[nf, time_step]
-        # the from converter injects −P_dc/V_dc into the line; dc_current is positive from→to
-        PSY.set_dc_current!(
-            vsc,
-            -_vsc_pdc(dcn, cf, Vm_from, time_step) / Vdc_from *
-            _vsc_current_base_ka(vsc, PSY.get_base_power(sys)),
-        )
+        PSY.set_reactive_power_setpoint_from!(vsc, dcn.q_c[cf, time_step] * u"SU")
+        PSY.set_reactive_power_setpoint_to!(vsc, dcn.q_c[ct, time_step] * u"SU")
     end
     return
 end
@@ -985,9 +968,7 @@ function _write_interconnecting_converter_solution!(
         # an IC whose AC bus was removed by network reduction is not lowered
         haskey(key_to_convs, key) || continue
         c = popfirst!(key_to_convs[key])
-        Vm = data.bus_magnitude[dcn.converter_ac_bus_ix[c], time_step]
-        # active_power is DC-side: positive = drawn from the DC bus into AC (P_dc = p_c + losses)
-        PSY.set_active_power!(ic, _vsc_pdc(dcn, c, Vm, time_step) * u"SU")
+        set_active_power_input!(ic, dcn.p_c[c, time_step])
     end
     return
 end
@@ -1044,7 +1025,6 @@ function write_power_flow_solution!(
                 )
             elseif bustype == PSY.ACBusTypes.PV
                 Q_gen = data.bus_reactive_power_injections[ix, time_step]
-                bus.angle = data.bus_angles[ix, time_step]
                 # If the PV bus has a nonzero slack participation factor,
                 # then not only reactive power but also active power could have been changed
                 # in the power flow calculation. This requires the same
@@ -1067,10 +1047,7 @@ function write_power_flow_solution!(
                     )
                 end
             elseif bustype == PSY.ACBusTypes.PQ
-                Vm = data.bus_magnitude[ix, time_step]
-                θ = data.bus_angles[ix, time_step]
-                PSY.set_magnitude!(bus, Vm * u"CU")
-                PSY.set_angle!(bus, θ)
+                PSY.set_voltage_setpoint!(bus, data.bus_magnitude[ix, time_step])
             end
         else
             @warn "Buses $reduced_buses were reduced into bus $bus_number: skipping reactive" *
@@ -1082,8 +1059,8 @@ function write_power_flow_solution!(
     nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
     arc_lookup = get_arc_lookup(data)
 
-    # Set flows for direct branches, which include each 3WT circuit on its star-point arc.
-    # Assert that voltage-recomputed flows match pre-computed arc-level flows.
+    # Assert that voltage-recomputed flows match pre-computed arc-level flows. This covers direct
+    # branches, which include each 3WT circuit on its star-point arc.
     for (arc, branch) in PNM.get_direct_branch_map(nrd)
         flow_entries = _compute_segment_flows(branch, data, arc, time_step)
         @assert length(flow_entries) == 1
@@ -1101,7 +1078,6 @@ function write_power_flow_solution!(
             @assert isapprox(flow_entry.Q_from_to, q_arc; atol) "Flow mismatch at " *
                                                                 "arc $arc: recomputed Q=$(flow_entry.Q_from_to), stored Q=$q_arc"
         end
-        set_power_flow!(branch, flow_entry.P_from_to + im * flow_entry.Q_from_to)
     end
 
     if get_lcc_count(data) > 0
@@ -1109,24 +1085,12 @@ function write_power_flow_solution!(
             lcc = PSY.get_component(PSY.TwoTerminalLCCLine, sys, name)
             PSY.set_rectifier_tap_setting!(lcc, data.lcc.rectifier.tap[i, time_step])
             PSY.set_inverter_tap_setting!(lcc, data.lcc.inverter.tap[i, time_step])
-            PSY.set_rectifier_delay_angle!(
-                lcc,
-                data.lcc.rectifier.thyristor_angle[i, time_step],
-            )
-            PSY.set_inverter_extinction_angle!(
-                lcc,
-                data.lcc.inverter.thyristor_angle[i, time_step],
-            )
-            PSY.set_active_power_flow!(
-                lcc,
-                data.lcc.arc_active_power_flow_from_to[i, time_step] * u"SU",
-            )
         end
     end
 
     _write_vsc_solution!(sys, data, nrd, time_step)
 
-    # Series branches: set interior bus voltages, then compute and set flows.
+    # Series branches: set interior bus voltages.
     bus_lookup = get_bus_lookup(data)
     for (equivalent_arc, segments) in PNM.get_series_branch_map(nrd)
         V_endpoints = _get_arc_endpoint_voltages(data, equivalent_arc, time_step)
@@ -1138,12 +1102,9 @@ function write_power_flow_solution!(
             temp_bus_map,
             nrd,
         )
-        flow_entries = _compute_segment_flows(segments, data, equivalent_arc, time_step)
-        _apply_flow_entries!(flow_entries, segments)
     end
 
-    # Parallel branches: compute individual flows and set on each branch. A group whose
-    # members are series chains also owns interior buses, so those are set here too.
+    # Parallel branches: a group whose members are series chains owns interior buses.
     for (equiv_arc, parallel_branches) in PNM.get_parallel_branch_map(nrd)
         _set_group_interior_voltages!(
             sys,
@@ -1153,18 +1114,16 @@ function write_power_flow_solution!(
             temp_bus_map,
             nrd,
         )
-        flow_entries = _compute_segment_flows(parallel_branches, data, equiv_arc, time_step)
-        _apply_flow_entries!(flow_entries, parallel_branches)
     end
     return
 end
 
 """
-Store a DC power-flow solution into the system: bus angles, unit voltage
-magnitudes, bus types, and redistributed active generation at REF buses and
-any bus with a nonzero slack participation factor. Branch flows are not
-written (the DC flow model differs from the voltage-recomputed AC flows;
-use the `solve_power_flow` DataFrame output for DC flows).
+Store a DC power-flow solution into the system: bus types, unit voltage
+setpoints, and redistributed active generation at REF buses and any bus with
+a nonzero slack participation factor. Bus angles and branch flows are not
+stored in the system; read them from the `PowerFlowData` or the
+`solve_power_flow` DataFrame output.
 """
 function write_power_flow_solution!(
     sys::PSY.System,
@@ -1199,8 +1158,7 @@ function write_power_flow_solution!(
                   "power flow bus type." maxlog = PF_MAX_LOG
             PSY.set_bustype!(bus, bustype)
         end
-        PSY.set_angle!(bus, data.bus_angles[ix, time_step])
-        PSY.set_magnitude!(bus, 1.0 * u"CU")
+        PSY.set_voltage_setpoint!(bus, 1.0)
         participates = !iszero(data.bus_slack_participation_factors[ix, time_step])
         redistribute =
             !pf.skip_redistribution &&
@@ -1223,43 +1181,6 @@ function write_power_flow_solution!(
     return
 end
 
-"""Apply `BranchFlowEntry` results to branch objects. Entries and branches are matched
-by iterating in the same order they were generated. Returns the number of entries consumed."""
-function _apply_flow_entries!(
-    entries::Vector{BranchFlowEntry},
-    segment::PSY.ACTransmission,
-    entry_ix::Int,
-)
-    entry = entries[entry_ix]
-    @assert entry.name == PNM.get_name(segment)
-    set_power_flow!(segment, entry.P_from_to + im * entry.Q_from_to)
-    return entry_ix + 1
-end
-
-function _apply_flow_entries!(
-    entries::Vector{BranchFlowEntry},
-    segment::PNM.AbstractBranchesParallel,
-    entry_ix::Int = 1,
-)
-    # Members are dispatched rather than assumed to be physical branches: a degree-two
-    # reduction groups sibling chains onto one arc, and each chain contributes one entry per
-    # segment, not one entry for itself.
-    for member in segment
-        entry_ix = _apply_flow_entries!(entries, member, entry_ix)
-    end
-    return entry_ix
-end
-
-function _apply_flow_entries!(
-    entries::Vector{BranchFlowEntry},
-    segments::PNM.BranchesSeries,
-    entry_ix::Int = 1,
-)
-    for segment in segments
-        entry_ix = _apply_flow_entries!(entries, segment, entry_ix)
-    end
-    return entry_ix
-end
 # returns list of bus numbers: ABA case (use aux matrix to include reference bus)
 function _get_buses(data::ABAPowerFlowData)
     return PNM.get_bus_axis(data.aux_network_matrix)
@@ -2303,7 +2224,7 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
                 bus_injectors,
             )
         elseif bus_type == PSY.ACBusTypes.PV
-            # For PV bus, active and voltage are fixed; update reactive and angle
+            # For PV bus, active and voltage are fixed; update reactive
             Q_gen = data.bus_reactive_power_injections[bus_index, time_step]
             _reactive_power_redistribution_pv(
                 sys,
@@ -2312,12 +2233,9 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
                 DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
                 bus_injectors,
             )
-            PSY.set_angle!(bus, data.bus_angles[bus_index, time_step])
         elseif bus_type == PSY.ACBusTypes.PQ
-            # For PQ bus, active and reactive are fixed; update voltage and angle
-            Vm = data.bus_magnitude[bus_index, time_step]
-            PSY.set_magnitude!(bus, Vm * u"CU")
-            PSY.set_angle!(bus, data.bus_angles[bus_index, time_step])
+            # For PQ bus, active and reactive are fixed; update voltage
+            PSY.set_voltage_setpoint!(bus, data.bus_magnitude[bus_index, time_step])
             # if it used to be a PV bus, also set the Q value -- unless correct_bustypes
             # demoted it to PQ for having no available source, in which case there is no
             # device left to redistribute reactive power onto.
@@ -2326,7 +2244,7 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
                 Q_gen = data.bus_reactive_power_injections[bus_index, time_step]
                 _reactive_power_redistribution_pv(sys, Q_gen, bus,
                     DEFAULT_MAX_REDISTRIBUTION_ITERATIONS, bus_injectors)
-                # now both the Q and the Vm, Va are correct for this kind of buses
+                # now both the Q and the Vm are correct for this kind of buses
             end
         end
     end

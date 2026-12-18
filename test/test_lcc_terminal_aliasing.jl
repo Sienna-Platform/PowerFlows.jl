@@ -11,10 +11,10 @@ const _ALIASING_FORMULATIONS = (
 # Triangle 1-2-3 with a REF at bus 1. Bus 4 has no connection yet.
 function _lcc_aliasing_core()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.05, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.05, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.05, 0.0)
-    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.05, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.05)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.05)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.05)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.05)
     _add_simple_load!(sys, b2, 10, 5)
     _add_simple_load!(sys, b3, 60, 20)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
@@ -92,8 +92,4 @@ end
     @test lcc_df.P_from_to[findfirst(==("LCC_b"), lcc_df.line_name)] ≈ 20.0 rtol = 1e-6
 
     @test solve_and_store_power_flow!(pf, sys)
-    lcc_a = get_component(TwoTerminalLCCLine, sys, "LCC_a")
-    lcc_b = get_component(TwoTerminalLCCLine, sys, "LCC_b")
-    @test get_active_power_flow(lcc_a, u"SU") ≈ 0.5 rtol = 1e-6
-    @test get_active_power_flow(lcc_b, u"SU") ≈ 0.2 rtol = 1e-6
 end

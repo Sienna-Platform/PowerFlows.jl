@@ -181,7 +181,7 @@ end
 
 @testset "a component on a removed bus adds nothing" begin
     sys = _make_tap_shunt_system()
-    isolated = _add_simple_bus!(sys, 4, ACBusTypes.ISOLATED, 230, 1.0, 0.0)
+    isolated = _add_simple_bus!(sys, 4, ACBusTypes.ISOLATED, 230, 1.0)
     source = _add_simple_source!(sys, isolated, 0.0, 0.0)
     data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
     PF.clear_injection_data!(data)
@@ -192,7 +192,7 @@ end
 @testset "a component on an unknown bus throws a named error" begin
     sys = _make_tap_shunt_system()
     data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
-    unknown = _add_simple_bus!(sys, 5, ACBusTypes.PQ, 230, 1.0, 0.0)
+    unknown = _add_simple_bus!(sys, 5, ACBusTypes.PQ, 230, 1.0)
     source = _add_simple_source!(sys, unknown, 0.0, 0.0)
     PF.clear_injection_data!(data)
     @test_throws ErrorException PF.add_active_power!(data, source, [0.1, 0.1])
@@ -284,7 +284,7 @@ end
 
 @testset "a switched admittance on a bus outside the power flow adds nothing" begin
     (sys, _) = _engaged_shunt_system()
-    isolated = _add_simple_bus!(sys, 4, ACBusTypes.ISOLATED, 230, 1.0, 0.0)
+    isolated = _add_simple_bus!(sys, 4, ACBusTypes.ISOLATED, 230, 1.0)
     outside = PSY.SwitchedAdmittance(;
         name = "shunt_4",
         available = true,
@@ -312,8 +312,16 @@ end
 _replay_component!(data, c::PSY.Source) = _replay_source!(data, c)
 
 function _replay_source!(data, source)
-    PF.add_active_power!(data, source, fill(PSY.get_active_power(source, u"SU"), 2))
-    PF.add_reactive_power!(data, source, fill(PSY.get_reactive_power(source, u"SU"), 2))
+    PF.add_active_power!(
+        data,
+        source,
+        fill(PSY.get_active_power_setpoint(source, u"SU"), 2),
+    )
+    PF.add_reactive_power!(
+        data,
+        source,
+        fill(PSY.get_reactive_power_setpoint(source, u"SU"), 2),
+    )
     return
 end
 
@@ -361,8 +369,8 @@ _replay_component!(data, c::PSY.SwitchedAdmittance) = PF.add_switched_admittance
 function _replay_system()
     (sys, sa) = _engaged_shunt_system()
     source = only(PSY.get_components(PSY.Source, sys))
-    PSY.set_active_power!(source, 0.3 * u"SU")
-    PSY.set_reactive_power!(source, 0.1 * u"SU")
+    PSY.set_active_power_setpoint!(source, 0.3 * u"SU")
+    PSY.set_reactive_power_setpoint!(source, 0.1 * u"SU")
     bus_2 = PSY.get_component(PSY.ACBus, sys, "bus_2")
     _add_simple_zip_load!(
         sys,
@@ -549,7 +557,7 @@ function _add_condenser!(sys, bus; losses = 0.02)
         name = "condenser_1",
         available = true,
         bus = bus,
-        reactive_power = 0.0,
+        reactive_power_setpoint = 0.0,
         rating = 0.5,
         reactive_power_limits = (min = -0.5, max = 0.5),
         base_power = 100.0,
@@ -578,7 +586,7 @@ end
 @testset "the condenser loss writer skips a bus that the reduction removed" begin
     sys = System(100.0)
     buses = [
-        _add_simple_bus!(sys, i, i == 1 ? ACBusTypes.REF : ACBusTypes.PQ, 230, 1.0, 0.0)
+        _add_simple_bus!(sys, i, i == 1 ? ACBusTypes.REF : ACBusTypes.PQ, 230, 1.0)
         for i in 1:4
     ]
     for (a, b) in ((1, 2), (2, 3), (3, 4), (4, 1))
@@ -630,8 +638,8 @@ function _add_pump!(sys, bus; pump = 0.05, available = true)
         name = "pump_1",
         available = available,
         bus = bus,
-        active_power = 0.08,
-        reactive_power = 0.0,
+        active_power_setpoint = 0.08,
+        reactive_power_setpoint = 0.0,
         rating = 0.2,
         active_power_limits = (min = 0.0, max = 0.2),
         reactive_power_limits = (min = -0.1, max = 0.1),
@@ -641,7 +649,7 @@ function _add_pump!(sys, bus; pump = 0.05, available = true)
         ramp_limits = nothing,
         time_limits = nothing,
         base_power = 100.0,
-        active_power_pump = pump,
+        active_power_pump_setpoint = pump,
         input_basis = u"CU",
     )
     PSY.add_component!(sys, pt)

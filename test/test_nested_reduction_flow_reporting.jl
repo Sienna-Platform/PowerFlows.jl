@@ -24,8 +24,7 @@ function _nested_reduction_system(shape::Symbol)
             name = "b$number",
             available = true,
             bustype = bustype,
-            angle = 0.0,
-            magnitude = 1.0,
+            voltage_setpoint = 1.0,
             voltage_limits = (min = 0.9, max = 1.1),
             base_voltage = 230.0,
         )
@@ -45,8 +44,6 @@ function _nested_reduction_system(shape::Symbol)
             PSY.Line(;
                 name = name,
                 available = true,
-                active_power_flow = 0.0,
-                reactive_power_flow = 0.0,
                 arc = arc,
                 r = r,
                 x = x,
@@ -96,8 +93,8 @@ function _nested_reduction_system(shape::Symbol)
             available = true,
             status = PSY.OperationalStates.ONLINE,
             bus = buses[1],
-            active_power = 1.05,
-            reactive_power = 0.25,
+            active_power_setpoint = 1.05,
+            reactive_power_setpoint = 0.25,
             rating = 5.0,
             active_power_limits = (min = 0.0, max = 5.0),
             reactive_power_limits = (min = -5.0, max = 5.0),
@@ -163,8 +160,7 @@ _ac_pf(; kwargs...) = PF.ACPowerFlow(; network_reductions = _degree_two(), kwarg
         row -> row.bus_number == 3,
         solve_power_flow(PF.ACPowerFlow(), sys2)["bus_results"],
     )
-    @test isapprox(PSY.get_magnitude(b3, u"CU"), full_b3[1, :Vm]; atol = 1e-6)
-    @test isapprox(PSY.get_angle(b3), full_b3[1, :θ]; atol = 1e-6)
+    @test isapprox(PSY.get_voltage_setpoint(b3), full_b3[1, :Vm]; atol = 1e-6)
 end
 
 # `:series_in_parallel` nests a chain inside a parallel group (two levels); `:nested` adds a
@@ -226,8 +222,7 @@ _NESTED_PARALLEL_SHAPES = (:series_in_parallel, :nested)
     for name in ("b3", "b4")
         bus = PSY.get_component(PSY.ACBus, sys2, name)
         full_row = filter(row -> row.bus_number == PSY.get_number(bus), full_bus)
-        @test isapprox(PSY.get_magnitude(bus, u"CU"), full_row[1, :Vm]; atol = 1e-6)
-        @test isapprox(PSY.get_angle(bus), full_row[1, :θ]; atol = 1e-6)
+        @test isapprox(PSY.get_voltage_setpoint(bus), full_row[1, :Vm]; atol = 1e-6)
     end
 
     # Arc-level reporting reports the equivalent arc by design: the whole nest collapses to

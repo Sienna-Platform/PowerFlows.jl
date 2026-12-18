@@ -255,14 +255,14 @@ end
     @test length(set.shunts) == 0
 end
 
-@testset "discrete control: PSS/E parser shunt convention (solved_admittance = BINIT)" begin
-    # A set `solved_admittance` marks a case read in as already solved: it holds the TOTAL
+@testset "discrete control: PSS/E parser shunt convention (admittance_setting = BINIT)" begin
+    # A set `admittance_setting` marks a case read in as already solved: it holds the TOTAL
     # in-service admittance, so the reachable range is spanned by the blocks alone (base 0)
     # and the control baseline sits at the solved value.
     sys = _make_tap_shunt_system()
     sa = first(PSY.get_components(PSY.SwitchedAdmittance, sys))
     PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE)
-    PSY.set_solved_admittance!(sa, 0.1)   # BINIT = 0.1 p.u. (two of the four 0.05 blocks in)
+    PSY.set_admittance_setting!(sa, 0.1)   # BINIT = 0.1 p.u. (two of the four 0.05 blocks in)
     data = PowerFlowData(ACPolarPowerFlow(), sys)
     set = PowerFlows.build_controlled_device_set(
         sys, PF.get_bus_lookup(data), data.power_network_matrix)
@@ -861,17 +861,6 @@ end
     @test frow.saturated == true
 end
 
-@testset "FACTS write-back sets reactive_power_required" begin
-    sys = _make_svc_system(; max_shunt_current = 100.0)
-    pf = ACPolarPowerFlow(; control_discrete_devices = true)
-    data = PowerFlowData(pf, sys)
-    solve_power_flow!(data)
-    PowerFlows.write_device_settings!(sys, data)
-    fd = only(get_components(PSY.FACTSControlDevice, sys))
-    # Solver-populated delivered Q = b·|V|²·base_mva at the device bus (capacitive ⇒ > 0).
-    @test PSY.get_reactive_power_required(fd) > 0.0
-end
-
 @testset "discrete control: tap reads first-class PSY fields (#1684)" begin
     # Controllability set via the first-class PSY 5.12 fields (no ext); the builder
     # reads them directly.
@@ -976,7 +965,7 @@ end
     # data_ref is built WITHOUT control_discrete_devices, so the VOLTAGE objective is
     # inert: this is a plain solve of the snapped network.
     sas = collect(PSY.get_components(PSY.SwitchedAdmittance, sys))
-    PSY.set_solved_admittance!(sas[1], sh.current)
+    PSY.set_admittance_setting!(sas[1], sh.current)
     data_ref = PowerFlowData(ACPolarPowerFlow(), sys)
     solve_power_flow!(data_ref)
     @test all(data_ref.converged)
@@ -1101,8 +1090,8 @@ end
     # collision, not a parallel line group on an existing arc.
     add_component!(
         sys,
-        Line(; name = tap_name, available = true, active_power_flow = 0.0,
-            reactive_power_flow = 0.0, arc = Arc(; from = b2, to = b3),
+        Line(; name = tap_name, available = true,
+            arc = Arc(; from = b2, to = b3),
             r = 0.1, x = 0.1, b = (from = 0.0, to = 0.0), rating = 1.0,
             angle_limits = (min = -pi / 2, max = pi / 2), input_basis = u"CU"),
     )
@@ -1113,7 +1102,7 @@ end
 @testset "write-back round-trips the API shunt convention" begin
     sys = _make_tap_shunt_system()
     sa = first(PSY.get_components(PSY.SwitchedAdmittance, sys))
-    # A nonzero `number_engaged` marks the API convention (no `solved_admittance` override,
+    # A nonzero `number_engaged` marks the API convention (no `admittance_setting` override,
     # the total comes from the engaged blocks), as opposed to a case read in as solved.
     # One block already switched on at enrollment; the fixture's wide deadband holds the
     # shunt here (it never re-snaps), so this also exercises the never-snapped realizability
@@ -1140,7 +1129,7 @@ end
     # (realizable) branch of write_device_settings!, not the fallback.
     sys = _make_shunt_snap_system()
     sa0 = first(PSY.get_components(PSY.SwitchedAdmittance, sys))
-    @test isnothing(PSY.get_solved_admittance(sa0))   # API convention, not the BINIT marker
+    @test isnothing(PSY.get_admittance_setting(sa0))   # API convention, not the BINIT marker
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; control_discrete_devices = true)
     data = PowerFlowData(pf, sys)
     @test PowerFlows.solve_power_flow!(data)
@@ -1148,7 +1137,7 @@ end
     @test !iszero(sum(d.block_n))
     PowerFlows.write_device_settings!(sys, data)
     sa = PSY.get_component(PSY.SwitchedAdmittance, sys, d.name)
-    @test isnothing(PSY.get_solved_admittance(sa))
+    @test isnothing(PSY.get_admittance_setting(sa))
     @test PSY.get_number_engaged(sa) == d.block_n
     data2 = PowerFlowData(pf, sys)
     d2 = first(PowerFlows.get_controlled_devices(data2).shunts)
@@ -1310,11 +1299,11 @@ end
     # path would scale it ~linearly. Build K feeders (REF ─tap─ PQ-load, REF ─line─ PQ-shunt).
     function _feeders(K)
         sys = System(100.0)
-        ref = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
+        ref = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
         _add_simple_source!(sys, ref, 0.0, 0.0)
         for k in 1:K
-            bl = _add_simple_bus!(sys, 2k, ACBusTypes.PQ, 230, 1.0, 0.0)
-            bs = _add_simple_bus!(sys, 2k + 1, ACBusTypes.PQ, 230, 1.0, 0.0)
+            bl = _add_simple_bus!(sys, 2k, ACBusTypes.PQ, 230, 1.0)
+            bs = _add_simple_bus!(sys, 2k + 1, ACBusTypes.PQ, 230, 1.0)
             add_component!(
                 sys,
                 PowerLoad(; name = "l$k", available = true, bus = bl,
@@ -1608,9 +1597,9 @@ end
 
 function _q_limited_shunt_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     gen = _add_simple_thermal_standard!(sys, b2, 0.0, 0.0)
     set_reactive_power_limits!(gen, (min = -0.5 * u"SU", max = 0.5 * u"SU"))
@@ -1668,9 +1657,9 @@ end
     # Without the switched shunt, a 50 MVA STATCOM cannot hold the heavy Q load, so the
     # Q-limited solve fails and leaves NaN voltages.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     gen = _add_simple_thermal_standard!(sys, b2, 0.0, 0.0)
     set_reactive_power_limits!(gen, (min = -0.5 * u"SU", max = 0.5 * u"SU"))

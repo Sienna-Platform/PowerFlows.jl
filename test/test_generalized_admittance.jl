@@ -141,10 +141,11 @@ function ga_add_vsc!(
     PSY.add_component!(
         sys,
         PSY.TwoTerminalVSCLine(;
+            reactive_power_setpoint_from = 0.0,
+            reactive_power_setpoint_to = 0.0,
             name = name,
             available = true,
             arc = arc,
-            active_power_flow = 0.3,
             rating = 2.0,
             g = 1 / 32.0, # 50 pu on the 400 kV DC base and 100 MVA
             rated_dc_voltage = 400.0,
@@ -165,11 +166,11 @@ function ga_vsc_droop_system()
         dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE_DROOP,
         dc_voltage_droop_from = 0.08, # kV/MW: 0.02 pu on 400 kV, 100 MVA
         dc_voltage_setpoint_from = 1.05,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_VOLTAGE_DROOP,
         dc_voltage_droop_to = 0.12, # kV/MW: 0.03 pu
         dc_voltage_setpoint_to = 1.03,
-        reactive_power_to = 0.0,
+        reactive_power_setpoint_to = 0.0,
         converter_loss_to = PSY.LossCurve(
             PSY.QuadraticCurve(0.01, 0.02, 0.005),
             PSY.NaturalUnit(),
@@ -208,7 +209,6 @@ function ga_vsc_system_ref_terminal(; g = 9 / 320.0) # 45 pu on the 400 kV DC ba
             name = "ga_vsc_ref",
             available = true,
             arc = arc,
-            active_power_flow = 0.3,
             rating = 2.0,
             g = g,
             dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
@@ -216,12 +216,12 @@ function ga_vsc_system_ref_terminal(; g = 9 / 320.0) # 45 pu on the 400 kV DC ba
             power_factor_setpoint_from = 1.0,
             dc_voltage_setpoint_from = 1.03,
             rated_dc_voltage = 400.0,
-            reactive_power_from = 0.0,
+            reactive_power_setpoint_from = 0.0,
             dc_control_to = PSY.VSCDCControlModes.DC_POWER,
             ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
             power_factor_setpoint_to = 1.0,
             dc_power_setpoint_to = 0.35,
-            reactive_power_to = 0.05,
+            reactive_power_setpoint_to = 0.05,
             converter_loss_to = PSY.LossCurve(
                 PSY.QuadraticCurve(0.01, 0.02, 0.005),
                 PSY.NaturalUnit(),
@@ -609,18 +609,6 @@ end
             ga_compare(data_nr, data; tol = 1e-8)
         end
 
-        @testset "non-zero REF angle" begin
-            sys = ga_sys14()
-            ref = only(
-                collect(
-                    PSY.get_components(
-                        x -> PSY.get_bustype(x) == PSY.ACBusTypes.REF, PSY.ACBus, sys),
-                ),
-            )
-            PSY.set_angle!(ref, 0.12345)
-            ga_parity(sys)
-        end
-
         @testset "loss factors match NR" begin
             data_nr, data_ga =
                 ga_parity(GA_SYS14; pf_kwargs = (; calculate_loss_factors = true))
@@ -976,8 +964,8 @@ end
                     dc_voltage_setpoint_from = 1.05,
                     dc_control_to = PSY.VSCDCControlModes.DC_POWER,
                     dc_power_setpoint_to = p_to,
-                    reactive_power_from = 0.1,
-                    reactive_power_to = 0.0,
+                    reactive_power_setpoint_from = 0.1,
+                    reactive_power_setpoint_to = 0.0,
                 )
                 if av
                     ga_kw = (; ga_kw...,
