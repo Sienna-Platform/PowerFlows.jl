@@ -2079,6 +2079,87 @@ end
 _lean_counts(cache::RectMixedNRCache) = _lean_counts(cache.linSolveCache)
 _plan_rejected(cache::RectMixedNRCache) = !iszero(_lean_counts(cache).rejects)
 
+# A rect/mixed solve with control rows starts on held identity rows, so its cache gets no plan at
+# build (`_build_rect_mixed_cache!`). The plan is built after the step converges, on the Jacobian
+# at the solved state with the start bus types: the same rule as `_plan_at_solved!`.
+function _settle_lean_plan!(
+    pf::Union{ACRectangularPowerFlow, ACMixedPowerFlow},
+    ::PNM.LinearSolverType,
+    data::ACPowerFlowData,
+    time_step::Int,
+    converged::Bool,
+    start_types::Vector{PSY.ACBusTypes.Value},
+)
+    if converged && _USE_LEAN_LU[] && _has_control_rows(data)
+        _plan_rect_mixed_at_solved!(data.solver_cache[], pf, data, time_step, start_types)
+    end
+    return
+end
+
+_plan_rect_mixed_at_solved!(
+    ::Union{Nothing, SolverCache},
+    ::AbstractACPowerFlow,
+    ::ACPowerFlowData,
+    ::Int,
+    ::Vector{PSY.ACBusTypes.Value},
+) = nothing
+function _plan_rect_mixed_at_solved!(
+    cache::RectMixedNRCache{<:PNM.KLULinSolveCache{Float64}},
+    pf::Union{ACRectangularPowerFlow, ACMixedPowerFlow},
+    data::ACPowerFlowData,
+    time_step::Int,
+    start_types::Vector{PSY.ACBusTypes.Value},
+)
+    cache.lean.tried && return
+    column = view(data.bus_type, :, time_step)
+    solved_types = copy(column)
+    copyto!(column, start_types)
+    set = data.inner_control
+    saved_held = copy(view(set.held, :, time_step))
+    saved_dr = copy(set.dr)
+    for k in eachindex(set.rows)
+        set.held[k, time_step] =
+            _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+    end
+    try
+        Jv = _solved_jacobian(pf, data, time_step).Jv
+        if _same_sparsity(cache, Jv)
+            slot = LeanPlanSlot()
+            slot.tried = true
+            slot.bus_types = copy(start_types)
+            _build_lean_plan!(slot, Jv, time_step)
+            if slot.valid
+                PNM.KLUWrapper.set_lean_plan!(cache.linSolveCache, slot.plan)
+            end
+            cache.lean = slot
+        else
+            cache.lean.tried = true
+        end
+    finally
+        copyto!(column, solved_types)
+        copyto!(set.dr, saved_dr)
+        set.held[:, time_step] .= saved_held
+    end
+    return
+end
+
+# The residual at the solved state fills the state that the Jacobian constructor reads.
+function _solved_jacobian(pf::ACRectangularPowerFlow, data::ACPowerFlowData, time_step::Int)
+    residual = ACRectangularCIResidual(data, time_step)
+    x = Vector{Float64}(undef, length(residual.Rv))
+    rect_initial_state!(x, data, residual.bus_state_offset, time_step)
+    residual(data, x, time_step)
+    return ACRectangularCIJacobian(data, residual, time_step)
+end
+
+function _solved_jacobian(pf::ACMixedPowerFlow, data::ACPowerFlowData, time_step::Int)
+    residual = ACMixedCPBResidual(data, time_step)
+    x = Vector{Float64}(undef, length(residual.Rv))
+    mixed_initial_state!(x, data, residual.bus_state_offset, time_step)
+    residual(data, x, time_step)
+    return ACMixedCPBJacobian(data, residual, time_step)
+end
+
 function _build_rect_mixed_cache!(
     data::ACPowerFlowData,
     time_step::Int64,
@@ -2096,6 +2177,8 @@ function _build_rect_mixed_cache!(
         lean = _rect_mixed_symbolic!(linSolveCache, Jv, bus_type, time_step)
     else
         symbolic_factor!(linSolveCache, Jv)
+        # A cache rebuilt for a new pattern is not planned: its few steps do not repay the plan.
+        lean.tried = !plan
     end
     _count_symbolic_factor!(data, time_step)
     stateVector = StateVectorCache(x0, r0)

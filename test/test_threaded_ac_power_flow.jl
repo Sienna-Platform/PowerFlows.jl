@@ -72,15 +72,20 @@ _matrix_fields(x) = [f for f in fieldnames(typeof(x)) if _is_real_matrix(getfiel
 
 """Every per-step output of `seq` and `thr` agrees: all real matrices at the top level, in
 `lcc` and in the area-interchange data, plus `converged` and the relaxed-area records."""
-function _test_threaded_parity(seq, thr; atol = THREADED_PARITY_ATOL, counters = true)
+function _test_threaded_parity(
+    seq,
+    thr;
+    atol = THREADED_PARITY_ATOL,
+    counters = true,
+    warm_start_parity = true,
+)
     @test seq.converged == thr.converged
     @test seq.bus_type == thr.bus_type
     @test seq.q_limit_flipped == thr.q_limit_flipped
     if counters
         for f in fieldnames(typeof(seq.solve_counters))
             a, b = getfield(seq.solve_counters, f), getfield(thr.solve_counters, f)
-            if f in (:symbolic_factors, :numeric_refactors)
-                # A worker that starts a chunk may factor once more than the serial solve.
+            if !warm_start_parity && f in (:symbolic_factors, :numeric_refactors)
                 @test (f, all(b .>= a)) == (f, true)
             else
                 @test (f, b) == (f, a)
@@ -454,7 +459,10 @@ end
         @test quiet_solve!(ref)
         @test quiet_solve!(thr)
         @test thr.ac_jacobian_structure_cache[].lean.tried
-        _test_threaded_parity(ref, thr)
+        # Every step relaxes an area, which clears the memo and the NR cache. Serial steps 2..4
+        # re-solve from the previous step's solution and start converged. A worker's first step
+        # is a cold start by design (it warm-starts only from its own chunk), so it factors.
+        _test_threaded_parity(ref, thr; warm_start_parity = false)
         @test thr.bus_magnitude == ref.bus_magnitude
         @test thr.bus_angles == ref.bus_angles
     end
