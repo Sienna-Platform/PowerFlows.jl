@@ -807,7 +807,7 @@ function _make_remote_statcom_system(; max_shunt_current::Float64 = 25.0)
         remote_regulated_bus = b3,
         control_mode = PSY.FACTSOperationModes.NML,
         shunt_control_type = PSY.FACTSShuntControlType.STATCOM,
-        reactive_power_required = 0.0, input_basis = u"CU",
+        input_basis = u"CU",
     )
     set_max_shunt_current!(statcom, max_shunt_current * u"MVA")
     set_max_reactive_power!(statcom, 9999.0 * u"MVA")

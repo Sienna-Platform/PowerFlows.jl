@@ -814,8 +814,7 @@ end
     sys = _make_svc_system(; max_shunt_current = 100.0)
     bus = only(b for b in get_components(ACBus, sys) if get_number(b) == 2)
     svc = FACTSControlDevice(; name = "svc_2b", available = true, bus = bus,
-        control_mode = PSY.FACTSOperationModes.NML,
-        reactive_power_required = 100.0, input_basis = u"CU")
+        control_mode = PSY.FACTSOperationModes.NML, input_basis = u"CU")
     set_max_shunt_current!(svc, 100.0 * u"MVA")
     add_component!(sys, svc)
     pf = ACPolarPowerFlow(; control_discrete_devices = true)
