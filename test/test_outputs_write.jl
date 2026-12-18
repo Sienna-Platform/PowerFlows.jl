@@ -394,7 +394,7 @@ _hvdc_row(dir) = first(
     data = PowerFlowData(DCPowerFlow(), sys)
     solve_power_flow!(data)
     vsc = PSY.get_component(PSY.TwoTerminalVSCLine, sys, "vsc_test")
-    PSY.set_active_power_flow!(vsc, 0.2u"SU")
+    PSY.set_dc_power_setpoint_from!(vsc, -0.2u"SU")
     row = _hvdc_row(write_outputs(mktempdir(), data, sys))
     @test row == zeros(size(row))
 end

@@ -60,8 +60,7 @@ end
         name = "b6",
         available = true,
         bustype = PowerSystems.ACBusTypes.PQ,
-        angle = 0.0,
-        magnitude = 1.0,
+        voltage_setpoint = 1.0,
         voltage_limits = (min = 0.9, max = 1.1),
         base_voltage = 230.0,
     )
@@ -73,8 +72,6 @@ end
     line_2_6 = Line(;
         name = "l_2_6",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = arc_2_6,
         r = 0.01,
         x = 0.2,
@@ -85,8 +82,6 @@ end
     line_4_6 = Line(;
         name = "l_4_6",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = arc_4_6,
         r = 0.01,
         x = 0.2,

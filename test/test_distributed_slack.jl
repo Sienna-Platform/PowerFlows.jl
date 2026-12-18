@@ -118,8 +118,8 @@ end
                 available = true,
                 status = OperationalStates.ONLINE,
                 bus = get_bus(g1),
-                active_power = 0.1,
-                reactive_power = 0.1,
+                active_power_setpoint = 0.1,
+                reactive_power_setpoint = 0.1,
                 rating = 1.0,
                 active_power_limits = (min = 0.0, max = 1.0),
                 reactive_power_limits = (min = -1.0, max = 1.0),
@@ -158,7 +158,7 @@ end
                     sys,
                 ),
             )
-            set_active_power!(g, 20.0 * u"MW")
+            set_active_power_setpoint!(g, 20.0 * u"MW")
 
             pf = ACPowerFlow(; correct_bustypes = true)
             data = PowerFlowData(pf, sys)
@@ -310,7 +310,7 @@ end
                     sys,
                 ),
             )
-            set_active_power!(g, 20.0 * u"MW")
+            set_active_power_setpoint!(g, 20.0 * u"MW")
 
             pf = ACPowerFlow{ACSolver}(;
                 correct_bustypes = true,
@@ -359,8 +359,8 @@ end
                 available = true,
                 status = OperationalStates.ONLINE,
                 bus = get_bus(g1),
-                active_power = 0.1,
-                reactive_power = 0.05,
+                active_power_setpoint = 0.1,
+                reactive_power_setpoint = 0.05,
                 rating = 1.0,
                 active_power_limits = (min = 0.0, max = 0.8),
                 reactive_power_limits = (min = -1.0, max = 1.0),
@@ -384,11 +384,11 @@ end
                     sys,
                 ),
             )
-            set_active_power!(ref_gen, 20.0 * u"MW")
+            set_active_power_setpoint!(ref_gen, 20.0 * u"MW")
 
             # Record original generator powers and headroom (in natural units) before solving
             original_gen_power = [
-                get_active_power(g, u"NU") for
+                get_active_power_setpoint(g, u"NU") for
                 g in get_components(Union{Generator, Source}, sys)
             ]
             original_gen_headroom = Dict{String, Float64}()
@@ -396,8 +396,8 @@ end
             for g in get_components(ThermalStandard, sys)
                 limits = get_active_power_limits(g, u"NU")
                 original_gen_headroom[get_name(g)] =
-                    limits.max - get_active_power(g, u"NU")
-                original_gen_p[get_name(g)] = get_active_power(g, u"NU")
+                    limits.max - get_active_power_setpoint(g, u"NU")
+                original_gen_p[get_name(g)] = get_active_power_setpoint(g, u"NU")
             end
 
             pf = ACPowerFlow{ACSolver}(;
@@ -442,7 +442,7 @@ end
             for g in gens_at_bus
                 h = original_gen_headroom[get_name(g)]
                 h <= 0.0 && continue
-                slack = get_active_power(g, u"NU") - original_gen_p[get_name(g)]
+                slack = get_active_power_setpoint(g, u"NU") - original_gen_p[get_name(g)]
                 push!(ratios, slack / h)
             end
             @test length(ratios) >= 2

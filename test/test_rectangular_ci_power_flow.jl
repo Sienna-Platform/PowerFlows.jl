@@ -393,7 +393,7 @@ end
         @test bus_r.Vm[r1] ≈ 1.06 atol = 1e-9
         @test bus_r.θ[r1] ≈ 0.0 atol = 1e-9
         @test bus_r.Vm[r2] ≈ 1.05 atol = 1e-9
-        @test bus_r.θ[r2] ≈ 0.05 atol = 1e-9
+        @test bus_r.θ[r2] ≈ 0.0 atol = 1e-9
     end
 end
 

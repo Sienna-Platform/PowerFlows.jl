@@ -19,8 +19,6 @@ function _dc_line_pst_parallel_sys(; load_p::Float64 = 0.0, pst_r::Float64 = 0.0
     line = PSY.Line(;
         name = "L1",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = PSY.Arc(; from = b1, to = b2),
         r = 0.0,
         x = 0.1,
@@ -78,8 +76,6 @@ function _dc_pst_loop_sys()
     line12 = PSY.Line(;
         name = "L12",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = PSY.Arc(; from = b1, to = b2),
         r = 0.0,
         x = 0.1,
@@ -91,8 +87,6 @@ function _dc_pst_loop_sys()
     line23 = PSY.Line(;
         name = "L23",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = PSY.Arc(; from = b2, to = b3),
         r = 0.0,
         x = 0.1,
@@ -218,8 +212,6 @@ function _dc_pst_loop_with_series_pst_sys()
     line15 = PSY.Line(;
         name = "L15",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = PSY.Arc(; from = b1, to = b5),
         r = 0.0,
         x = 0.1,

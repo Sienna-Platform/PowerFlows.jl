@@ -30,19 +30,12 @@ function _get_injections!(
         if _contributes_active_power(pf, source) &&
            active_power_contribution_type(source) == PowerContributionType.INJECTION
             bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
-            bus_active_power_injections[bus_ix] += PSY.get_active_power(source, u"SU")
+            bus_active_power_injections[bus_ix] += get_active_power_input(source, u"SU")
         end
         if considers_reactive_power(pf) && contributes_reactive_power(source) &&
            reactive_power_contribution_type(source) == PowerContributionType.INJECTION
             bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
-            # yet to implement control mode etc. for FACTS devices.
-            if source isa PSY.FACTSControlDevice
-                bus_reactive_power_injections[bus_ix] +=
-                    PSY.get_reactive_power_required(source)
-            else
-                bus_reactive_power_injections[bus_ix] +=
-                    PSY.get_reactive_power(source, u"SU")
-            end
+            bus_reactive_power_injections[bus_ix] += get_reactive_power_input(source, u"SU")
         end
     end
     # note: we handle the injections/withdrawals from simple HVDCs elsewhere.
@@ -64,7 +57,7 @@ function _get_converter_injections!(
             continue
         end
         bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_number)
-        converter_active_power[bus_ix] += PSY.get_active_power(ic, u"SU")
+        converter_active_power[bus_ix] += get_active_power_input(ic, u"SU")
     end
     return
 end
@@ -110,7 +103,7 @@ function _compute_bus_active_power_range!(
         PSY.get_bustype(bus) ∈
         (PSY.ACBusTypes.REF, PSY.ACBusTypes.PV, PSY.ACBusTypes.SLACK) || continue
         limits = get_active_power_limits_for_power_flow(source)
-        range_k = limits.max - PSY.get_active_power(source, u"SU")
+        range_k = limits.max - get_active_power_input(source, u"SU")
         range_k <= 0.0 && continue
         _has_finite_headroom(source, range_k) || continue
         bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
@@ -122,7 +115,7 @@ function _compute_bus_active_power_range!(
     return
 end
 
-# `solved_admittance` replaces the engaged blocks; it is a pure susceptance.
+# `admittance_setting` replaces the engaged blocks; it is a pure susceptance.
 _switched_admittance(solved::Float64, ::Vector{Int}, ::Vector{Complex{Float64}}) =
     im * solved
 # PSY defaults `number_engaged` to `Int[]` regardless of block count; that alone is legal (0 engaged).
@@ -147,7 +140,7 @@ end
 # The function returns the (P, Q) withdrawal.
 function _switched_admittance_withdrawal(sa::PSY.SwitchedAdmittance)
     Y = _switched_admittance(
-        PSY.get_solved_admittance(sa),
+        PSY.get_admittance_setting(sa),
         PSY.get_number_engaged(sa),
         PSY.get_Y_increase(sa),
     )
@@ -333,7 +326,8 @@ function _get_withdrawals!(
         bus = PSY.get_bus(pt)
         PSY.get_number(bus) in removed_buses && continue
         bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
-        bus_active_power_withdrawals[bus_ix] += PSY.get_active_power_pump(pt, u"SU")
+        bus_active_power_withdrawals[bus_ix] +=
+            PSY.get_active_power_pump_setpoint(pt, u"SU")
     end
     return
 end
@@ -366,6 +360,22 @@ function _get_reactive_power_bound!(
     return
 end
 
+_voltage_or_flat(vm::Float64) = vm
+_voltage_or_flat(::Nothing) = 1.0
+
+_initial_bus_magnitude(vm::Float64, ::PSY.ACBus, ::PSY.ACBusTypes.Value) = vm
+
+# A PV or REF bus holds its voltage at the target, so the target must exist.
+function _initial_bus_magnitude(::Nothing, bus::PSY.ACBus, bus_type::PSY.ACBusTypes.Value)
+    if bus_type == PSY.ACBusTypes.PV || bus_type == PSY.ACBusTypes.REF
+        error(
+            "Bus $(PSY.get_name(bus)) is a $(bus_type) bus and has no voltage_setpoint. " *
+            "Set its voltage_setpoint.",
+        )
+    end
+    return 1.0
+end
+
 function _set_bus_angles_and_magnitudes!(
     ::AbstractDCPowerFlow,
     bus_type::Vector{PSY.ACBusTypes.Value},
@@ -383,11 +393,7 @@ function _set_bus_angles_and_magnitudes!(
         ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_no)
         bus_name = temp_bus_map[bus_no]
         bus = PSY.get_component(PSY.ACBus, sys, bus_name)
-        bus_angles[ix] = PSY.get_angle(bus)
-        # use 0 as angle for REF buses in islanded subnetworks.
-        if bus_no in subnetwork_keys && bus_no != main_ref_bus
-            bus_angles[ix] = 0.0
-        end
+        bus_angles[ix] = 0.0
         bus_magnitude[ix] = 1.0  # DC power flow: voltage magnitude is always 1.0 p.u.
     end
     return
@@ -410,11 +416,8 @@ function _set_bus_angles_and_magnitudes!(
         ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_no)
         bus_name = temp_bus_map[bus_no]
         bus = PSY.get_component(PSY.ACBus, sys, bus_name)
-        bus_angles[ix] = PSY.get_angle(bus)
-        if bus_no in subnetwork_keys && bus_no != main_ref_bus
-            bus_angles[ix] = 0.0
-        end
-        bus_vm = PSY.get_magnitude(bus, u"CU")
+        bus_angles[ix] = 0.0
+        bus_vm = _initial_bus_magnitude(PSY.get_voltage_setpoint(bus), bus, bus_type[ix])
         # prevent unfeasible starting values for voltage magnitude at PQ buses (for PV and REF buses we cannot do this):
         if bus_type[ix] == PSY.ACBusTypes.PQ &&
            bus_vm < BUS_VOLTAGE_MAGNITUDE_CUTOFF_MIN
@@ -561,12 +564,6 @@ function _initialize_bus_data!(
                 @warn(
                     "Treating $(summary(bus)) as REF bus for its subnetwork " *
                     "for the power flow.", maxlog = PF_MAX_LOG
-                )
-            PSY.get_angle(bus) != 0.0 &&
-                @warn(
-                    "Using angle 0.0 for subnetwork REF bus $(summary(bus)), " *
-                    "instead of system value $(PSY.get_angle(bus)).",
-                    maxlog = PF_MAX_LOG
                 )
         elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
                !(bus_no in possible_PV)

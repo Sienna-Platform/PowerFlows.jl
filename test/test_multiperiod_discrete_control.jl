@@ -123,7 +123,7 @@ end
     # capture the shunt's PSY settings before solving
     shunt = only(collect(PSY.get_components(PSY.SwitchedAdmittance, sys)))
     engaged_before = copy(PSY.get_number_engaged(shunt))
-    solved_before = PSY.get_solved_admittance(shunt)
+    solved_before = PSY.get_admittance_setting(shunt)
     time_steps = 3
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
         control_discrete_devices = true, time_steps = time_steps)
@@ -133,7 +133,7 @@ end
     # multi-ts: PSY component is NOT mutated (per-ts results are in get_controlled_device_results)
     PowerFlows.write_device_settings!(sys, data)
     @test PSY.get_number_engaged(shunt) == engaged_before
-    @test PSY.get_solved_admittance(shunt) == solved_before
+    @test PSY.get_admittance_setting(shunt) == solved_before
     @test nrow(PowerFlows.get_controlled_device_results(data)) >= time_steps
 end
 
@@ -141,13 +141,13 @@ end
     sys = _make_multiperiod_shunt_system()
     shunt = only(collect(PSY.get_components(PSY.SwitchedAdmittance, sys)))
     engaged_before = copy(PSY.get_number_engaged(shunt))
-    solved_before = PSY.get_solved_admittance(shunt)
+    solved_before = PSY.get_admittance_setting(shunt)
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(; control_discrete_devices = true)
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
     PowerFlows.write_device_settings!(sys, data)
     @test PSY.get_number_engaged(shunt) != engaged_before ||
-          PSY.get_solved_admittance(shunt) != solved_before
+          PSY.get_admittance_setting(shunt) != solved_before
 end
 
 @testset "Branch-flow-inside-loop parity (no taps, multi-step)" begin

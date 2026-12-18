@@ -3,9 +3,9 @@
         @testset "DC Solver: $(DC_type)" begin
             # Create a simple system with a VSC line
             sys = System(100.0)
-            b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-            b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-            b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+            b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+            b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+            b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
 
             _add_simple_source!(sys, b1, 1.0, 0.0)
             _add_simple_load!(sys, b2, 0.3, 0.1)
@@ -57,9 +57,9 @@ end
     for DC_type in (PF.DCPowerFlow, PF.PTDFDCPowerFlow, PF.vPTDFDCPowerFlow)
         @testset "DC Solver: $(DC_type)" begin
             sys = System(100.0)
-            b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-            b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-            b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+            b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+            b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+            b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
 
             _add_simple_source!(sys, b1, 1.0, 0.0)
             _add_simple_load!(sys, b2, 0.3, 0.1)
@@ -87,7 +87,7 @@ end
     sys_base = PSY.get_base_power(sys)
 
     P_dc = 10.0
-    set_active_power_flow!(hvdc, P_dc * u"MW")
+    set_active_power_setpoint!(hvdc, P_dc * u"MW")
 
     # fixed slope loss function: 1% loss
     loss_coeff = 0.01
@@ -107,7 +107,7 @@ end
     loss_curve = PiecewiseIncrementalCurve(0.0, 0.0, [0.0, 20.0, 100.0], [0.01, 0.02])
     set_loss!(hvdc, LossCurve(loss_curve, NaturalUnit()))
     for P_dc_setpoint in (10.0, 30.0)
-        set_active_power_flow!(hvdc, P_dc_setpoint * u"MW")
+        set_active_power_setpoint!(hvdc, P_dc_setpoint * u"MW")
         (P_from, P_to) = PF.hvdc_injections_natural_units(hvdc, sys_base)
         expected_loss =
             0.01 * min(P_dc_setpoint, 20.0) + 0.02 * max(0.0, P_dc_setpoint - 20.0)
@@ -117,7 +117,7 @@ end
 
     # test reversed flow error
     sys2, lcc = simple_lcc_system()
-    set_active_power_flow!(lcc, -15.0 * u"MW")
+    set_power_transfer_setpoint!(lcc, -15.0 * u"MW")
     @test_throws ArgumentError PF.hvdc_injections_natural_units(
         lcc,
         PSY.get_base_power(sys2),
@@ -156,8 +156,8 @@ function add_component_with_power!(sys::PSY.System, bus::PSY.ACBus, P::Float64)
             available = true,
             status = OperationalStates.ONLINE,
             bus = bus,
-            active_power = P, # TODO check units
-            reactive_power = 0.0,
+            active_power_setpoint = P, # TODO check units
+            reactive_power_setpoint = 0.0,
             # rest shouldn't actually matter for our test.
             rating = 1.0,
             active_power_limits = (min = 0, max = P),
@@ -173,7 +173,7 @@ function add_component_with_power!(sys::PSY.System, bus::PSY.ACBus, P::Float64)
             ext = Dict{String, Any}(), input_basis = u"CU",
         )
         add_component!(sys, gen)
-        @assert get_active_power(gen, u"SU") == P
+        @assert get_active_power_setpoint(gen, u"SU") == P
     else
         load = PowerLoad(;
             name = "load_$(PSY.get_number(bus))_hvdc_$(-P)",
@@ -192,8 +192,8 @@ end
 
 function replace_generic_hvdcs!(sys)
     for hvdc in get_components(PSY.TwoTerminalGenericHVDCLine, sys)
-        if PSY.get_active_power_flow(hvdc, u"SU") == 0.0
-            set_active_power_flow!(hvdc, 0.1 * u"SU")
+        if PSY.get_active_power_setpoint(hvdc, u"SU") == 0.0
+            set_active_power_setpoint!(hvdc, 0.1 * u"SU")
         end
         (P_from, P_to) =
             PF.hvdc_injections_natural_units(hvdc, PSY.get_base_power(sys, u"NU"))
@@ -213,7 +213,7 @@ function test_generic_hvdc_on_big_system(pf_type::Type{<:PF.PowerFlowEvaluationM
     sys_original = build_system(PSISystems, "HVDC_TWO_RTO_RTS_1Hr_sys")
 
     for hvdc in get_components(PSY.TwoTerminalGenericHVDCLine, sys_original)
-        set_active_power_flow!(hvdc, 0.1 * u"SU")
+        set_active_power_setpoint!(hvdc, 0.1 * u"SU")
     end
 
     pf = pf_type(; correct_bustypes = true)

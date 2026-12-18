@@ -406,7 +406,9 @@ function _vsc_dc_set_from(line::PSY.TwoTerminalVSCLine)
             PSY.get_dc_voltage_setpoint_from(line), line, :dc_voltage_setpoint_from,
         )
     end
-    return PSY.get_dc_power_setpoint_from(line, u"SU")
+    return _required_setpoint(
+        PSY.get_dc_power_setpoint_from(line, u"SU"), line, :dc_power_setpoint_from,
+    )
 end
 
 function _vsc_dc_set_to(line::PSY.TwoTerminalVSCLine)
@@ -416,7 +418,9 @@ function _vsc_dc_set_to(line::PSY.TwoTerminalVSCLine)
             PSY.get_dc_voltage_setpoint_to(line), line, :dc_voltage_setpoint_to,
         )
     end
-    return PSY.get_dc_power_setpoint_to(line, u"SU")
+    return _required_setpoint(
+        PSY.get_dc_power_setpoint_to(line, u"SU"), line, :dc_power_setpoint_to,
+    )
 end
 
 # `ac_set` of `_push_converter!`: the AC voltage target (per unit) when the mode holds |V_ac|. The
@@ -447,16 +451,18 @@ function _vsc_ac_set_to(line::PSY.TwoTerminalVSCLine)
     return 1.0
 end
 
-# An `InterconnectingConverter` stores its DC voltage target in kV; the solver works per unit of
-# the DC bus base voltage. The AC target is the regulated bus `voltage_setpoint`, already per unit.
+# An `InterconnectingConverter` takes its DC voltage target from the `voltage_setpoint` of its DC
+# bus; the solver works per unit of the DC bus base voltage. The AC target is the regulated bus
+# `voltage_setpoint`, already per unit.
 function _converter_dc_set(ic::PSY.InterconnectingConverter)
     mode = _vsc_control_mode(PSY.get_dc_control(ic), PSY.get_ac_control(ic))
     if uses_vdc_setpoint(mode)
-        vdc_kv =
-            _required_setpoint(PSY.get_dc_voltage_setpoint(ic), ic, :dc_voltage_setpoint)
-        return vdc_kv / PSY.get_base_voltage(PSY.get_dc_bus(ic))
+        dc_bus = PSY.get_dc_bus(ic)
+        return _required_setpoint(
+            PSY.get_voltage_setpoint(dc_bus, u"CU"), dc_bus, :voltage_setpoint,
+        )
     end
-    return PSY.get_dc_power_setpoint(ic, u"SU")
+    return _required_setpoint(PSY.get_dc_power_setpoint(ic, u"SU"), ic, :dc_power_setpoint)
 end
 
 function _converter_ac_set(ic::PSY.InterconnectingConverter)
@@ -501,7 +507,11 @@ function _lower_vsc_lines!(
             _symmetric_limits(PSY.get_rating_from(line, u"SU")),
             PSY.get_reactive_power_limits_from(line, u"SU"),
             _vsc_dc_set_from(line),
-            _vsc_ac_set_from(line), PSY.get_reactive_power_from(line, u"SU"),
+            _vsc_ac_set_from(line),
+            _setpoint_or_clamped(
+                PSY.get_reactive_power_setpoint_from(line, u"SU"),
+                PSY.get_reactive_power_limits_from(line, u"SU"),
+            ),
         )
         _push_converter!(
             b, "$(PSY.get_name(line)) (to)", to_ix, to_number, nt,
@@ -518,7 +528,11 @@ function _lower_vsc_lines!(
             PSY.get_rating_to(line, u"SU"),
             _symmetric_limits(PSY.get_rating_to(line, u"SU")),
             PSY.get_reactive_power_limits_to(line, u"SU"), _vsc_dc_set_to(line),
-            _vsc_ac_set_to(line), PSY.get_reactive_power_to(line, u"SU"),
+            _vsc_ac_set_to(line),
+            _setpoint_or_clamped(
+                PSY.get_reactive_power_setpoint_to(line, u"SU"),
+                PSY.get_reactive_power_limits_to(line, u"SU"),
+            ),
         )
         push!(b.branch_from, nf)
         push!(b.branch_to, nt)
