@@ -1280,9 +1280,9 @@ end
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
         solution_parameters = SolutionParameters(; model_dc_network = false),
     )
-    PSY.set_active_power!(ic, 0.0 * u"SU")
+    PSY.set_dc_power_setpoint!(ic, 0.0 * u"SU")
     data_off = PowerFlowData(pf, sys)
-    PSY.set_active_power!(ic, 0.3 * u"SU")
+    PSY.set_dc_power_setpoint!(ic, 0.3 * u"SU")
     data = PowerFlowData(pf, sys)
     ix = PF.get_bus_lookup(data)[PSY.get_number(pv)]
     @test data.bus_active_power_injections[ix, 1] -

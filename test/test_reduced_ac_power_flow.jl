@@ -1,3 +1,6 @@
+_is_3wt_winding(::PNM.ThreeWindingTransformerCircuit) = true
+_is_3wt_winding(::PSY.ACTransmission) = false
+
 const UNSUPPORTED =
     Set(
         [

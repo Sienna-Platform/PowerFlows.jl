@@ -228,7 +228,7 @@ function test_ac_multiple_sources_at_ref(ACSolver)
     PowerFlows.update_system!(sys, data)
 
     #Create power mismatch, test for error
-    set_active_power!(s1, -0.4 * u"SU")
+    set_active_power_setpoint!(s1, -0.4 * u"SU")
     data = PowerFlowData(ACPowerFlow{ACSolver}(), sys)
     @test solve_power_flow!(data)
     @test_throws ErrorException(
@@ -259,7 +259,7 @@ function test_ac_multiple_sources_at_pv(ACSolver)
     PowerFlows.update_system!(sys, data)
 
     #Create power mismatch, test for error
-    set_reactive_power!(s3, -0.5 * u"SU")
+    set_reactive_power_setpoint!(s3, -0.5 * u"SU")
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
     @test_throws ErrorException("Sources do not match Q requirements for PV bus.") PowerFlows.update_system!(
