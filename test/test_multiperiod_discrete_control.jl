@@ -306,7 +306,8 @@ end
             ref_pf = F{NewtonRaphsonACPowerFlow}(;
                 device_control = PF.ContinuousControl(),
                 check_reactive_power_limits = true)
-            ref = PowerFlowData(ref_pf, _make_multiperiod_qlimit_shunt_system(; q_max = 0.02))
+            ref =
+                PowerFlowData(ref_pf, _make_multiperiod_qlimit_shunt_system(; q_max = 0.02))
             ref.bus_reactive_power_withdrawals[:, 1] .*= scales[t]
             @test solve_power_flow!(ref)
             @test data.bus_type[:, t] == ref.bus_type[:, 1]
@@ -399,7 +400,8 @@ end
     for t in 1:time_steps
         ref = _solve_qlimit_shunt_single_ts_at_step(t)
         @test rounds[t] == PF.get_q_limit_round_count(ref, 1)
-        @test only(PowerFlows.get_controlled_device_results(ref).final) ≈ finals[t] atol = 1e-6
+        @test only(PowerFlows.get_controlled_device_results(ref).final) ≈ finals[t] atol =
+            1e-6
         @test data.bus_type[pv_ix, t] == ref.bus_type[pv_ix, 1]
         @test isapprox(data.bus_magnitude[:, t], ref.bus_magnitude[:, 1]; atol = 1e-6)
         @test isapprox(data.bus_reactive_power_injections[pv_ix, t],
