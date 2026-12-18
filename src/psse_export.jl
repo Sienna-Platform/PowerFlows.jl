@@ -876,9 +876,12 @@ function _write_2w_transformer_record1!(
     CZ = PSSE_DEFAULT
     CM = PSSE_DEFAULT
     MAG1, MAG2 = reim(PSY.get_magnetizing_shunt(transformer, u"SU"))
-    NMETR = PSSE_DEFAULT
-    VECGRP = _psse_quote_string(PSSE_DEFAULT)
-    ZCOD = PSSE_DEFAULT
+    # PSS/E bookkeeping that no Sienna model reads; the parser keeps it in `ext` so it
+    # survives a round trip.
+    ext = PSY.get_ext(transformer)
+    NMETR = get(ext, "NMETR", PSSE_DEFAULT)
+    VECGRP = _psse_quote_string(get(ext, "VECGRP", PSSE_DEFAULT))
+    ZCOD = get(ext, "ZCOD", PSSE_DEFAULT)
 
     if exporter.psse_version == :v35
         @fastprintdelim_unroll(io, false, I, J, K, CKT, CW, CZ, CM,
@@ -1577,7 +1580,7 @@ function _make_gens_from_hvdc(
 end
 
 # One end of a `TwoTerminalGenericHVDCLine` exported as a generator: the line rating and that
-# end's converter rating both bound it, and its active power is symmetric in that bound.
+# end's converter rating both bound it.
 function _hvdc_end_rating(hvdc_line::PSY.TwoTerminalGenericHVDCLine, suffix::String)
     converter_rating = if suffix == "FR"
         PSY.get_rating_from(hvdc_line, u"SU")
@@ -1587,9 +1590,14 @@ function _hvdc_end_rating(hvdc_line::PSY.TwoTerminalGenericHVDCLine, suffix::Str
     return min(PSY.get_rating(hvdc_line, u"SU"), converter_rating)
 end
 
+# The end's band on the line flow (positive from → to), capped by the end rating;
+# `_compute_active_power_limits` flips it at the FROM end.
 function _hvdc_end_limits(hvdc_line::PSY.TwoTerminalGenericHVDCLine, suffix::String)
-    rating = _hvdc_end_rating(hvdc_line, suffix)
-    return (min = -rating, max = rating)
+    band = _operational_flow_band(
+        PSY.get_operational_flow_limit(hvdc_line, u"SU"),
+        hvdc_line,
+    )
+    return _cap_flow_band(band, _hvdc_end_rating(hvdc_line, suffix), hvdc_line, suffix)
 end
 
 """
