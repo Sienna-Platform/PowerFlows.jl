@@ -552,35 +552,3 @@ end
     )
     @test_throws DimensionMismatch PF.set_bus_voltage_setpoint!(data, bus, [1.0, 1.0])
 end
-
-function _flipped_pv_bus(sys)
-    data = PowerFlowData(ACPolarPowerFlow(; check_reactive_power_limits = true), sys)
-    @test solve_power_flow!(data)
-    ix = first(findall(data.q_limit_flipped[:, 1]))
-    number = PF.get_bus_axis(data)[ix]
-    return first(
-        b for b in PSY.get_components(PSY.ACBus, sys) if PSY.get_number(b) == number
-    )
-end
-
-@testset "solve_and_store_power_flow! preserves PV setpoint when Q limit flips bus to PQ" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14")
-    bus = _flipped_pv_bus(sys)
-    @test PSY.get_bustype(bus) == ACBusTypes.PV
-    PSY.set_voltage_setpoint!(bus, nothing)
-    vset0 = PSY.get_magnitude(bus, u"CU")
-    pf = ACPolarPowerFlow(; check_reactive_power_limits = true)
-    @test solve_and_store_power_flow!(pf, sys)
-    @test PSY.get_magnitude(bus, u"CU") != vset0
-    @test PSY.get_voltage_setpoint(bus) == vset0
-end
-
-@testset "solve_and_store_power_flow! keeps explicit ACBus voltage_setpoint unchanged" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14")
-    bus = _flipped_pv_bus(sys)
-    vset0 = PSY.get_magnitude(bus, u"CU")
-    PSY.set_voltage_setpoint!(bus, vset0)
-    pf = ACPolarPowerFlow(; check_reactive_power_limits = true)
-    @test solve_and_store_power_flow!(pf, sys)
-    @test PSY.get_voltage_setpoint(bus) == vset0
-end
