@@ -57,10 +57,11 @@ take effect.
 # Network controls
 - `check_reactive_power_limits::Bool`: enforce generator reactive limits by switching PV
   buses to PQ between solves.
-- `dc_warm_start::Bool`: on a cold start (a flat start with no converged earlier time step)
-  or a large initial residual, start PQ magnitudes at the mean PV/REF setpoint of each island
-  and the angles at a DC power flow solution. Each candidate is kept only when it lowers the
-  residual. `true` also factors the DC ABA matrix when `PowerFlowData` is built.
+- `dc_warm_start::Bool`: factor the DC ABA matrix when `PowerFlowData` is built. A bad start
+  always runs the DC stage, with this setting or not: a cold start (no converged earlier time
+  step) takes the flat-start magnitudes (PV and REF at their setpoints, PQ at the mean setpoint
+  of the island) and the DC angles; a warm start with a large residual tries both and keeps each
+  only when it lowers the residual. Without the stored factor, the stage factors the ABA.
 - `control_discrete_devices::Bool`: run discrete device control (tap changers, switched
   shunts) via λ-continuation.
 - `net_interchange_control::Bool`: embed per-area net-interchange control in the solve.

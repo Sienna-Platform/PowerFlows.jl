@@ -183,8 +183,27 @@ end
     end
 end
 
+# Decouple the first PQ bus in the Y-bus: its off-diagonal entries become 1e-30 (nonzero, so the
+# bus stays in its island) and its self-admittance loses its real part. The P row of that bus then
+# has no derivative to working precision, so the Newton Jacobian is singular from any start. A
+# start with a zero |V| is rejected before Newton runs.
+function _decouple_pq_bus!(data)
+    ix = findfirst(==(PSY.ACBusTypes.PQ), PF.get_bus_type(data)[:, 1])
+    Y = PNM.get_data(PF.get_power_network_matrix(data))
+    rows = SparseArrays.rowvals(Y)
+    vals = SparseArrays.nonzeros(Y)
+    for j in axes(Y, 2), k in SparseArrays.nzrange(Y, j)
+        if j == ix && rows[k] == ix
+            vals[k] = complex(0.0, imag(vals[k]))
+        elseif j == ix || rows[k] == ix
+            vals[k] = 1e-30 * vals[k] / abs(vals[k])
+        end
+    end
+    return ix
+end
+
 @testset "Singular Jacobian triggers backend-agnostic fallback" begin
-    # Zeroing voltage magnitudes makes the Newton Jacobian singular. KLU signals this
+    # A PQ bus decoupled in the Y-bus makes the Newton Jacobian singular. KLU signals this
     # by throwing SingularException; AppleAccelerate and MKLPardiso instead return a
     # finite garbage solution. The backend-agnostic residual guard in `_set_Δx_nr!`
     # must route every backend through the regularized fallback, which emits the
@@ -200,7 +219,7 @@ end
             solution_parameters = SolutionParameters(; maxIterations = 3, linear_solver),
         )
         data = PowerFlowData(pf, sys)
-        data.bus_magnitude .= 0.0
+        _decouple_pq_bus!(data)
         @test_logs(
             (:warn, r"Jacobian is singular"),
             match_mode = :any,
@@ -220,7 +239,7 @@ end
         ),
     )
     data = PowerFlowData(pf, sys)
-    data.bus_magnitude .= 0.0
+    _decouple_pq_bus!(data)
     logs, _ = Test.collect_test_logs(; min_level = Logging.Debug) do
         solve_power_flow!(data)
     end
@@ -232,8 +251,8 @@ end
 end
 
 @testset "Iwamoto early termination on stagnation" begin
-    # Sabotage voltage magnitudes so that every Newton step worsens the residual,
-    # triggering consecutive reverts and the early-termination break.
+    # A singular Jacobian leaves a mismatch no Newton step reduces, which triggers
+    # consecutive reverts and the early-termination break.
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
     iwamoto_pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
         dc_warm_start = false,
@@ -242,9 +261,9 @@ end
             maxIterations = 20,
         ))
     data = PowerFlowData(iwamoto_pf, sys)
-    # Set all voltage magnitudes to zero so the Jacobian is singular
-    # and every proposed step increases the residual.
-    data.bus_magnitude .= 0.0
+    # A PQ bus decoupled in the Y-bus makes the Jacobian singular, so no step closes its
+    # mismatch.
+    _decouple_pq_bus!(data)
     # Solver should fail to converge, and terminate early (not exhaust maxIterations).
     @test_logs(
         (:error, r"did not converge in 1 of 1"),
@@ -259,7 +278,7 @@ end
         dc_warm_start = false, time_steps = 2,
         solution_parameters = SolutionParameters(; maxIterations = 2))
     data = PowerFlowData(pf, sys)
-    data.bus_magnitude .= 0.0
+    _decouple_pq_bus!(data)
     @test_logs(
         (:error, r"did not converge in 2 of 2 time step\(s\): \[1, 2\]"),
         match_mode = :any,
@@ -376,7 +395,7 @@ end
     # _initialize_bus_data! corrects the voltages to be "reasonable," between 0.8 and 1.2
     sys4 = deepcopy(sys)
     bad_x0!(sys4)
-    improvement_regex = r".*DC power flow angles yields smaller residual.*"
+    improvement_regex = r".*DC power flow angles.*"
     @test_logs (:info, improvement_regex) match_mode = :any min_level = Logging.Debug PF.solve_power_flow(
         dc_pf,
         sys4,
@@ -386,7 +405,8 @@ end
     logs, _ = Test.collect_test_logs(; min_level = Logging.Debug) do
         PF.solve_power_flow(no_dc_pf, sys5)
     end
-    @test !any(r -> occursin("DC power flow angles yields", r.message), logs)
+    # A cold start takes the DC angles without the stored factor too.
+    @test any(r -> occursin("DC power flow angles: cold start", r.message), logs)
 end
 
 @testset "large residual warning" begin

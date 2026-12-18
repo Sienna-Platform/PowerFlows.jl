@@ -17,21 +17,27 @@ function improve_x0!(x0::Vector{Float64},
     residual::ACPowerFlowResidual,
     time_step::Int64,
 )
+    _check_start_magnitudes(data, time_step)
     residual(data, x0, time_step)
     prev = findlast(@view(data.converged[1:(time_step - 1)]))
     if !isnothing(prev)
         newx0 = _previous_solution_start(x0, data, prev)
         _pick_better_x0(x0, newx0, time_step, residual, data, "previous converged solution")
     end
-    _dc_warm_start!(x0, pf, data, residual, time_step, prev)
+    # Warn on the given start: the start stage may replace it.
     _large_residual(residual) && _warn_large_initial_residual(residual, data, time_step)
+    _dc_warm_start!(x0, pf, data, residual, time_step, prev)
     return x0
 end
 
 _large_residual(residual) = sum(abs, residual.Rv) > LARGE_RESIDUAL * length(residual.Rv)
 
-# Warm starts (after a converged step, a contingency off a solved base) skip the stage unless
-# the residual is large.
+# The System stores no operating point, and Newton never starts from a bad point. A cold start
+# (no converged earlier step) always takes the smart flat-start magnitudes (PV and REF at their
+# setpoints, PQ at the mean setpoint of the island) and then the DC angles. A warm start (after a
+# converged step, a contingency off a solved base) with a large residual tries both and keeps
+# each only if it lowers the residual. `dc_warm_start = false` only means the ABA is not stored:
+# the stage then factors it for this solve.
 function _dc_warm_start!(
     x0::Vector{Float64},
     pf::AbstractACPowerFlow,
@@ -42,27 +48,62 @@ function _dc_warm_start!(
 )
     large = _large_residual(residual)
     cold = isnothing(prev) && (large || _is_flat_start(residual, data, time_step))
-    if !(_has_dc_start(data) && (large || cold))
+    if !(cold || large)
         @debug "skipping DC warm start"
         return
     end
     newx0 = _enhanced_flat_start(x0, data, residual, time_step)
-    _pick_better_x0(x0, newx0, time_step, residual, data, "flat-start magnitudes")
-    cold && _ga_start!(x0, pf, data, residual, time_step)
+    ga_improved = false
+    if cold
+        copyto!(x0, newx0)
+        residual(data, x0, time_step)
+        ga_improved = _ga_start!(x0, pf, data, residual, time_step)
+    else
+        _pick_better_x0(x0, newx0, time_step, residual, data, "flat-start magnitudes")
+    end
     # The DC angles do not improve a start that is already at `handoff_tol`.
     norm(residual.Rv, Inf) <= get_solution_parameters(pf).handoff_tol && return
+    # Every bus is a REF bus: there is no angle to solve for.
+    _has_non_ref_bus(data) || return
     # A flat start puts zero angle across each phase shifter, which the residual sees as a
     # large false flow. The DC angles include the phase shift.
-    _dc_power_flow_fallback!(data, time_step)
+    _dc_power_flow_fallback!(data, time_step) || return
     newx0 = copy(x0)
     _set_dc_angles!(newx0, data, residual, time_step)
+    # A GA iterate that improved the start is kept unless the DC angles do better.
+    if cold && !ga_improved
+        copyto!(x0, newx0)
+        residual(data, x0, time_step)
+        @info "DC power flow angles: cold start"
+        return
+    end
     # The DC solve overwrote `data`'s angles: re-establish `_pick_better_x0`'s precondition.
     residual(data, x0, time_step)
     _pick_better_x0(x0, newx0, time_step, residual, data, "DC power flow angles")
     return
 end
 
-_ga_start!(x0, ::AbstractACPowerFlow, data, residual, time_step) = nothing
+_has_non_ref_bus(data::ACPowerFlowData) =
+    length(PNM.get_ref_bus_position(get_power_network_matrix(data))) <
+    size(get_power_network_matrix(data), 1)
+
+# A failed solve leaves NaN in its time step. Newton never starts from it, nor from a zero |V|.
+function _check_start_magnitudes(data::ACPowerFlowData, time_step::Int64)
+    vm = view(data.bus_magnitude, :, time_step)
+    ix = findfirst(v -> !(v > 0.0), vm)
+    if !isnothing(ix)
+        throw(
+            ArgumentError(
+                "Time step $(get_time_step_map(data)[time_step]) has no usable start: bus " *
+                "$(get_bus_axis(data)[ix]) has voltage magnitude $(vm[ix]). A failed solve " *
+                "writes NaN into its time step; build a new PowerFlowData to solve it again.",
+            ),
+        )
+    end
+    return
+end
+
+_ga_start!(x0, ::AbstractACPowerFlow, data, residual, time_step) = false
 
 # GA runs before the DC angles: from the DC angles it stagnates (EI: 40 iterations, no gain).
 function _ga_start!(
@@ -78,10 +119,10 @@ function _ga_start!(
         newx0 = _ga_flat_start(x0, data, residual, time_step, handoff_tol, backend)
         # The GA stage leaves `data` and `residual` at its own iterate, not at `x0`.
         residual(data, x0, time_step)
-        _pick_better_x0(x0, newx0, time_step, residual, data,
+        return _pick_better_x0(x0, newx0, time_step, residual, data,
             "generalized-admittance flat start")
     end
-    return
+    return false
 end
 
 # Polar state: θ sits in the second slot of each PV and PQ bus.
@@ -194,6 +235,7 @@ function improve_x0(pf::ACRectangularPowerFlow,
     residual::ACRectangularCIResidual,
     time_step::Int64,
 )
+    _check_start_magnitudes(data, time_step)
     x0 = Vector{Float64}(undef, length(residual.Rv))
     rect_initial_state!(
         x0, data, residual.bus_state_offset, time_step,
@@ -224,6 +266,7 @@ function improve_x0(pf::ACMixedPowerFlow,
     residual::ACMixedCPBResidual,
     time_step::Int64,
 )
+    _check_start_magnitudes(data, time_step)
     x0 = Vector{Float64}(undef, length(residual.Rv))
     mixed_initial_state!(
         x0, data, residual.bus_state_offset, time_step,
@@ -373,14 +416,26 @@ end
 
 const _DC_FALLBACK_LOCK = ReentrantLock()
 
+# The factored ABA of the DC start: the one built with `PowerFlowData` (`dc_warm_start`), else one
+# factored for this solve.
+_dc_start_factor(data::ACPowerFlowData) = get_aux_network_matrix(data).K
+_dc_start_factor(data::PowerFlowData{<:AbstractACPowerFlow, PNM.AC_Ybus_Matrix, Nothing}) =
+    PNM.ABA_Matrix(get_power_network_matrix(data); factorize = true).K
+
 """When solving AC power flows, if the initial guess has large residual, we run a DC power
 flow as a fallback. This runs a DC power flow on `data::ACPowerFlowData` for the given
-`time_step`, and writes the solution to `data.bus_angles`."""
+`time_step`, and writes the solution to `data.bus_angles`. Returns `false`, and writes nothing,
+when the ABA matrix is singular."""
 function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
     # dev note: for DC, we can efficiently solve for all time_steps at once, and we want branch
     # flows. For AC fallback, we're only interested in the current time_step, and no branch flows
-    # Factored when `PowerFlowData` was built (`dc_warm_start`).
-    solver_cache = get_aux_network_matrix(data).K
+    solver_cache = try
+        _dc_start_factor(data)
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        @warn "DC start skipped in time step $time_step: the ABA matrix is singular."
+        return false
+    end
     valid_ix = get_valid_ix(data)
     valid_rows = collect(1:length(get_bus_axis(data)))[valid_ix]
     p_inj =
@@ -404,7 +459,7 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
     # angle difference. Only this column — others may hold solved AC states.
     _shift_angles_to_stored_reference!(data, time_step)
     data.bus_angles[ref_ix, time_step] .= θ_ref
-    return
+    return true
 end
 
 """

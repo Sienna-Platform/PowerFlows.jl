@@ -461,9 +461,11 @@ with the specified solver type.
     the reference bus. If a `Dict{Tuple{DataType, String}, Float64}`, it should map
     `(component_type, component_name)` tuples to participation factors. If a `Vector` of such
     dictionaries, different participation factors can be used for different time steps. Default is `nothing`.
-- `dc_warm_start::Bool`: Whether to start from DC power flow angles and per-island PQ
-    magnitudes when the initial residual is large, or when the start is flat (each island's
-    non-REF buses at one angle) with no converged earlier time step. Default is `true`.
+- `dc_warm_start::Bool`: Whether to factor the DC ABA matrix when `PowerFlowData` is built. A
+    bad start always runs the DC stage, with this setting or not: a cold start (no converged
+    earlier time step) takes the flat-start magnitudes (PV and REF at their setpoints, PQ at the
+    mean setpoint of the island) and the DC angles, and a warm start with a large residual tries
+    both. Without the stored factor, the stage factors the ABA for that solve. Default is `true`.
 - `ga_flat_start::Bool`: Whether to run a [`GeneralizedAdmittanceACPowerFlow`](@ref) stage
     to `handoff_tol` before the DC angles of the DC warm start, when the mismatch exceeds it,
     there is no converged earlier time step, and the start is flat or its residual is large.

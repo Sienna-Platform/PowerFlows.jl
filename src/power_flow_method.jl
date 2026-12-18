@@ -1779,7 +1779,7 @@ function _polar_start!(
 end
 
 """Evaluate F and J at `x0` in one fused sweep. When the start stage of `improve_x0!` would run
-(a large residual or a flat start, with the DC warm start built), run `improve_x0!` instead and
+(a flat cold start or a large residual), run `improve_x0!` instead and
 return `false`: J is then stale."""
 function _fused_x0!(
     x0::Vector{Float64},
@@ -1789,9 +1789,13 @@ function _fused_x0!(
     J::ACPowerFlowJacobian,
     time_step::Int64,
 )
+    _check_start_magnitudes(data, time_step)
     _update_residual_and_jacobian!(residual, J, x0, data, time_step)
     large = _large_residual(residual)
-    if _has_dc_start(data) && (large || _is_flat_start(residual, data, time_step))
+    cold =
+        _x0_has_no_candidates(pf, data, time_step) &&
+        _is_flat_start(residual, data, time_step)
+    if cold || large
         # `bus_state` already holds x0, so this re-evaluation adds exactly 0 on PQ buses.
         improve_x0!(x0, pf, data, residual, time_step)
         return false

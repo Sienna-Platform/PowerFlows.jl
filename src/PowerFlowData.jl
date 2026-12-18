@@ -288,9 +288,6 @@ get_time_step_map(pfd::PowerFlowData) = pfd.time_step_map
 get_power_network_matrix(pfd::PowerFlowData) = pfd.power_network_matrix
 get_aux_network_matrix(pfd::PowerFlowData) = pfd.aux_network_matrix
 
-# Whether the data holds the factored ABA that the DC warm start solves with.
-_has_dc_start(::PowerFlowData{<:AbstractACPowerFlow, PNM.AC_Ybus_Matrix, Nothing}) = false
-_has_dc_start(::ACPowerFlowData) = true
 get_neighbor(pfd::PowerFlowData) = pfd.neighbors
 supports_multi_period(::PowerFlowData) = true
 get_converged(pfd::PowerFlowData) = pfd.converged

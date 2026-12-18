@@ -98,7 +98,7 @@ end
         data.bus_angles .= 0.0
         return data
     end
-    dc_taken = "DC power flow angles yields smaller residual"
+    dc_taken = "DC power flow angles"
     ga_ran = "Generalized-admittance flat start:"
 
     # The flat start's residual is below the LARGE_RESIDUAL gate, so only flatness triggers DC.
@@ -121,12 +121,14 @@ end
     residual_ref(data_ref, PF.calculate_x0(data_ref, 1), 1)
     @test PF._is_flat_start(residual_ref, data_ref, 1)
 
+    # Without the stored factor, a cold start still takes the DC angles: it factors the ABA for
+    # that solve.
     pf_off = ACPowerFlow(; dc_warm_start = false)
     data_off = flat_data(pf_off)
     @test isnothing(PF.get_aux_network_matrix(data_off))
     logs, ok = solve_logged!(data_off, pf_off)
     @test ok
-    @test count_logs(logs, dc_taken) == 0
+    @test count_logs(logs, dc_taken) == 1
     @test isapprox(data.bus_magnitude, data_off.bus_magnitude; atol = 1e-8)
     @test isapprox(data.bus_angles, data_off.bus_angles; atol = 1e-8)
 
@@ -137,7 +139,8 @@ end
     logs, ok = solve_logged!(flat_data(pf_ga_only), pf_ga_only)
     @test ok
     @test count_logs(logs, ga_ran) == 1
-    @test count_logs(logs, "DC power flow angles") == 0
+    # A GA start that improved the cold start is not replaced by the DC angles.
+    @test count_logs(logs, "DC power flow angles: cold start") == 0
 
     # `converged` is read as of entry, so a first multi-period solve starts every step flat.
     pf_ga = ACPowerFlow(; ga_flat_start = true, time_steps = 3)
@@ -162,4 +165,15 @@ end
     logs, ok = solve_logged!(data_ts, pf_ga)
     @test ok
     @test count_logs(logs, ga_ran) == 0
+end
+
+@testset "a start with a non-finite or zero |V| throws" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    for F in (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow),
+        vm in (NaN, 0.0)
+
+        data = PowerFlowData(F{NewtonRaphsonACPowerFlow}(), sys)
+        data.bus_magnitude[2, 1] = vm
+        @test_throws ArgumentError solve_power_flow!(data)
+    end
 end

@@ -312,7 +312,7 @@ end
     end
     @test ok
     @test any(
-        l -> occursin("DC power flow angles yields smaller residual", l.message),
+        l -> occursin("DC power flow angles", l.message),
         logs,
     )
     @test isapprox(data.bus_magnitude, warm_magnitude; atol = 1e-6)
