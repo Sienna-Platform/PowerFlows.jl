@@ -115,28 +115,28 @@ using PowerFlows</code></pre><h2 id="VSC-case"><a class="docs-heading-anchor" hr
   13 │         13  1.0469   -0.287136     0.0       13.5  -13.5      0.0         5.8   -5.8
   14 │         14  1.02053  -0.301892     0.0       14.9  -14.9      0.0         5.0   -5.0
   &quot;flow_results&quot; =&gt; 19×10 DataFrame
- Row │ flow_name  bus_from  bus_to  P_from_to      Q_from_to   P_to_from       Q_to_from   P_losses      Q_losses    angle_difference
-     │ String     Int64     Int64   Float64        Float64     Float64         Float64     Float64       Float64     Float64
-─────┼────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-   1 │ 1-2               1       2  150.947        -19.0065    -146.973         25.2916     3.97437      6.28517          0.0835349
-   2 │ 1-5               1       5   83.4507         5.15758    -80.0717         3.49062    3.37893      8.64819          0.169769
-   3 │ 2-4               2       4   71.8696        -1.9262     -69.121          6.66701    2.74858      4.74081          0.1201
-   4 │ 2-5               2       5   53.4002         0.681983   -51.9097         0.196243   1.49057      0.878226         0.0862338
-   5 │ 3-4               3       4  -54.2           22.4956      56.4817       -17.9809     2.28173      4.51475         -0.10602
-   6 │ 4-5               4       5  -76.7498        18.6454      77.5623       -16.0827     0.812449     2.56271         -0.0338659
-   7 │ 4-7               4       7   26.4908        -6.33119    -26.4908         7.7788    -2.77556e-14  1.44761          0.0510171
-   8 │ 4-9               4       9   15.0983         2.89976    -15.0983        -1.69552    2.77556e-15  1.20424          0.0779167
-   9 │ 5-6               5       6   46.8191        10.7956     -46.8191        -5.89396    0.0          4.90165          0.101391
-  10 │ 6-11              6      11    8.87248        8.19881     -8.75141       -7.94527    0.121072     0.25354          0.00880217
-  11 │ 6-12              6      12    8.12044        3.0744      -8.0395        -2.90595    0.0809382    0.168455         0.0150772
-  12 │ 6-13              6      13   18.6262         9.62773    -18.3722        -9.12751    0.254008     0.500221         0.0159763
-  13 │ 7-8               7       8   -3.41394e-12  -24.2013       3.41394e-12   25.1383     0.0          0.936914        -5.32907e-15
-  14 │ 7-9               7       9   26.4908        16.4224     -26.4908       -15.4519     5.55112e-15  0.9705           0.0268996
-  15 │ 9-10              9      10    3.8018        -0.219273    -3.79748        0.230767   0.00432691   0.011494         0.00308165
-  16 │ 9-14              9      14    8.2873         0.766752    -8.20472       -0.591083   0.0825849    0.175669         0.0203411
-  17 │ 10-11            10      11   -5.20251       -6.03077      5.25142        6.14527    0.0489147    0.114504        -0.0046708
-  18 │ 12-13            12      13    1.93949        1.30595     -1.9286        -1.2961     0.0108836    0.00984705       0.000899086
-  19 │ 13-14            13      14    6.80075        4.62369     -6.69528       -4.40894    0.105473     0.214747         0.0147561
+ Row │ flow_name  bus_from  bus_to  P_from_to      Q_from_to   P_to_from     Q_to_from   P_losses      Q_losses    angle_difference
+     │ String     Int64     Int64   Float64        Float64     Float64       Float64     Float64       Float64     Float64
+─────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   1 │ 1-2               1       2  150.947        -19.0065    -146.973       25.2916     3.97437      6.28517          0.0835349
+   2 │ 1-5               1       5   83.4507         5.15758    -80.0717       3.49062    3.37893      8.64819          0.169769
+   3 │ 2-4               2       4   71.8696        -1.9262     -69.121        6.66701    2.74858      4.74081          0.1201
+   4 │ 2-5               2       5   53.4002         0.681983   -51.9097       0.196243   1.49057      0.878226         0.0862338
+   5 │ 3-4               3       4  -54.2           22.4956      56.4817     -17.9809     2.28173      4.51475         -0.10602
+   6 │ 4-5               4       5  -76.7498        18.6454      77.5623     -16.0827     0.812449     2.56271         -0.0338659
+   7 │ 4-7               4       7   26.4908        -6.33119    -26.4908       7.7788    -2.22045e-14  1.44761          0.0510171
+   8 │ 4-9               4       9   15.0983         2.89976    -15.0983      -1.69552   -2.77556e-15  1.20424          0.0779167
+   9 │ 5-6               5       6   46.8191        10.7956     -46.8191      -5.89396   -5.55112e-15  4.90165          0.101391
+  10 │ 6-11              6      11    8.87248        8.19881     -8.75141     -7.94527    0.121072     0.25354          0.00880217
+  11 │ 6-12              6      12    8.12044        3.0744      -8.0395      -2.90595    0.0809382    0.168455         0.0150772
+  12 │ 6-13              6      13   18.6262         9.62773    -18.3722      -9.12751    0.254008     0.500221         0.0159763
+  13 │ 7-8               7       8   -2.42861e-14  -24.2013       2.498e-14   25.1383     6.93889e-16  0.936914         0.0
+  14 │ 7-9               7       9   26.4908        16.4224     -26.4908     -15.4519     5.55112e-15  0.9705           0.0268996
+  15 │ 9-10              9      10    3.8018        -0.219273    -3.79748      0.230767   0.00432691   0.011494         0.00308165
+  16 │ 9-14              9      14    8.2873         0.766752    -8.20472     -0.591083   0.0825849    0.175669         0.0203411
+  17 │ 10-11            10      11   -5.20251       -6.03077      5.25142      6.14527    0.0489147    0.114504        -0.0046708
+  18 │ 12-13            12      13    1.93949        1.30595     -1.9286      -1.2961     0.0108836    0.00984705       0.000899086
+  19 │ 13-14            13      14    6.80075        4.62369     -6.69528     -4.40894    0.105473     0.214747         0.0147561
   &quot;mtdc_line_results&quot; =&gt; 0×5 DataFrame
  Row │ line_name  dc_bus_from  dc_bus_to  dc_current  P_losses
      │ String     Int64        Int64      Float64     Float64
@@ -228,39 +228,39 @@ using PowerFlows</code></pre><h2 id="VSC-case"><a class="docs-heading-anchor" hr
       <td style = "text-align: right;">1</td>
       <td style = "text-align: right;">1.06</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">234.39778392764433</td>
+      <td style = "text-align: right;">234.39778392567771</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">234.39778392764433</td>
-      <td style = "text-align: right;">-13.848837943231192</td>
+      <td style = "text-align: right;">234.39778392567771</td>
+      <td style = "text-align: right;">-13.848837948075923</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">-13.848837943231192</td>
+      <td style = "text-align: right;">-13.848837948075923</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">2</td>
       <td style = "text-align: right;">1.045</td>
-      <td style = "text-align: right;">-0.08353487038913618</td>
+      <td style = "text-align: right;">-0.0835348703875271</td>
       <td style = "text-align: right;">40.0</td>
       <td style = "text-align: right;">21.7</td>
       <td style = "text-align: right;">18.3</td>
-      <td style = "text-align: right;">31.747524235736414</td>
+      <td style = "text-align: right;">31.74752422904984</td>
       <td style = "text-align: right;">12.7</td>
-      <td style = "text-align: right;">19.04752423573641</td>
+      <td style = "text-align: right;">19.047524229049838</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">3</td>
       <td style = "text-align: right;">1.01</td>
-      <td style = "text-align: right;">-0.309654740490077</td>
+      <td style = "text-align: right;">-0.3096547404904904</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">94.2</td>
       <td style = "text-align: right;">-94.2</td>
-      <td style = "text-align: right;">31.495645244911795</td>
+      <td style = "text-align: right;">31.495645248648895</td>
       <td style = "text-align: right;">19.0</td>
-      <td style = "text-align: right;">12.495645244911795</td>
+      <td style = "text-align: right;">12.495645248648895</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">4</td>
-      <td style = "text-align: right;">1.0124456537970399</td>
-      <td style = "text-align: right;">-0.20363456268019772</td>
+      <td style = "text-align: right;">1.0124456538011457</td>
+      <td style = "text-align: right;">-0.2036345626769974</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">47.8</td>
       <td style = "text-align: right;">-47.8</td>
@@ -270,8 +270,8 @@ using PowerFlows</code></pre><h2 id="VSC-case"><a class="docs-heading-anchor" hr
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">5</td>
-      <td style = "text-align: right;">1.015392974695307</td>
-      <td style = "text-align: right;">-0.16976866717711503</td>
+      <td style = "text-align: right;">1.0153929747028416</td>
+      <td style = "text-align: right;">-0.16976866717377592</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">7.6</td>
       <td style = "text-align: right;">-7.6</td>
@@ -282,18 +282,18 @@ using PowerFlows</code></pre><h2 id="VSC-case"><a class="docs-heading-anchor" hr
     <tr class = "dataRow">
       <td style = "text-align: right;">6</td>
       <td style = "text-align: right;">1.07</td>
-      <td style = "text-align: right;">-0.2711599465559086</td>
+      <td style = "text-align: right;">-0.27115994654715114</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">11.2</td>
       <td style = "text-align: right;">-11.2</td>
-      <td style = "text-align: right;">22.50696080321531</td>
+      <td style = "text-align: right;">22.50696079655184</td>
       <td style = "text-align: right;">7.5</td>
-      <td style = "text-align: right;">15.006960803215307</td>
+      <td style = "text-align: right;">15.006960796551837</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">7</td>
-      <td style = "text-align: right;">1.0493752024040912</td>
-      <td style = "text-align: right;">-0.25465168177204317</td>
+      <td style = "text-align: right;">1.0493752024088492</td>
+      <td style = "text-align: right;">-0.25465168177148445</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
@@ -304,18 +304,18 @@ using PowerFlows</code></pre><h2 id="VSC-case"><a class="docs-heading-anchor" hr
     <tr class = "dataRow">
       <td style = "text-align: right;">8</td>
       <td style = "text-align: right;">1.09</td>
-      <td style = "text-align: right;">-0.25465168177203784</td>
+      <td style = "text-align: right;">-0.25465168177148445</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">25.13825189913879</td>
+      <td style = "text-align: right;">25.138251896194692</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">25.13825189913879</td>
+      <td style = "text-align: right;">25.138251896194692</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">9</td>
-      <td style = "text-align: right;">1.0325324803556175</td>
-      <td style = "text-align: right;">-0.28155126835169775</td>
+      <td style = "text-align: right;">1.0325324803590492</td>
+      <td style = "text-align: right;">-0.28155126835329164</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">29.5</td>
       <td style = "text-align: right;">-29.5</td>
@@ -325,8 +325,8 @@ using PowerFlows</code></pre><h2 id="VSC-case"><a class="docs-heading-anchor" hr
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">10</td>
-      <td style = "text-align: right;">1.0315455760068122</td>
-      <td style = "text-align: right;">-0.284632919733761</td>
+      <td style = "text-align: right;">1.031545576010265</td>
+      <td style = "text-align: right;">-0.2846329197328681</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">9.0</td>
       <td style = "text-align: right;">-9.0</td>
@@ -401,8 +401,8 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
   10 │ 6-11              6      11    8.63391        8.19678     -8.51633       -7.95055    0.117579     0.246226         0.00837858
   11 │ 6-12              6      12    8.08918        3.0787      -8.00876       -2.91132    0.0804226    0.167382         0.0150012
   12 │ 6-13              6      13   18.5026         9.62379    -18.2513        -9.12887    0.251314     0.494916         0.0158338
-  13 │ 7-8               7       8   -1.81861e-11  -23.9808       1.81861e-11   24.9001     0.0          0.919243        -2.80609e-14
-  14 │ 7-9               7       9   26.7346        16.3708     -26.7346       -15.3897     5.55112e-15  0.981048         0.0271253
+  13 │ 7-8               7       8    3.88578e-14  -23.9808      -3.95517e-14   24.9001    -6.93889e-16  0.919243         0.0
+  14 │ 7-9               7       9   26.7346        16.3708     -26.7346       -15.3897    -5.55112e-15  0.981048         0.0271253
   15 │ 9-10              9      10    4.03565       -0.227269    -4.03078        0.240207   0.00487056   0.0129381        0.00326691
   16 │ 9-14              9      14    8.43852        0.759771    -8.35301       -0.577873   0.0855129    0.181897         0.0207225
   17 │ 10-11            10      11   -4.96921       -6.04021      5.01634        6.15055    0.0471373    0.110343        -0.00424624
@@ -454,15 +454,15 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
       <td style = "text-align: right;">2</td>
       <td style = "text-align: right;">3</td>
       <td style = "text-align: right;">1.2277337065593534</td>
-      <td style = "text-align: right;">1.328488101560267</td>
+      <td style = "text-align: right;">1.3284881015602672</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.29670597283903605</td>
       <td style = "text-align: right;">49.99999999999999</td>
-      <td style = "text-align: right;">-49.99763727435441</td>
+      <td style = "text-align: right;">-49.997637274354425</td>
       <td style = "text-align: right;">1.2031567096909175</td>
-      <td style = "text-align: right;">15.368434208959863</td>
-      <td style = "text-align: right;">0.0023627256455827084</td>
-      <td style = "text-align: right;">16.57159091865078</td>
+      <td style = "text-align: right;">15.368434208959867</td>
+      <td style = "text-align: right;">0.002362725645571606</td>
+      <td style = "text-align: right;">16.571590918650784</td>
     </tr>
   </tbody>
 </table>
@@ -502,39 +502,39 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
       <td style = "text-align: right;">1</td>
       <td style = "text-align: right;">1.06</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">232.73359095461424</td>
+      <td style = "text-align: right;">232.73359095855372</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">232.73359095461424</td>
-      <td style = "text-align: right;">-14.246349303511355</td>
+      <td style = "text-align: right;">232.73359095855372</td>
+      <td style = "text-align: right;">-14.246349307305866</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">-14.246349303511355</td>
+      <td style = "text-align: right;">-14.246349307305866</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">2</td>
       <td style = "text-align: right;">1.045</td>
-      <td style = "text-align: right;">-0.08417579569051534</td>
+      <td style = "text-align: right;">-0.08417579569139749</td>
       <td style = "text-align: right;">40.0</td>
       <td style = "text-align: right;">21.7</td>
       <td style = "text-align: right;">18.3</td>
-      <td style = "text-align: right;">39.515044956919795</td>
+      <td style = "text-align: right;">39.51504495679077</td>
       <td style = "text-align: right;">12.7</td>
-      <td style = "text-align: right;">26.81504495691979</td>
+      <td style = "text-align: right;">26.815044956790768</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">3</td>
       <td style = "text-align: right;">1.01</td>
-      <td style = "text-align: right;">-0.2806839947922645</td>
+      <td style = "text-align: right;">-0.280683994806322</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">94.2</td>
       <td style = "text-align: right;">-94.2</td>
-      <td style = "text-align: right;">51.34370778742634</td>
+      <td style = "text-align: right;">51.3437077970053</td>
       <td style = "text-align: right;">19.0</td>
-      <td style = "text-align: right;">32.34370778742634</td>
+      <td style = "text-align: right;">32.3437077970053</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">4</td>
-      <td style = "text-align: right;">1.0131790188533372</td>
-      <td style = "text-align: right;">-0.19515907550416062</td>
+      <td style = "text-align: right;">1.0131790188527063</td>
+      <td style = "text-align: right;">-0.1951590755076776</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">47.8</td>
       <td style = "text-align: right;">-47.8</td>
@@ -544,8 +544,8 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">5</td>
-      <td style = "text-align: right;">1.0161086824243224</td>
-      <td style = "text-align: right;">-0.16389178234757124</td>
+      <td style = "text-align: right;">1.0161086824263708</td>
+      <td style = "text-align: right;">-0.1638917823500882</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">7.6</td>
       <td style = "text-align: right;">-7.6</td>
@@ -556,18 +556,18 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
     <tr class = "dataRow">
       <td style = "text-align: right;">6</td>
       <td style = "text-align: right;">1.07</td>
-      <td style = "text-align: right;">-0.2643572257896471</td>
+      <td style = "text-align: right;">-0.26435722579126314</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">11.2</td>
       <td style = "text-align: right;">-11.2</td>
-      <td style = "text-align: right;">22.13773210145095</td>
+      <td style = "text-align: right;">22.13773210094459</td>
       <td style = "text-align: right;">7.5</td>
-      <td style = "text-align: right;">14.63773210145095</td>
+      <td style = "text-align: right;">14.63773210094459</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">7</td>
-      <td style = "text-align: right;">1.0497601299253876</td>
-      <td style = "text-align: right;">-0.24658982378445823</td>
+      <td style = "text-align: right;">1.0497601299241863</td>
+      <td style = "text-align: right;">-0.2465898237891449</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
@@ -578,18 +578,18 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
     <tr class = "dataRow">
       <td style = "text-align: right;">8</td>
       <td style = "text-align: right;">1.09</td>
-      <td style = "text-align: right;">-0.24658982378443017</td>
+      <td style = "text-align: right;">-0.2465898237891449</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">24.900062281814105</td>
+      <td style = "text-align: right;">24.90006228255755</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">24.900062281814105</td>
+      <td style = "text-align: right;">24.90006228255755</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">9</td>
-      <td style = "text-align: right;">1.0329843430525278</td>
-      <td style = "text-align: right;">-0.27371513835026146</td>
+      <td style = "text-align: right;">1.0329843430474455</td>
+      <td style = "text-align: right;">-0.2737151383566258</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">29.5</td>
       <td style = "text-align: right;">-29.5</td>
@@ -599,8 +599,8 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">10</td>
-      <td style = "text-align: right;">1.031933010387982</td>
-      <td style = "text-align: right;">-0.27698204492112016</td>
+      <td style = "text-align: right;">1.0319330103841533</td>
+      <td style = "text-align: right;">-0.2769820449266666</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">9.0</td>
       <td style = "text-align: right;">-9.0</td>
@@ -621,4 +621,4 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
     </tr>
   </tbody>
 </table>
-<h2 id="When-each-is-modeled"><a class="docs-heading-anchor" href="#When-each-is-modeled">When each is modeled</a><a id="When-each-is-modeled-1"></a><a class="docs-heading-anchor-permalink" href="#When-each-is-modeled" title="Permalink"></a></h2><p>Reach for VSC when a converter has independent control over active power, reactive power (or AC voltage), and DC voltage — the behavior of modern IGBT-based HVDC links. Reach for LCC to model classic thyristor-based HVDC, where the only controls are firing/extinction angles and transformer taps, and the converter is always a net reactive-power sink on the AC side. PowerFlows solves both inside the same AC power flow as the surrounding network, so no separate DC power-flow step is needed for either technology.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../generated_discrete_control_14bus/">« Discrete Shunt Voltage Control</a><a class="docs-footer-nextpage" href="../../how-tos/choose_ac_formulation_and_solver/">How to choose an AC formulation and solver »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Thursday 17 December 2026 22:58">Thursday 17 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+<h2 id="When-each-is-modeled"><a class="docs-heading-anchor" href="#When-each-is-modeled">When each is modeled</a><a id="When-each-is-modeled-1"></a><a class="docs-heading-anchor-permalink" href="#When-each-is-modeled" title="Permalink"></a></h2><p>Reach for VSC when a converter has independent control over active power, reactive power (or AC voltage), and DC voltage — the behavior of modern IGBT-based HVDC links. Reach for LCC to model classic thyristor-based HVDC, where the only controls are firing/extinction angles and transformer taps, and the converter is always a net reactive-power sink on the AC side. PowerFlows solves both inside the same AC power flow as the surrounding network, so no separate DC power-flow step is needed for either technology.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../generated_discrete_control_14bus/">« Discrete Shunt Voltage Control</a><a class="docs-footer-nextpage" href="../../how-tos/choose_ac_formulation_and_solver/">How to choose an AC formulation and solver »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Friday 18 December 2026 19:08">Friday 18 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
