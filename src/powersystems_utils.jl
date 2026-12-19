@@ -1,3 +1,69 @@
+_value_or_zero(::Nothing) = 0.0
+_value_or_zero(value::Float64) = value
+
+"""
+Whether `device` has a reactive power setpoint. A null setpoint means the source gave none.
+"""
+_has_reactive_setpoint(device::PSY.StaticInjection) =
+    !isnothing(PSY.get_reactive_power_setpoint(device, u"SU"))
+
+"""
+The reactive power setpoint of `device` in `units`, or 0.0 when it is null. Q is a state of
+the solve at a PV or REF bus, so a device without a setpoint starts there at zero. At a PQ bus
+Q is a target, and the data build rejects a null setpoint (see `_check_null_setpoints`).
+"""
+_reactive_start(device::PSY.StaticInjection, units = u"SU") =
+    _value_or_zero(PSY.get_reactive_power_setpoint(device, units))
+
+"""
+Whether `device` has an active power setpoint. A null setpoint means the source gave none.
+"""
+_has_active_setpoint(device::PSY.StaticInjection) =
+    !isnothing(PSY.get_active_power_setpoint(device, u"SU"))
+
+"""
+The active power setpoint of `device` in `units`, or 0.0 when it is null. P is a state of the
+solve at a REF bus, so a device without a setpoint starts there at zero. At any other bus P is
+a target, and the data build rejects a null setpoint (see `_check_null_setpoints`).
+"""
+_active_start(device::PSY.StaticInjection, units = u"SU") =
+    _value_or_zero(PSY.get_active_power_setpoint(device, units))
+
+_active_start(::PSY.SynchronousCondenser, units = u"SU") = 0.0
+
+_has_active_setpoint(ic::PSY.InterconnectingConverter) =
+    !isnothing(PSY.get_dc_power_setpoint(ic, u"SU"))
+
+"""
+The active power that `ic` injects at its AC bus when the power flow does not model the DC
+network: its DC power order. The order is an input, so a converter without one (a converter
+that is not in `DC_POWER` mode) is an error. Its power is an output of the DC network
+solution, which the power flow does not compute.
+"""
+_active_start(ic::PSY.InterconnectingConverter, units = u"SU") =
+    _converter_power_order(ic, PSY.get_dc_power_setpoint(ic, units))
+
+_converter_power_order(::PSY.InterconnectingConverter, order::Float64) = order
+function _converter_power_order(ic::PSY.InterconnectingConverter, ::Nothing)
+    throw(
+        ArgumentError(
+            "InterconnectingConverter $(PSY.get_name(ic)) at " *
+            "$(_bus_label(PSY.get_bus(ic))) has dc_control $(PSY.get_dc_control(ic)) and " *
+            "no `dc_power_setpoint`. The power flow does not model the DC network, so the " *
+            "converter power is an input: expected a `DC_POWER` converter with a " *
+            "`dc_power_setpoint`, or a power flow that models the DC network.",
+        ),
+    )
+end
+
+# A null setpoint at a state row starts at 0.0, and the outputs artifact supplies its solved
+# value. The artifact lists only these machine types.
+_is_listed_machine(::PSY.StaticInjection) = false
+_is_listed_machine(::PSY.Generator) = true
+_is_listed_machine(::PSY.Storage) = true
+_is_listed_machine(::PSY.Source) = true
+_is_listed_machine(::PSY.SynchronousCondenser) = true
+
 """
 Return the reactive power limits that should be used in power flow calculations and PSS/E
 exports. Redirects to `PSY.get_reactive_power_limits` in all but special cases.
@@ -8,11 +74,14 @@ get_reactive_power_limits_for_power_flow(gen::PSY.Device, units = u"SU") =
 _zero_if_nothing(x::Float64) = x
 _zero_if_nothing(::Nothing) = 0.0
 
+# A RenewableNonDispatch holds its reactive setpoint. Without one, a regulating unit lets Q
+# float so that its bus holds its voltage, like storage without reactive limits.
 function get_reactive_power_limits_for_power_flow(
     gen::PSY.RenewableNonDispatch,
     units = u"SU",
 )
-    val = _zero_if_nothing(PSY.get_reactive_power_setpoint(gen, units))
+    _has_reactive_setpoint(gen) || return (min = -Inf, max = Inf)
+    val = _reactive_start(gen, units)
     return (min = val, max = val)
 end
 
@@ -43,7 +112,7 @@ function get_active_power_limits_for_power_flow(
     gen::PSY.RenewableNonDispatch,
     units = u"SU",
 )
-    val = _zero_if_nothing(PSY.get_active_power_setpoint(gen, units))
+    val = _active_start(gen, units)
     return (min = val, max = val)
 end
 
@@ -53,41 +122,6 @@ get_active_power_limits_for_power_flow(gen::PSY.RenewableDispatch, units = u"SU"
 # TODO verify whether this is the correct behavior for Storage, (a) for redistribution and (b) for exporting
 get_active_power_limits_for_power_flow(gen::PSY.Storage, units = u"SU") =
     (min = 0.0, max = PSY.get_output_active_power_limits(gen, units).max)
-
-# A setpoint is the input; an unset one (`nothing`) defaults to 0.0 clamped into the limits.
-_setpoint_or_clamped(x::Float64, ::Any) = x
-_setpoint_or_clamped(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, limits.max)
-_setpoint_or_clamped(::Nothing, ::Nothing) = 0.0
-
-"""
-Return the active power input of an injector: its `active_power_setpoint`, or 0.0 clamped into
-its power flow limits when the setpoint is `nothing`.
-"""
-get_active_power_input(gen::PSY.StaticInjection, units = u"SU") =
-    _setpoint_or_clamped(
-        PSY.get_active_power_setpoint(gen, units),
-        get_active_power_limits_for_power_flow(gen, units),
-    )
-
-# A synchronous condenser has no active power field.
-get_active_power_input(::PSY.SynchronousCondenser, units = u"SU") = 0.0
-
-# The DC side power of an `InterconnectingConverter` is its active power input.
-get_active_power_input(ic::PSY.InterconnectingConverter, units = u"SU") =
-    _setpoint_or_clamped(
-        PSY.get_dc_power_setpoint(ic, units),
-        PSY.get_active_power_limits(ic, units),
-    )
-
-"""
-Return the reactive power input of an injector: its `reactive_power_setpoint`, or 0.0 clamped
-into its power flow limits when the setpoint is `nothing`.
-"""
-get_reactive_power_input(gen::PSY.StaticInjection, units = u"SU") =
-    _setpoint_or_clamped(
-        PSY.get_reactive_power_setpoint(gen, units),
-        get_reactive_power_limits_for_power_flow(gen, units),
-    )
 
 set_active_power_input!(gen::PSY.StaticInjection, p::Float64) =
     PSY.set_active_power_setpoint!(gen, p * u"SU")
@@ -99,11 +133,12 @@ set_reactive_power_input!(gen::PSY.StaticInjection, q::Float64) =
     PSY.set_reactive_power_setpoint!(gen, q * u"SU")
 
 """
-Return the active and reactive power generation from a generator component.
+Return the active and reactive power generation from a generator component: its setpoints, or
+0.0 for a null setpoint (see `_active_start` and `_reactive_start`).
 """
 function get_active_and_reactive_power_from_generator(gen, units = u"SU")
-    pg = get_active_power_input(gen, units)
-    qg = get_reactive_power_input(gen, units)
+    pg = _active_start(gen, units)
+    qg = _reactive_start(gen, units)
     return pg, qg
 end
 

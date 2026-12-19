@@ -390,6 +390,9 @@ end
 # A converter has no active-power band of its own: its MVA rating bounds P in both directions.
 _symmetric_limits(rating::Float64) = (min = -rating, max = rating)
 
+_clamped_vsc_setpoint(setpoint::Float64, ::NamedTuple) = setpoint
+_clamped_vsc_setpoint(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, limits.max)
+
 _required_setpoint(value::Float64, ::Any, ::Symbol) = value
 function _required_setpoint(::Nothing, device, field::Symbol)
     error(
@@ -508,7 +511,7 @@ function _lower_vsc_lines!(
             PSY.get_reactive_power_limits_from(line, u"SU"),
             _vsc_dc_set_from(line),
             _vsc_ac_set_from(line),
-            _setpoint_or_clamped(
+            _clamped_vsc_setpoint(
                 PSY.get_reactive_power_setpoint_from(line, u"SU"),
                 PSY.get_reactive_power_limits_from(line, u"SU"),
             ),
@@ -529,7 +532,7 @@ function _lower_vsc_lines!(
             _symmetric_limits(PSY.get_rating_to(line, u"SU")),
             PSY.get_reactive_power_limits_to(line, u"SU"), _vsc_dc_set_to(line),
             _vsc_ac_set_to(line),
-            _setpoint_or_clamped(
+            _clamped_vsc_setpoint(
                 PSY.get_reactive_power_setpoint_to(line, u"SU"),
                 PSY.get_reactive_power_limits_to(line, u"SU"),
             ),

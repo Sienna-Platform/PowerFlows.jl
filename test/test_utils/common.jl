@@ -67,13 +67,15 @@ function modify_rts_system!(sys::System)
     set_voltage_setpoint!(pq_bus, 0.84783)
 end
 
-"""Active power input of a device in system base: the load value for loads, else the setpoint."""
+"""Active power input of a device in system base: the load value for loads, else the start
+value (the setpoint, or 0.0 when it is null)."""
 _input_active_power(load::PSY.ElectricLoad) = PSY.get_active_power(load, u"SU")
-_input_active_power(d::PSY.StaticInjection) = PF.get_active_power_input(d, u"SU")
+_input_active_power(d::PSY.StaticInjection) = PF._active_start(d)
 
-"""Reactive power input of a device in system base: the load value for loads, else the setpoint."""
+"""Reactive power input of a device in system base: the load value for loads, else the start
+value (the setpoint, or 0.0 when it is null)."""
 _input_reactive_power(load::PSY.ElectricLoad) = PSY.get_reactive_power(load, u"SU")
-_input_reactive_power(d::PSY.StaticInjection) = PF.get_reactive_power_input(d, u"SU")
+_input_reactive_power(d::PSY.StaticInjection) = PF._reactive_start(d)
 
 "Make the same changes to the PowerFlowData that modify_rts_system! makes to the System"
 function modify_rts_power_flow!(data::PowerFlowData)
@@ -1541,6 +1543,16 @@ function _build_mtdc_system()
         )
         PSY.add_component!(sys, dcl)
     end
+    return sys
+end
+
+"""Put `ic1` of `_build_mtdc_system`, its DC-voltage converter, under a DC power order of
+`order` (system base). A power flow that does not model the DC network takes the power of every
+converter as an input."""
+function _set_ic1_power_order!(sys::PSY.System, order::Float64)
+    ic1 = PSY.get_component(PSY.InterconnectingConverter, sys, "ic1")
+    PSY.set_dc_control!(ic1, PSY.VSCDCControlModes.DC_POWER)
+    PSY.set_dc_power_setpoint!(ic1, order * u"SU")
     return sys
 end
 

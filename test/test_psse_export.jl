@@ -1180,6 +1180,30 @@ end
           PSY.get_power_transfer_setpoint(lcc, u"CU")
 end
 
+@testset "PSSE Exporter: a null setpoint exports as 0.0 without a prior update_exporter!" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    _add_simple_load!(sys, b2, 10.0, 2.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+    gen = _add_simple_thermal_standard!(sys, b1, 0.0, 0.1)
+    set_active_power_limits!(gen, (min = 0.2 * u"SU", max = 1.0 * u"SU"))
+    set_active_power_setpoint!(gen, nothing)
+
+    export_location = joinpath(test_psse_export_dir, "v35", "null_setpoint")
+    exporter = PSSEExporter(
+        sys, :v35, export_location; overwrite = true, write_comments = true)
+    write_export(exporter, "null_setpoint"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "null_setpoint"))
+    lines = readlines(raw_path)
+    first_ix = findfirst(l -> occursin("Begin Generator Data", l), lines) + 1
+    last_ix = findfirst(l -> occursin("End of Generator Data", l), lines) - 1
+    records = filter(l -> !startswith(l, "@!"), lines[first_ix:last_ix])
+    fields = PF._split_record(only(records))
+    @test parse(Float64, strip(fields[3])) == 0.0  # PG, MW
+    @test parse(Float64, strip(fields[4])) ≈ 10.0  # QG, MVAr
+end
+
 @testset "PSSE Exporter: 3W transformer built from star circuits writes no `nothing` field" begin
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)

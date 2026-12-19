@@ -332,33 +332,35 @@ end
 
 @testset "load_outputs! keeps the converter power out of the injection row" begin
     sys = _converter_mtdc_system()
+    # The DC formulations do not model the DC network, so every converter needs a power order.
+    sys_dc = _set_ic1_power_order!(deepcopy(sys), 0.0)
     pf_ac = ACPowerFlow(; time_steps = 2)
     pf_dc = DCPowerFlow(; time_steps = 2)
     row = PF.PowerFlowActivePowerInjection
     ac_ref = PowerFlowData(pf_ac, sys)
-    dc_ref = PowerFlowData(pf_dc, sys)
+    dc_ref = PowerFlowData(pf_dc, sys_dc)
     converter_power = PF.output_array(row, dc_ref) .- PF.output_array(row, ac_ref)
     @test !iszero(converter_power)
 
-    dc = PowerFlowData(pf_dc, sys)
+    dc = PowerFlowData(pf_dc, sys_dc)
     solve_power_flow!(dc)
-    dir = write_outputs(mktempdir(), dc, sys)
+    dir = write_outputs(mktempdir(), dc, sys_dc)
     ac = PowerFlowData(pf_ac, sys)
     load_outputs!(ac, dir, sys)
     # The DC solve rewrites the REF row, so compare the other rows.
     non_ref = PF.get_bus_type(ac_ref)[:, 1] .!= PSY.ACBusTypes.REF
     @test PF.output_array(row, ac)[non_ref, :] ≈ PF.output_array(row, ac_ref)[non_ref, :]
-    dc2 = PowerFlowData(pf_dc, sys)
-    load_outputs!(dc2, dir, sys)
+    dc2 = PowerFlowData(pf_dc, sys_dc)
+    load_outputs!(dc2, dir, sys_dc)
     @test PF.output_array(row, dc2)[non_ref, :] ≈ PF.output_array(row, dc_ref)[non_ref, :]
 
     # Converter power that differs per time step stays out of the row.
-    stepped = PowerFlowData(pf_dc, sys)
-    ic = PSY.get_component(PSY.InterconnectingConverter, sys, "ic2")
+    stepped = PowerFlowData(pf_dc, sys_dc)
+    ic = PSY.get_component(PSY.InterconnectingConverter, sys_dc, "ic2")
     PF.add_active_power!(stepped, ic, [0.1, 0.4])
     @test PF.get_bus_converter_active_power(stepped) !=
           PF.get_bus_converter_active_power(dc_ref)
-    dir_stepped = write_outputs(mktempdir(), stepped, sys)
+    dir_stepped = write_outputs(mktempdir(), stepped, sys_dc)
     ac_stepped = PowerFlowData(pf_ac, sys)
     load_outputs!(ac_stepped, dir_stepped, sys; allow_unconverged = true)
     @test PF.output_array(row, ac_stepped)[non_ref, :] ≈

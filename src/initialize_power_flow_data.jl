@@ -56,14 +56,25 @@ function initialize_power_flow_data!(
     # active, reactive power injections, withdrawals
     bus_active_power_injections = zeros(Float64, n_buses)
     bus_reactive_power_injections = zeros(Float64, n_buses)
+    null_active_setpoints = PSY.StaticInjection[]
+    null_reactive_setpoints = PSY.StaticInjection[]
     _get_injections!(
         pf,
         bus_active_power_injections,
         bus_reactive_power_injections,
+        null_active_setpoints,
+        null_reactive_setpoints,
         bus_lookup,
         reverse_bus_search_map,
         removed_buses,
         sys,
+    )
+    _check_null_setpoints(
+        null_active_setpoints,
+        null_reactive_setpoints,
+        bus_type,
+        bus_lookup,
+        reverse_bus_search_map,
     )
     # Broadcast seeds every column from the snapshot; time-varying callers (PSI, prepare_ts_data!)
     # overwrite columns afterward. An unfilled column would solve as zero, not the snapshot.

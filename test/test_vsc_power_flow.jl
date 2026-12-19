@@ -1275,6 +1275,7 @@ end
             by = PSY.get_number,
         ),
     )
+    _set_ic1_power_order!(sys, 0.0)
     ic = PSY.get_component(PSY.InterconnectingConverter, sys, "ic2")
     PSY.set_bus!(ic, pv)
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;

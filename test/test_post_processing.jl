@@ -339,11 +339,39 @@ end
     set_active_power_setpoint!(gens[1], 0.9 * u"SU")
     set_active_power_setpoint!(gens[2], 0.0 * u"SU")
     @test_logs PF._assign_residual!(
-        gens, 0.35, PF.get_active_power_input, PF.set_active_power_input!,
+        gens, 0.35, PF._active_start, PF.set_active_power_input!,
         PF.get_active_power_limits_for_power_flow, b1, "P",
     )
     @test isapprox(get_active_power_setpoint(gens[2], u"SU"), 0.3; atol = 1e-9)
     @test isapprox(get_active_power_setpoint(gens[1], u"SU"), 0.95; atol = 1e-9)
+end
+
+@testset "PV redistribution beside a Source without Q gives the other units the bus Q" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.02)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+    _add_simple_load!(sys, b2, 10.0, 2.0)
+    _add_simple_source!(sys, b1)
+    gen = _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
+    source = Source(;
+        name = "pv_source",
+        available = true,
+        bus = b2,
+        active_power_setpoint = 0.0,
+        reactive_power_setpoint = nothing,
+        reactive_power_limits = (min = 0.1, max = 0.5),
+        R_th = 1e-5,
+        X_th = 1e-5,
+        input_basis = u"CU",
+    )
+    add_component!(sys, source)
+    PF._reactive_power_redistribution_pv(
+        sys, 0.4, b2, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
+        PF._build_bus_injector_map(_TEST_INJECTOR_PF, sys),
+    )
+    @test isapprox(get_reactive_power_setpoint(gen, u"SU"), 0.4; atol = 1e-9)
+    @test isnothing(get_reactive_power_setpoint(source, u"SU"))
 end
 
 @testset "AC write_results: Q_load includes switched-shunt withdrawal" begin
