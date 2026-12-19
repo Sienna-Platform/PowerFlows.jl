@@ -83,12 +83,12 @@ function _test_threaded_parity(
     @test seq.bus_type == thr.bus_type
     @test seq.q_limit_flipped == thr.q_limit_flipped
     if counters
-        for f in fieldnames(typeof(seq.solve_counters))
-            a, b = getfield(seq.solve_counters, f), getfield(thr.solve_counters, f)
-            if !warm_start_parity && f in (:symbolic_factors, :numeric_refactors)
-                @test (f, all(b .>= a)) == (f, true)
+        a, b = seq.solve_counters.counts, thr.solve_counters.counts
+        for c in axes(a, 1)
+            if !warm_start_parity && c in (PF.SYMBOLIC_FACTORS, PF.NUMERIC_REFACTORS)
+                @test (c, all(b[c, :] .>= a[c, :])) == (c, true)
             else
-                @test (f, b) == (f, a)
+                @test (c, b[c, :]) == (c, a[c, :])
             end
         end
     end
@@ -222,7 +222,7 @@ end
     slot = d.worker_slots[2]
     @test !isnothing(slot.polar_nr_cache[])
     @test_throws Exception PF._solve_columns!(
-        fill(false, 8), [PF.QLimitViolation[] for _ in 1:8],
+        [PF.ColumnResult(false, PF.QLimitViolation[]) for _ in 1:8],
         PF._column_worker(d, 1:8, slot),
         d.pf, 1:8, 5:99,
         PF.resolve_linear_solver_backend("KLU"), (;); build_plan = false)
@@ -706,7 +706,7 @@ end
         @test final[end] ≈ 0.6520 atol = 1e-3
         ix = PF.get_bus_lookup(thr)[2]
         @test all(isapprox.(thr.bus_magnitude[ix, :], 1.0; atol = 1e-5))
-        @test seq.solve_counters.inner_solves == thr.solve_counters.inner_solves
+        @test PF.get_inner_solve_count(seq) == PF.get_inner_solve_count(thr)
     end
 end
 

@@ -48,8 +48,8 @@ Four rules complete the picture:
     (`check_reactive_power_limits`). The engine runs inside each round of that loop.
 
 If the Newton solve fails, the engine falls back to an ε-continuation: it solves with the
-smoothed kernel at a fixed smoothing `ε` that falls from `1e-2` to `1e-8`, then once with the
-exact kernel. If that fails too, the solve returns `false` and an `@error` prints the control rows
+smoothed rows (`ε > 0`) at a fixed `ε` that falls from `1e-2` to `1e-8`, then once at
+`ε = 0`. If that fails too, the solve returns `false` and an `@error` prints the control rows
 of the last iterate.
 
 ## [The kernel](@id discrete-control-kernel)
@@ -62,9 +62,9 @@ the residual is `r = u − clamp(clamp(u0, min(a, b), max(a, b)), u_lo, u_hi)`. 
   - `u` moves to the value that puts `y` on the nearest band edge when `u0` leaves the band;
   - `u` sits on a rail when the rail stops it first.
 
-`SemismoothBoxMCP` is the default kernel (`control_kernel` of `SolutionParameters`). It uses the
-exact `clamp` and its generalized derivative. `SmoothedBoxMCP` replaces `min`, `max` and `clamp`
-with smooth functions of width `ε`. The engine uses it for the ε-continuation fallback.
+The engine solves at `ε = 0`, which uses the exact `clamp` and its generalized derivative. The
+ε-continuation fallback solves at `ε > 0`, which replaces `min`, `max` and `clamp` with smooth
+functions of width `ε`.
 
 ## Band-edge semantics
 

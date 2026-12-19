@@ -152,18 +152,13 @@ function _check_no_lcc_vsc_power(data::ACPowerFlowData)
     return
 end
 
+const _PER_CALL_CONTROL_FIELDS = (:check_reactive_power_limits, :q_limit_violation)
 # `:pf` is absent on purpose: legacy calls pass it.
 const _CONSTRUCTION_ONLY_SOLVE_KWARGS = (
     :threads,
-    :n_threads,
-    :dc_warm_start,
-    :device_control,
-    :control_kernel,
-    :band_target,
-    :net_interchange_control,
-    :interchange_tolerance,
-    :tie_definition,
-    :model_dc_network,
+    Tuple(
+        k for k in _SOLUTION_PARAMETER_CONTROL_FIELDS if !(k in _PER_CALL_CONTROL_FIELDS)
+    )...,
 )
 
 function _validate_solve_kwargs(pf::AbstractACPowerFlow, kwargs)
@@ -251,25 +246,24 @@ function solve_power_flow!(
         )
     end
     # preallocate results
-    ts_converged = fill(false, length(sorted_time_steps))
-    strict_violations = [QLimitViolation[] for _ in sorted_time_steps]
+    results = [ColumnResult(false, QLimitViolation[]) for _ in sorted_time_steps]
     validate_device_store_width(get_controlled_devices(data), get_time_steps(data))
     _check_no_lcc_vsc_power(data)
     n_work = min(get_n_threads(pf), length(sorted_time_steps))
     if n_work > 1
         _solve_columns_threaded!(
-            ts_converged, strict_violations, data, pf, sorted_time_steps, n_work,
-            merged_kwargs)
+            results, data, pf, sorted_time_steps, n_work, merged_kwargs)
     else
         backend = resolve_linear_solver_backend(get(merged_kwargs, :linear_solver, nothing))
         _solve_columns!(
-            ts_converged, strict_violations, data, pf, sorted_time_steps,
+            results, data, pf, sorted_time_steps,
             1:length(sorted_time_steps), backend, merged_kwargs; build_plan = true)
     end
+    ts_converged = [r.converged for r in results]
 
     # Written after the solves: `improve_x0` reads `converged` as of entry.
     data.converged[sorted_time_steps] .= ts_converged
-    _raise_strict_violations!(data, sorted_time_steps, strict_violations)
+    _raise_strict_violations!(data, sorted_time_steps, results)
 
     if !all(ts_converged)
         failed = sorted_time_steps[.!ts_converged]
@@ -277,6 +271,13 @@ function solve_power_flow!(
     end
 
     return all(ts_converged)
+end
+
+"""Result of one time step solve: whether it converged, and the Q-limit violations that
+`StrictViolation` leaves for the caller to raise."""
+struct ColumnResult
+    converged::Bool
+    violations::Vector{QLimitViolation}
 end
 
 """The positions of `steps` that one worker of a threaded solve claims. All workers share the
@@ -309,8 +310,7 @@ Base.IteratorSize(::Type{ClaimedPositions}) = Base.SizeUnknown()
 # A solve that raised an error leaves its caches in an unknown state. Drop them so that the
 # next call rebuilds them. A worker holds its slot's refs, so this also clears the slot.
 function _solve_columns!(
-    ts_converged::Vector{Bool},
-    strict_violations::Vector{Vector{QLimitViolation}},
+    results::Vector{ColumnResult},
     data::ACPowerFlowData,
     pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
     steps::AbstractVector{Int},
@@ -329,10 +329,9 @@ function _solve_columns!(
                 _reset_q_limit_state!(data, t)
                 _snapshot_start_types!(start_types, data, t)
             end
-            converged, violations = _solve_column!(data, pf, t, flows, cd, merged_kwargs)
-            ts_converged[pos] = converged
-            strict_violations[pos] = violations
-            build_plan && _settle_lean_plan!(pf, backend, data, t, converged, start_types)
+            results[pos] = _solve_column!(data, pf, t, flows, cd, merged_kwargs)
+            build_plan && _settle_lean_plan!(
+                pf, backend, data, t, results[pos].converged, start_types)
         end
     catch
         data.polar_nr_cache[] = nothing
@@ -340,7 +339,7 @@ function _solve_columns!(
         rethrow()
     end
     @debug "lean LU refactors on this cache so far" lean = _lean_counts(data)
-    return ts_converged
+    return results
 end
 
 # Fetched after the solve, so a first solve's fresh polar cache lends its scratch instead of a
@@ -462,7 +461,7 @@ end
 end
 
 """Solve one time step and write its column: voltages, injections, branch flows, and LCC flows
-when the solve converges. Touches no other column of `data`. Returns `(converged, violations)`.
+when the solve converges. Touches no other column of `data`. Returns a [`ColumnResult`](@ref).
 `violations` holds the Q-limit violations under `StrictViolation`; the caller raises them."""
 function _solve_column!(
     data::ACPowerFlowData,
@@ -544,7 +543,7 @@ function _solve_column!(
         data.arc_reactive_power_flow_to_from[k, time_step] = imag(s_tf)
         data.arc_angle_differences[k, time_step] = θ[f] - θ[t]
     end
-    return converged, violations
+    return ColumnResult(converged, violations)
 end
 
 """Solve `steps` on `n_work` tasks. Each task gets a `_column_worker` view of `data`, so its
@@ -564,8 +563,7 @@ the memo for new slack slots cannot plan it, so the driver gives that memo to `d
 tasks finish. The next call's head step then plans it. Each worker merges the area results of
 the steps it claimed."""
 function _solve_columns_threaded!(
-    ts_converged::Vector{Bool},
-    strict_violations::Vector{Vector{QLimitViolation}},
+    results::Vector{ColumnResult},
     data::ACPowerFlowData,
     pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
     steps::AbstractVector{Int},
@@ -581,20 +579,20 @@ function _solve_columns_threaded!(
         pos = Threads.atomic_add!(next, 1)
         push!(claims[1].taken, pos)
         _solve_columns!(
-            ts_converged, strict_violations, workers[1], pf, steps, pos:pos, backend,
+            results, workers[1], pf, steps, pos:pos, backend,
             merged_kwargs; build_plan = true)
     end
     _seed_workers!(data, workers, first(steps))
     @sync for i in eachindex(workers)
         Threads.@spawn _solve_columns!(
-            ts_converged, strict_violations, workers[i], pf, steps, claims[i], backend,
+            results, workers[i], pf, steps, claims[i], backend,
             merged_kwargs; build_plan = false)
     end
     for i in eachindex(workers)
         _merge_worker_area!(data, workers[i], steps, claims[i].taken)
     end
     _adopt_rebuilt_memo!(data, workers)
-    return ts_converged
+    return results
 end
 
 function _adopt_rebuilt_memo!(data::ACPowerFlowData, workers::Vector{<:ACPowerFlowData})
@@ -841,7 +839,7 @@ function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
         k = set.offsets.shunts + i
         # A pinned row that the PV-bus rule holds can back off on its grid. The next check keeps
         # only a shunt at its own PV bus.
-        set.pinned[k, ts] && !set.pv_held[k, ts] && continue
+        set.pinned[k, ts] && !_is_held(set, k, ts) && continue
         row = set.rows[k]
         ix = row.terminal_ix
         (ix == row.regulated_ix &&
@@ -856,7 +854,7 @@ function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
         abs(u_new - u_old) <= BOUNDS_TOLERANCE && continue
         set.u[k, ts] = u_new
         if set.pinned[k, ts]
-            set.pin_level[k, ts] = u_new
+            set.u_fix[k, ts] = u_new
         end
         data.bus_reactive_power_injections[ix, ts] +=
             (u_old - u_new) * data.bus_magnitude[ix, ts]^2
@@ -925,16 +923,17 @@ _on_limit_violation(::StrictViolation, violations) = violations
 function _raise_strict_violations!(
     data::ACPowerFlowData,
     steps::AbstractVector{Int},
-    violations::Vector{Vector{QLimitViolation}},
+    results::Vector{ColumnResult},
 )
-    failed = findall(!isempty, violations)
+    failed = findall(r -> !isempty(r.violations), results)
     isempty(failed) && return
     data.converged[steps[failed]] .= false
     error(
         "Generator Q limit violation after the final solve: " *
         join(
             (
-                "time step $(steps[p]): " * _format_q_limit_violations(violations[p])
+                "time step $(steps[p]): " *
+                _format_q_limit_violations(results[p].violations)
                 for p in failed
             ),
             "; ",
@@ -1070,10 +1069,15 @@ end
 flip state. Leaves `q_limit_rounds` alone."""
 function _reset_q_limit_state!(data::ACPowerFlowData, ts::Int)
     for ix in findall(view(data.q_limit_flipped, :, ts))
-        data.bus_type[ix, ts] = PSY.ACBusTypes.PV
-        data.bus_magnitude[ix, ts] = data.bus_voltage_setpoint[ix, ts]
-        data.q_limit_flipped[ix, ts] = false
+        _return_to_pv!(data, ix, ts)
     end
+    return
+end
+
+function _return_to_pv!(data::ACPowerFlowData, ix::Int, ts::Int)
+    data.bus_type[ix, ts] = PSY.ACBusTypes.PV
+    data.bus_magnitude[ix, ts] = data.bus_voltage_setpoint[ix, ts]
+    data.q_limit_flipped[ix, ts] = false
     return
 end
 
@@ -1124,9 +1128,7 @@ function _check_q_limit_bounds!(
         elseif allow_return && _returns_to_pv(data, ix, time_step)
             @debug "Bus $(bus_numbers[ix]) changed back to PSY.ACBusTypes.PV"
             within_limits = false
-            data.bus_type[ix, time_step] = PSY.ACBusTypes.PV
-            data.bus_magnitude[ix, time_step] = data.bus_voltage_setpoint[ix, time_step]
-            data.q_limit_flipped[ix, time_step] = false
+            _return_to_pv!(data, ix, time_step)
         end
     end
     return within_limits

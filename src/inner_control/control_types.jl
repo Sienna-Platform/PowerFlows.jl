@@ -10,10 +10,6 @@ struct ContinuousControl <: DeviceControlMode end
 "A continuous solve runs first, then a discrete stage."
 struct DiscreteControl <: DeviceControlMode end
 
-abstract type InnerControlKernel end
-struct SmoothedBoxMCP <: InnerControlKernel end
-struct SemismoothBoxMCP <: InnerControlKernel end
-
 """Selects the target of a controlled value that starts out of its deadband."""
 abstract type BandTarget end
 

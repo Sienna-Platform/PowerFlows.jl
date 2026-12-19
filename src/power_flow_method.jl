@@ -369,9 +369,9 @@ function _plan_at_solved!(
     # A row that the start types hold is an identity row. The solved `dr` holds the released
     # partials of a row that a Q-limit flip released.
     set = data.inner_control
-    saved_dr = copy(set.dr)
+    saved_dr = [set.dr[:, k, time_step] for k in eachindex(set.rows)]
     for k in eachindex(set.rows)
-        if _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+        if _structural_hold(data, set, k, time_step) != ROW_FREE
             set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
         end
     end
@@ -388,7 +388,9 @@ function _plan_at_solved!(
         _build_lean_plan!(slot, J.Jv, time_step)
     finally
         copyto!(column, solved_types)
-        copyto!(set.dr, saved_dr)
+        for k in eachindex(set.rows)
+            set.dr[:, k, time_step] .= saved_dr[k]
+        end
     end
     return
 end
@@ -751,15 +753,15 @@ function _set_Δx_nr!(time_step::Int, stateVector::StateVectorCache,
     refinement_threshold::Float64,
     refinement_eps::Float64)
     _save_factor_state!(data, stateVector.x, stateVector.r, time_step)
-    _count_numeric_refactor!(data, time_step)
+    _count!(data, NUMERIC_REFACTORS, time_step)
     ok = _factor_solve_ok!(
         numeric_refactor!, stateVector, J, linSolveCache,
         refinement_threshold, refinement_eps,
     )
     if !ok && _repivots(linSolveCache)
         @debug "stale KLU pivot order; re-pivoting with a fresh factorization"
-        _count_numeric_refactor!(data, time_step)
-        _count_repivot!(data, time_step)
+        _count!(data, NUMERIC_REFACTORS, time_step)
+        _count!(data, REPIVOTS, time_step)
         ok = _factor_solve_ok!(
             _repivot!, stateVector, J, linSolveCache,
             refinement_threshold, refinement_eps,
@@ -1487,7 +1489,6 @@ function _run_power_flow_method(time_step::Int,
                 Threads.atomic_add!(_CHORD_STEPS, 1)
                 if _after_accepted_step!(
                     data, residual, linSolveCache, stateVector, stateVector.x, time_step,
-                    tol,
                 )
                     _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
                         J(data, time_step)
@@ -1551,7 +1552,7 @@ function _run_power_flow_method(time_step::Int,
         end
         if made_progress
             if _after_accepted_step!(
-                data, residual, linSolveCache, stateVector, stateVector.x, time_step, tol,
+                data, residual, linSolveCache, stateVector, stateVector.x, time_step,
             )
                 _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
                     J(data, time_step)
@@ -1649,7 +1650,6 @@ function _run_power_flow_method(time_step::Int,
         if step_accepted
             changed = _after_accepted_step!(
                 data, residual, linSolveCache, stateVector, stateVector.x, time_step,
-                tol,
             )
             if changed
                 _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
@@ -2011,7 +2011,7 @@ function _fresh_solver_state(
 )
     linSolveCache = _polar_jacobian_cache(backend, J.Jv)
     _symbolic_step!(pf, linSolveCache, J, data, time_step)
-    _count_symbolic_factor!(data, time_step)
+    _count!(data, SYMBOLIC_FACTORS, time_step)
     stateVector = StateVectorCache(x0_init, residual.Rv)
     stateVector.fused_start[] = fused
     return residual, J, x0_init, linSolveCache, stateVector, false
@@ -2073,11 +2073,10 @@ function _plan_rect_mixed_at_solved!(
     solved_types = copy(column)
     copyto!(column, start_types)
     set = data.inner_control
-    saved_held = copy(view(set.held, :, time_step))
-    saved_dr = copy(set.dr)
+    saved_hold = copy(view(set.hold, :, time_step))
+    saved_dr = copy(view(set.dr, :, :, time_step))
     for k in eachindex(set.rows)
-        set.held[k, time_step] =
-            _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+        set.hold[k, time_step] = _structural_hold(data, set, k, time_step)
     end
     try
         Jv = _solved_jacobian(pf, data, time_step).Jv
@@ -2095,8 +2094,8 @@ function _plan_rect_mixed_at_solved!(
         end
     finally
         copyto!(column, solved_types)
-        copyto!(set.dr, saved_dr)
-        set.held[:, time_step] .= saved_held
+        set.dr[:, :, time_step] .= saved_dr
+        set.hold[:, time_step] .= saved_hold
     end
     return
 end
@@ -2138,7 +2137,7 @@ function _build_rect_mixed_cache!(
         # A cache rebuilt for a new pattern is not planned: its few steps do not repay the plan.
         lean.tried = !plan
     end
-    _count_symbolic_factor!(data, time_step)
+    _count!(data, SYMBOLIC_FACTORS, time_step)
     stateVector = StateVectorCache(x0, r0)
     data.solver_cache[] = RectMixedNRCache(
         copy(Jv.colptr), copy(Jv.rowval), size(Jv, 1), size(Jv, 2), backend,

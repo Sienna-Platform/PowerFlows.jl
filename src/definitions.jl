@@ -231,8 +231,6 @@ const CONTROL_KAPPA_FLOOR = 1e-3
 const CONTROL_KAPPA_REFRESH_NORM = 1e-2
 # The rows do not release at a step whose residual grew more than this factor.
 const CONTROL_RELEASE_GROWTH = 1e3
-# Smoothing of the control rows at the start of an engine solve.
-const CONTROL_EPS0 = 1e-5
 # Two control rows on one bus conflict when their bands match within this tolerance.
 const CONTROL_GROUP_BAND_TOL = 1e-9
 # Plain `solve!` wins only for k <= ~3 rows; see `perf/selected_solve_microbench.md`.

@@ -6,7 +6,7 @@ function _discrete_rows(set::InnerControlSet, data, ts::Int)::Vector{Int}
     rows = Int[]
     for k in eachindex(set.rows)
         d = _row_device(data.controlled_devices, set.offsets, k)
-        if !_is_continuous(d) && iszero(set.row_group[k]) && !set.pv_held[k, ts]
+        if !_is_continuous(d) && iszero(set.row_group[k]) && !_is_held(set, k, ts)
             push!(rows, k)
         end
     end
@@ -18,7 +18,7 @@ function _discrete_members(set::InnerControlSet, data, ts::Int)::Vector{Int}
     members = Int[]
     for k in eachindex(set.rows)
         d = _row_device(data.controlled_devices, set.offsets, k)
-        if !_is_continuous(d) && !iszero(set.row_group[k]) && !set.pv_held[k, ts]
+        if !_is_continuous(d) && !iszero(set.row_group[k]) && !_is_held(set, k, ts)
             push!(members, k)
         end
     end
@@ -28,7 +28,7 @@ end
 """Pin row `row` at `level`: rails `u_lo = u_hi = level`, so `r = u - level`."""
 function _pin_row!(set::InnerControlSet, row::Int, level::Float64, ts::Int)
     set.pinned[row, ts] = true
-    set.pin_level[row, ts] = level
+    set.u_fix[row, ts] = level
     return
 end
 
@@ -38,6 +38,7 @@ function _clear_pins!(data, ts::Int)::Nothing
         set = data.inner_control
         set.pinned[:, ts] .= false
         set.group_pinned[:, ts] .= false
+        set.ξ_fix[:, ts] .= 0.5
     end
     return
 end
@@ -48,7 +49,7 @@ function _discrete_held(set::InnerControlSet, data, ts::Int)::Vector{Int}
     held = Int[]
     for k in eachindex(set.rows)
         d = _row_device(data.controlled_devices, set.offsets, k)
-        if !_is_continuous(d) && set.pv_held[k, ts]
+        if !_is_continuous(d) && _is_held(set, k, ts)
             push!(held, k)
         end
     end
@@ -79,10 +80,10 @@ function _pin_members!(set::InnerControlSet, data, members::Vector{Int}, ts::Int
         _pin_row!(set, k, level, ts)
     end
     for (g, grp) in enumerate(set.groups)
-        free = Int[m for m in grp.members if !set.pv_held[m, ts]]
+        free = Int[m for m in grp.members if !_is_held(set, m, ts)]
         if !isempty(free) && all(m -> set.pinned[m, ts], free)
             set.group_pinned[g, ts] = true
-            set.group_pin[g, ts] = set.ξ[g, ts]
+            set.ξ_fix[g, ts] = set.ξ[g, ts]
         end
     end
     return
@@ -94,13 +95,11 @@ struct TierState
     u::Vector{Float64}
     ξ::Vector{Float64}
     pinned::Vector{Bool}
-    pin_level::Vector{Float64}
+    u_fix::Vector{Float64}
     group_pinned::Vector{Bool}
-    group_pin::Vector{Float64}
+    ξ_fix::Vector{Float64}
     block_n::Vector{Vector{Int}}
-    pv_held::Vector{Bool}
-    held::Vector{Bool}
-    no_authority::Vector{Bool}
+    hold::Vector{ControlRowHold}
     band_pinned::Vector{Bool}
     band_pin::Vector{Float64}
 end
@@ -112,26 +111,28 @@ function _save_tier(data, ts::Int)::TierState
         set.u[:, ts],
         set.ξ[:, ts],
         set.pinned[:, ts],
-        set.pin_level[:, ts],
+        set.u_fix[:, ts],
         set.group_pinned[:, ts],
-        set.group_pin[:, ts],
+        set.ξ_fix[:, ts],
         [copy(d.block_n) for d in data.controlled_devices.shunts],
-        set.pv_held[:, ts],
-        set.held[:, ts],
-        set.no_authority[:, ts],
+        set.hold[:, ts],
         set.band_pinned[:, ts],
         set.band_pin[:, ts],
     )
 end
 
 function _restore_pins!(set::InnerControlSet, st::TierState, ts::Int)
+    # A pin overwrites `u_fix`, so a row pinned at the save or since then gets its saved value. The
+    # κ refresh rewrites `u_fix` of the other rows, and that value stays.
+    for k in eachindex(st.pinned)
+        if st.pinned[k] || set.pinned[k, ts]
+            set.u_fix[k, ts] = st.u_fix[k]
+        end
+    end
     set.pinned[:, ts] .= st.pinned
-    set.pin_level[:, ts] .= st.pin_level
     set.group_pinned[:, ts] .= st.group_pinned
-    set.group_pin[:, ts] .= st.group_pin
-    set.pv_held[:, ts] .= st.pv_held
-    set.held[:, ts] .= st.held
-    set.no_authority[:, ts] .= st.no_authority
+    set.ξ_fix[:, ts] .= st.ξ_fix
+    set.hold[:, ts] .= st.hold
     set.band_pinned[:, ts] .= st.band_pinned
     set.band_pin[:, ts] .= st.band_pin
     return
@@ -164,7 +165,7 @@ function _tier_factor!(residual::ACPowerFlowResidual, Jv, data, ts::Int)
 end
 
 function _tier_factor!(residual, Jv, data, ts::Int)
-    return _local_tier_factor!(Jv, data, ts)
+    return _fresh_klu_factor!(Jv, data, ts)
 end
 
 function _tier_factor!(
@@ -177,15 +178,15 @@ function _tier_factor!(
     c = entry.linSolveCache
     _resume_lean!(c)
     _align_lean_plan!(c, entry.lean, view(data.bus_type, :, ts))
-    _count_numeric_refactor!(data, ts)
+    _count!(data, NUMERIC_REFACTORS, ts)
     try
         PNM.numeric_refactor!(c, Jv)
         PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
         # The pivot order of the last Newton factor can put a zero on a pinned row.
-        _count_numeric_refactor!(data, ts)
-        _count_repivot!(data, ts)
+        _count!(data, NUMERIC_REFACTORS, ts)
+        _count!(data, REPIVOTS, ts)
         _repivot!(c, Jv)
         PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
     end
@@ -193,13 +194,18 @@ function _tier_factor!(
 end
 
 function _tier_factor!(residual::ACPowerFlowResidual, Jv, data, ts::Int, ::Any)
-    return _local_tier_factor!(Jv, data, ts)
+    return _fresh_klu_factor!(Jv, data, ts)
 end
 
-function _local_tier_factor!(Jv, data, ts::Int)
+function _fresh_klu_symbolic(Jv)
     c = make_linear_solver_cache(resolve_linear_solver_backend("KLU"), Jv)
     symbolic_factor!(c, Jv)
-    _count_sensitivity_refactor!(data, ts)
+    return c
+end
+
+function _fresh_klu_factor!(Jv, data, ts::Int)
+    c = _fresh_klu_symbolic(Jv)
+    _count!(data, SENSITIVITY_REFACTORS, ts)
     numeric_refactor!(c, Jv)
     PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
     return c
@@ -243,7 +249,7 @@ end
 # Regulated value of row `k` at the final state for the actuator value `u`.
 function _row_y(data, set::InnerControlSet, k::Int, u::Float64, ts::Int)::Float64
     d = _row_device(data.controlled_devices, set.offsets, k)
-    return _final_y(regulated_quantity(d), d, set.rows[k], data, ts, u)
+    return _measure(regulated_quantity(d), d, data, ts, u)
 end
 
 # Rows in the order that the prediction rule and the failure rule use: the gap to the nearest
@@ -338,7 +344,7 @@ function _failure_trials!(
     cd = data.controlled_devices
     trial_rows = vcat(rows, members)
     trial_p = vcat(p, start.u[members])
-    trial_levels = vcat(first_levels, start.pin_level[members])
+    trial_levels = vcat(first_levels, start.u_fix[members])
     moved = Int[
         i for (i, k) in enumerate(trial_rows) if
         _other_level(_row_device(cd, set.offsets, k), trial_p[i], trial_levels[i]) !=
@@ -369,13 +375,13 @@ end
 
 # Violation of row `k` at the final state for its own pin level, against the full band.
 function _pin_violation(data, set::InnerControlSet, k::Int, ts::Int)::Float64
-    y = _row_y(data, set, k, set.pin_level[k, ts], ts)
+    y = _row_y(data, set, k, set.u_fix[k, ts], ts)
     return _band_violation_at(y, set.rows[k].y_lo, set.rows[k].y_hi)
 end
 
 function _record_visits!(set::InnerControlSet, rows, visited, data, ts::Int)
     for (i, k) in enumerate(rows)
-        visited[i][set.pin_level[k, ts]] = _pin_violation(data, set, k, ts)
+        visited[i][set.u_fix[k, ts]] = _pin_violation(data, set, k, ts)
     end
     return
 end
@@ -384,7 +390,7 @@ end
 # `DISCRETE_TIER_MAX_MOVES` levels, with the gain `κ` of the engine solve. It stops at the first
 # level whose predicted `y` is in band. It returns `cur` for a row in band.
 function _corrected_level(set::InnerControlSet, d, k::Int, data, ts::Int)::Float64
-    cur = set.pin_level[k, ts]
+    cur = set.u_fix[k, ts]
     y = _row_y(data, set, k, cur, ts)
     row = set.rows[k]
     edge = row.y_lo
@@ -442,7 +448,7 @@ function _correct_pins!(
                 continue
             end
             level = _corrected_level(set, _row_device(cd, set.offsets, k), k, data, ts)
-            if level == set.pin_level[k, ts]
+            if level == set.u_fix[k, ts]
                 continue
             elseif haskey(visited[i], level)
                 frozen[i] = true
@@ -473,7 +479,7 @@ function _settle_brackets!(
         if length(visited[i]) < 2
             continue
         end
-        best = set.pin_level[k, ts]
+        best = set.u_fix[k, ts]
         best_v = visited[i][best]
         for (level, v) in sort!(collect(visited[i]))
             if v < best_v
@@ -496,9 +502,9 @@ function _settle_tier!(
     scored = vcat(rows, members)
     good = _save_tier(data, ts)
     good_score = sum(k -> _pin_violation(data, set, k, ts), scored; init = 0.0)
-    before = Float64[set.pin_level[k, ts] for k in rows]
+    before = Float64[set.u_fix[k, ts] for k in rows]
     _settle_brackets!(set, rows, visited, data, ts)
-    if before == Float64[set.pin_level[k, ts] for k in rows]
+    if before == Float64[set.u_fix[k, ts] for k in rows]
         return
     end
     if !_tier_solve!(pf, data, ts; kwargs...) ||
@@ -558,7 +564,7 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
         end
         _first_pin!(set, G, rows, data, ts)
     end
-    first_levels = Float64[set.pin_level[k, ts] for k in rows]
+    first_levels = Float64[set.u_fix[k, ts] for k in rows]
     start = _save_tier(data, ts)
     if !_tier_solve!(pf, data, ts; kwargs...) &&
        !_failure_trials!(

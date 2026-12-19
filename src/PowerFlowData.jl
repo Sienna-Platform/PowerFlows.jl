@@ -26,50 +26,32 @@ WorkerSlot() = WorkerSlot(
     Base.RefValue{Union{Nothing, AbstractNRCache}}(nothing),
 )
 
-"""Per-time-step solve counts: counts, not wall-clock. Each vector has the time step as its only
-index, so parallel workers write only the entries of their own time steps. `_solve_column!` resets
-an entry only when its time step solves, so after a partial `time_steps` call the one-argument
-accessors sum each step's latest solve. See [`get_inner_solve_count`](@ref) and the other
-accessors."""
+# Row indices of `SolveCounters.counts`.
+const INNER_SOLVES = 1
+const SYMBOLIC_FACTORS = 2
+const NUMERIC_REFACTORS = 3
+const SENSITIVITY_REFACTORS = 4
+const SENSITIVITY_SOLVES = 5
+const REPIVOTS = 6
+const N_SOLVE_COUNTERS = 6
+
+"""Per-time-step solve counts: counts, not wall-clock. `counts[counter, ts]` holds one count, with
+the time step as the column index, so parallel workers write only the columns of their own time
+steps. `_solve_column!` resets a column only when its time step solves, so after a partial
+`time_steps` call the one-argument accessors sum each step's latest solve. See
+[`get_inner_solve_count`](@ref) and the other accessors."""
 struct SolveCounters
-    inner_solves::Vector{Int}
-    symbolic_factors::Vector{Int}
-    numeric_refactors::Vector{Int}
-    sensitivity_refactors::Vector{Int}
-    sensitivity_solves::Vector{Int}
-    repivots::Vector{Int}
+    counts::Matrix{Int}
 end
-function SolveCounters(n_time_steps::Int)
-    return SolveCounters(
-        zeros(Int, n_time_steps), zeros(Int, n_time_steps), zeros(Int, n_time_steps),
-        zeros(Int, n_time_steps), zeros(Int, n_time_steps), zeros(Int, n_time_steps),
-    )
+SolveCounters(n_time_steps::Int) = SolveCounters(zeros(Int, N_SOLVE_COUNTERS, n_time_steps))
+
+@inline function _count!(data, counter::Int, ts::Int)
+    data.solve_counters.counts[counter, ts] += 1
+    return
 end
 
-@inline function _count_inner_solve!(data, ts::Int)
-    data.solve_counters.inner_solves[ts] += 1
-    return
-end
-@inline function _count_symbolic_factor!(data, ts::Int)
-    data.solve_counters.symbolic_factors[ts] += 1
-    return
-end
-@inline function _count_numeric_refactor!(data, ts::Int)
-    data.solve_counters.numeric_refactors[ts] += 1
-    return
-end
-@inline function _count_sensitivity_refactor!(data, ts::Int)
-    data.solve_counters.sensitivity_refactors[ts] += 1
-    return
-end
-@inline function _count_sensitivity_solve!(data, ts::Int)
-    data.solve_counters.sensitivity_solves[ts] += 1
-    return
-end
-@inline function _count_repivot!(data, ts::Int)
-    data.solve_counters.repivots[ts] += 1
-    return
-end
+_solve_count(data, counter::Int) = sum(view(data.solve_counters.counts, counter, :))
+_solve_count(data, counter::Int, ts::Int) = data.solve_counters.counts[counter, ts]
 
 @inline function _count_q_limit_round!(data, ts::Int)
     data.q_limit_rounds[ts] += 1
@@ -84,13 +66,7 @@ function get_q_limit_round_count(data, ts::Int)
 end
 
 function _reset_solve_counters!(data, ts::Int)
-    counters = data.solve_counters
-    counters.inner_solves[ts] = 0
-    counters.symbolic_factors[ts] = 0
-    counters.numeric_refactors[ts] = 0
-    counters.sensitivity_refactors[ts] = 0
-    counters.sensitivity_solves[ts] = 0
-    counters.repivots[ts] = 0
+    data.solve_counters.counts[:, ts] .= 0
     if _has_control_rows(data)
         data.inner_control.epsilon_continuations[ts] = 0
     end
@@ -109,12 +85,8 @@ does not run.
 call, `get_inner_solve_count(data)` sums each step's latest solve. `get_inner_solve_count(data, ts)` reads
 step `ts` alone.
 """
-function get_inner_solve_count(data)
-    return sum(data.solve_counters.inner_solves)
-end
-function get_inner_solve_count(data, ts::Int)
-    return data.solve_counters.inner_solves[ts]
-end
+get_inner_solve_count(data) = _solve_count(data, INNER_SOLVES)
+get_inner_solve_count(data, ts::Int) = _solve_count(data, INNER_SOLVES, ts)
 
 """
     get_symbolic_factor_count(data)
@@ -128,12 +100,8 @@ factorizations, Fast Decoupled, Generalized Admittance, DC power flow, and diagn
 call, `get_symbolic_factor_count(data)` sums each step's latest solve. `get_symbolic_factor_count(data, ts)` reads
 step `ts` alone.
 """
-function get_symbolic_factor_count(data)
-    return sum(data.solve_counters.symbolic_factors)
-end
-function get_symbolic_factor_count(data, ts::Int)
-    return data.solve_counters.symbolic_factors[ts]
-end
+get_symbolic_factor_count(data) = _solve_count(data, SYMBOLIC_FACTORS)
+get_symbolic_factor_count(data, ts::Int) = _solve_count(data, SYMBOLIC_FACTORS, ts)
 
 """
     get_numeric_refactor_count(data)
@@ -147,12 +115,8 @@ factorizations, Fast Decoupled, Generalized Admittance, DC power flow, and diagn
 call, `get_numeric_refactor_count(data)` sums each step's latest solve. `get_numeric_refactor_count(data, ts)` reads
 step `ts` alone.
 """
-function get_numeric_refactor_count(data)
-    return sum(data.solve_counters.numeric_refactors)
-end
-function get_numeric_refactor_count(data, ts::Int)
-    return data.solve_counters.numeric_refactors[ts]
-end
+get_numeric_refactor_count(data) = _solve_count(data, NUMERIC_REFACTORS)
+get_numeric_refactor_count(data, ts::Int) = _solve_count(data, NUMERIC_REFACTORS, ts)
 
 """
     get_sensitivity_refactor_count(data)
@@ -164,12 +128,9 @@ Number of discrete-tier and gain factorizations.
 call, `get_sensitivity_refactor_count(data)` sums each step's latest solve. `get_sensitivity_refactor_count(data, ts)` reads
 step `ts` alone.
 """
-function get_sensitivity_refactor_count(data)
-    return sum(data.solve_counters.sensitivity_refactors)
-end
-function get_sensitivity_refactor_count(data, ts::Int)
-    return data.solve_counters.sensitivity_refactors[ts]
-end
+get_sensitivity_refactor_count(data) = _solve_count(data, SENSITIVITY_REFACTORS)
+get_sensitivity_refactor_count(data, ts::Int) =
+    _solve_count(data, SENSITIVITY_REFACTORS, ts)
 
 """
     get_sensitivity_solve_count(data)
@@ -181,12 +142,8 @@ Number of discrete-tier and gain `solve!` calls.
 call, `get_sensitivity_solve_count(data)` sums each step's latest solve. `get_sensitivity_solve_count(data, ts)` reads
 step `ts` alone.
 """
-function get_sensitivity_solve_count(data)
-    return sum(data.solve_counters.sensitivity_solves)
-end
-function get_sensitivity_solve_count(data, ts::Int)
-    return data.solve_counters.sensitivity_solves[ts]
-end
+get_sensitivity_solve_count(data) = _solve_count(data, SENSITIVITY_SOLVES)
+get_sensitivity_solve_count(data, ts::Int) = _solve_count(data, SENSITIVITY_SOLVES, ts)
 
 """
     get_repivot_count(data)
@@ -198,12 +155,8 @@ Number of re-pivot attempts in `_set_Δx_nr!`. Each attempt also counts in the n
 call, `get_repivot_count(data)` sums each step's latest solve. `get_repivot_count(data, ts)` reads
 step `ts` alone.
 """
-function get_repivot_count(data)
-    return sum(data.solve_counters.repivots)
-end
-function get_repivot_count(data, ts::Int)
-    return data.solve_counters.repivots[ts]
-end
+get_repivot_count(data) = _solve_count(data, REPIVOTS)
+get_repivot_count(data, ts::Int) = _solve_count(data, REPIVOTS, ts)
 
 """
     PowerFlowData{M <: PNM.PowerNetworkMatrix, N <: Union{PNM.PowerNetworkMatrix, Nothing}}

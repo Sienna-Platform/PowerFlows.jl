@@ -151,7 +151,7 @@ function _group_range_sums(g::ControlGroup, k::Int, set::InnerControlSet, ts::In
     after = 0.0
     for j in eachindex(g.members)
         mj = g.members[j]
-        if !set.pv_held[mj, ts]
+        if !_is_held(set, mj, ts)
             r = _member_range(set, mj, ts, up)
             total += r
             if g.tiers[j] < g.tiers[k]
@@ -174,7 +174,7 @@ function _group_moves_up(g::ControlGroup, ξ::Float64, set::InnerControlSet, ts:
         return false
     end
     for m in g.members
-        if !set.pv_held[m, ts] && _member_range(set, m, ts, true) > 0.0
+        if !_is_held(set, m, ts) && _member_range(set, m, ts, true) > 0.0
             return true
         end
     end
@@ -184,8 +184,8 @@ end
 """Actuator `u_k(ξ)` of member `k` of group `g` and its slope `∂u_k/∂ξ`. At `ξ = 0.5` every
 member is at `u0`. Moving away from 0.5, the tiers move in priority order, and each tier takes a
 segment of width proportional to its summed range. Inside a tier the members move in proportion
-to their range. A member that `pv_held` holds stays at `u_hold`. The slope at a segment end belongs
-to the next segment.
+to their range. A pinned member or a member that `_is_held` holds stays at `u_fix`. The slope
+at a segment end belongs to the next segment.
 
 The last tier that has range in the direction of motion continues with its slope past `ξ = 0`
 and `ξ = 1`. The group row holds `ξ` in [0, 1] at a solution, so the members end inside their
@@ -195,11 +195,8 @@ function _group_member_actuator(
     g::ControlGroup, k::Int, ξ::Float64, set::InnerControlSet, ts::Int,
 )::Tuple{Float64, Float64}
     m = g.members[k]
-    if set.pinned[m, ts]
-        return set.pin_level[m, ts], 0.0
-    end
-    if set.pv_held[m, ts]
-        return set.u_hold[m, ts], 0.0
+    if set.pinned[m, ts] || _is_held(set, m, ts)
+        return set.u_fix[m, ts], 0.0
     end
     u0 = _member_u0(set, m, ts)
     up = _group_moves_up(g, ξ, set, ts)
@@ -248,7 +245,7 @@ function _group_member_voltage_slope(
 )::Float64
     m = g.members[k]
     mj = g.members[j]
-    if set.pv_held[m, ts] || set.pv_held[mj, ts]
+    if _is_held(set, m, ts) || _is_held(set, mj, ts)
         return 0.0
     end
     up, total, before, in_tier, after = sums
@@ -297,9 +294,13 @@ function _row_actuator(set::InnerControlSet, k::Int, x, ts::Int)::Float64
     return first(_group_member_actuator(grp, _member_position(grp, k), ξ, set, ts))
 end
 
-function _group_held(set::InnerControlSet, g::ControlGroup, ts::Int)::Bool
+# Not `_row_fixed`: a member pin does not fix the coordinator, `group_pinned` does.
+function _group_fixed(set::InnerControlSet, g::ControlGroup, ts::Int)::Bool
+    if set.release_pending[ts]
+        return true
+    end
     for m in g.members
-        if !set.held[m, ts]
+        if !_is_held(set, m, ts)
             return false
         end
     end
@@ -337,6 +338,12 @@ function _branch_delta_terms(d::ControlledBranch, p::Float64)
     return Y[1] - Y0[1], Y[2] - Y0[2], Y[3] - Y0[3]
 end
 
+# From-side and to-side currents of admittance terms `dYff`, `dYft`, `dYtf`. The same map takes
+# the delta terms to the delta currents, and their `p`-derivatives to the current derivatives.
+function _branch_currents(dYff, dYft, dYtf, Vf::ComplexF64, Vt::ComplexF64)
+    return ComplexF64(dYff * Vf + dYft * Vt), ComplexF64(dYtf * Vf)
+end
+
 function _add_branch_group_injections!(F, bs::PolarBusState, set, x, ts, devs, off)
     for (i, d) in enumerate(devs)
         p = x[set.tail_offset + set.tail_slot[off + i]]
@@ -344,8 +351,9 @@ function _add_branch_group_injections!(F, bs::PolarBusState, set, x, ts, devs, o
         Vf = _bus_voltage(bs, f)
         Vt = _bus_voltage(bs, t)
         dYff, dYft, dYtf = _branch_delta_terms(d, p)
-        dSf = Vf * conj(dYff * Vf + dYft * Vt)
-        dSt = Vt * conj(dYtf * Vf)
+        dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
+        dSf = Vf * conj(dIf)
+        dSt = Vt * conj(dIt)
         F[2 * f - 1] += real(dSf)
         F[2 * f] += imag(dSf)
         F[2 * t - 1] += real(dSt)
@@ -373,7 +381,7 @@ end
 
 # The group row is written once, by the first member. Every member gets its own `y`, `u_eval`
 # and `u_slope`.
-function _add_member_row!(F, bs, set, x, ts, kernel, ε, d, k::Int, g::Int)
+function _add_member_row!(F, bs, set, x, ts, ε, d, k::Int, g::Int)
     grp = set.groups[g]
     row = set.rows[k]
     slot = set.tail_offset + set.tail_slot[k]
@@ -388,17 +396,13 @@ function _add_member_row!(F, bs, set, x, ts, kernel, ε, d, k::Int, g::Int)
         return
     end
     y_lo, y_hi = _row_band(set, k, ts)
-    if set.group_pinned[g, ts]
-        F[slot] = ξ - set.group_pin[g, ts]
-        set.dr[1, k, ts] = 1.0
-        set.dr[2, k, ts] = 0.0
-    elseif _group_held(set, grp, ts)
-        F[slot] = ξ - 0.5
+    if set.group_pinned[g, ts] || _group_fixed(set, grp, ts)
+        F[slot] = ξ - set.ξ_fix[g, ts]
         set.dr[1, k, ts] = 1.0
         set.dr[2, k, ts] = 0.0
     else
         r, dr_du, dr_dy, _, _ = eval_control_row(
-            kernel, ξ, y, y_lo, y_hi, 0.0, 1.0, 0.5,
+            ξ, y, y_lo, y_hi, 0.0, 1.0, 0.5,
             set.κ[k, ts], ε,
         )
         F[slot] = r
@@ -410,12 +414,12 @@ function _add_member_row!(F, bs, set, x, ts, kernel, ε, d, k::Int, g::Int)
     return
 end
 
-function _add_group_rows!(F, bs, set, x, ts, kernel, ε, devs, off)
+function _add_group_rows!(F, bs, set, x, ts, ε, devs, off)
     for (i, d) in enumerate(devs)
         k = off + i
         g = set.row_group[k]
         if !iszero(g)
-            _add_member_row!(F, bs, set, x, ts, kernel, ε, d, k, g)
+            _add_member_row!(F, bs, set, x, ts, ε, d, k, g)
             continue
         end
         row = set.rows[k]
@@ -425,14 +429,8 @@ function _add_group_rows!(F, bs, set, x, ts, kernel, ε, devs, off)
         y = _control_y(d, bs, row, u)
         set.y[k, ts] = y
         set.u_eval[k, ts] = u
-        if set.pinned[k, ts]
-            F[slot] = u - set.pin_level[k, ts]
-            set.dr[1, k, ts] = 1.0
-            set.dr[2, k, ts] = 0.0
-            set.dr[3, k, ts] = 0.0
-            set.dr[4, k, ts] = 0.0
-        elseif set.held[k, ts]
-            F[slot] = u - set.u_hold[k, ts]
+        if _row_fixed(set, k, ts)
+            F[slot] = u - set.u_fix[k, ts]
             set.dr[1, k, ts] = 1.0
             set.dr[2, k, ts] = 0.0
             set.dr[3, k, ts] = 0.0
@@ -441,7 +439,7 @@ function _add_group_rows!(F, bs, set, x, ts, kernel, ε, devs, off)
             u_lo, u_hi, _, _ = _effective_rails(d, row, _terminal_vm(d, row, bs.Vm))
             y_lo, y_hi = _row_band(set, k, ts)
             r, du, dy, dlo, dhi = eval_control_row(
-                kernel, u, y, y_lo, y_hi, u_lo, u_hi, u0,
+                u, y, y_lo, y_hi, u_lo, u_hi, u0,
                 set.κ[k, ts], ε,
             )
             F[slot] = r
@@ -455,29 +453,24 @@ function _add_group_rows!(F, bs, set, x, ts, kernel, ε, devs, off)
 end
 
 """Write the control rows into the residual `F` and the partials into `data.inner_control.dr`.
-The kernel type is only known at run time, so the call passes heap objects only and reads
-`ε` inside; this keeps the dynamic call from allocating."""
+The injections of the same evaluation refresh `member_rails` before the rows read them."""
 function _add_control_rows!(F, R::ACPowerFlowResidual, data, x, ts::Int)
     set = data.inner_control
     if isempty(set.rows)
         return
     end
-    cd = data.controlled_devices
-    _add_control_rows_kernel!(F, R.bus_state, set, x, ts, _row_kernel(set, ts), cd)
+    _add_all_group_rows!(F, R.bus_state, set, x, ts, data.controlled_devices)
     return
 end
 
-function _add_control_rows_kernel!(
-    F, bs, set, x, ts::Int, kernel::InnerControlKernel, cd::ControlledDeviceSet,
-)
-    # The injections of the same evaluation refresh `member_rails` before the rows read them.
+function _add_all_group_rows!(F, bs, set, x, ts::Int, cd::ControlledDeviceSet)
     ε = set.ε[ts]
     offs = set.offsets
-    _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.voltage_taps, 0)
-    _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.flow_taps, offs.flow_taps)
-    _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.phase_shifters, offs.phase_shifters)
-    _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.shunts, offs.shunts)
-    _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.facts, offs.facts)
+    _add_group_rows!(F, bs, set, x, ts, ε, cd.voltage_taps, 0)
+    _add_group_rows!(F, bs, set, x, ts, ε, cd.flow_taps, offs.flow_taps)
+    _add_group_rows!(F, bs, set, x, ts, ε, cd.phase_shifters, offs.phase_shifters)
+    _add_group_rows!(F, bs, set, x, ts, ε, cd.shunts, offs.shunts)
+    _add_group_rows!(F, bs, set, x, ts, ε, cd.facts, offs.facts)
     return
 end
 
@@ -656,13 +649,13 @@ function _set_branch_group_jacobian!(J::ACPowerFlowJacobian, set, data, ts, devs
         Vf = _bus_voltage(bs, f)
         Vt = _bus_voltage(bs, t)
         dYff, dYft, dYtf = _branch_delta_terms(d, p)
-        dθf, dθt, dVmf, dVmt =
-            _flow_partials_polar(Vf, Vt, dYff, dYft, dYff * Vf + dYft * Vt)
-        eθt, eθf, eVmt, eVmf =
-            _flow_partials_polar(Vt, Vf, zero(ComplexF64), dYtf, dYtf * Vf)
-        _, _, dYtf_du = _branch_dY(d, p)
-        dSf_du = _explicit_dSf(d, Vf, Vt, p)
-        dSt_du = Vt * conj(dYtf_du * Vf)
+        dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
+        dθf, dθt, dVmf, dVmt = _flow_partials_polar(Vf, Vt, dYff, dYft, dIf)
+        eθt, eθf, eVmt, eVmf = _flow_partials_polar(Vt, Vf, zero(ComplexF64), dYtf, dIt)
+        dYff_du, dYft_du, dYtf_du = _branch_dY(d, p)
+        dIf_du, dIt_du = _branch_currents(dYff_du, dYft_du, dYtf_du, Vf, Vt)
+        dSf_du = Vf * conj(dIf_du)
+        dSt_du = Vt * conj(dIt_du)
         Jv[2 * f - 1, c] = real(dSf_du)
         Jv[2 * f, c] = imag(dSf_du)
         Jv[2 * t - 1, c] = real(dSt_du)
@@ -766,16 +759,27 @@ _bus_state_slots(::ACPowerFlowResidual, b::Int) = (2 * b - 1, 2 * b)
 
 """The device of row `row`, by the group ranges of `offs`."""
 function _row_device(cd::ControlledDeviceSet, offs::GroupOffsets, row::Int)
+    return _with_row_device(identity, cd, offs, row)
+end
+
+# Function barrier: `_row_device` returns a union of five device types, which inference widens
+# to an abstract type. Each branch here calls `f` with one concrete device.
+function _with_row_device(
+    f::F,
+    cd::ControlledDeviceSet,
+    offs::GroupOffsets,
+    row::Int,
+) where {F}
     if row <= offs.flow_taps
-        return cd.voltage_taps[row]
+        return f(cd.voltage_taps[row])
     elseif row <= offs.phase_shifters
-        return cd.flow_taps[row - offs.flow_taps]
+        return f(cd.flow_taps[row - offs.flow_taps])
     elseif row <= offs.shunts
-        return cd.phase_shifters[row - offs.phase_shifters]
+        return f(cd.phase_shifters[row - offs.phase_shifters])
     elseif row <= offs.facts
-        return cd.shunts[row - offs.shunts]
+        return f(cd.shunts[row - offs.shunts])
     end
-    return cd.facts[row - offs.facts]
+    return f(cd.facts[row - offs.facts])
 end
 
 function _row_state_slots(
@@ -784,8 +788,9 @@ function _row_state_slots(
     set::InnerControlSet,
     row::Int,
 )
-    d = _row_device(data.controlled_devices, set.offsets, row)
-    return _row_state_slots(regulated_quantity(d), d, residual, set, row)
+    return _with_row_device(data.controlled_devices, set.offsets, row) do d
+        return _row_state_slots(regulated_quantity(d), d, residual, set, row)
+    end
 end
 
 function _row_state_slots(
@@ -814,12 +819,13 @@ function _row_dydu(
     z::AbstractVector{Float64},
     ts::Int,
 )::Float64
-    d = _row_device(data.controlled_devices, set.offsets, row)
-    return _row_dydu(regulated_quantity(d), d, residual, data, set, row, z, ts)
+    return _with_row_device(data.controlled_devices, set.offsets, row) do d
+        return _row_dydu(regulated_quantity(d), d, residual, data, set, row, z, ts)
+    end
 end
 
 function _row_dydu(
-    ::BusVoltage, d, residual::ACPowerFlowResidual, data, set::InnerControlSet, row::Int,
+    ::BusVoltage, d, residual, data, set::InnerControlSet, row::Int,
     z::AbstractVector{Float64}, ts::Int,
 )::Float64
     cbus = set.rows[row].regulated_ix
@@ -907,7 +913,7 @@ function _plain_adjoint!(
         fill!(z, 0.0)
         z[set.tail_offset + set.tail_slot[kj]] = 1.0
         solve!(cache, z)
-        _count_sensitivity_solve!(data, ts)
+        _count!(data, SENSITIVITY_SOLVES, ts)
         if full
             for (i, ki) in enumerate(rows)
                 X[j, i] = _row_dydu(residual, data, set, ki, z, ts) - d[i]
@@ -946,7 +952,7 @@ function _selected_adjoint!(
         copyto!(sel.rows, t)
     end
     PNM.KLUWrapper.selected_tsolve!(X, sel.solve[1], B, sel.workspace[1])
-    _count_sensitivity_solve!(data, ts)
+    _count!(data, SENSITIVITY_SOLVES, ts)
     return d
 end
 
@@ -981,10 +987,10 @@ function _kappa_rows(set::InnerControlSet, ts::Int)::Vector{Int}
     for k in eachindex(set.rows)
         g = set.row_group[k]
         if iszero(g)
-            if !set.pv_held[k, ts] && !set.pinned[k, ts]
+            if !_is_held(set, k, ts) && !set.pinned[k, ts]
                 push!(rows, k)
             end
-        elseif k == first(set.groups[g].members) && !_group_all_pv_held(set, g, ts) &&
+        elseif k == first(set.groups[g].members) && !_group_all_held(set, g, ts) &&
                !set.group_pinned[g, ts]
             push!(rows, k)
         end
@@ -992,9 +998,9 @@ function _kappa_rows(set::InnerControlSet, ts::Int)::Vector{Int}
     return rows
 end
 
-function _group_all_pv_held(set::InnerControlSet, g::Int, ts::Int)::Bool
+function _group_all_held(set::InnerControlSet, g::Int, ts::Int)::Bool
     for m in set.groups[g].members
-        if !set.pv_held[m, ts]
+        if !_is_held(set, m, ts)
             return false
         end
     end
@@ -1011,15 +1017,14 @@ function _hold_without_authority!(
     @warn "engine: $(_control_device_name(data.controlled_devices, set, k)) has no authority \
         over its regulated value; it stays at its hold value" ts dydu y = set.y[k, ts] y_lo y_hi maxlog =
         PF_MAX_LOG
+    IS.@assert_op set.release_pending[ts] == true
     g = set.row_group[k]
     if iszero(g)
-        set.pv_held[k, ts] = true
-        set.no_authority[k, ts] = true
+        set.hold[k, ts] = ROW_NO_AUTHORITY
         return
     end
     for m in set.groups[g].members
-        set.pv_held[m, ts] = true
-        set.no_authority[m, ts] = true
+        set.hold[m, ts] = ROW_NO_AUTHORITY
     end
     return
 end
@@ -1075,9 +1080,8 @@ end
 still held. Return `false` when the Jacobian is singular."""
 function _fresh_control_kappa!(pf, data, ts::Int; kwargs...)::Bool
     residual, J = _sensitivity_residual_jacobian(pf, data, ts)
-    cache = make_linear_solver_cache(resolve_linear_solver_backend("KLU"), J.Jv)
-    symbolic_factor!(cache, J.Jv)
-    _count_sensitivity_refactor!(data, ts)
+    cache = _fresh_klu_symbolic(J.Jv)
+    _count!(data, SENSITIVITY_REFACTORS, ts)
     try
         numeric_refactor!(cache, J.Jv)
     catch e
@@ -1085,7 +1089,7 @@ function _fresh_control_kappa!(pf, data, ts::Int; kwargs...)::Bool
         set = data.inner_control
         names = [
             _control_device_name(data.controlled_devices, set, k)
-            for k in eachindex(set.rows) if !set.pv_held[k, ts]
+            for k in eachindex(set.rows) if !_is_held(set, k, ts)
         ]
         @error "engine: singular Jacobian at the solved state; cannot compute the control \
             gains" ts devices = names
@@ -1103,13 +1107,6 @@ function _save_factor_state!(data, x::Vector{Float64}, r::Vector{Float64}, ts::I
             copyto!(set.x_factor[ts], x)
             set.f_prev[ts] = min(set.f_prev[ts], norm(r, Inf))
         end
-    end
-    return
-end
-
-function _release_held_rows!(set::InnerControlSet, ts::Int)
-    for k in eachindex(set.rows)
-        set.held[k, ts] = set.pv_held[k, ts]
     end
     return
 end
@@ -1152,7 +1149,6 @@ function _try_release_rows!(
         set.f_prev[ts] = min(set.f_prev[ts], f)
     end
     if released
-        _release_held_rows!(set, ts)
         _drop_numeric_on_release!(linSolveCache)
         set.release_pending[ts] = false
         set.kappa_refresh[ts] = f >= CONTROL_KAPPA_REFRESH_NORM
@@ -1173,23 +1169,20 @@ function _try_refresh_kappa!(
     end
     _write_control_tail!(set, x, ts)
     for k in eachindex(set.rows)
-        if set.no_authority[k, ts]
-            set.pv_held[k, ts] =
-                _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
-            set.no_authority[k, ts] = false
+        if set.hold[k, ts] == ROW_NO_AUTHORITY
+            set.hold[k, ts] = _structural_hold(data, set, k, ts)
         end
-        if !set.pv_held[k, ts]
-            set.u_hold[k, ts] = set.u[k, ts]
+        if !_is_held(set, k, ts) && !set.pinned[k, ts]
+            set.u_fix[k, ts] = set.u[k, ts]
         end
     end
-    set.held[:, ts] .= true
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
     return true
 end
 
 """Hook that the Newton loops call after each accepted step. Return `true` when the rows were
-released, `κ` was refreshed or `ε` changed: the residual at `x` is then stale. `stateVector` has
+released or `κ` was refreshed: the residual at `x` is then stale. `stateVector` has
 no type annotation because LM passes its workspace."""
 function _after_accepted_step!(
     data,
@@ -1198,13 +1191,11 @@ function _after_accepted_step!(
     stateVector,
     x::Vector{Float64},
     ts::Int,
-    tol::Float64,
 )::Bool
     if !_has_control_rows(data)
         return false
     end
     set = data.inner_control
-    ε_prev = set.ε[ts]
     changed = false
     if set.release_pending[ts]
         changed = _try_release_rows!(data, residual, linSolveCache, stateVector, x, ts)
@@ -1212,18 +1203,10 @@ function _after_accepted_step!(
         changed = _try_refresh_kappa!(data, residual, linSolveCache, stateVector, x, ts)
     end
     if !set.release_pending[ts]
-        changed |= _update_latches!(set.band_target, set, ts)
+        changed |= _update_latches!(set, ts)
     end
     _write_control_tail!(set, x, ts)
-    if !set.ε_fixed[ts] && set.ε[ts] > 0.0
-        f = norm(residual.Rv, Inf)
-        if f < 10 * tol
-            set.ε[ts] = 0.0
-        else
-            set.ε[ts] = max(1e-14, min(set.ε[ts], 1e-2 * f * f))
-        end
-    end
-    return changed || set.ε[ts] != ε_prev
+    return changed
 end
 
 """Save the engine state at the start of a Newton call, for the cold restart."""
@@ -1233,13 +1216,10 @@ function _save_inner_control_start!(data, ts::Int)
     end
     set = data.inner_control
     set.latched_start[:, ts] .= view(set.latched, :, ts)
-    set.ε_start[ts] = set.ε[ts]
     set.release_start[ts] = set.release_pending[ts]
     set.refresh_start[ts] = set.kappa_refresh[ts]
-    set.pv_held_start[:, ts] .= view(set.pv_held, :, ts)
-    set.no_authority_start[:, ts] .= view(set.no_authority, :, ts)
-    set.held_start[:, ts] .= view(set.held, :, ts)
-    set.u_hold_start[:, ts] .= view(set.u_hold, :, ts)
+    set.hold_start[:, ts] .= view(set.hold, :, ts)
+    set.u_fix_start[:, ts] .= view(set.u_fix, :, ts)
     return
 end
 
@@ -1249,15 +1229,16 @@ function _rearm_inner_control!(data, ts::Int)
         return
     end
     set = data.inner_control
-    set.pv_held[:, ts] .= view(set.pv_held_start, :, ts)
-    set.no_authority[:, ts] .= view(set.no_authority_start, :, ts)
-    set.held[:, ts] .= view(set.held_start, :, ts)
-    set.u_hold[:, ts] .= view(set.u_hold_start, :, ts)
+    set.hold[:, ts] .= view(set.hold_start, :, ts)
+    for k in eachindex(set.rows)
+        if !set.pinned[k, ts]
+            set.u_fix[k, ts] = set.u_fix_start[k, ts]
+        end
+    end
     set.release_pending[ts] = set.release_start[ts]
     set.kappa_refresh[ts] = set.refresh_start[ts]
     set.f_prev[ts] = Inf
     set.latched[:, ts] .= view(set.latched_start, :, ts)
-    set.ε[ts] = set.ε_start[ts]
     return
 end
 
@@ -1300,7 +1281,7 @@ function _write_device_actuators!(
     for (i, d) in enumerate(cd.shunts)
         k = set.offsets.shunts + i
         d.current = set.u[k, ts]
-        if set.pinned[k, ts] || set.pv_held[k, ts]
+        if set.pinned[k, ts] || _is_held(set, k, ts)
             _snap_held_shunt!(mode, d)
         end
     end
@@ -1346,12 +1327,14 @@ function _pin_band!(set::InnerControlSet, data, k::Int, ts::Int)
 end
 
 # A group is pinned while it has free members and all of them are pinned. A Q-limit round can
-# change `pv_held` between inner solves, so the pin can start or end.
+# change `hold` between inner solves, so the pin can start or end.
 function _refresh_group_pin!(set::InnerControlSet, g::Int, ts::Int)::Nothing
-    free = Int[m for m in set.groups[g].members if !set.pv_held[m, ts]]
+    free = Int[m for m in set.groups[g].members if !_is_held(set, m, ts)]
     pinned = !isempty(free) && all(m -> set.pinned[m, ts], free)
     if pinned && !set.group_pinned[g, ts]
-        set.group_pin[g, ts] = set.ξ[g, ts]
+        set.ξ_fix[g, ts] = set.ξ[g, ts]
+    elseif !pinned
+        set.ξ_fix[g, ts] = 0.5
     end
     set.group_pinned[g, ts] = pinned
     return
@@ -1374,21 +1357,44 @@ usable factor (always so for LM): compute `κ` at the solved state, release the 
 again. Return `false` when a solve fails, so a held solution never counts as a result."""
 function _newton_with_release!(pf, data, ts::Int; kwargs...)::Bool
     set = data.inner_control
-    _count_inner_solve!(data, ts)
+    _count!(data, INNER_SOLVES, ts)
     ok = _newton_power_flow(pf, data, ts; kwargs...)
     if ok && set.release_pending[ts]
         _fresh_control_kappa!(pf, data, ts; kwargs...) || return false
-        _release_held_rows!(set, ts)
         set.release_pending[ts] = false
-        if !set.ε_fixed[ts]
-            set.ε[ts] = 0.0
-        end
-        _update_latches!(set.band_target, set, ts)
+        _update_latches!(set, ts)
         @debug "engine: rows not released; rerun with released rows" ts
-        _count_inner_solve!(data, ts)
+        _count!(data, INNER_SOLVES, ts)
         ok = _newton_power_flow(pf, data, ts; kwargs...)
     end
     return ok
+end
+
+"""Start state of the rows of one solve: held at `u0`, or at the carried value of a Q-limit
+round. The mode dispatch happens once, outside the row loop."""
+function _hold_rows_at_start!(
+    mode::DeviceControlMode, set, data, cd, ts::Int, carry::Bool,
+)
+    for k in eachindex(set.rows)
+        set.hold[k, ts] = _structural_hold(data, set, k, ts)
+        if set.pinned[k, ts]
+            # The pin level stays.
+        elseif carry
+            # A later Q-limit round starts every row at the value of the last round. The row
+            # equation keeps `u0`, so the solution set does not change.
+            set.u_fix[k, ts] = _carried_hold(
+                mode,
+                _row_device(cd, set.offsets, k),
+                set.u[k, ts],
+                set.u0[k, ts],
+            )
+        else
+            set.u_fix[k, ts] = set.u0[k, ts]
+        end
+        set.u[k, ts] = set.u_fix[k, ts]
+        _pin_band!(set, data, k, ts)
+    end
+    return
 end
 
 """Solve one time step with the inner control engine. The rows start held at `u0`, or at the
@@ -1399,50 +1405,30 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     cd = data.controlled_devices
     _refresh_u0!(set, cd, ts)
     carry = !iszero(data.q_limit_rounds[ts])
-    for k in eachindex(set.rows)
-        set.pv_held[k, ts] = _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
-        # A later Q-limit round starts every row at the value of the last round. The row
-        # equation keeps `u0`, so the solution set does not change.
-        if carry
-            set.u_hold[k, ts] = _carried_hold(
-                get_device_control(pf),
-                _row_device(cd, set.offsets, k),
-                set.u[k, ts],
-                set.u0[k, ts],
-            )
-        else
-            set.u_hold[k, ts] = set.u0[k, ts]
-        end
-        if set.pinned[k, ts]
-            set.u_hold[k, ts] = set.pin_level[k, ts]
-        end
-        set.u[k, ts] = set.u_hold[k, ts]
-        set.held[k, ts] = true
-        _pin_band!(set, data, k, ts)
-    end
+    _hold_rows_at_start!(get_device_control(pf), set, data, cd, ts, carry)
     set.ξ[:, ts] .= 0.5
     for g in eachindex(set.groups)
-        _refresh_group_pin!(set, g, ts)
-        if set.group_pinned[g, ts]
-            set.ξ[g, ts] = set.group_pin[g, ts]
+        if !set.group_pinned[g, ts]
+            IS.@assert_op set.ξ_fix[g, ts] == 0.5
         end
+        _refresh_group_pin!(set, g, ts)
+        set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
     set.latched[:, ts] .= false
-    set.no_authority[:, ts] .= false
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
     set.f_prev[ts] = Inf
-    set.ε[ts] = _initial_eps(set.kernel)
+    set.ε[ts] = 0.0
     pre = _snapshot_state(data, ts)
-    # The κ refresh rewrites `u_hold` in the Newton loop. The continuation starts from the
+    # The κ refresh rewrites `u_fix` in the Newton loop. The continuation starts from the
     # rewritten holds. A failed continuation restores `hold_start`.
-    hold_start = set.u_hold[:, ts]
+    hold_start = set.u_fix[:, ts]
     ok = _newton_with_release!(pf, data, ts; kwargs...)
     if !ok
         ok = _control_epsilon_continuation!(pf, data, ts, pre; kwargs...)
         if !ok
-            # A κ refresh in the continuation rewrote `u_hold` with mid-iterate values.
-            set.u_hold[:, ts] .= hold_start
+            # A κ refresh in the continuation rewrote `u_fix` with mid-iterate values.
+            set.u_fix[:, ts] .= hold_start
             set.u[:, ts] .= hold_start
         end
     end

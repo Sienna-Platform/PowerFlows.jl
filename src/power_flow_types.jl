@@ -522,8 +522,7 @@ with the specified solver type.
     step-control limits, network controls and the linear-solver backend. Also the home of
     `check_reactive_power_limits`, `dc_warm_start`, `device_control`,
     `net_interchange_control`, `interchange_tolerance` and `tie_definition`, which remain
-    accepted as keywords here and are folded into the stored parameters. `control_kernel` is
-    a `SolutionParameters` field only.
+    accepted as keywords here and are folded into the stored parameters.
 """
 struct ACPolarPowerFlow{ACSolver <: ACPowerFlowSolverType} <: AbstractACPowerFlow{ACSolver}
     exporter::Union{Nothing, PowerFlowEvaluationModel}
@@ -709,7 +708,6 @@ get_log_solver_diagnostics(pf::AbstractACPowerFlow) = pf.log_solver_diagnostics
 
 get_device_control(pf::AbstractACPowerFlow) = get_solution_parameters(pf).device_control
 get_device_control(::PowerFlowEvaluationModel) = LockedControl()
-get_control_kernel(pf::AbstractACPowerFlow) = get_solution_parameters(pf).control_kernel
 get_band_target(pf::AbstractACPowerFlow) = get_solution_parameters(pf).band_target
 
 get_net_interchange_control(pf::AbstractACPowerFlow) =
