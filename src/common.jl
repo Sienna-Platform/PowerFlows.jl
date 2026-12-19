@@ -498,22 +498,71 @@ _voltage_or_flat(::Nothing) = 1.0
 
 _initial_bus_magnitude(vm::Float64, ::PSY.ACBus, ::PSY.ACBusTypes.Value) = vm
 
-# A PV or REF bus holds its voltage at the target, so the target must exist.
-function _initial_bus_magnitude(::Nothing, bus::PSY.ACBus, bus_type::PSY.ACBusTypes.Value)
-    if bus_type == PSY.ACBusTypes.PV || bus_type == PSY.ACBusTypes.REF
-        error(
-            "Bus $(PSY.get_name(bus)) is a $(bus_type) bus and has no voltage_setpoint. " *
-            "Set its voltage_setpoint.",
-        )
+# A bus without a setpoint starts at 1.0. The build records a PV or REF bus among these in
+# `unscheduled_buses`, and an AC solve throws until its magnitude is supplied.
+_initial_bus_magnitude(::Nothing, ::PSY.ACBus, ::PSY.ACBusTypes.Value) = 1.0
+
+_magnitude_is_target(bus_type::PSY.ACBusTypes.Value) =
+    bus_type == PSY.ACBusTypes.PV || bus_type == PSY.ACBusTypes.REF
+
+_record_unscheduled!(
+    ::Dict{Int, Vector{Tuple{DataType, String}}},
+    ::Int,
+    ::PSY.ACBusTypes.Value,
+    ::Float64,
+) = nothing
+
+function _record_unscheduled!(
+    unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}},
+    bus_no::Int,
+    bus_type::PSY.ACBusTypes.Value,
+    ::Nothing,
+)
+    if _magnitude_is_target(bus_type)
+        unscheduled_buses[bus_no] = Tuple{DataType, String}[]
     end
-    return 1.0
+    return
 end
 
+"""
+Add to each node of `unscheduled_buses` the `(type, name)` of the available machines at its
+representative bus and at its member buses, sorted by type name and name.
+"""
+function _record_machines!(
+    unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}},
+    bus_reduction_map::Dict{Int, Set{Int}},
+    sys::PSY.System,
+)
+    isempty(unscheduled_buses) && return
+    node_of_bus = Dict{Int, Int}()
+    for node in keys(unscheduled_buses)
+        node_of_bus[node] = node
+        for member in bus_reduction_map[node]
+            node_of_bus[member] = node
+        end
+    end
+    for machine in
+        PSY.get_available_components(_is_listed_machine, PSY.StaticInjection, sys)
+        bus_number = PSY.get_number(PSY.get_bus(machine))
+        haskey(node_of_bus, bus_number) || continue
+        push!(
+            unscheduled_buses[node_of_bus[bus_number]],
+            (typeof(machine), PSY.get_name(machine)),
+        )
+    end
+    for machines in values(unscheduled_buses)
+        sort!(machines; by = machine -> (nameof(machine[1]), machine[2]))
+    end
+    return
+end
+
+# DC power flow never reads magnitudes, so it records no unscheduled bus.
 function _set_bus_angles_and_magnitudes!(
     ::AbstractDCPowerFlow,
     bus_type::Vector{PSY.ACBusTypes.Value},
     bus_angles::Vector{Float64},
     bus_magnitude::Vector{Float64},
+    ::Dict{Int, Vector{Tuple{DataType, String}}},
     bus_lookup::Dict{Int, Int},
     bus_reduction_map::Dict{Int, Set{Int}},
     reverse_bus_search_map::Dict{Int, Int},
@@ -532,11 +581,17 @@ function _set_bus_angles_and_magnitudes!(
     return
 end
 
+"""
+Set the start angles and magnitudes of an AC build. A PV or REF node without a voltage setpoint
+(from its representative bus or a member bus) starts at 1.0 and is added to
+`unscheduled_buses` with its machines.
+"""
 function _set_bus_angles_and_magnitudes!(
     ::AbstractACPowerFlow{<:ACPowerFlowSolverType},
     bus_type::Vector{PSY.ACBusTypes.Value},
     bus_angles::Vector{Float64},
     bus_magnitude::Vector{Float64},
+    unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}},
     bus_lookup::Dict{Int, Int},
     bus_reduction_map::Dict{Int, Set{Int}},
     reverse_bus_search_map::Dict{Int, Int},
@@ -551,6 +606,7 @@ function _set_bus_angles_and_magnitudes!(
         bus = PSY.get_component(PSY.ACBus, sys, bus_name)
         bus_angles[ix] = 0.0
         vset = _node_voltage_setpoint(bus, bus_reduction_map[bus_no], temp_bus_map, sys)
+        _record_unscheduled!(unscheduled_buses, bus_no, bus_type[ix], vset)
         bus_vm = _initial_bus_magnitude(vset, bus, bus_type[ix])
         # prevent unfeasible starting values for voltage magnitude at PQ buses (for PV and REF buses we cannot do this):
         if bus_type[ix] == PSY.ACBusTypes.PQ &&
@@ -570,6 +626,7 @@ function _set_bus_angles_and_magnitudes!(
         end
         bus_magnitude[ix] = _scheduled_magnitude(bus_type[ix], bus_vm, vset)
     end
+    _record_machines!(unscheduled_buses, bus_reduction_map, sys)
     return
 end
 
@@ -598,12 +655,13 @@ function _node_voltage_setpoint(
 end
 
 # A PV or REF bus holds its `voltage_setpoint` when set; `magnitude` stays the initial guess
-# for the other buses and for buses without a setpoint.
+# for the other buses. A PV or REF bus without a setpoint keeps the start 1.0 until its
+# magnitude is supplied (see `mark_scheduled!`).
 _scheduled_magnitude(::PSY.ACBusTypes.Value, vm::Float64, ::Nothing) = vm
 function _scheduled_magnitude(
     bus_type::PSY.ACBusTypes.Value, vm::Float64, vset::Float64,
 )
-    if bus_type == PSY.ACBusTypes.PV || bus_type == PSY.ACBusTypes.REF
+    if _magnitude_is_target(bus_type)
         return vset
     end
     return vm
@@ -657,6 +715,7 @@ function _initialize_bus_data!(
     bus_type::Vector{PSY.ACBusTypes.Value},
     bus_angles::Vector{Float64},
     bus_magnitude::Vector{Float64},
+    unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}},
     bus_lookup::Dict{Int, Int},
     bus_reduction_map::Dict{Int, Set{Int}},
     reverse_bus_search_map::Dict{Int, Int},
@@ -744,6 +803,7 @@ function _initialize_bus_data!(
         bus_type,
         bus_angles,
         bus_magnitude,
+        unscheduled_buses,
         bus_lookup,
         bus_reduction_map,
         reverse_bus_search_map,

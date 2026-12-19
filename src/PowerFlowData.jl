@@ -78,6 +78,15 @@ the respective type of power flow evaluations.
 - `bus_voltage_setpoint::Matrix{Float64}`:
         PV voltage setpoints read by rect and mixed. Never written by a solve. To change
         a PV setpoint, write this and `bus_magnitude`.
+- `unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}}`:
+        the PV and REF buses that have no voltage setpoint, each with the
+        `(type, name)` of the available machines at it. Filled at build; a reduced node is
+        keyed by its representative bus and lists the machines of all its member buses.
+        Their magnitude starts at 1.0, and an AC solve throws until each is marked
+        scheduled. See [`get_unscheduled_buses`](@ref).
+- `filled_buses::Set{Int}`:
+        the buses of `unscheduled_buses` whose magnitude has been supplied, through
+        [`mark_scheduled!`](@ref).
 - `bus_angles::Matrix{Float64}`:
         matrix containing the bus voltage angles.
 - `arc_active_power_flow_from_to::Matrix{Float64}`:
@@ -147,6 +156,8 @@ struct PowerFlowData{
     bus_magnitude::Matrix{Float64}
     # PV voltage setpoint. Rect and mixed read it; `bus_magnitude` holds the solved |V|.
     bus_voltage_setpoint::Matrix{Float64}
+    unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}}
+    filled_buses::Set{Int}
     bus_angles::Matrix{Float64}
     arc_active_power_flow_from_to::Matrix{Float64}
     arc_reactive_power_flow_from_to::Matrix{Float64}
@@ -274,6 +285,42 @@ get_bus_slack_participation_factors(pfd::PowerFlowData) =
 get_bus_type(pfd::PowerFlowData) = pfd.bus_type
 get_bus_magnitude(pfd::PowerFlowData) = pfd.bus_magnitude
 get_bus_voltage_setpoint(pfd::PowerFlowData) = pfd.bus_voltage_setpoint
+
+"""
+    get_unscheduled_buses(data::PowerFlowData) -> Vector{Int}
+
+The PV and REF buses of `data` that have no voltage setpoint and whose magnitude has not been
+supplied through [`mark_scheduled!`](@ref), in row order. An AC solve throws while any remain.
+"""
+function get_unscheduled_buses(data::PowerFlowData)
+    bus_lookup = get_bus_lookup(data)
+    buses = Int[bus for bus in keys(data.unscheduled_buses) if bus ∉ data.filled_buses]
+    sort!(buses; by = bus -> bus_lookup[bus])
+    return buses
+end
+
+"""
+    mark_scheduled!(data::PowerFlowData, bus_number::Int)
+
+Record that the magnitude of `bus_number`, a bus of `data.unscheduled_buses`, has been written
+into `bus_magnitude` and `bus_voltage_setpoint`, so that an AC solve accepts the bus. A bus can
+be marked again when a later load replaces its magnitude. A bus outside the record is an
+`ArgumentError`.
+"""
+function mark_scheduled!(data::PowerFlowData, bus_number::Int)
+    if !haskey(data.unscheduled_buses, bus_number)
+        throw(
+            ArgumentError(
+                "mark_scheduled!: bus $bus_number is not a PV or REF bus without a voltage " *
+                "setpoint in this PowerFlowData, so it has no magnitude to supply. The " *
+                "recorded buses are $(sort!(collect(keys(data.unscheduled_buses)))).",
+            ),
+        )
+    end
+    push!(data.filled_buses, bus_number)
+    return
+end
+
 get_bus_angles(pfd::PowerFlowData) = pfd.bus_angles
 get_arc_active_power_flow_from_to(pfd::PowerFlowData) =
     pfd.arc_active_power_flow_from_to
@@ -460,6 +507,8 @@ function PowerFlowData(
         fill(PSY.ACBusTypes.PQ, (n_buses, n_time_steps)), # bus_type
         ones(n_buses, n_time_steps), # bus_magnitude
         ones(n_buses, n_time_steps), # bus_voltage_setpoint
+        Dict{Int, Vector{Tuple{DataType, String}}}(), # unscheduled_buses
+        Set{Int}(), # filled_buses
         zeros(n_buses, n_time_steps), # bus_angles
         zeros(n_arcs, n_time_steps), # arc_active_power_flow_from_to
         zeros(n_arcs, n_time_steps), # arc_reactive_power_flow_from_to

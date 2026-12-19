@@ -152,6 +152,47 @@ function _check_no_lcc_vsc_power(data::ACPowerFlowData)
     return
 end
 
+_machine_label(machine::Tuple{DataType, String}) = "$(nameof(machine[1])) $(machine[2])"
+
+function _unscheduled_bus_label(bus_number::Int, machines::Vector{Tuple{DataType, String}})
+    if isempty(machines)
+        return "bus $bus_number (no machine)"
+    end
+    return "bus $bus_number ($(join(_machine_label.(machines), ", ")))"
+end
+
+"""
+The message of the error for an AC solve with unscheduled buses: the count, then the first
+`MAX_UNSCHEDULED_BUSES_SHOWN` buses of `buses` with the machines that `record` lists for them.
+"""
+function _unscheduled_buses_message(
+    buses::Vector{Int},
+    record::Dict{Int, Vector{Tuple{DataType, String}}},
+)
+    n = length(buses)
+    shown = first(buses, MAX_UNSCHEDULED_BUSES_SHOWN)
+    listing = join((_unscheduled_bus_label(bus, record[bus]) for bus in shown), "; ")
+    if n == 1
+        head = "1 PV or REF bus without a voltage target: $listing. It has"
+    elseif n <= MAX_UNSCHEDULED_BUSES_SHOWN
+        head = "$n PV or REF buses without a voltage target: $listing. They have"
+    else
+        head =
+            "$n PV or REF buses without a voltage target, the first " *
+            "$(length(shown)): $listing. They have"
+    end
+    return "The AC power flow has $head no voltage setpoint (remote regulation or a " *
+           "machine at fixed reactive power); `load_outputs!` on an artifact of the solved " *
+           "case supplies the magnitude."
+end
+
+# The AC solve holds a PV or REF bus at its magnitude, so a bus without one cannot be solved.
+function _check_scheduled_buses(data::ACPowerFlowData)
+    buses = get_unscheduled_buses(data)
+    isempty(buses) && return
+    throw(ArgumentError(_unscheduled_buses_message(buses, data.unscheduled_buses)))
+end
+
 """
     solve_power_flow!(data::ACPowerFlowData; kwargs...)
 
@@ -170,6 +211,9 @@ The power flow solver settings are taken from the `ACPowerFlow` object stored in
 
 The number of tasks solving contiguous chunks of `time_steps` concurrently is the stored
 `n_threads` of the model's [`SolutionParameters`](@ref).
+
+The function throws an `ArgumentError` before it solves any time step when a PV or REF bus has
+no voltage setpoint and no magnitude was supplied for it (see [`get_unscheduled_buses`](@ref)).
 
 # Description
 This function solves the AC power flow problem for each time step specified in `data`.
@@ -207,6 +251,7 @@ function solve_power_flow!(
             ),
         )
     end
+    _check_scheduled_buses(data)
     merged_kwargs = merge(get_solver_kwargs(pf), NamedTuple(kwargs))
     merged_kwargs.maxIterations < 1 && error(
         "maxIterations must be >= 1, got $(merged_kwargs.maxIterations) for $(typeof(pf)).",

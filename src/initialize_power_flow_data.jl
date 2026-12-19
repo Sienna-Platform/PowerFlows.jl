@@ -40,6 +40,7 @@ function initialize_power_flow_data!(
         bus_type,
         bus_angles,
         bus_magnitude,
+        data.unscheduled_buses,
         bus_lookup,
         bus_reduction_map,
         reverse_bus_search_map,

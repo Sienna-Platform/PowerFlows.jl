@@ -95,6 +95,7 @@ const DEFAULT_AUTOSCALE = false # correct for scaling of the system
 const DEFAULT_IWAMOTO_FALLBACK = true # when a trust region step is rejected, try Iwamoto damping
 
 const PF_MAX_LOG = 10
+const MAX_UNSCHEDULED_BUSES_SHOWN = 5
 # only used for Levenberg-Maquardt
 const DEFAULT_λ_0 = 1e-5
 # Upper bound on the LM damping factor μ. μ only grows on rejected steps, so

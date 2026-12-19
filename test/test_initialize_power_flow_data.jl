@@ -80,8 +80,8 @@ function _add_logical_unit!(sys::System, bus::ACBus, active_power, reactive_powe
     return unit
 end
 
-# The REF unit of c_sys14 without an active power setpoint. Its lower limit excludes 0.0, so a
-# start value of 0.0 differs from 0.0 clamped into the limits.
+# The REF unit of c_sys14 without an active power setpoint. Its lower limit is above 0.0, so the
+# tests show that the start value 0.0 does not depend on the limits.
 function _sys14_null_ref_p()
     sys = _c_sys14()
     gen = get_component(ThermalStandard, sys, "Bus1")
