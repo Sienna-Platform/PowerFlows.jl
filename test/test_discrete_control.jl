@@ -371,75 +371,6 @@ end
     @test PowerFlows._sigmoid(1.1, 0.9, S, 1.5, 1.0) ≈ 1.1 atol = 1e-6
 end
 
-@testset "discrete control: negative-feedback orientation" begin
-    # The effective control law `_control_target` must produce negative feedback:
-    # sign(d target / dV) opposite to sign(dV/dp), so the closed-loop gain
-    # g' = σ'(V)·dV/dp ≤ 0 for ANY device wiring — the orientation comes solely
-    # from the measured plant sensitivity, for both signs of dV/dp.
-    S = 100.0
-    δ = 0.02
-    tap = PowerFlows.ControlledVoltageTap("tp", 1, 2, 2, 1.0, 1.0, 1.0,
-        1.0 / (0.01 + 0.1im), 0.0im, 0.0, 0.9, 1.1,
-        collect(range(0.9, 1.1; length = 33)), (1, 2, 3, 4), 1.0, 1.0, "tp", 1,
-        PSY.TwoWindingTransformer)
-    remote = PowerFlows.ControlledVoltageTap("ts", 1, 2, 1, 1.0, 1.0, 1.0,
-        1.0 / (0.01 + 0.1im), 0.0im, 0.0, 0.9, 1.1,
-        collect(range(0.9, 1.1; length = 33)), (1, 2, 3, 4), 1.0, 1.0, "ts", 1,
-        PSY.TwoWindingTransformer)
-    shunt = PowerFlows.ControlledSwitchedShunt("sh", 3, 3, 1.0, 0.95, 1.05,
-        [4], [0.05], 0.0, 0.2, zeros(Int, 1), false, 0.0, 0.0, false)
-    for d in (tap, remote, shunt)
-        vset = PowerFlows.control_setpoint(d)
-        for dVdp in (1.0, -1.0)
-            up = PowerFlows._control_target(d, vset + δ, S, dVdp)
-            dn = PowerFlows._control_target(d, vset - δ, S, dVdp)
-            # negative feedback: the slope in V and dV/dp have opposite signs.
-            @test (up - dn) * dVdp <= 0.0
-        end
-    end
-end
-
-@testset "discrete control: relaxation yields monotone slope" begin
-    # `_relaxation` must keep the damped fixed-point map slope NON-NEGATIVE
-    # (monotone, no oscillation) for the worst-case gain. The slope is
-    # m = 1 + ω·(g'−1) with g' ≤ 0 and |g'| ≤ gbound = 0.25|hi-lo|·S·|dVdp|, so
-    # m ≥ 0 iff ω·(1+gbound) ≤ 1. (A negative slope is what previously made the
-    # iterate alternate every step and tripped the oscillation-freeze detector.)
-    d = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 1.0, 1.0, 1.0 / (0.01 + 0.1im),
-        0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 33)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)
-    lo, hi = PowerFlows.parameter_limits(d)
-    for S in (1.0e2, 1.0e3, 5.0e3), dVdp in (-5.0, -1.0, -0.1, 0.1, 1.0, 5.0)
-        ω = PowerFlows._relaxation(d, S, dVdp)
-        gbound = 0.25 * abs(hi - lo) * S * abs(dVdp)
-        # ω = (1−θ)/(1+gbound) ≤ 1−θ = 0.5 by construction (no separate cap).
-        @test 0.0 < ω <= 1.0 - PowerFlows.CONTROL_CONTRACTION
-        @test ω * (1.0 + gbound) <= 1.0 + 1e-12   # ⇒ map slope m ≥ 0 (monotone)
-    end
-end
-
-@testset "discrete control: local relaxation" begin
-    d = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 1.0, 1.0, 1.0 / (0.01 + 0.1im),
-        0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 33)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)
-    vset = PowerFlows.control_setpoint(d)
-    # At the setpoint the sigmoid slope is at its maximum, so both functions agree.
-    ω = PowerFlows._local_relaxation(d, 100.0, 1.0, vset, 1.0, 1.001)
-    @test isapprox(ω, PowerFlows._relaxation(d, 100.0, 1.0))
-    # Far from the setpoint the slope is zero, so ω is the largest allowed value.
-    ω = PowerFlows._local_relaxation(d, 100.0, 1.0, vset + 0.6, 1.0, 1.001)
-    @test isapprox(ω, 1.0 - PowerFlows.CONTROL_CONTRACTION)
-    # The linear step would pass 1 − θ of the distance to the setpoint, so ω shortens.
-    dv = 20.0
-    yc = vset + 0.5
-    ω = PowerFlows._local_relaxation(d, 10.0, dv, yc, 1.0, 0.9)
-    @test ω < 1.0 - PowerFlows.CONTROL_CONTRACTION
-    @test isapprox(
-        dv * ω * (0.9 - 1.0),
-        (1.0 - PowerFlows.CONTROL_CONTRACTION) * (vset - yc),
-    )
-end
-
 @testset "discrete control: ramp completes, tight regulation" begin
     # After the monotone-convergence fix the steepness ramp runs to completion
     # (no oscillation freeze at the initial steepness), so the controlled bus is
@@ -458,9 +389,9 @@ end
 
 @testset "continuous control: the tap is not snapped to a level" begin
     sys = _make_solvable_tap_shunt_system()
-    pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
+    pf = ACPolarPowerFlow(; device_control = PF.ContinuousControl())
     data = PowerFlowData(pf, sys)
-    @test PF._legacy_continuous_solve!(pf, data, 1; snap = false)
+    @test solve_power_flow!(data)
     t = data.controlled_devices.voltage_taps[1]
     @test !any(l -> isapprox(l, t.current; atol = 1e-6), t.levels)
     @test t.p_min <= t.current <= t.p_max
@@ -697,24 +628,6 @@ end
           (t.p_max - t.p_min) / length(t.levels) + 1e-2
 end
 
-@testset "discrete control: primary-controlled tap orientation (NR)" begin
-    # Exercises from-side (primary) control: the controlled bus is the tap's FROM
-    # bus, so the measured plant sensitivity dV/dp has the opposite sign to the
-    # usual to-side wiring, and `_control_target` must pick the orientation that
-    # keeps the closed-loop gain negative. The to-side tests do NOT cover this.
-    sys = _make_primary_controlled_tap_system()
-    pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    solve_power_flow!(data)
-    @test all(data.converged)
-    t = data.controlled_devices.voltage_taps[1]
-    # The controlled bus is the tap's FROM bus (set via regulated_bus = bus 2).
-    @test t.controlled_ix == t.from_ix
-    @test t.current in t.levels
-    @test abs(data.bus_magnitude[t.controlled_ix, 1] - t.setpoint) <=
-          (t.p_max - t.p_min) / length(t.levels) + 1e-2
-end
-
 @testset "discrete control: snap + restore" begin
     sys = _make_solvable_tap_shunt_system()
     pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
@@ -912,14 +825,8 @@ end
 end
 
 @testset "discrete control: construction guards" begin
-    # Only NR/TR inner solvers are validated for the continuation.
-    @test_throws ArgumentError ACPolarPowerFlow{LevenbergMarquardtACPowerFlow}(;
-        device_control = PF.DiscreteControl())
+    # Only NR/TR/LM inner solvers are validated for device control.
     @test_throws ArgumentError ACPolarPowerFlow{FastDecoupledACPowerFlow}(;
-        device_control = PF.DiscreteControl())
-    @test_throws ArgumentError ACRectangularPowerFlow{LevenbergMarquardtACPowerFlow}(;
-        device_control = PF.DiscreteControl())
-    @test_throws ArgumentError ACMixedPowerFlow{LevenbergMarquardtACPowerFlow}(;
         device_control = PF.DiscreteControl())
     # Construction is permissive: every device family supports time_steps>1 (taps via
     # reset-to-baseline), so a multi-step solver builds without inspecting the device mix.
@@ -1076,20 +983,6 @@ end
     @test PowerFlows._param_tol(wide) ≈ PowerFlows.CONTROL_PARAM_RTOL * 10.0
 end
 
-@testset "discrete control: settle tolerance is half the shunt step" begin
-    d = PowerFlows.ControlledSwitchedShunt("s", 3, 3, 1.0, 0.95, 1.05,
-        [4], [0.05], 0.0, 0.2, zeros(Int, 1), false, 0.0, 0.0, false)
-    @test PowerFlows._settle_tol(d) ≈ 0.025
-    # Zero-dB and zero-step blocks do not set the tolerance.
-    placeholder = PowerFlows.ControlledSwitchedShunt("z", 3, 3, 1.0, 0.95, 1.05,
-        [4, 3, 0], [0.05, 0.0, 0.01], 0.0, 0.2, zeros(Int, 3), false, 0.0, 0.0, false)
-    @test PowerFlows._settle_tol(placeholder) ≈ 0.025
-    tap = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 0.98, 1.02, 1.0 + 0im,
-        0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 5)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)
-    @test PowerFlows._settle_tol(tap) == PowerFlows._param_tol(tap)
-end
-
 @testset "discrete control: inner-solve budget regression" begin
     # Iteration counts (not wall-clock) are the robust performance metric. With
     # full-step-first continuation, single-solve probes, and per-stage budgets, the
@@ -1180,120 +1073,9 @@ end
     @test row.final ≈ d.current atol = 1e-9
 end
 
-@testset "sub-noise secant samples do not freeze devices" begin
-    sys = _make_tap_shunt_system()
-    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    ts = 1
-    @test PowerFlows._solve_with_q_limits!(pf, data, ts)
-    set = PowerFlows.get_controlled_devices(data)
-    d = first(set.voltage_taps)
-    frozen = [false]
-    dVdp = [0.05]
-    # A sign-flipped but sub-floor sample must be ignored: gain unchanged, not frozen.
-    PowerFlows._maybe_refresh_gain!(
-        d,
-        1,
-        data,
-        ts,
-        frozen,
-        dVdp,
-        0.05,
-        -5.0e-6 / 2.0e-5,
-        5.0e-6,
-    )
-    @test !frozen[1]
-    @test dVdp[1] == 0.05
-end
-
-@testset "discrete control: analytic sensitivity is available on every AC formulation" begin
-    # Every formulation must reach the analytic path and earn batched passes via a
-    # `_refresh_residual_setpoints!`/`_refresh_jacobian_yb_caches!` pair that re-syncs its caches.
-    for pf in (
-        ACPolarPowerFlow(; device_control = PF.DiscreteControl()),
-        ACRectangularPowerFlow(; device_control = PF.DiscreteControl()),
-        ACMixedPowerFlow(; device_control = PF.DiscreteControl()),
-    )
-        data = PowerFlowData(pf, _make_solvable_tap_shunt_system())
-        PowerFlows._solve_with_q_limits!(pf, data, 1)
-        ctx = PowerFlows._sensitivity_context(pf, data, 1)
-        @test PowerFlows._supports_batched_refresh(ctx)
-    end
-    # Singular-base fallback ⇒ no batching, and the predicate must not throw.
-    @test !PowerFlows._supports_batched_refresh(PowerFlows.FiniteDifferenceProbes())
-end
-
-@testset "discrete control: analytic sensitivity agrees across AC formulations" begin
-    # `∂F/∂p` uses three different row/sign conventions per formulation (polar power balance;
-    # rectangular `V·conj(I) − S_spec` power mismatch (ΔP, ΔQ); MCPB mixes imag-first PQ, PV power, and
-    # real-first REF rows) — a sign error there would silently invert a control's feedback
-    # while still clearing the `CONTROL_GAIN_FLOOR` gate. Assert against the FD probe AND
-    # across formulations.
-    for build in (_make_solvable_tap_shunt_system, build_lcc_control_system)
-        reference = nothing
-        for pf in (
-            ACPolarPowerFlow(; device_control = PF.DiscreteControl()),
-            ACRectangularPowerFlow(; device_control = PF.DiscreteControl()),
-            ACMixedPowerFlow(; device_control = PF.DiscreteControl()),
-        )
-            data = PowerFlowData(pf, build())
-            PowerFlows._solve_with_q_limits!(pf, data, 1)
-            set = data.controlled_devices
-            ctx = PowerFlows._sensitivity_context(pf, data, 1)
-            @test PowerFlows._supports_batched_refresh(ctx)
-            snap = PowerFlows._snapshot_state(data, 1)
-            gains = Dict{String, Float64}()
-            for devices in (set.voltage_taps, set.shunts, set.facts)
-                for d in devices
-                    lin, ok_lin = PowerFlows._linear_plant_sign(d, data, 1, ctx)
-                    fd, ok_fd = PowerFlows._plant_sign(d, data, 1, pf, snap)
-                    @test ok_lin && ok_fd
-                    @test sign(lin) == sign(fd)
-                    @test isapprox(lin, fd; rtol = 1e-2)
-                    gains[d.name] = lin
-                end
-            end
-            @test !isempty(gains)
-            if isnothing(reference)
-                reference = gains       # polar runs first and is the already-validated path
-            else
-                @test keys(gains) == keys(reference)
-                for (name, g) in gains
-                    # Looser than the shunt's ~1e-16: a tap touches two buses and the three
-                    # Jacobians differ structurally, so the linear solve rounds differently
-                    # (measured worst case ~6e-11).
-                    @test isapprox(g, reference[name]; rtol = 1e-6)
-                end
-            end
-        end
-    end
-end
-
-@testset "discrete control: linearized plant sensitivity matches FD probe" begin
-    # The linearized sensitivity dy/dp = (−J⁻¹ ∂F/∂p)[Vm(controlled)] must agree with the
-    # finite-difference probe in SIGN and magnitude (the FD probe carries O(δ) truncation, so
-    # the linear form is if anything more accurate). A sign error here would silently invert a
-    # control's feedback direction — the highest-consequence P2 failure mode.
-    sys = _make_solvable_tap_shunt_system()
-    pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    PowerFlows._solve_with_q_limits!(pf, data, 1)   # converge base case only
-    set = data.controlled_devices
-    ctx = PowerFlows._sensitivity_context(pf, data, 1)
-    @test PowerFlows._supports_batched_refresh(ctx)
-    scratch_snap = PowerFlows._snapshot_state(data, 1)
-    for d in (set.voltage_taps[1], set.shunts[1])
-        lin, ok_lin = PowerFlows._linear_plant_sign(d, data, 1, ctx)
-        fd, ok_fd = PowerFlows._plant_sign(d, data, 1, pf, scratch_snap)
-        @test ok_lin && ok_fd
-        @test sign(lin) == sign(fd)
-        @test isapprox(lin, fd; rtol = 1e-2)
-    end
-end
-
 @testset "discrete control: sensitivities add no symbolic factorization" begin
-    # The sensitivity context wraps the Newton factor of the `PolarNRCache` and counts no build
-    # of its own. The only counted build is the first `_ctrl_solve!`'s KLU symbolic factorization.
+    # The control solve reuses the Newton factor of the `PolarNRCache` and counts no build of
+    # its own. The only counted build is the first KLU symbolic factorization.
     sys = _make_solvable_tap_shunt_system()
     pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
@@ -1301,26 +1083,6 @@ end
     @test all(data.converged)
     @test PowerFlows.get_control_symbolic_factor_count(data) == 1
     @test PowerFlows.get_control_inner_solve_count(data) > 1
-end
-
-@testset "discrete control: batched refresh rebuilds after a bus-type flip" begin
-    # `_refresh_sensitivity_context!` refuses to reuse a ctx whose bus-type snapshot has gone
-    # stale (a Q-limit PV<->PQ flip invalidates its baked-in subnetwork/slack layout) but never
-    # replaces `ctx` itself; `_refresh_or_rebuild_context` must rebuild fresh instead.
-    sys = _make_solvable_tap_shunt_system()
-    pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    ts = 1
-    @test PowerFlows.solve_power_flow!(data)
-    ctx = PowerFlows._sensitivity_context(pf, data, ts)
-    @test PowerFlows._supports_batched_refresh(ctx)
-    # Simulate a Q-limit-driven flip elsewhere in the network (bus 2, a PQ bus in this fixture).
-    bus2_ix = PowerFlows.get_bus_lookup(data)[2]
-    data.bus_type[bus2_ix, ts] = PSY.ACBusTypes.PV
-    @test !PowerFlows._refresh_sensitivity_context!(ctx, data, ts)   # refuses reuse, as designed
-    rebuilt = PowerFlows._refresh_or_rebuild_context(ctx, pf, data, ts)
-    @test PowerFlows._supports_batched_refresh(rebuilt)
-    @test rebuilt !== ctx                        # a genuinely fresh context, not the stale one
 end
 
 @testset "discrete control: batched passes keep inner solves ~flat in device count" begin
@@ -1383,67 +1145,6 @@ end
     @test n8 < 2 * n1 + 20
 end
 
-@testset "discrete control: batched pass stays active across an organic Q-limit flip" begin
-    # `build_ieee14_facts_system(stress=1.1, shmx_mva=10.0)`: bus 6 is still PV after the
-    # UNMOVED-device base solve (Q-limits alone don't flip it yet), but flips PQ once the FACTS
-    # device's continuation moves the network enough — an organic, mid-continuation flip, not
-    # one manufactured by hand-editing `data.bus_type`. A one-time `ctx.bus_type` snapshot would
-    # let this flip silently disable batching for the rest of the continuation.
-    sys0 = build_ieee14_facts_system(; stress = 1.1, shmx_mva = 10.0)
-    pf = ACPolarPowerFlow(;
-        device_control = PF.DiscreteControl(),
-        check_reactive_power_limits = true,
-    )
-    data0 = PowerFlowData(pf, sys0)
-    ts = 1
-    @test PowerFlows._solve_with_q_limits!(pf, data0, ts)   # base solve only, no continuation
-    bl = PowerFlows.get_bus_lookup(data0)
-    bus6_ix = bl[6]
-    @test data0.bus_type[bus6_ix, ts] == PSY.ACBusTypes.PV   # not yet flipped
-
-    sys = build_ieee14_facts_system(; stress = 1.1, shmx_mva = 10.0)
-    data = PowerFlowData(pf, sys)
-    @test solve_power_flow!(data)
-    @test all(data.converged)
-    @test data.bus_type[bus6_ix, ts] == PSY.ACBusTypes.PQ    # flipped DURING the continuation
-
-    # The REBUILT (post-flip) context's analytic gain must still agree with the FD-probe
-    # oracle (the sequential path's own sign/magnitude source) — the same cross-check other
-    # tests apply to the original context, here applied after the flip and rebuild.
-    ctx = PowerFlows._sensitivity_context(pf, data, ts)
-    @test PowerFlows._supports_batched_refresh(ctx)
-    facts = only(data.controlled_devices.facts)
-    scratch_snap = PowerFlows._snapshot_state(data, ts)
-    lin, ok_lin = PowerFlows._linear_plant_sign(facts, data, ts, ctx)
-    fd, ok_fd = PowerFlows._plant_sign(facts, data, ts, pf, scratch_snap)
-    @test ok_lin && ok_fd
-    @test sign(lin) == sign(fd)
-    @test isapprox(lin, fd; rtol = 1e-2)
-end
-
-@testset "linear plant sign matches FD probe at PV controlled bus" begin
-    sys = _make_tap_shunt_system()
-    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    ts = 1
-    # Converge the base state, then build the sensitivity context the probes use.
-    @test PowerFlows._solve_with_q_limits!(pf, data, ts)
-    ctx = PowerFlows._sensitivity_context(pf, data, ts)
-    @test PowerFlows._supports_batched_refresh(ctx)
-    set = PowerFlows.get_controlled_devices(data)
-    for d in set.shunts
-        cbus = PowerFlows.controlled_bus_ix(d)
-        # Force the controlled bus PV (the must_be_PV production case).
-        original_bt = data.bus_type[cbus, ts]
-        data.bus_type[cbus, ts] = PSY.ACBusTypes.PV
-        s_lin, ok = PowerFlows._linear_plant_sign(d, data, ts, ctx)
-        data.bus_type[cbus, ts] = original_bt
-        @test ok
-        # Voltage at a PV bus is pinned: the true sensitivity is exactly zero.
-        @test iszero(s_lin)
-    end
-end
-
 @testset "_bracketing_levels" begin
     block_dB = [0.5]
     d = PowerFlows.ControlledSwitchedShunt(
@@ -1453,78 +1154,9 @@ end
     @test PowerFlows._bracketing_levels(d, 0.5) == (0.5, 0.5)
 end
 
-@testset "snap holds never-moved off-grid devices" begin
-    sys = _make_tap_shunt_system()
-    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    ts = 1
-    @test PowerFlows._solve_with_q_limits!(pf, data, ts)
-    set = PowerFlows.get_controlled_devices(data)
-    d = first(set.shunts)
-    # Simulate a deadband-held device whose baseline is OFF the prefix chain: current
-    # equals initial (never moved) and sits between two chain points.
-    off_chain = d.initial + 0.4 * minimum(abs, d.block_dB)
-    d.initial = off_chain
-    PowerFlows.apply_parameter!(d, data, off_chain, ts)
-    PowerFlows._snap_device_group!([d], data, ts, zeros(1), 0)
-    @test PowerFlows.current_parameter(d) == off_chain   # held, not snapped
-end
-
-@testset "probe restores VSC DC-network state" begin
-    # A VSC system passes the construction guard (only LCC is rejected), so it can enter the
-    # continuation with a controlled tap. `_read_vsc_state!` writes the solver iterate into
-    # dcn.p_c/q_c/node_vdc on every residual evaluation; a probe that fails to restore them
-    # would leak a diverged DC state into the next warm start.
-    #
-    # The "to" converter must NOT pin P via DC_POWER for this to be observable: with a fixed P
-    # setpoint, p_c/node_vdc are pure DC-side algebra (P_from + P_to = losses(Vdc), Vdc[slack]
-    # fixed) and are exactly invariant to any AC-only perturbation regardless of restore
-    # correctness. Giving the "to" converter AC-voltage control (ControlPVac: P pinned, Q free)
-    # makes q_c a genuine AC-network-coupled unknown — moving under a nearby tap probe and
-    # needing a real restore — while p_c/node_vdc stay checked too (they should never move).
-    sys = _build_vsc_pq_system(;
-        ac_control_to = PSY.VSCACControlModes.AC_VOLTAGE,
-        ac_voltage_setpoint_to = 1.0,
-    )
-    pq = sort!(
-        collect(
-            PSY.get_components(
-                b -> PSY.get_bustype(b) == PSY.ACBusTypes.PQ,
-                PSY.ACBus,
-                sys,
-            ),
-        );
-        by = PSY.get_number,
-    )
-    _add_control_tap!(sys, pq[2], pq[3])   # incident to the AC-voltage-controlled VSC bus
-    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
-        device_control = PF.DiscreteControl(),
-        solution_parameters = VSC_SOLUTION_PARAMETERS,
-    )
-    data = PowerFlowData(pf, sys)
-    ts = 1
-    @test PowerFlows._solve_with_q_limits!(pf, data, ts)
-    dcn = PowerFlows.get_dc_network(data)
-    @test PowerFlows.has_dc_network(dcn)
-    pre_p = copy(dcn.p_c[:, ts])
-    pre_q = copy(dcn.q_c[:, ts])
-    pre_v = copy(dcn.node_vdc[:, ts])
-    set = PowerFlows.get_controlled_devices(data)
-    @test !isempty(set.voltage_taps)
-    d = first(set.voltage_taps)
-    scratch_snap = PowerFlows._snapshot_state(data, ts)
-    PowerFlows._plant_sign(d, data, ts, pf, scratch_snap)   # probe solves, then must restore
-    @test dcn.p_c[:, ts] == pre_p
-    @test dcn.node_vdc[:, ts] == pre_v
-    @test dcn.q_c[:, ts] == pre_q
-end
-
-@testset "continuation reuses symbolic factorization and bounded inner solves" begin
-    # Task 13(b): the sensitivity context (residual + Jacobian + numeric refactor) must be
-    # built ONCE per continuation and REFRESHED (values only) thereafter, not rebuilt from
-    # scratch on every converged batched pass. `get_control_symbolic_factor_count` is the
-    # regression metric: a full `_sensitivity_context` build counts, a values-only
-    # `_refresh_sensitivity_context!` does not.
+@testset "discrete control reuses symbolic factorization and bounds inner solves" begin
+    # `get_control_symbolic_factor_count` is the regression metric: the control solve must not
+    # rebuild the symbolic factorization on every pass.
     sys = _make_tap_shunt_system()
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
@@ -1560,64 +1192,6 @@ end
     @test isapprox(q_mvar, v14 * 5.0; atol = 0.5)   # Q ≈ V·Imax at the current limit
 end
 
-@testset "STATCOM riding its limit converges without oscillation chatter" begin
-    # Regression for the chatter-freeze guard: refreshing `b_lim` from the measured voltage
-    # every pass must not itself induce direction reversals in the damped target (a "b_lim
-    # chases V, V chases b_lim" feedback loop) — the device should settle cleanly against its
-    # limit, never trip `CONTROL_OSCILLATION_LIMIT`, and stay well under the per-stage pass
-    # budget (`MAX_CONTROL_PASSES_PER_STAGE` per steepness stage). Same saturating fixture as
-    # the test above.
-    sys = build_ieee14_facts_system(;
-        shmx_mva = 5.0, mva_cap = 9999.0, vset = 1.0, stress = 1.6, shunt9_off = true)
-    pf = ACPowerFlow(; device_control = PF.DiscreteControl())
-    data = PowerFlows.PowerFlowData(pf, sys)
-    tl = Test.TestLogger(; min_level = Logging.Warn)
-    converged = Logging.with_logger(tl) do
-        PowerFlows.solve_power_flow!(data)
-    end
-    @test converged
-    @test all(data.converged)
-    @test !any(occursin("oscillat", r.message) for r in tl.logs)
-    n_inner = PowerFlows.get_control_inner_solve_count(data)
-    @test 0 < n_inner < 300
-end
-
-@testset "discrete control: _maybe_repromote retries the FD-probe fallback" begin
-    # `_maybe_repromote` is the per-stage retry that gets a continuation out of the
-    # `FiniteDifferenceProbes` fallback once the base Jacobian stops being singular. This
-    # system's base Jacobian is nonsingular, so a manually-constructed `FiniteDifferenceProbes()`
-    # must be promoted back to a live `_SensitivityContext`.
-    sys = _make_solvable_tap_shunt_system()
-    pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    ts = 1
-    @test PowerFlows._solve_with_q_limits!(pf, data, ts)
-
-    promoted =
-        PowerFlows._maybe_repromote(PowerFlows.FiniteDifferenceProbes(), pf, data, ts)
-    @test PowerFlows._supports_batched_refresh(promoted)
-
-    # A live context is already promoted: no-op, same object back.
-    ctx = PowerFlows._sensitivity_context(pf, data, ts)
-    @test PowerFlows._supports_batched_refresh(ctx)
-    @test PowerFlows._maybe_repromote(ctx, pf, data, ts) === ctx
-end
-
-function _q_limited_shunt_system()
-    sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
-    _add_simple_source!(sys, b1, 0.0, 0.0)
-    gen = _add_simple_thermal_standard!(sys, b2, 0.0, 0.0)
-    set_reactive_power_limits!(gen, (min = -0.5 * u"SU", max = 0.5 * u"SU"))
-    _add_simple_line!(sys, b1, b2, 0.01, 0.4, 0.0)
-    _add_simple_line!(sys, b2, b3, 0.01, 0.1, 0.0)
-    _add_simple_load!(sys, b3, 50.0, 150.0)
-    _add_switched_shunt!(sys, 3; n_steps = 10, mvar_per_step = 20.0, deadband = 0.02)
-    return sys
-end
-
 @testset "discrete control: Q-limited start that only converges once devices move" begin
     # REF(1) ─weak line─ PV(2, |Q| ≤ 0.5) ─ PQ(3, heavy Q load + switched shunt). At the
     # initial shunt setting the Q-limited solve diverges, so regulation must start from a
@@ -1634,8 +1208,7 @@ end
         device_control = PF.DiscreteControl(),
     )
     data = PowerFlowData(pf, _q_limited_shunt_system())
-    @test_logs (:warn, r"regulating devices without the limits") match_mode = :any solve_power_flow!(
-        data)
+    @test solve_power_flow!(data)
     @test all(data.converged)
     gen_ix = PowerFlows.get_bus_lookup(data)[2]
     q_min, q_max = data.bus_reactive_power_bounds[gen_ix, 1]
@@ -1652,8 +1225,7 @@ end
     sys = _q_limited_shunt_system()
     _add_facts_shunt!(sys, 3; max_shunt_current = 20.0)
     data = PowerFlowData(pf, sys)
-    @test_logs (:warn, r"regulating devices without the limits") match_mode = :any solve_power_flow!(
-        data)
+    @test solve_power_flow!(data)
     @test all(data.converged)
     f = only(data.controlled_devices.facts)
     vmag = PowerFlows.measured_value(f, data, 1)
@@ -1837,8 +1409,8 @@ end
 end
 
 @testset "flow control: arc-admittance derivative matches a finite difference" begin
-    # `_branch_dY` is the analytic ∂Y/∂p of the from-side terms (ff, ft, tf) that feeds both
-    # `_dF_dp!` and `_dI_dp`. A sign error would invert the sensitivity silently.
+    # `_branch_dY` is the analytic ∂Y/∂p of the from-side terms (ff, ft, tf) that feeds the
+    # control-row derivatives. A sign error would invert the sensitivity silently.
     for (name, build) in FLOW_FIXTURES
         sys = build()
         data = PowerFlowData(ACPolarPowerFlow(), sys)
@@ -1848,7 +1420,7 @@ end
         p0 = d.p_min + 0.37 * (d.p_max - d.p_min)
         h = 1e-6
         d.current = p0
-        analytic = PowerFlows._branch_dY(d)
+        analytic = PowerFlows._branch_dY(d, d.current)
         plus = PowerFlows._branch_terms(d, p0 + h)
         minus = PowerFlows._branch_terms(d, p0 - h)
         for k in 1:3
@@ -1870,7 +1442,7 @@ end
     h = 1e-6
     plus = PowerFlows._branch_terms(d, 1.03 + h)
     minus = PowerFlows._branch_terms(d, 1.03 - h)
-    for (k, a) in enumerate(PowerFlows._branch_dY(d))
+    for (k, a) in enumerate(PowerFlows._branch_dY(d, d.current))
         @test isapprox(a, (plus[k] - minus[k]) / (2h); atol = 1e-6, rtol = 1e-6)
     end
 end
@@ -1882,9 +1454,7 @@ end
         @test all(data.converged)
         @test d.current in d.levels
         @test d.current != d.initial     # the fixture band is not met at the initial value
-        ctx = PowerFlows._sensitivity_context(pf, data, 1)
-        dydp, ok = PowerFlows._linear_plant_sign(d, data, 1, ctx)
-        @test ok
+        dydp = 1 / data.inner_control.κ[1, 1]
         spacing = (d.p_max - d.p_min) / (length(d.levels) - 1)
         y = PowerFlows.measured_value(d, data, 1)
         slack = abs(dydp) * spacing + 1e-3
@@ -1912,30 +1482,6 @@ end
             @test current ≈ results[1][1] atol = 1e-9
             @test y ≈ results[1][2] atol = 1e-4
         end
-    end
-end
-
-@testset "flow control: linearized plant sensitivity matches FD probe" begin
-    # Mirrors the voltage-tap test on all three formulations. The flow arms add explicit
-    # ∂S_f/∂Y and state partials, so a wrong partial shows up here.
-    for (name, build) in FLOW_FIXTURES
-        gains = Float64[]
-        for F in FLOW_FORMULATIONS
-            pf = F(; device_control = PF.DiscreteControl())
-            data = PowerFlowData(pf, build())
-            @test PowerFlows._solve_with_q_limits!(pf, data, 1)
-            d = _flow_device(data.controlled_devices)
-            ctx = PowerFlows._sensitivity_context(pf, data, 1)
-            @test PowerFlows._supports_batched_refresh(ctx)
-            snap = PowerFlows._snapshot_state(data, 1)
-            lin, ok_lin = PowerFlows._linear_plant_sign(d, data, 1, ctx)
-            fd, ok_fd = PowerFlows._plant_sign(d, data, 1, pf, snap)
-            @test ok_lin && ok_fd
-            @test sign(lin) == sign(fd)
-            @test isapprox(lin, fd; rtol = 1e-2)
-            push!(gains, lin)
-        end
-        @test all(g -> isapprox(g, gains[1]; rtol = 1e-6), gains)
     end
 end
 
@@ -1981,8 +1527,7 @@ end
             ACPolarPowerFlow{NewtonRaphsonACPowerFlow}, build)
         @test all(data.converged)
         @test PowerFlows.get_control_inner_solve_count(data) <= 40
-        ctx = PowerFlows._sensitivity_context(pf, data, 1)
-        dydp, _ = PowerFlows._linear_plant_sign(d, data, 1, ctx)
+        dydp = 1 / data.inner_control.κ[1, 1]
         spacing = (d.p_max - d.p_min) / (length(d.levels) - 1)
         y = PowerFlows.measured_value(d, data, 1)
         slack = abs(dydp) * spacing / 2 + 1e-3
@@ -2051,7 +1596,7 @@ end
     @test PF.get_control_sensitivity_solve_count(data) > 0
     @test PF.get_control_repivot_count(data) <= PF.get_control_numeric_refactor_count(data)
 
-    # Rectangular keeps its own sensitivity context, so it still factors.
+    # Rectangular factors a Jacobian of its own for the sensitivities.
     sys_rect = _make_ieee14_scaled_load_system(1.4)
     _add_facts_shunt!(sys_rect, 14; voltage_setpoint = 1.0)
     _add_switched_shunt!(sys_rect, 13)
@@ -2066,9 +1611,6 @@ end
           PF.get_control_inner_solve_count(data_rect)
 end
 
-_is_finite_difference(::PF.FiniteDifferenceProbes) = true
-_is_finite_difference(::Any) = false
-
 @testset "polar sensitivities reuse the Newton factorization" begin
     sys = _make_solvable_tap_shunt_system()
     pf = ACPolarPowerFlow(;
@@ -2078,48 +1620,6 @@ _is_finite_difference(::Any) = false
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
     @test PF.get_control_sensitivity_refactor_count(data) == 0
-end
-
-@testset "polar sensitivities fall back when the Newton factor is dropped" begin
-    sys = _make_solvable_tap_shunt_system()
-    pf = ACPolarPowerFlow(;
-        device_control = PF.DiscreteControl(),
-        solution_parameters = SolutionParameters(; linear_solver = "KLU"),
-    )
-    data = PowerFlowData(pf, sys)
-    @test solve_power_flow!(data)
-    PF._drop_numeric!(data.polar_nr_cache[].linSolveCache)
-    @test !PNM.is_factored(data.polar_nr_cache[].linSolveCache)
-    n0 = PF.get_control_sensitivity_refactor_count(data)
-    ctx = PF._newton_sensitivity_context(pf, data, 1; linear_solver = "KLU")
-    @test PF.get_control_sensitivity_refactor_count(data) == n0 + 1
-    @test !_is_finite_difference(ctx)
-end
-
-@testset "polar sensitivities fall back when the lean Newton factor fails the residual guard" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    pf = ACPolarPowerFlow()
-    data = PowerFlowData(pf, sys)
-    # The first solve builds the lean plan; the second runs on it.
-    @test solve_power_flow!(data)
-    data.bus_active_power_withdrawals .*= 1.01
-    data.bus_reactive_power_withdrawals .*= 1.01
-    @test solve_power_flow!(data)
-    cache = data.polar_nr_cache[]
-    @test PF._skips_refinement(cache.linSolveCache)
-    # The guard accepts the factor at the default tolerance.
-    ctx = PF._newton_sensitivity_context(pf, data, 1)
-    @test PF._wraps_newton_cache(ctx, cache)
-    # A negative tolerance fails every residual: the own factor is built.
-    n0 = PF.get_control_sensitivity_refactor_count(data)
-    PF._NEWTON_FACTOR_GUARD_TOL[] = -1.0
-    try
-        ctx = PF._newton_sensitivity_context(pf, data, 1)
-    finally
-        PF._NEWTON_FACTOR_GUARD_TOL[] = PF.DEFAULT_REFINEMENT_THRESHOLD
-    end
-    @test ctx isa PF._SensitivityContext
-    @test PF.get_control_sensitivity_refactor_count(data) == n0 + 1
 end
 
 @testset "solve counters count without device control and reset per time step" begin
@@ -2132,63 +1632,6 @@ end
     data.solve_counters.numeric_refactors[1] = 10^6
     solve_power_flow!(data)
     @test PF.get_control_numeric_refactor_count(data) < 10^6
-end
-
-function _shunt_levels(d)
-    levels = Float64[0.0]
-    for positive in (true, false)
-        total = 0.0
-        for k in eachindex(d.block_steps)
-            on_side = positive == (d.block_dB[k] > 0.0)
-            on_side || continue
-            for _ in 1:d.block_steps[k]
-                total += d.block_dB[k]
-                push!(levels, total)
-            end
-        end
-    end
-    return levels
-end
-
-function _snap_failure_run(; culprit_first::Bool)
-    sys = _make_snap_failure_system(; culprit_first = culprit_first)
-    pf = ACPolarPowerFlow(;
-        check_reactive_power_limits = true, device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    set = PowerFlows.get_controlled_devices(data)
-    for d in set.shunts
-        b = if maximum(d.block_dB) > 1.0
-            1.4647
-        else
-            0.373
-        end
-        PowerFlows.apply_parameter!(d, data, b, 1)
-    end
-    @test with_logger(NullLogger()) do
-        PowerFlows._solve_with_q_limits!(pf, data, 1)
-    end
-    offs = PowerFlows.GroupOffsets(set)
-    ok = with_logger(NullLogger()) do
-        PowerFlows.snap_and_restore!(
-            pf, data, set, 1, zeros(offs.total), offs;
-            check_reactive_power_limits = true)
-    end
-    return ok, set, data
-end
-
-@testset "snap failure path is order-independent and on-grid" begin
-    on_grid(d) =
-        d.continuous || abs(d.current - d.initial) < 1e-9 ||
-        any(abs(d.current - lv) < 1e-9 for lv in _shunt_levels(d))
-    okA, setA, dataA = _snap_failure_run(; culprit_first = true)
-    okB, setB, dataB = _snap_failure_run(; culprit_first = false)
-    @test okA && okB
-    # The chattering bus ends held at a Q limit (reported), never PV outside its limits.
-    q_inside(v) = v[3] - PF.BOUNDS_TOLERANCE <= v[2] <= v[4] + PF.BOUNDS_TOLERANCE
-    @test all(q_inside, PF._q_limit_violations(dataA, 1))
-    @test all(q_inside, PF._q_limit_violations(dataB, 1))
-    @test all(on_grid, setA.shunts) && all(on_grid, setB.shunts)
-    @test sort([d.current for d in setA.shunts]) ≈ sort([d.current for d in setB.shunts])
 end
 
 @testset "coupled continuous devices settle in few passes" begin
@@ -2219,6 +1662,27 @@ end
         q_min, q_max = data.bus_reactive_power_bounds[ix, 1]
         # Each capacitor backs off, so its generator holds the bus voltage inside its Q limits.
         @test d.current < 1.5
+        @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
+        @test q_min - PF.BOUNDS_TOLERANCE <= data.bus_reactive_power_injections[ix, 1] <=
+              q_max + PF.BOUNDS_TOLERANCE
+    end
+end
+
+@testset "discrete shunts at PV buses back off onto their grid inside the Q limits" begin
+    sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
+    for b in (2, 3, 6)
+        sa = _add_switched_shunt!(sys, b; n_steps = 30, mvar_per_step = 5.0)
+        PSY.set_number_engaged!(sa, [30])
+    end
+    pf = PF.ACPolarPowerFlow(;
+        device_control = PF.DiscreteControl(), check_reactive_power_limits = true)
+    data = PF.PowerFlowData(pf, sys)
+    @test PF.solve_power_flow!(data)
+    for d in data.controlled_devices.shunts
+        ix = d.bus_ix
+        q_min, q_max = data.bus_reactive_power_bounds[ix, 1]
+        @test d.current < maximum(PF._grid(d))
+        @test any(abs(d.current - level) < 1e-9 for level in PF._grid(d))
         @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
         @test q_min - PF.BOUNDS_TOLERANCE <= data.bus_reactive_power_injections[ix, 1] <=
               q_max + PF.BOUNDS_TOLERANCE
@@ -2314,145 +1778,6 @@ function _placeholder_shunts(n::Int)
     ]
 end
 
-@testset "joint continuous step releases a clamped device that can lower the error" begin
-    G = [1.0 0.9; 0.9 1.0]
-    e = [-0.65, -0.30]
-    p_now = [0.0, 0.0]
-    lo = [0.0, 0.0]
-    hi = [1.0, 1.0]
-    devs = _placeholder_shunts(2)
-    p, _ = PowerFlows._joint_continuous_targets(devs, 1, G, e, p_now, lo, hi)
-    # Reference: grid minimum of the box-constrained least-squares error.
-    grid = 0.0:0.01:1.0
-    best = argmin([sum(abs2, e + G * [x, y]) for x in grid, y in grid])
-    ref = [grid[best[1]], grid[best[2]]]
-    @test p ≈ ref atol = 0.01
-    # Exact: device 2 stays at 0; device 1 minimizes (p − 0.65)² + (0.9p − 0.3)².
-    @test p ≈ [0.92 / 1.81, 0.0] atol = 1e-9
-end
-
-@testset "joint continuous step reaches the box KKT point on a 5x5 case" begin
-    G = [0.97 -0.35 -1.66 -2.13 0.96; -0.35 1.52 -0.51 0.58 -2.06;
-        -1.66 -0.51 6.16 5.65 -1.39; -2.13 0.58 5.65 6.86 -3.65;
-        0.96 -2.06 -1.39 -3.65 5.07]
-    e = [-0.54, -0.36, 1.88, 1.98, 1.46]
-    p_now = [0.0, 1.0, 0.0, 1.0, 0.0]
-    lo = zeros(5)
-    hi = ones(5)
-    p, converged = PowerFlows._joint_continuous_targets(
-        _placeholder_shunts(5), 1, G, e, p_now, lo, hi)
-    err(x) = sum(abs2, e + G * (x - p_now))
-    @test converged
-    @test all(lo .<= p .<= hi)
-    @test err(p) <= 8.8335
-    g = G' * (e + G * (p - p_now))
-    for i in 1:5
-        if p[i] <= lo[i]
-            @test g[i] >= -1e-6
-        elseif p[i] >= hi[i]
-            @test g[i] <= 1e-6
-        else
-            @test abs(g[i]) <= 1e-6
-        end
-    end
-    # Reference: long projected-gradient run with step 1/‖GᵀG‖.
-    step = 1 / opnorm(G' * G)
-    q = copy(p_now)
-    for _ in 1:100_000
-        q = clamp.(q - step * (G' * (e + G * (q - p_now))), lo, hi)
-    end
-    @test err(p) ≈ err(q) atol = 1e-8
-end
-
-@testset "joint continuous step solves again after the last release" begin
-    G = [2.78 -1.46 0.79; -1.46 1.46 -0.83; 0.79 -0.83 0.70]
-    e = [-0.344, 1.0196, 1.4254]
-    p_now = [1.0, 1.0, 0.0]
-    lo = zeros(3)
-    hi = ones(3)
-    p, _ = PowerFlows._joint_continuous_targets(
-        _placeholder_shunts(3), 1, G, e, p_now, lo, hi)
-    err(x) = sum(abs2, e + G * (x - p_now))
-    # Reference: grid minimum of the box-constrained least-squares error.
-    grid = 0.0:0.01:1.0
-    best = minimum(err([x, y, z]) for x in grid, y in grid, z in grid)
-    @test all(lo .<= p .<= hi)
-    @test err(p) <= best + 1e-9
-end
-
-@testset "a failed snap restores the shunt block counts" begin
-    sys = _make_ieee14_scaled_load_system(1.4)
-    add_component!(
-        sys,
-        SwitchedAdmittance(;
-            name = "s14",
-            available = true,
-            bus = get_bus(sys, 14),
-            number_engaged = [0],
-            number_of_steps = [1],
-            Y_increase = [0.4im],
-            voltage_limits = (min = 0.90, max = 1.10),
-            control_mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
-        ),
-    )
-    pf = ACPowerFlow(; device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    set = data.controlled_devices
-    d = only(set.shunts)
-    PF.apply_parameter!(d, data, 0.1, 1)
-    d.block_n .= 1
-    offs = PF.GroupOffsets(set)
-    # No solve can reach this tolerance, so every snap trial fails.
-    logs, ok = Test.collect_test_logs() do
-        PF.snap_and_restore!(
-            pf, data, set, 1, zeros(offs.total), offs; maxIterations = 1,
-            tol = 1e-300)
-    end
-    @test !ok
-    @test d.current ≈ 0.1
-    @test d.block_n == [1]
-end
-
-@testset "a FACTS device over its bound at the snapped voltage is clamped" begin
-    sys = _make_svc_system(; max_shunt_current = 5.0)
-    pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    @test solve_power_flow!(data)
-    set = data.controlled_devices
-    f = only(set.facts)
-    PF.apply_parameter!(f, data, 0.2, 1)
-    @test PF._enforce_facts_limits!(pf, data, set, 1)
-    @test abs(f.current) <= f.b_lim + 1e-12
-    @test f.b_lim ≈ PF._facts_b_limit(f, data.bus_magnitude[f.bus_ix, 1])
-end
-
-@testset "a snap on a PV bus updates the generator Q for later shunts" begin
-    pf = PF.ACPolarPowerFlow(; device_control = PF.DiscreteControl())
-    data = PF.PowerFlowData(pf, _make_issue562_system())
-    d = first(data.controlled_devices.shunts)
-    ix = d.bus_ix
-    @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
-    q0 = data.bus_reactive_power_injections[ix, 1]
-    PF._track_generator_q!(d, data, 1, d.current + 0.1)
-    @test data.bus_reactive_power_injections[ix, 1] ≈ q0 + 0.1 * data.bus_magnitude[ix, 1]^2
-end
-
-@testset "joint continuous step splits a correction between devices on one bus" begin
-    # Devices 1 and 2 share a controlled bus: equal rows and columns of G.
-    e = [-0.1, -0.1, -0.05]
-    p_now = zeros(3)
-    lo = fill(-10.0, 3)
-    hi = fill(10.0, 3)
-    devs = _placeholder_shunts(3)
-    for ε in (0.0, 1e-15)
-        G = [0.5 0.5 0.1; 0.5 0.5 0.1; 0.1 0.1 0.3]
-        G[1, 2] += ε
-        p, _ = PowerFlows._joint_continuous_targets(devs, 1, G, e, p_now, lo, hi)
-        @test p[1] ≈ p[2] atol = 1e-6
-        @test G * p ≈ -e atol = 1e-6
-    end
-end
-
 @testset "discrete shunt grid keeps its top level" begin
     for (steps, dB) in ((6, 0.3), (20, 0.05))
         b_max = sum(max.([steps] .* [dB], 0.0); init = 0.0)
@@ -2464,47 +1789,6 @@ end
         @test d.block_n == [steps]
         @test maximum(PowerFlows._grid_levels(d)) == b_max
     end
-end
-
-@testset "a small back-off leaves a discrete shunt on its grid" begin
-    sys = _make_tap_shunt_system()
-    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    d = first(data.controlled_devices.shunts)
-    level = PowerFlows._grid_levels(d)[2]
-    d.initial = level
-    PowerFlows.apply_parameter!(d, data, level - 1e-6, 1)
-    @test abs(d.current - d.initial) < PowerFlows._param_tol(d)
-    PowerFlows._snap_device_group!([d], data, 1, zeros(1), 0)
-    @test d.current == level
-end
-
-@testset "the snap flip list leaves out a shunt on its own PV bus" begin
-    sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
-    add_component!(
-        sys,
-        SwitchedAdmittance(;
-            name = "cap2",
-            available = true,
-            bus = get_bus(sys, 2),
-            number_engaged = [5],
-            number_of_steps = [5],
-            Y_increase = [0.3im],
-            voltage_limits = (min = 0.95, max = 1.10),
-            control_mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
-        ),
-    )
-    pf = PF.ACPolarPowerFlow(; device_control = PF.DiscreteControl())
-    data = PF.PowerFlowData(pf, sys)
-    d = only(data.controlled_devices.shunts)
-    @test data.bus_type[d.bus_ix, 1] == PSY.ACBusTypes.PV
-    cont = [d.current - 0.15]
-    moves = PF._SnapMove[]
-    PF._collect_snap_moves!(moves, [d], cont, data, 1)
-    @test isempty(moves)
-    data.bus_type[d.bus_ix, 1] = PSY.ACBusTypes.PQ
-    PF._collect_snap_moves!(moves, [d], cont, data, 1)
-    @test length(moves) == 1
 end
 
 @testset "FACTS with a non-positive max_reactive_power is not enrolled" begin
@@ -2593,11 +1877,14 @@ function _check_flow_pv_solve(mode, q_limits, binds, quantized)
     @test solve_power_flow!(data)
     @test all(data.converged)
     set = data.controlled_devices
-    ctx = PowerFlows._sensitivity_context(pf, data, 1)
+    ic = data.inner_control
     for d in (only(set.phase_shifters), only(set.flow_taps))
         y = PowerFlows.measured_value(d, data, 1)
-        dydp, ok = PowerFlows._linear_plant_sign(d, data, 1, ctx)
-        @test ok
+        k = only(
+            k for k in eachindex(ic.rows) if
+            PowerFlows._row_device(set, ic.offsets, k) === d
+        )
+        dydp = 1 / ic.κ[k, 1]
         slack = 1e-6
         if quantized
             slack += abs(dydp) * (d.p_max - d.p_min) / (length(d.levels) - 1)
@@ -2622,5 +1909,105 @@ end
     for (mode, quantized) in ((PF.ContinuousControl(), false), (PF.DiscreteControl(), true))
         _check_flow_pv_solve(mode, (min = -0.05, max = 0.05), true, quantized)
         _check_flow_pv_solve(mode, (min = -1.0, max = 1.0), false, quantized)
+    end
+end
+
+@testset "discrete control: primary-controlled tap orientation (NR)" begin
+    # From-side (primary) control: the controlled bus is the tap's FROM bus.
+    sys = _make_primary_controlled_tap_system()
+    pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
+    data = PowerFlowData(pf, sys)
+    solve_power_flow!(data)
+    @test all(data.converged)
+    t = data.controlled_devices.voltage_taps[1]
+    @test t.controlled_ix == t.from_ix
+    @test t.current in t.levels
+    @test abs(data.bus_magnitude[t.controlled_ix, 1] - t.setpoint) <=
+          (t.p_max - t.p_min) / length(t.levels) + 1e-2
+end
+
+@testset "co-located continuous caps hold their back-off across Q-limit rounds" begin
+    sys = _make_issue562_system()
+    for b in (2, 3, 6)
+        set_Y_increase!(get_component(SwitchedAdmittance, sys, "cap$b"), [0.3im])
+        add_component!(sys,
+            SwitchedAdmittance(;
+                name = "capB$b",
+                available = true,
+                bus = get_bus(sys, b),
+                number_engaged = [1],
+                number_of_steps = [1],
+                Y_increase = [0.3im],
+                voltage_limits = (min = 0.95, max = 1.10),
+                control_mode = PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE,
+            ))
+    end
+    pf = PF.ACPolarPowerFlow(;
+        device_control = PF.ContinuousControl(), check_reactive_power_limits = true)
+    data = PF.PowerFlowData(pf, sys)
+    @test PF.solve_power_flow!(data)
+    @test !isempty(data.inner_control.groups)
+    for d in data.controlled_devices.shunts
+        ix = d.bus_ix
+        q_min, q_max = data.bus_reactive_power_bounds[ix, 1]
+        @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
+        @test q_min - PF.BOUNDS_TOLERANCE <= data.bus_reactive_power_injections[ix, 1] <=
+              q_max + PF.BOUNDS_TOLERANCE
+    end
+end
+
+@testset "back-off updates the generator Q after each moved shunt" begin
+    sys = _make_issue562_system()
+    add_component!(sys,
+        SwitchedAdmittance(;
+            name = "cap2b",
+            available = true,
+            bus = get_bus(sys, 2),
+            number_engaged = [1],
+            number_of_steps = [1],
+            Y_increase = [1.5im],
+            voltage_limits = (min = 0.94, max = 1.11),
+            control_mode = PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE,
+        ))
+    pf = PF.ACPolarPowerFlow(;
+        device_control = PF.ContinuousControl(), check_reactive_power_limits = true)
+    data = PF.PowerFlowData(pf, sys)
+    PF._reset_q_limit_state!(data, 1)
+    PF._clear_pins!(data, 1)
+    @test PF._inner_solve!(pf, data, 1)
+    set = data.inner_control
+    ix = only(d.bus_ix for d in data.controlled_devices.shunts if d.name == "cap2")
+    rows = [
+        set.offsets.shunts + k for
+        (k, d) in enumerate(data.controlled_devices.shunts) if d.bus_ix == ix
+    ]
+    @test length(rows) == 2
+    q = data.bus_reactive_power_injections[ix, 1]
+    q_min, q_max = data.bus_reactive_power_bounds[ix, 1]
+    excess = q - clamp(q, q_min, q_max)
+    u_before = sum(set.u[rows, 1])
+    @test PF._back_off_engine_shunts!(pf, data, 1)
+    # The total move covers the excess once, not once per shunt.
+    @test abs(sum(set.u[rows, 1]) - u_before) <=
+          abs(excess) / data.bus_magnitude[ix, 1]^2 + PF.BOUNDS_TOLERANCE
+end
+
+@testset "write_results: Q_load includes the solved FACTS susceptance" begin
+    for dc in (PF.DiscreteControl(), PF.ContinuousControl())
+        sys = _make_svc_system(; max_shunt_current = 100.0)
+        pf = ACPolarPowerFlow(; device_control = dc)
+        data = PowerFlowData(pf, sys)
+        @test solve_power_flow!(data)
+        set = data.inner_control
+        @test abs(only(set.u[:, 1]) - only(set.u0[:, 1])) > 1e-3
+        res = PF.write_results(pf, sys, data, 1, PF.FlowReporting.BRANCH_FLOWS)
+        fl = res["flow_results"]
+        for row in eachrow(res["bus_results"])
+            n = row.bus_number
+            q_br =
+                sum(fl.Q_from_to[fl.bus_from .== n]; init = 0.0) +
+                sum(fl.Q_to_from[fl.bus_to .== n]; init = 0.0)
+            @test isapprox(row.Q_net, q_br; atol = 1e-3)
+        end
     end
 end

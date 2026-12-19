@@ -153,9 +153,6 @@ end
     @test all(data.converged)
 
     results = PowerFlows.get_controlled_device_results(data)
-    # One base solve plus at least one probe solve per enrolled device: the probe phase is
-    # what guarantees capture->solve->restore ran with LCC state live.
-    @test PowerFlows.get_control_inner_solve_count(data) >= 1 + DataFrames.nrow(results)
 
     vm_ctrl = copy(data.bus_magnitude[:, 1])
     va_ctrl = copy(data.bus_angles[:, 1])
@@ -209,15 +206,14 @@ function _set_lcc_bus101_load_at_step!(data, t::Int)
     return
 end
 
-"""Assert each pair of time-step columns in `pairs` is separated by more than the parity
-tolerance, so comparing against the wrong column would be caught. LCC converter state is not
+"""Assert each pair of time-step columns in `pairs` has bus angles separated by more than the
+parity tolerance, so comparing against the wrong column would be caught. The engine holds the
+regulated voltage magnitude nearly equal across steps, so magnitudes are not guarded. LCC converter state is not
 guarded: its terminal buses are voltage-pinned, so those columns are identical across steps
 and the LCC comparisons below are control-on/off parity checks, not per-step ones."""
 function _assert_steps_separated(data, pairs)
     for (a, b) in pairs
         @test maximum(abs.(data.bus_angles[:, a] .- data.bus_angles[:, b])) >
-              LCC_PARITY_ATOL
-        @test maximum(abs.(data.bus_magnitude[:, a] .- data.bus_magnitude[:, b])) >
               LCC_PARITY_ATOL
     end
     return
@@ -310,8 +306,6 @@ end
 # ── 4. Non-polar formulations ─────────────────────────────────────────────────────────────
 
 @testset "LCC + control: non-polar formulation (ACRectangularPowerFlow)" begin
-    # The linear sensitivity path is polar-Jacobian-only, so a non-polar formulation drives
-    # the continuation through the FD `_plant_sign` probe fallback instead.
     data_polar = PowerFlowData(
         ACPolarPowerFlow(; device_control = PF.DiscreteControl()),
         build_lcc_control_system(),

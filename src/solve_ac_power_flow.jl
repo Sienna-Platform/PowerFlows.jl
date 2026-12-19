@@ -402,6 +402,7 @@ function _solve_column!(
     load_device_state!(cd, data, time_step)
     data.iterations[time_step] = 0
     _reset_solve_counters!(data, time_step)
+    _clear_pins!(data, time_step)
     data.q_limit_rounds[time_step] = 0
     converged = _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)
     converged = converged && _voltages_in_band(pf, data, time_step, merged_kwargs)
@@ -733,17 +734,35 @@ function _solve_with_q_limits!(
     return converged
 end
 
-"""Engine counterpart of `_back_off_colocated_shunts!`. Move each engine shunt row that
+"""Move each engine shunt row that
 regulates its own PV bus until the generator Q of the bus is inside its limits, clamped to the row
 rails. The bus holds `|V|`, so the generator Q changes by `Δu·|V|²` and no other bus changes. The
 next Q-limit round carries the moved value as the held value of the row. Returns whether a row moved."""
+_backoff_level(::ContinuousControl, d, data, ts::Int, u_old::Float64, u_new::Float64) =
+    u_new
+function _backoff_level(
+    ::DiscreteControl,
+    d::ControlledSwitchedShunt,
+    data,
+    ts::Int,
+    u_old::Float64,
+    u_new::Float64,
+)
+    d.continuous && return u_new
+    d.current = u_old
+    return _pick_level_in_q_limits(d, data, ts, u_new)
+end
+
 function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
     (_engine_active(pf) && control_tail_length(data) > 0) || return false
     set = data.inner_control
-    cd = _engine_device_set(get_device_control(pf), data.controlled_devices)
+    cd = data.controlled_devices
     moved = false
     for i in eachindex(cd.shunts)
         k = set.offsets.shunts + i
+        # A pinned row that the PV-bus rule holds can back off on its grid. The next check keeps
+        # only a shunt at its own PV bus.
+        set.pinned[k, ts] && !set.pv_held[k, ts] && continue
         row = set.rows[k]
         ix = row.terminal_ix
         (ix == row.regulated_ix &&
@@ -754,8 +773,14 @@ function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
         abs(excess) <= BOUNDS_TOLERANCE && continue
         u_old = set.u[k, ts]
         u_new = clamp(u_old + excess / data.bus_magnitude[ix, ts]^2, row.u_lo, row.u_hi)
+        u_new = _backoff_level(get_device_control(pf), cd.shunts[i], data, ts, u_old, u_new)
         abs(u_new - u_old) <= BOUNDS_TOLERANCE && continue
         set.u[k, ts] = u_new
+        if set.pinned[k, ts]
+            set.pin_level[k, ts] = u_new
+        end
+        data.bus_reactive_power_injections[ix, ts] +=
+            (u_old - u_new) * data.bus_magnitude[ix, ts]^2
         moved = true
     end
     return moved
@@ -838,7 +863,7 @@ function _raise_strict_violations!(
     )
 end
 
-"""Dispatch on `data.controlled_devices` so the discrete-control continuation is compiled only
+"""Dispatch on `data.controlled_devices` so the discrete-control path is compiled only
 for solves that carry a `ControlledDeviceSet`."""
 function _ac_power_flow(
     data::ACPowerFlowData,
@@ -868,9 +893,14 @@ function _ac_power_flow(
     kwargs...,
 )
     if _engine_active(pf) || isempty(cd)
-        return _solve_with_q_limits!(pf, data, time_step; kwargs...)
+        _clear_pins!(data, time_step)
+        converged = _solve_with_q_limits!(pf, data, time_step; kwargs...)
+        converged = _discrete_stage!(
+            get_device_control(pf), converged, pf, data, time_step; kwargs...)
+        _engine_active(pf) && _classify_facts_saturation!(cd, data, converged, time_step)
+        return converged
     end
-    return _run_device_control!(get_device_control(pf), pf, data, time_step; kwargs...)
+    return _solve_with_q_limits!(pf, data, time_step; kwargs...)
 end
 
 """

@@ -278,14 +278,6 @@ function _restore_partition!(entry::PolarNRCache, snap::PartitionSnapshot)
     return
 end
 
-# The Newton factor is reusable when the last solve converged on the current bus types and the
-# numeric factor is alive.
-function _newton_factor_usable(cache::PolarNRCache, data, ts::Int)
-    return cache.stateVector.last_step_ok[] &&
-           PNM.is_factored(cache.linSolveCache) &&
-           cache.bus_type_snapshot == view(data.bus_type, :, ts)
-end
-
 _invalidate_newton_factor!(::Nothing) = nothing
 function _invalidate_newton_factor!(cache::PolarNRCache)
     cache.stateVector.last_step_ok[] = false
@@ -302,17 +294,6 @@ function _selected_cache(entry::PolarNRCache, c)
     return SelectedSolveCache()
 end
 _selected_cache(::Any, c) = SelectedSolveCache()
-
-function _wrap_newton_cache(cache::PolarNRCache)
-    n = length(cache.residual.Rv)
-    return _NewtonSensitivityContext(
-        cache.linSolveCache, cache.residual, cache.J, zeros(n), zeros(n),
-    )
-end
-
-function _wraps_newton_cache(ctx::_NewtonSensitivityContext, cache::PolarNRCache)
-    return ctx.lin_cache === cache.linSolveCache && ctx.residual === cache.residual
-end
 
 # Test-only switch: `false` keeps every polar NR cache on plain KLU, for comparing against it.
 const _USE_LEAN_LU = Ref(true)
@@ -1493,7 +1474,6 @@ function _run_power_flow_method(time_step::Int,
     # The diagnostics refactor J at every iterate, so they run without chord steps.
     chord = _USE_CHORD[] && !iwamoto && isnothing(diag_state)
     factored = false
-    n_accepted = 0
     residual_norm = norm(residual.Rv, Inf)
     diverge_norm = NR_DIVERGENCE_FACTOR * max(residual_norm, 1.0)
     while i < maxIterations && !converged
@@ -1505,10 +1485,9 @@ function _run_power_flow_method(time_step::Int,
             )
             if accepted
                 Threads.atomic_add!(_CHORD_STEPS, 1)
-                n_accepted += 1
                 if _after_accepted_step!(
                     data, residual, linSolveCache, stateVector, stateVector.x, time_step,
-                    n_accepted, tol,
+                    tol,
                 )
                     _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
                         J(data, time_step)
@@ -1571,10 +1550,8 @@ function _run_power_flow_method(time_step::Int,
             J(data, time_step)
         end
         if made_progress
-            n_accepted += 1
             if _after_accepted_step!(
-                data, residual, linSolveCache, stateVector, stateVector.x, time_step,
-                n_accepted, tol,
+                data, residual, linSolveCache, stateVector, stateVector.x, time_step, tol,
             )
                 _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
                     J(data, time_step)
@@ -1655,7 +1632,6 @@ function _run_power_flow_method(time_step::Int,
     @debug "initially: sum of squares $(siground(residualSize)), L ∞ norm $(siground(linf)), Δ $(siground(delta))"
 
     monitor, diag_state = setup_solver_diagnostics(J, data, stop_at_fold)
-    n_accepted = 0
     while i < maxIterations && !converged
         delta, step_accepted = _trust_region_step(
             time_step,
@@ -1671,10 +1647,9 @@ function _run_power_flow_method(time_step::Int,
             iwamoto_fallback,
         )
         if step_accepted
-            n_accepted += 1
             changed = _after_accepted_step!(
                 data, residual, linSolveCache, stateVector, stateVector.x, time_step,
-                n_accepted, tol,
+                tol,
             )
             if changed
                 _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
@@ -1840,23 +1815,6 @@ function _finalize_formulation!(
         time_step,
     )
     return
-end
-
-# Build + symbolically factor a fresh linear-solver cache. Polar workspace reuse lives in
-# `PolarNRCache`/`_newton_workspace!` and does not route through here, so this never writes the
-# shared `data.polar_nr_cache` slot; the continuation path calls it for a one-off cache.
-# The caller (`_sensitivity_context`) counts this factorization itself — it is the ONE symbolic
-# build of the continuation's probe phase, reused by every batched-pass refresh — so this does not
-# also count it (that double-counted the same factorization).
-function _nr_linear_solver_cache!(
-    data::ACPowerFlowData,
-    J,
-    backend,
-    ::AbstractVector{Float64},
-)
-    linSolveCache = make_linear_solver_cache(backend, J.Jv)
-    symbolic_factor!(linSolveCache, J.Jv)
-    return linSolveCache
 end
 
 # Polar: defer the Jacobian entirely — a 0-iteration warm start must not pay for a

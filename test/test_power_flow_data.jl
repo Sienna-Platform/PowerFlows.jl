@@ -352,7 +352,7 @@ end
     ix2 = PF.get_bus_lookup(data)[2]
     @test data.bus_type[ix2, 1] == PSY.ACBusTypes.PQ
     # The shunt saturates below the band, and the solve says so.
-    @test @test_logs (:warn, r"switched shunt sa2 .* outside") match_mode = :any PF.solve_power_flow!(
+    @test @test_logs (:warn, r"cannot reach band: sa2") match_mode = :any PF.solve_power_flow!(
         data,
     )
     @test iszero(data.bus_reactive_power_injections[ix2, 1])

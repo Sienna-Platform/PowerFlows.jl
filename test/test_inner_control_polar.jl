@@ -139,7 +139,6 @@
         data = PF.PowerFlowData(
             PF.ACPolarPowerFlow(; device_control = PF.LockedControl()), sys)
         @test !PF._has_control_rows(data)
-        @test iszero(PF._control_eps(data, 1))
         residual = PF.ACPowerFlowResidual(data, 1)
         residual(data, PF.calculate_x0(data, 1), 1)
         @test all(isfinite, residual.Rv)
@@ -162,32 +161,14 @@ function _engine_pf(; solver = PF.NewtonRaphsonACPowerFlow, kernel = PF.Smoothed
     )
 end
 
-function _legacy_vm(sys)
-    pf_legacy = PF.ACPolarPowerFlow(; device_control = PF.DiscreteControl())
-    data_legacy = PF.PowerFlowData(pf_legacy, sys)
-    ok = PF._legacy_continuous_solve!(pf_legacy, data_legacy, 1; snap = false)
-    return ok, copy(data_legacy.bus_magnitude[:, 1])
+function _engine_vm(sys)
+    pf = _engine_pf()
+    data = PF.PowerFlowData(pf, sys)
+    @test PF.solve_power_flow!(data)
+    return copy(data.bus_magnitude[:, 1])
 end
 
 @testset "inner control polar engine solve" begin
-    ok_legacy, Vm_legacy = _legacy_vm(_engine_fixture())
-    @testset "engine: FACTS and continuous shunt match legacy" begin
-        for (label, pf) in (
-            ("NR", _engine_pf()),
-            ("TR", _engine_pf(; solver = PF.TrustRegionACPowerFlow)),
-            ("NR iwamoto", _engine_pf(; iwamoto = true)),
-            ("semismooth", _engine_pf(; kernel = PF.SemismoothBoxMCP())),
-        )
-            data = PF.PowerFlowData(pf, _engine_fixture())
-            ok_engine = PF.solve_power_flow!(data)
-            @testset "$label" begin
-                @test ok_engine && ok_legacy
-                @test maximum(abs, data.bus_magnitude[:, 1] .- Vm_legacy) <= 1e-5
-                @test PF.get_control_inner_solve_count(data) == 1
-            end
-        end
-    end
-
     @testset "engine: device results report the solved actuators" begin
         data = PF.PowerFlowData(_engine_pf(), _engine_fixture())
         @test PF.solve_power_flow!(data)
@@ -244,7 +225,7 @@ function _kappa_data(; kwargs...)
 end
 
 @testset "inner control polar engine start and holds" begin
-    ok_legacy, Vm_legacy = _legacy_vm(_engine_fixture())
+    Vm_ref = _engine_vm(_engine_fixture())
 
     @testset "engine: a start that solves the held system still regulates" begin
         pf = _engine_pf()
@@ -255,7 +236,7 @@ end
         @test ok
         @test data.solve_counters.inner_solves[1] == 2
         @test data.solve_counters.sensitivity_refactors[1] == 1
-        @test maximum(abs, data.bus_magnitude[:, 1] .- Vm_legacy) <= 1e-5
+        @test maximum(abs, data.bus_magnitude[:, 1] .- Vm_ref) <= 1e-5
     end
 
     @testset "engine: a re-solve with no accepted step meets the exact setpoint" begin
@@ -410,7 +391,7 @@ end
 end
 
 @testset "inner control polar re-arm" begin
-    ok_legacy, Vm_legacy = _legacy_vm(_engine_fixture())
+    Vm_ref = _engine_vm(_engine_fixture())
     @testset "engine: re-arm restores the start state of a Newton call" begin
         pf = _engine_pf()
         data = PF.PowerFlowData(pf, _engine_fixture())
@@ -435,7 +416,7 @@ end
         @test set.ε[1] == ε
         @test set.release_pending[1] == pending
         @test PF._newton_power_flow(pf, data, 1)
-        @test maximum(abs, data.bus_magnitude[:, 1] .- Vm_legacy) <= 1e-5
+        @test maximum(abs, data.bus_magnitude[:, 1] .- Vm_ref) <= 1e-5
     end
 end
 
@@ -584,11 +565,6 @@ end
                 @test q_min - 1e-6 <= data.bus_reactive_power_injections[ix, 1] <=
                       q_max + 1e-6
             end
-            legacy = PF.PowerFlowData(
-                _limit_pf(; device_control = PF.DiscreteControl()), issue562(Y))
-            @test PF.solve_power_flow!(legacy)
-            @test data.bus_magnitude ≈ legacy.bus_magnitude atol = 1e-6
-            @test data.bus_type == legacy.bus_type
         end
     end
 
@@ -602,6 +578,37 @@ end
         @test iszero(PF.get_control_repivot_count(data))
         @test only(d.current for d in data.controlled_devices.shunts) ≈ 0.34209309005 atol =
             1e-9
+    end
+
+    @testset "ContinuousControl keeps discrete-data shunts off the grid" begin
+        sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
+        for b in (2, 3, 6)
+            add_component!(
+                sys,
+                SwitchedAdmittance(;
+                    name = "cap$b",
+                    available = true,
+                    bus = get_bus(sys, b),
+                    number_engaged = [5],
+                    number_of_steps = [5],
+                    Y_increase = [0.3im],
+                    voltage_limits = (min = 0.95, max = 1.10),
+                    control_mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
+                ),
+            )
+        end
+        results = Dict{Any, Vector{Float64}}()
+        for mode in (PF.ContinuousControl(), PF.DiscreteControl())
+            data = PF.PowerFlowData(_limit_pf(; device_control = mode), deepcopy(sys))
+            @test PF.solve_power_flow!(data)
+            results[typeof(mode)] = [d.current for d in data.controlled_devices.shunts]
+        end
+        discrete = results[PF.DiscreteControl]
+        @test all(lv -> any(isapprox(lv, g; atol = 1e-9) for g in 0.0:0.3:1.5), discrete)
+        @test any(
+            v -> !any(isapprox(v, g; atol = 1e-6) for g in 0.0:0.3:1.5),
+            results[PF.ContinuousControl],
+        )
     end
 
     @testset "engine: no devices and Q limits off" begin
@@ -1062,6 +1069,9 @@ end
         @test_logs (:error, r"ε-continuation failed") match_mode = :any min_level =
             Logging.Error (failed[] = PF.solve_power_flow!(data; maxIterations = 4))
         @test !failed[]
+        # A failed continuation leaves the hold start, not a κ-refreshed mid-iterate value.
+        @test data.inner_control.u[:, 1] == data.inner_control.u0[:, 1]
+        @test data.inner_control.u_hold[:, 1] == data.inner_control.u0[:, 1]
         @test !all(view(data.inner_control.pv_held, :, 1))
         @test PF._control_epsilon_continuation!(pf, data, 1, pre)
         @test data.inner_control.epsilon_continuations[1] == 2
@@ -1131,7 +1141,46 @@ end
         set.latched[:, 1] .= true
         set.release_pending[1] = false
         @test PF._control_epsilon_continuation!(_engine_pf(), data, 1, pre)
+        @test !set.release_pending[1]
         @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+    end
+
+    @testset "engine: ε-continuation releases the rows after stages that take no step" begin
+        pf = _engine_pf()
+        sys = _make_ieee14_scaled_load_system(1.4)
+        _add_facts_shunt!(sys, 3)
+        _add_switched_shunt!(sys, 9)
+        data = PF.PowerFlowData(pf, sys)
+        @test solve_power_flow!(data)
+        set = data.inner_control
+        # Held at the solved values, every stage converges with 0 iterations.
+        set.u_hold[:, 1] .= set.u[:, 1]
+        pre = PF._snapshot_state(data, 1)
+        PF._reset_control_start!(data, 1, pre)
+        set.ε[1] = 1e-2
+        set.ε_fixed[1] = true
+        @test PF._newton_power_flow(pf, data, 1)
+        @test set.release_pending[1]
+        set.ε_fixed[1] = false
+        @test PF._control_epsilon_continuation!(pf, data, 1, pre)
+        @test !set.release_pending[1]
+        @test view(set.held, :, 1) == view(set.pv_held, :, 1)
+        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+    end
+
+    @testset "engine: ε-continuation start recomputes pv_held and clears no_authority" begin
+        data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
+        set = data.inner_control
+        pre = PF._snapshot_state(data, 1)
+        expected = [
+            PF._hold_device_row(data, set.rows[k], 1) || set.tap_held[k] for
+            k in eachindex(set.rows)
+        ]
+        set.pv_held[:, 1] .= .!expected
+        set.no_authority[:, 1] .= true
+        PF._reset_control_start!(data, 1, pre)
+        @test view(set.pv_held, :, 1) == expected
+        @test !any(view(set.no_authority, :, 1))
     end
 end
 
