@@ -75,7 +75,8 @@ end
 end
 
 """Number of inner solves of the Q-limit loop in time step `ts`, summed over every
-`_solve_with_q_limits!` call of the latest solve of `ts`. 0 with Q limits off."""
+`_solve_with_q_limits!` call of the last attempt of `ts`. An area-relax retry restarts the count.
+0 with Q limits off."""
 function get_q_limit_round_count(data, ts::Int)
     return data.q_limit_rounds[ts]
 end
@@ -88,6 +89,9 @@ function _reset_solve_counters!(data, ts::Int)
     counters.sensitivity_refactors[ts] = 0
     counters.sensitivity_solves[ts] = 0
     counters.repivots[ts] = 0
+    if _has_control_rows(data)
+        data.inner_control.epsilon_continuations[ts] = 0
+    end
     return
 end
 
@@ -303,6 +307,7 @@ struct PowerFlowData{
     # `RectMixedNRCache`.
     solver_cache::Base.RefValue{Union{Nothing, SolverCache}}
     controlled_devices::Union{Nothing, ControlledDeviceSet}
+    inner_control::InnerControlSet
     # Memoized NR/TR AC-Jacobian sparse structure. Its OWN slot (not `solver_cache`) because the
     # AC Jacobian and a `solver_cache` entry can both be live in one solve (FastDecoupled handing
     # off to NR), so they must not contend. Lazily populated; see `_get_or_build_jacobian_structure`.
@@ -411,6 +416,7 @@ get_loss_factors(pfd::PowerFlowData) = pfd.loss_factors
 get_voltage_stability_factors(pfd::PowerFlowData) = pfd.voltage_stability_factors
 get_arc_active_power_losses(pfd::PowerFlowData) = pfd.arc_active_power_losses
 get_controlled_devices(pfd::PowerFlowData) = pfd.controlled_devices
+get_inner_control(pfd::PowerFlowData) = pfd.inner_control
 
 # Field getter for expanded slack participation factors (one dict per time step)
 # Named "computed" to distinguish from the user-supplied pf.generator_slack_participation_factors
@@ -628,6 +634,7 @@ function PowerFlowData(
         arc_lossy_admittance_to_from,
         Base.RefValue{Union{Nothing, SolverCache}}(nothing), # solver_cache (lazily populated)
         controlled_devices,
+        InnerControlSet(), # inner_control (built in make_and_initialize_power_flow_data)
         Base.RefValue{Union{Nothing, ACJacobianStructureCache}}(nothing), # ac_jacobian_structure_cache
         Base.RefValue{Union{Nothing, AbstractNRCache}}(nothing), # polar_nr_cache (lazily populated)
         WorkerSlot[], # worker_slots
@@ -784,9 +791,9 @@ function make_and_initialize_power_flow_data(
     controlled_devices::Union{Nothing, ControlledDeviceSet} = nothing,
     subnetworks::Dict{Int, Set{Int}} = PNM.find_subnetworks(sys),
 ) where {M <: PNM.PowerNetworkMatrix, N <: Union{PNM.PowerNetworkMatrix, Nothing}}
-    if isnothing(controlled_devices) && get_control_discrete_devices(pf)
-        @warn "control_discrete_devices=true, but no controlled_devices were supplied \
-            to make_and_initialize_power_flow_data — discrete device control will NOT \
+    if isnothing(controlled_devices) && _controls_devices(get_device_control(pf))
+        @warn "device_control is not LockedControl, but no controlled_devices were supplied \
+            to make_and_initialize_power_flow_data — device control will NOT \
             run. Construct via PowerFlowData(pf, sys), or pass a ControlledDeviceSet \
             built with build_controlled_device_set." maxlog = 1
     end
@@ -816,6 +823,7 @@ function make_and_initialize_power_flow_data(
         correct_bustypes = get_correct_bustypes(pf),
         subnetworks = subnetworks,
     )
+    build_inner_control_set!(data, pf)
     return data
 end
 
@@ -846,7 +854,7 @@ function _signed_arc_bus_incidence(ybus::PNM.Ybus, metadata_matrix::PNM.PowerNet
     return inc.data[arc_perm, bus_perm]
 end
 
-# Build the controlled-device set for a solve, or `nothing` when discrete control is off or the
+# Build the controlled-device set for a solve, or `nothing` when device control is locked or the
 # system has no enrollable devices. Taps support time_steps>1 via reset-to-baseline
 # (`load_device_state!` resets the shared Y-bus to `d.initial` before each step).
 function _build_controlled_devices(
@@ -854,9 +862,12 @@ function _build_controlled_devices(
     sys::PSY.System,
     power_network_matrix,
 )
-    if !get_control_discrete_devices(pf)
-        return nothing
-    end
+    return _build_controlled_devices(get_device_control(pf), pf, sys, power_network_matrix)
+end
+
+_build_controlled_devices(::LockedControl, pf, sys, power_network_matrix) = nothing
+
+function _build_controlled_devices(::DeviceControlMode, pf, sys, power_network_matrix)
     n_time_steps = get_time_steps(pf)
     nrd = PNM.get_network_reduction_data(power_network_matrix)
     set = build_controlled_device_set(

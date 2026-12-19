@@ -204,7 +204,7 @@ function GroupOffsets(set::ControlledDeviceSet)
 end
 
 """Load the persisted state of time step `ts` into the device scratch that
-`_control_continuation!` mutates. Shunt and FACTS state is a plain scalar swap. Branch devices
+`_legacy_continuous_solve!` mutates. Shunt and FACTS state is a plain scalar swap. Branch devices
 return to `d.initial` and the device entries of the Y-bus and the arc rows are rewritten.
 Every step then regulates from the same network, with no round-off carried over from earlier
 steps."""
@@ -237,7 +237,7 @@ function _reset_to_initial!(devices::Vector{<:ControlledBranch})
     return
 end
 
-"""Persist the device scratch for time step `ts` into the per-ts store after `_control_continuation!`
+"""Persist the device scratch for time step `ts` into the per-ts store after `_legacy_continuous_solve!`
 runs for that step. Branch devices persist their converged position for reporting; the next
 `load_device_state!` resets the Y-bus to baseline before the next step regulates."""
 function save_device_state!(set::ControlledDeviceSet, data, ts::Int)
@@ -383,7 +383,11 @@ _shares_bus(::Union{ReactivePowerFlow, ActivePowerFlow}) = false
 
 """`S_f = V_f·conj(I_f)` terms: the effective `Y_ff` (with the from-side shunt), `Y_ft` and `I_f`."""
 function _from_side_terms(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64)
-    Yff, Yft, _ = _branch_terms(d, d.current)
+    return _from_side_terms(d, Vf, Vt, d.current)
+end
+
+function _from_side_terms(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64, p::Float64)
+    Yff, Yft, _ = _branch_terms(d, p)
     Yff += d.y_fr
     return Yff, Yft, Yff * Vf + Yft * Vt
 end

@@ -629,3 +629,34 @@ end
         @test maximum(abs, J.Jv.nzval .- Jref.Jv.nzval) <= 1e-12
     end
 end
+
+@testset "NewtonRaphsonACPowerFlow stops on divergence" begin
+    # Weak lines and heavy loads: the residual passes NR_DIVERGENCE_FACTOR times its
+    # initial norm before maxIterations.
+    sys = deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    for line in PSY.get_components(PSY.Line, sys)
+        PSY.set_x!(line, 0.039 * PSY.get_x(line, u"SU") * u"SU")
+    end
+    for load in PSY.get_components(PSY.PowerLoad, sys)
+        PSY.set_active_power!(
+            load, 0.326 * PSY.get_active_power(load, u"SU") * u"SU")
+        PSY.set_reactive_power!(
+            load, 0.326 * PSY.get_reactive_power(load, u"SU") * u"SU")
+    end
+    max_iter = 50
+    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
+        solution_parameters = SolutionParameters(; maxIterations = max_iter))
+    logger = Test.TestLogger(; min_level = Logging.Debug)
+    result = Logging.with_logger(logger) do
+        PF.solve_power_flow(pf, sys)
+    end
+    @test ismissing(result)
+    iters = [
+        parse(Int, m.captures[1]) for m in (
+            match(r"failed to converge after (\d+) iterations", string(r.message))
+            for r in logger.logs
+        ) if !isnothing(m)
+    ]
+    @test length(iters) == 1
+    @test only(iters) < max_iter
+end

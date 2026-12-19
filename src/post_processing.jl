@@ -1628,6 +1628,24 @@ function write_results(
     return result_dict
 end
 
+# The engine solves each continuous shunt at a susceptance that differs from the base Y-bus by
+# `u − u0`. The shunt withdraws `−(u − u0)·scale` of reactive power on top of the base withdrawals.
+# This reads `data` and does not change it.
+function _add_solved_shunt_withdrawals!(Q_load_total::Vector{Float64}, data, time_step::Int)
+    if !_has_control_rows(data)
+        return
+    end
+    set = data.inner_control
+    for (i, d) in enumerate(data.controlled_devices.shunts)
+        k = set.offsets.shunts + i
+        t = set.rows[k].terminal_ix
+        Q_load_total[t] -=
+            (set.u[k, time_step] - set.u0[k, time_step]) *
+            _injection_scale(d, data.bus_magnitude[t, time_step])
+    end
+    return
+end
+
 """
     write_results(
         ::AbstractACPowerFlow{<:ACPowerFlowSolverType},
@@ -1706,6 +1724,8 @@ function write_results(
         get_bus_reactive_power_total_withdrawals(data, ix, time_step) for
         ix in eachindex(bus_numbers)
     ]
+
+    _add_solved_shunt_withdrawals!(Q_load_total, data, time_step)
 
     results = _allocate_results_data(
         data,

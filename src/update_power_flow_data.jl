@@ -332,16 +332,36 @@ end
     add_reactive_power!(data::PowerFlowData, fd::PSY.FACTSControlDevice,
         q::AbstractVector{Float64})
 
-Check the length of `q` and add nothing. The System build does not count the reactive power of a
-FACTS device as an injection. The FACTS device holds its voltage setpoint, and the power flow
-solves its reactive power.
+Add the locked reactive power of a FACTS device to `data` for every time step.
+
+`q[t]` is the reactive power that `fd` injects at time step `t`, in p.u. on the system base. The
+function subtracts `q` from `bus_reactive_power_withdrawals`. The `FACTSControlDevice` has no
+reactive power field, so this is the only path that gives a locked FACTS a reactive power. It does
+this in every control mode, for a device that the control set does not hold. When the control set holds `fd`, the function checks the length of `q` and adds
+nothing. The control set owns the FACTS device then.
 """
 function add_reactive_power!(
     data::PowerFlowData,
-    ::PSY.FACTSControlDevice,
+    fd::PSY.FACTSControlDevice,
     q::AbstractVector{Float64},
 )
     _check_net_injection_length(data, q)
+    _add_locked_facts_reactive_power!(get_device_control(get_pf(data)), data, fd, q)
+    return
+end
+
+function _add_locked_facts_reactive_power!(
+    ::DeviceControlMode,
+    data::PowerFlowData,
+    fd::PSY.FACTSControlDevice,
+    q::AbstractVector{Float64},
+)
+    PSY.get_name(fd) in _enrolled_facts_names(get_controlled_devices(data)) && return
+    considers_reactive_power(get_pf(data)) || return
+    _is_voltage_mode(fd) || return
+    _with_bus_ix(data, fd) do bus_ix
+        @views get_bus_reactive_power_withdrawals(data)[bus_ix, :] .-= q
+    end
     return
 end
 

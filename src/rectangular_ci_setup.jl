@@ -115,6 +115,18 @@ function _rect_fill_state!(
     for k in 1:n_dc_nodes(dcn)
         x[vsc_off + 2 * nconv + k] = dcn.node_vdc[k, value_time_step]
     end
+    # Control tail: the setting of each inner-engine row, or `ξ` for a group slot. It is read at
+    # `type_time_step`: a time step never inherits the device settings of another step.
+    set = data.inner_control
+    for row in eachindex(set.rows)
+        g = set.row_group[row]
+        slot = set.tail_offset + set.tail_slot[row]
+        if iszero(g)
+            x[slot] = set.u[row, type_time_step]
+        elseif row == first(set.groups[g].members)
+            x[slot] = set.ξ[g, type_time_step]
+        end
+    end
     return
 end
 
@@ -221,6 +233,11 @@ function rect_finalize_bus_injections!(
     spf = residual.bus_slack_participation_factors
     e_state = residual.e_state
     f_state = residual.f_state
+    if _has_control_rows(data)
+        _add_control_delta_currents!(
+            residual.Ir_acc, residual.Ii_acc, data, e_state, f_state, x, time_step,
+        )
+    end
     for (ref_bus, subnetwork_buses) in residual.subnetworks
         ref_off = Int(residual.bus_state_offset[ref_bus])
         P_slack_total = x[ref_off] - P_net_set[ref_bus]

@@ -332,6 +332,9 @@ function _previous_solution_start(
 )
     newx0 = copy(x0)
     update_state!(newx0, data, prev)
+    # The control band always comes from the solving time step.
+    band = control_tail_offset(data, get_dc_network(data)) .+ (1:control_tail_length(data))
+    copyto!(view(newx0, band), view(x0, band))
     return newx0
 end
 

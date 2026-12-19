@@ -72,6 +72,25 @@ solve!(c::PNM.LinearSolverCache, b::StridedVecOrMat) = PNM.solve!(c, b)
 transpose solve)."""
 tsolve!(c::PNM.KLULinSolveCache, b::StridedVecOrMat{Float64}) = PNM.tsolve!(c, b)
 
+"""Buffers of the selected-rows transpose solve on the lean LU factors of one Newton cache.
+`solve` and `workspace` hold zero entries (not built) or one entry. `rows` is the row set that
+`solve[1]` was built for. Each cache owns one, so parallel workers do not share it."""
+mutable struct SelectedSolveCache
+    extractor::PNM.KLUWrapper.LUFactorExtractor{J_INDEX_TYPE}
+    solve::Vector{PNM.KLUWrapper.SelectedRowsSolve}
+    workspace::Vector{PNM.KLUWrapper.SelectedRowsWorkspace}
+    rows::Vector{Int}
+end
+
+function SelectedSolveCache()
+    return SelectedSolveCache(
+        PNM.KLUWrapper.LUFactorExtractor{J_INDEX_TYPE}(),
+        PNM.KLUWrapper.SelectedRowsSolve[],
+        PNM.KLUWrapper.SelectedRowsWorkspace[],
+        Int[],
+    )
+end
+
 """1-norm condition-number estimate of the cached factorization of `A`, which must be the
 matrix of the last `numeric_refactor!`. KLU-only (libklu's `klu_condest`); AppleAccelerate
 exposes no condition estimate."""

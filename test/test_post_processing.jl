@@ -374,3 +374,27 @@ end
     @test isapprox(row.P_net, p_br; atol = 1e-3)
     @test isapprox(row.Q_net, q_br; atol = 1e-3)
 end
+
+@testset "AC write_results: Q_load includes the solved continuous shunt" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    sa = _add_switched_shunt!(sys, 9; voltage_setpoint = 1.03, deadband = 0.0)
+    PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+    pf = PF.ACPolarPowerFlow(; device_control = PF.ContinuousControl())
+    data = PF.PowerFlowData(pf, sys)
+    @test PF.solve_power_flow!(data)
+    set = data.inner_control
+    @test abs(only(set.u[:, 1]) - only(set.u0[:, 1])) > 1e-3
+    withdrawals = copy(data.bus_reactive_power_withdrawals)
+    res = PF.write_results(pf, sys, data, 1, PF.FlowReporting.BRANCH_FLOWS)
+    @test data.bus_reactive_power_withdrawals[:, 1] ≈ withdrawals[:, 1]
+    bus_df = res["bus_results"]
+    fl = res["flow_results"]
+    # Q_net balances against the branch flows leaving each bus.
+    for row in eachrow(bus_df)
+        n = row.bus_number
+        q_br =
+            sum(fl.Q_from_to[fl.bus_from .== n]; init = 0.0) +
+            sum(fl.Q_to_from[fl.bus_to .== n]; init = 0.0)
+        @test isapprox(row.Q_net, q_br; atol = 1e-3)
+    end
+end

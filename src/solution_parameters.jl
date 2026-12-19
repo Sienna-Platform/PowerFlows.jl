@@ -51,14 +51,15 @@ Attach one to an evaluation model with the `solution_parameters` keyword:
 
 ```julia
 pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
-    solution_parameters = SolutionParameters(; tol = 1e-8, control_discrete_devices = true),
+    solution_parameters = SolutionParameters(; tol = 1e-8, device_control = DiscreteControl()),
 )
 ```
 
 Every solver-facing field name matches the keyword the corresponding solver already
 accepts, so a parameter may also be overridden per call — `solve_power_flow!(data; tol =
 1e-8)` wins over the stored value for that solve only. The network-control fields
-(`check_reactive_power_limits`, `dc_warm_start`, `control_discrete_devices`,
+(`check_reactive_power_limits`, `dc_warm_start`, `device_control`, `control_kernel`,
+`band_target`,
 `net_interchange_control`, `interchange_tolerance`, `tie_definition`,
 `model_dc_network`, `n_threads`) are read from the stored parameters, not from a per-call
 keyword, because most of them shape `PowerFlowData` at construction time — a keyword passed
@@ -86,8 +87,16 @@ take effect.
   step) takes the flat-start magnitudes (PV and REF at their setpoints, PQ at the mean setpoint
   of the island) and the DC angles; a warm start with a large residual tries both and keeps each
   only when it lowers the residual. Without the stored factor, the stage factors the ABA.
-- `control_discrete_devices::Bool`: run discrete device control (tap changers, switched
-  shunts) via λ-continuation.
+- `device_control::DeviceControlMode`: how the solve treats controllable devices.
+  [`LockedControl`](@ref) (the default) holds them at their data settings,
+  [`ContinuousControl`](@ref) treats all of them as continuous, and
+  [`DiscreteControl`](@ref) solves continuously, then runs a discrete stage.
+- `control_kernel::InnerControlKernel`: row kernel of the inner control engine. The default
+  is `SemismoothBoxMCP()`.
+- `band_target::BandTarget`: target of a device whose regulated value starts out of its
+  deadband. [`BandEdge`](@ref) (the default) regulates to the nearest band edge.
+  [`BandMidpoint`](@ref) regulates to the band midpoint once the value leaves the band; the
+  result then depends on the solve history.
 - `net_interchange_control::Bool`: embed per-area net-interchange control in the solve.
 - `interchange_tolerance::Float64`: interchange tolerance (pu), used for validation and
   reporting. Non-positive values are floored to `MIN_INTERCHANGE_TOLERANCE`.
@@ -146,7 +155,9 @@ Base.@kwdef struct SolutionParameters
     check_reactive_power_limits::Bool = false
     q_limit_violation::QLimitViolationPolicy = WarnViolation()
     dc_warm_start::Bool = true
-    control_discrete_devices::Bool = false
+    device_control::DeviceControlMode = LockedControl()
+    control_kernel::InnerControlKernel = SemismoothBoxMCP()
+    band_target::BandTarget = BandEdge()
     net_interchange_control::Bool = false
     interchange_tolerance::Float64 = DEFAULT_INTERCHANGE_TOLERANCE
     tie_definition::TieDefinition = LinesOnly()
@@ -201,7 +212,9 @@ const _SOLUTION_PARAMETER_CONTROL_FIELDS = (
     :check_reactive_power_limits,
     :q_limit_violation,
     :dc_warm_start,
-    :control_discrete_devices,
+    :device_control,
+    :control_kernel,
+    :band_target,
     :net_interchange_control,
     :interchange_tolerance,
     :tie_definition,
@@ -251,7 +264,7 @@ _override(x; kwargs...) = _override(x, Dict{Symbol, Any}(kwargs))
     _apply_legacy_kwargs(params; legacy_kwargs...) -> SolutionParameters
 
 Fold the per-constructor control keywords (`check_reactive_power_limits`,
-`control_discrete_devices`, ...) into `params`. These remain supported spellings —
+`device_control`, ...) into `params`. These remain supported spellings —
 a `nothing` value means "not passed", so the stored parameter is kept.
 """
 function _apply_legacy_kwargs(
@@ -259,7 +272,7 @@ function _apply_legacy_kwargs(
     check_reactive_power_limits::Union{Nothing, Bool} = nothing,
     q_limit_violation::Union{Nothing, QLimitViolationPolicy} = nothing,
     dc_warm_start::Union{Nothing, Bool} = nothing,
-    control_discrete_devices::Union{Nothing, Bool} = nothing,
+    device_control::Union{Nothing, DeviceControlMode} = nothing,
     net_interchange_control::Union{Nothing, Bool} = nothing,
     interchange_tolerance::Union{Nothing, Float64} = nothing,
     tie_definition::Union{Nothing, TieDefinition} = nothing,
@@ -268,7 +281,7 @@ function _apply_legacy_kwargs(
         check_reactive_power_limits,
         q_limit_violation,
         dc_warm_start,
-        control_discrete_devices,
+        device_control,
         net_interchange_control,
         interchange_tolerance,
         tie_definition,

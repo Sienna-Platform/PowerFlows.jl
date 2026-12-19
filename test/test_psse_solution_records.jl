@@ -45,7 +45,7 @@ end
         tol = 1e-6,
         maxIterations = 30,
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
         net_interchange_control = true,
         dc_warm_start = true,
     )
@@ -117,7 +117,7 @@ end
     @test params.tol ≈ 0.1 / 100.0
     @test params.maxIterations == 20
     @test params.check_reactive_power_limits    # VARLIM=0 applies the limits
-    @test !params.control_discrete_devices
+    @test params.device_control === PF.LockedControl()
     @test !params.net_interchange_control
 
     # A v33 file carries no solution records at all.
@@ -138,7 +138,7 @@ end
         tol = 1e-6,
         maxIterations = 30,
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
         net_interchange_control = true,
     )
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; solution_parameters = params)
@@ -157,7 +157,7 @@ end
     @test recovered.tol ≈ params.tol
     @test recovered.maxIterations == params.maxIterations
     @test recovered.check_reactive_power_limits
-    @test recovered.control_discrete_devices
+    @test recovered.device_control === PF.DiscreteControl()
     @test recovered.net_interchange_control
     @test recovered.tie_definition === PF.LinesOnly()
 
@@ -239,7 +239,7 @@ end
         @test_logs (:warn, r"fast-decoupled") match_mode = :any read_solution_parameters(
             path,
         )
-    @test !params.control_discrete_devices
+    @test params.device_control === PF.LockedControl()
 end
 
 @testset "An unparseable case SBASE errors instead of defaulting to 100 MVA" begin

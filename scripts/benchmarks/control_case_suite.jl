@@ -4,14 +4,17 @@ factorizations) next to wall time, because the timer is noisy.
 
 Usage, from the repository root:
     julia --project=test scripts/benchmarks/control_case_suite.jl
+    julia --project=test scripts/benchmarks/control_case_suite.jl qlimit <out.md>
+    julia --project=test scripts/benchmarks/control_case_suite.jl bakeoff <out.md>
     SELF_CHECK=1 julia --project=test -e 'include("scripts/benchmarks/control_case_suite.jl"); run_suite(; cases = ["ieee14_controlled"], reps = 1)'
 
 `q_binding` counts the PV buses that the Q-limit loop turned to PQ. Each count is the median over the reps.
 """
 
 using PowerFlows, PowerSystems, PowerSystemCaseBuilder
-using Logging, Printf, Random, Statistics
+using Logging, Printf, Random, SparseArrays, Statistics
 import PowerSystems: @u_str
+import PowerNetworkMatrices as PNM
 
 const PF = PowerFlows
 const PSY = PowerSystems
@@ -20,14 +23,19 @@ const PSB = PowerSystemCaseBuilder
 const SUITE_CONFIGS = (
     ("plain", (;)),
     ("qlim", (; check_reactive_power_limits = true)),
-    ("ctrl", (; control_discrete_devices = true)),
-    ("ctrl+qlim", (; control_discrete_devices = true, check_reactive_power_limits = true)),
+    ("ctrl", (; device_control = PF.DiscreteControl())),
+    ("ctrl+qlim", (; device_control = PF.DiscreteControl(), check_reactive_power_limits = true)),
+    ("cont", (; device_control = PF.ContinuousControl())),
+    ("cont+qlim", (; device_control = PF.ContinuousControl(), check_reactive_power_limits = true)),
 )
 
 const SUITE_COUNT_FIELDS = (
     :q_binding, :inner_solves, :nr_iterations, :numeric_refactors, :sensitivity_refactors,
     :factorizations, :sensitivity_solves, :repivots,
 )
+
+# The engine configs run only when a caller names them.
+const DEFAULT_CONFIGS = ("plain", "qlim", "ctrl", "ctrl+qlim")
 
 const QUIET = ConsoleLogger(devnull, Logging.Info)
 
@@ -55,13 +63,14 @@ function build_ieee14_controlled()
     return sys
 end
 
-"Issue #562 reproducer: matpower_case14_sys + three 150 Mvar continuous caps at PV buses 2, 3, 6."
-function build_issue562()
+"""Issue #562 reproducer: matpower_case14_sys + three continuous caps at PV buses 2, 3, 6.
+`y` is the cap size in p.u.; 1.5 is 150 Mvar."""
+function build_issue562(y::Float64 = 1.5)
     sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
     for b in (2, 3, 6)
         add_component!(sys, SwitchedAdmittance(; name = "cap$b", available = true,
             bus = get_bus(sys, b), number_engaged = [1], number_of_steps = [1],
-            Y_increase = [1.5im], voltage_limits = (min = 0.95, max = 1.10),
+            Y_increase = [y * im], voltage_limits = (min = 0.95, max = 1.10),
             control_mode = SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE))
     end
     return sys
@@ -128,10 +137,38 @@ function tighten_q_limits!(sys::PSY.System, α::Float64)
 end
 
 # ---------- runs ----------
+# Every static load kind has its own power fields, so each kind has its own getter and setter.
+const _STANDARD_LOAD_KINDS = Union{PSY.StandardLoad, PSY.InterruptibleStandardLoad}
+
+load_powers(l::PSY.StaticLoad) =
+    (PSY.get_active_power(l, u"SU"), PSY.get_reactive_power(l, u"SU"))
+load_powers(l::_STANDARD_LOAD_KINDS) = (
+    PSY.get_constant_active_power(l, u"SU"), PSY.get_constant_reactive_power(l, u"SU"),
+    PSY.get_impedance_active_power(l, u"SU"), PSY.get_impedance_reactive_power(l, u"SU"),
+    PSY.get_current_active_power(l, u"SU"), PSY.get_current_reactive_power(l, u"SU"),
+)
+
+function set_load_powers!(l::PSY.StaticLoad, v, factor::Float64)
+    PSY.set_active_power!(l, v[1] * factor * u"SU")
+    PSY.set_reactive_power!(l, v[2] * factor * u"SU")
+    return
+end
+
+function set_load_powers!(l::_STANDARD_LOAD_KINDS, v, factor::Float64)
+    PSY.set_constant_active_power!(l, v[1] * factor * u"SU")
+    PSY.set_constant_reactive_power!(l, v[2] * factor * u"SU")
+    PSY.set_impedance_active_power!(l, v[3] * factor * u"SU")
+    PSY.set_impedance_reactive_power!(l, v[4] * factor * u"SU")
+    PSY.set_current_active_power!(l, v[5] * factor * u"SU")
+    PSY.set_current_reactive_power!(l, v[6] * factor * u"SU")
+    return
+end
+
+load_base(sys::PSY.System) = [(l, load_powers(l)) for l in PSY.get_components(PSY.StaticLoad, sys)]
+
 function scale_loads!(sys::PSY.System, base, factor::Float64)
-    for (load, (p, q)) in base
-        PSY.set_active_power!(load, p * factor * u"SU")
-        PSY.set_reactive_power!(load, q * factor * u"SU")
+    for (load, powers) in base
+        set_load_powers!(load, powers, factor)
     end
     return
 end
@@ -163,15 +200,14 @@ numeric_refactors, sensitivity_refactors, factorizations, sensitivity_solves, re
 and `wall_ms` are medians over `reps`; `ok` is `true` when every rep converged. Each rep scales
 the loads by ±1% so a warm start does not converge in 0 iterations.
 """
-function run_suite(; cases = CASE_KEYS, configs = first.(SUITE_CONFIGS), alphas = (1.0,), reps = 5)
+function run_suite(; cases = CASE_KEYS, configs = DEFAULT_CONFIGS, alphas = (1.0,), reps = 5)
     rows = NamedTuple[]
     for key in cases
         base_sys = build_case(String(key))
         for α in alphas
             sys = deepcopy(base_sys)
             isone(α) || tighten_q_limits!(sys, Float64(α))
-            base = [(l, (PSY.get_active_power(l, u"SU"), PSY.get_reactive_power(l, u"SU")))
-                    for l in PSY.get_components(PSY.PowerLoad, sys)]
+            base = load_base(sys)
             extra = if needs_bustype_fix(String(key))
                 case_kwargs(String(key), Val(true))
             else
@@ -208,6 +244,294 @@ function run_suite(; cases = CASE_KEYS, configs = first.(SUITE_CONFIGS), alphas 
             end
         end
     end
+    return rows
+end
+
+# ---------- generator Q-limit study ----------
+const STUDY_CASES = (
+    "matpower_ACTIVSg10k_sys", "Base_Eastern_Interconnect_515GW",
+    "psse_ACTIVSg2000_sys", "issue562",
+)
+const STUDY_CONFIGS = (
+    ("plain", (;)),
+    ("qlim", (; check_reactive_power_limits = true)),
+    ("cont+qlim",
+        (; device_control = PF.ContinuousControl(), check_reactive_power_limits = true)),
+)
+
+has_devices(key::String) = key in (
+    "ieee14_controlled", "issue562", "psse_ACTIVSg2000_sys", "Base_Eastern_Interconnect_515GW",
+)
+runs_config(key::String, label::String) = has_devices(key) || !startswith(label, "cont")
+
+# issue562 runs at 1.0 p.u.: the 1.5 p.u. variant does not converge before the epsilon continuation.
+build_study_case(key::String) = build_study_case(Val(Symbol(key)), key)
+build_study_case(::Val{:issue562}, ::String) = build_issue562(1.0)
+build_study_case(::Val, key::String) = build_case(key)
+
+"Jacobian of the final state of `data`, rebuilt so that it never lags the solve."
+function _final_jacobian(data, ts)
+    residual = PF.ACPowerFlowResidual(data, ts)
+    residual(data, PF.calculate_x0(data, ts), ts)
+    J = PF.ACPowerFlowJacobian(data, residual, ts)
+    J(data, ts)
+    return J.Jv
+end
+
+"Fill statistics `(factor_nnz, factor_flops)` of one fresh KLU factorization of `Jv`."
+function _factor_fill(Jv)
+    c = PNM.KLULinSolveCache(Jv; snapshot_values = false, check_pattern = false)
+    PNM.full_factor!(c, Jv)
+    st = PNM.KLUWrapper._factor_stats(c)
+    finalize(c)
+    return (; factor_nnz = st.lnz + st.unz + st.nzoff, factor_flops = st.flops)
+end
+
+"Buses with a Q range that sit at a limit. Buses without generators have the range (0, 0)."
+function _count_q_binding(data)
+    n = 0
+    for ix in axes(data.bus_type, 1)
+        q_min, q_max = data.bus_reactive_power_bounds[ix, 1]
+        q = data.bus_reactive_power_injections[ix, 1]
+        q_max - q_min > 2 * PF.BOUNDS_TOLERANCE || continue
+        at_min = isfinite(q_min) && abs(q - q_min) <= PF.BOUNDS_TOLERANCE
+        at_max = isfinite(q_max) && abs(q - q_max) <= PF.BOUNDS_TOLERANCE
+        n += Int(at_min || at_max)
+    end
+    return n
+end
+
+function _study_data(sys, kw)
+    pf = PF.ACPolarPowerFlow{PF.NewtonRaphsonACPowerFlow}(; kw...)
+    return PF.PowerFlowData(pf, sys)
+end
+
+function _first_run(sys, kw)
+    data = _study_data(sys, kw)
+    ok = PF.solve_power_flow!(data)
+    num = PF.get_control_numeric_refactor_count(data)
+    sens = PF.get_control_sensitivity_refactor_count(data)
+    fill = if ok
+        Jv = _final_jacobian(data, 1)
+        merge((; jac_nnz = nnz(Jv)), _factor_fill(Jv))
+    else
+        (; jac_nnz = 0, factor_nnz = 0, factor_flops = 0)
+    end
+    return merge(
+        (;
+            ok, q_binding = _count_q_binding(data),
+            outer_rounds = PF.get_q_limit_round_count(data, 1),
+            inner_solves = PF.get_control_inner_solve_count(data),
+            nr_iterations = sum(data.iterations),
+            numeric_refactors = num, sensitivity_refactors = sens, factorizations = num + sens,
+            repivots = PF.get_control_repivot_count(data),
+        ),
+        fill,
+    )
+end
+
+function _timed_run(sys, kw)
+    data = _study_data(sys, kw)
+    wall = @elapsed ok = PF.solve_power_flow!(data)
+    return (; wall_ms = 1e3 * wall, ok)
+end
+
+const STUDY_COLUMNS = (
+    :case, :scale, :alpha, :config, :ok, :q_binding, :outer_rounds, :inner_solves,
+    :nr_iterations, :numeric_refactors, :sensitivity_refactors, :factorizations, :repivots,
+    :jac_nnz, :factor_nnz, :factor_flops, :timed_failed, :wall_ms,
+)
+
+function write_study_markdown(path::AbstractString, rows, columns = STUDY_COLUMNS)
+    open(path, "w") do io
+        println(io, "| ", join(columns, " | "), " |")
+        println(io, "|", repeat(" --- |", length(columns)))
+        for r in rows
+            println(io, "| ", join((getfield(r, c) for c in columns), " | "), " |")
+        end
+    end
+    return
+end
+
+"""
+    qlimit_study(; cases, scales = (0.4, 1.0, 1.2), alphas = (1.0, 0.6, 0.3), reps = 5, out = "")
+
+Run the Q-limit outer loop on each case, load scale, Q-limit tightening `alpha` and config. Return one `NamedTuple` per row with the fields `case, scale,
+alpha, config, ok, q_binding, outer_rounds, inner_solves, nr_iterations, numeric_refactors,
+sensitivity_refactors, factorizations, repivots, jac_nnz, factor_nnz, factor_flops, timed_failed, wall_ms`.
+Counts and the fill statistics come from the first run on a fresh `data`; `wall_ms` is the
+median of `reps` runs with ±1% load perturbation. Print the table, and write it as Markdown to
+`out` when `out` is not empty.
+"""
+function qlimit_study(;
+    cases = STUDY_CASES,
+    scales = (0.4, 1.0, 1.2),
+    alphas = (1.0, 0.6, 0.3),
+    reps = 5,
+    out::AbstractString = "",
+)
+    rows = NamedTuple[]
+    for key in cases
+        base_sys = build_study_case(String(key))
+        for α in alphas
+            sys = deepcopy(base_sys)
+            isone(α) || tighten_q_limits!(sys, Float64(α))
+            base = load_base(sys)
+            extra = if needs_bustype_fix(String(key))
+                case_kwargs(String(key), Val(true))
+            else
+                case_kwargs(String(key))
+            end
+            for scale in scales, (label, kw0) in STUDY_CONFIGS
+                runs_config(String(key), label) || continue
+                kw = merge(kw0, extra)
+                rng = Random.MersenneTwister(1234)
+                row = with_logger(QUIET) do
+                    scale_loads!(sys, base, Float64(scale))
+                    first = _first_run(sys, kw)
+                    timed = [begin
+                        scale_loads!(sys, base,
+                            Float64(scale) * (1 + 0.01 * (2 * rand(rng) - 1)))
+                        _timed_run(sys, kw)
+                    end for _ in 1:reps]
+                    merge(
+                        (; case = String(key), scale = Float64(scale), alpha = Float64(α),
+                            config = label),
+                        first,
+                        (; timed_failed = count(t -> !t.ok, timed),
+                            wall_ms = median(t.wall_ms for t in timed)),
+                    )
+                end
+                push!(rows, row)
+                @printf("%-32s s=%.1f a=%.1f %-15s ok=%-5s qbind=%5d rounds=%3d NRit=%5d fact=%5d jac=%8d lu=%9d flops=%12.4g wall=%9.1f ms\n",
+                    row.case, row.scale, row.alpha, row.config, row.ok, row.q_binding,
+                    row.outer_rounds, row.nr_iterations, row.factorizations, row.jac_nnz,
+                    row.factor_nnz, Float64(row.factor_flops), row.wall_ms)
+                flush(stdout)
+            end
+        end
+    end
+    isempty(out) || write_study_markdown(out, rows)
+    return rows
+end
+
+# ---------- kernel bake-off ----------
+const BAKEOFF_CASES = (
+    "ieee14_controlled", "issue562", "psse_ACTIVSg2000_sys",
+    "pti_modified_case25_v35_sys", "psse_14_tap_correction_test_system",
+)
+const BAKEOFF_KERNELS = (
+    ("smoothed", PF.SmoothedBoxMCP()),
+    ("semismooth", PF.SemismoothBoxMCP()),
+)
+const BAKEOFF_SOLVERS = (
+    ("NR", PF.NewtonRaphsonACPowerFlow),
+    ("TR", PF.TrustRegionACPowerFlow),
+)
+const BAKEOFF_FORMULATIONS = (
+    ("polar", PF.ACPolarPowerFlow),
+    ("rectangular", PF.ACRectangularPowerFlow),
+    ("mixed", PF.ACMixedPowerFlow),
+)
+const BAKEOFF_COLUMNS = (
+    :case, :kernel, :solver, :formulation, :ok, :nr_iterations, :numeric_refactors,
+    :sensitivity_refactors, :factorizations, :repivots, :lean_rejects, :kkt_violations,
+    :fallback_ran, :timed_failed, :wall_ms,
+)
+
+# Same test as `control_residual_violations` in `test/test_utils/common.jl`.
+function kkt_violations(data, ts::Int, tol::Float64)
+    n = 0
+    for r in PF._kkt_rows(data, ts)
+        res = PF.eval_control_row(PF.SemismoothBoxMCP(), r.u, r.y, r.y_lo,
+            r.y_hi, r.u_lo, r.u_hi, r.u0, r.κ, 0.0)[1]
+        n += Int(abs(res) > tol * max(1.0, abs(r.κ)))
+    end
+    return n
+end
+
+function _bakeoff_params(kw0, extra, kernel)
+    return merge(kw0, extra, (; solution_parameters = PF.SolutionParameters(; control_kernel = kernel)))
+end
+
+function _bakeoff_first_run(F, S, sys, kw)
+    pf = F{S}(; kw...)
+    data = PF.PowerFlowData(pf, sys)
+    ok = PF.solve_power_flow!(data)
+    num = PF.get_control_numeric_refactor_count(data)
+    sens = PF.get_control_sensitivity_refactor_count(data)
+    return (;
+        ok, nr_iterations = sum(data.iterations),
+        numeric_refactors = num, sensitivity_refactors = sens, factorizations = num + sens,
+        repivots = PF.get_control_repivot_count(data),
+        lean_rejects = PF._lean_counts(data).rejects,
+        kkt_violations = kkt_violations(data, 1, PF.get_solution_parameters(pf).tol),
+        fallback_ran = any(>(0), data.inner_control.epsilon_continuations),
+    )
+end
+
+function _bakeoff_timed_run(F, S, sys, kw)
+    data = PF.PowerFlowData(F{S}(; kw...), sys)
+    wall = @elapsed ok = PF.solve_power_flow!(data)
+    return (; wall_ms = 1e3 * wall, ok)
+end
+
+"""
+    kernel_bakeoff(; cases = BAKEOFF_CASES, reps = 5, out = "")
+
+Run the `cont+qlim` config of `run_suite` on each case for each kernel, solver (NR, TR, LM) and
+formulation (polar, rectangular, mixed). Return one `NamedTuple` per row with the fields
+`case, kernel, solver, formulation, ok, nr_iterations, numeric_refactors,
+sensitivity_refactors, factorizations, repivots, lean_rejects, kkt_violations, fallback_ran,
+wall_ms`. Counts come from the first run on a fresh `data`; `wall_ms`
+is the median of `reps` runs with ±1% load perturbation. Print the table, and write it as Markdown to
+`out` when `out` is not empty.
+"""
+function kernel_bakeoff(;
+    cases = BAKEOFF_CASES,
+    reps = 5,
+    out::AbstractString = "",
+)
+    kw0 = only(kw for (label, kw) in SUITE_CONFIGS if label == "cont+qlim")
+    rows = NamedTuple[]
+    for key in cases
+        sys = build_study_case(String(key))
+        base = load_base(sys)
+        extra = if needs_bustype_fix(String(key))
+            case_kwargs(String(key), Val(true))
+        else
+            case_kwargs(String(key))
+        end
+        for (kernel_label, kernel) in BAKEOFF_KERNELS,
+            (solver_label, S) in BAKEOFF_SOLVERS,
+            (form_label, F) in BAKEOFF_FORMULATIONS
+
+            kw = _bakeoff_params(kw0, extra, kernel)
+            rng = Random.MersenneTwister(1234)
+            row = with_logger(QUIET) do
+                scale_loads!(sys, base, 1.0)
+                first = _bakeoff_first_run(F, S, sys, kw)
+                timed = [begin
+                    scale_loads!(sys, base, 1 + 0.01 * (2 * rand(rng) - 1))
+                    _bakeoff_timed_run(F, S, sys, kw)
+                end for _ in 1:reps]
+                merge(
+                    (; case = String(key), kernel = kernel_label, solver = solver_label,
+                        formulation = form_label),
+                    first,
+                    (; timed_failed = count(t -> !t.ok, timed),
+                        wall_ms = median(t.wall_ms for t in timed)),
+                )
+            end
+            push!(rows, row)
+            @printf("%-32s %-10s %-2s %-11s ok=%-5s NRit=%5d fact=%5d repiv=%3d lrej=%3d kkt=%2d fb=%-5s tfail=%d wall=%9.1f ms\n",
+                row.case, row.kernel, row.solver, row.formulation, row.ok, row.nr_iterations,
+                row.factorizations, row.repivots, row.lean_rejects, row.kkt_violations,
+                row.fallback_ran, row.timed_failed, row.wall_ms)
+            flush(stdout)
+        end
+    end
+    isempty(out) || write_study_markdown(out, rows, BAKEOFF_COLUMNS)
     return rows
 end
 
@@ -248,5 +572,13 @@ end
 haskey(ENV, "SELF_CHECK") && self_check()
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    run_suite()
+    if isempty(ARGS)
+        run_suite()
+    elseif first(ARGS) == "qlimit" && length(ARGS) == 2
+        qlimit_study(; out = ARGS[2])
+    elseif first(ARGS) == "bakeoff" && length(ARGS) == 2
+        kernel_bakeoff(; out = ARGS[2])
+    else
+        error("usage: control_case_suite.jl [qlimit|bakeoff <out.md>]; got $(join(ARGS, " "))")
+    end
 end

@@ -935,7 +935,7 @@ end
 function _solve_shunt_single_ts_at_step(t::Int)
     return _solve_single_ts_at_step(
         _make_multiperiod_shunt_system_with_baseline(),
-        ACPowerFlow{NewtonRaphsonACPowerFlow}(; control_discrete_devices = true),
+        ACPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl()),
         t,
     )
 end
@@ -943,7 +943,7 @@ end
 """Build a 3-bus system (REF—PV—PQ) combining both control mechanisms: a PV-bus generator
 with TIGHT reactive limits (so heavier steps force a PV→PQ Q-limit switch) and a
 CONTINUOUS_VOLTAGE `SwitchedAdmittance` regulating the PQ bus. Exercises
-`control_discrete_devices = true` together with `check_reactive_power_limits = true` in a
+`device_control = PF.DiscreteControl()` together with `check_reactive_power_limits = true` in a
 multiperiod solve."""
 function _make_multiperiod_qlimit_shunt_system()
     sys = System(100.0)
@@ -961,13 +961,13 @@ function _make_multiperiod_qlimit_shunt_system()
 end
 
 """`_solve_single_ts_at_step` for `_make_multiperiod_qlimit_shunt_system` with BOTH
-`control_discrete_devices` and `check_reactive_power_limits` — the parity oracle for the
+`device_control` and `check_reactive_power_limits` — the parity oracle for the
 combined-mode multiperiod test."""
 function _solve_qlimit_shunt_single_ts_at_step(t::Int)
     return _solve_single_ts_at_step(
         _make_multiperiod_qlimit_shunt_system(),
         ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-            control_discrete_devices = true, check_reactive_power_limits = true),
+            device_control = PF.DiscreteControl(), check_reactive_power_limits = true),
         t,
     )
 end
@@ -1169,11 +1169,12 @@ function _add_facts_shunt!(
     bus_number::Int;
     voltage_setpoint::Float64 = 1.0,
     max_shunt_current::Float64 = 100.0,
+    name::String = "facts_$bus_number",
 )
     b = get_bus(sys, bus_number)
     PSY.set_voltage_setpoint!(b, voltage_setpoint)
     facts = FACTSControlDevice(;
-        name = "facts_$bus_number",
+        name = name,
         available = true,
         bus = b,
         control_mode = PSY.FACTSOperationModes.NML,
@@ -1870,4 +1871,17 @@ function _without_lean(f)
     finally
         PF._USE_LEAN_LU[] = true
     end
+end
+
+"""Names of the control rows whose exact kernel residual is above `tol` or not finite at the final state."""
+function control_residual_violations(data, ts::Int; tol::Float64)
+    out = String[]
+    for r in PF._kkt_rows(data, ts)
+        res = PF.eval_control_row(PF.SemismoothBoxMCP(), r.u, r.y, r.y_lo,
+            r.y_hi, r.u_lo, r.u_hi, r.u0, r.κ, 0.0)[1]
+        if !(abs(res) <= tol)
+            push!(out, r.name)
+        end
+    end
+    return out
 end

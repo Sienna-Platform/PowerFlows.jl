@@ -484,7 +484,10 @@ end
     sys = _make_tap_shunt_system()
     sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
     data =
-        PowerFlowData(ACPowerFlow(; control_discrete_devices = true, time_steps = 2), sys)
+        PowerFlowData(
+            ACPowerFlow(; device_control = PF.DiscreteControl(), time_steps = 2),
+            sys,
+        )
     set = PF.get_controlled_devices(data)
     @test length(set.shunts) == 1
     @test set.shunt_current[1, :] == [0.0, 0.0]
@@ -498,7 +501,7 @@ end
         sys = _make_tap_shunt_system()
         sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
         PSY.set_voltage_limits!(sa, (min = 1.03, max = 1.03))
-        pf = ACPowerFlow(; control_discrete_devices = true, time_steps = 2)
+        pf = ACPowerFlow(; device_control = PF.DiscreteControl(), time_steps = 2)
         return (sys, sa, PowerFlowData(pf, sys))
     end
     function rewrite_all!(data, sys)
@@ -532,7 +535,10 @@ end
     sys = _make_tap_shunt_system()
     sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
     data =
-        PowerFlowData(ACPowerFlow(; control_discrete_devices = true, time_steps = 2), sys)
+        PowerFlowData(
+            ACPowerFlow(; device_control = PF.DiscreteControl(), time_steps = 2),
+            sys,
+        )
     set = PF.get_controlled_devices(data)
     PF.clear_injection_data!(data)
     # One block of 4 steps of 0.05 p.u. 0.1 is on the grid, 0.12 is not.
@@ -614,7 +620,7 @@ end
     @test data.bus_active_power_withdrawals ≈ expected
 end
 
-@testset "the reactive power of a FACTS device adds nothing" begin
+@testset "the reactive power of a FACTS device is a withdrawal only under LockedControl" begin
     sys = _build_zip_2bus_system()
     facts = PSY.FACTSControlDevice(;
         name = "facts_1",
@@ -627,8 +633,17 @@ end
     data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
     PF.clear_injection_data!(data)
     PF.add_reactive_power!(data, facts, [0.1, 0.2])
+    ix = PF.get_bus_lookup(data)[PSY.get_number(PSY.get_bus(facts))]
     @test iszero(data.bus_reactive_power_injections)
+    @test data.bus_reactive_power_withdrawals[ix, :] == -[0.1, 0.2]
     @test_throws DimensionMismatch PF.add_reactive_power!(data, facts, [0.1])
+    PSY.set_voltage_setpoint!(PSY.get_bus(facts), 1.0)
+    data = PowerFlowData(
+        ACPowerFlow(; time_steps = 2, device_control = PF.DiscreteControl()), sys)
+    PF.clear_injection_data!(data)
+    PF.add_reactive_power!(data, facts, [0.1, 0.2])
+    @test iszero(data.bus_reactive_power_injections)
+    @test iszero(data.bus_reactive_power_withdrawals[ix, :])
 end
 
 # ---- pump withdrawal ----

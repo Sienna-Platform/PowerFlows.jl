@@ -254,7 +254,7 @@ end
 
 @testset "load_outputs! rejects injections for data with controlled susceptance" begin
     sys = _make_tap_shunt_system()
-    pf = ACPowerFlow(; control_discrete_devices = true)
+    pf = ACPowerFlow(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
     @test !isempty(PF.get_controlled_devices(data).shunts)
     solve_power_flow!(data)

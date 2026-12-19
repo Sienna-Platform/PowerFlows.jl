@@ -1,6 +1,12 @@
 module PowerFlows
 
 export solve_power_flow
+export DeviceControlMode
+export LockedControl
+export ContinuousControl
+export DiscreteControl
+export BandEdge
+export BandMidpoint
 export DCPowerFlow
 export NewtonRaphsonACPowerFlow
 export TrustRegionACPowerFlow
@@ -74,6 +80,7 @@ import LineSearches: BackTracking, LineSearchException
 
 include("definitions.jl")
 include("linear_solver_backend.jl")
+include("inner_control/control_types.jl")
 include("solution_parameters.jl")
 # `AreaInterchangeData` must be defined before `power_flow_types.jl` references it in
 # `ACJacobianStructureCache`; the rest of the `area_interchange/` family has its own
@@ -87,6 +94,7 @@ include("lcc_parameters.jl")
 include("vsc_parameters.jl")
 include("discrete_control/controlled_devices.jl")
 include("discrete_control/control_metadata.jl")
+include("inner_control/control_rows.jl")
 include("discrete_control/control_continuation.jl")
 include("area_interchange/tie_set.jl")
 include("PowerFlowData.jl")
@@ -112,6 +120,11 @@ include("mixed_cpb_setup.jl")
 include("mixed_cpb_power_flow_residual.jl")
 include("mixed_cpb_power_flow_jacobian.jl")
 include("discrete_control/control_sensitivity.jl")
+include("inner_control/kernels.jl")
+include("inner_control/polar_terms.jl")
+include("inner_control/control_table.jl")
+include("inner_control/epsilon_continuation.jl")
+include("inner_control/rect_mixed_terms.jl")
 include("solve_ac_power_flow.jl")
 include("residual_condition_diagnostics.jl")
 include("power_flow_setup.jl")

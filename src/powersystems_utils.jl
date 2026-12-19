@@ -213,7 +213,7 @@ function _switched_shunt_notes(sys::System)
     return Dict(
         bus_no =>
             "The bus has no enabled voltage control device. Switched shunt(s) $(join(shunts, ", ")) " *
-            "regulate only when control_discrete_devices = true and the shunt regulates voltage."
+            "regulate only when device_control is not LockedControl() and the shunt regulates voltage."
         for (bus_no, shunts) in names
     )
 end

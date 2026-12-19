@@ -62,6 +62,9 @@ function _get_converter_injections!(
     return
 end
 
+_enrolled_facts_names(::Nothing) = Set{String}()
+_enrolled_facts_names(set::ControlledDeviceSet) = Set{String}(d.name for d in set.facts)
+
 function _has_finite_headroom(::PSY.Source, range_k::Float64)
     return isfinite(range_k)
 end
@@ -261,6 +264,7 @@ function _get_withdrawals!(
     reverse_bus_search_map::Dict{Int, Int},
     removed_buses::Set{Int},
     sys::PSY.System,
+    controlled_devices::Union{Nothing, ControlledDeviceSet} = nothing,
 )
     # constant power withdrawals
     for l in PSY.get_available_components(PSY.StaticInjection, sys)
@@ -553,7 +557,7 @@ function _initialize_bus_data!(
     forced_PV = must_be_PV(sys)
     possible_PV = can_be_PV(sys)
     regulated_PV, unmatched_regulators =
-        _find_voltage_regulators(sys, get_control_discrete_devices(pf))
+        _find_voltage_regulators(sys, _controls_devices(get_device_control(pf)))
     shunt_notes = _switched_shunt_notes(sys)
     bus_numbers = PSY.get_bus_numbers(sys)
     temp_bus_types = Dict{Int, PSY.ACBusTypes.Value}()

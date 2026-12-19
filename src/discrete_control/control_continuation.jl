@@ -1075,10 +1075,11 @@ function _restore_devices!(
     return
 end
 
-function _control_continuation!(
+function _legacy_continuous_solve!(
     pf,
     data,
     ts::Int;
+    snap::Bool,
     kwargs...,
 )::Bool
     set = data.controlled_devices::ControlledDeviceSet
@@ -1092,14 +1093,14 @@ function _control_continuation!(
     scratch = _snapshot_state(data, ts)
     first_ok = _ctrl_solve!(pf, data, ts; with_q...)
     if first_ok && !_colocated_shunt_flipped(data, set, ts)
-        ok = _regulate_devices!(pf, data, set, ts, scratch; with_q...)
+        ok = _regulate_devices!(pf, data, set, ts, scratch; snap, with_q...)
         # A move of a remote device can flip a shunt's PV bus during regulation. Run the
         # back-off sequence once.
         if ok && _colocated_shunt_flipped(data, set, ts)
             kept = _snapshot_state(data, ts)
             kept_devices = _snapshot_devices(set)
             ok = _regulate_with_back_off!(
-                pf, data, set, ts, pre, scratch, with_q, without_q)
+                pf, data, set, ts, pre, scratch, with_q, without_q; snap)
             if !ok
                 @warn "discrete control: the back-off retry failed at time step $ts; \
                     keeping the first converged regulation"
@@ -1118,21 +1119,22 @@ function _control_continuation!(
             again with them"
         kept = _snapshot_state(data, ts)
         kept_devices = _snapshot_devices(set)
-        ok = _regulate_with_back_off!(pf, data, set, ts, pre, scratch, with_q, without_q)
+        ok = _regulate_with_back_off!(
+            pf, data, set, ts, pre, scratch, with_q, without_q; snap)
         if first_ok && !ok
             @warn "discrete control: the back-off path failed at time step $ts; regulating \
                 from the first converged state"
             _restore_devices!(set, data, ts, kept_devices)
             _restore_state!(data, ts, kept)
-            ok = _regulate_devices!(pf, data, set, ts, scratch; with_q...)
+            ok = _regulate_devices!(pf, data, set, ts, scratch; snap, with_q...)
         end
     else
         return false
     end
     # Classify each FACTS endpoint against its voltage-dependent bound and setpoint (`saturated`
     # reported by `get_controlled_device_results` and written back to PSY). The voltage is the
-    # final one from `snap_and_restore!`, but `b_lim` and `current` come from the last
-    # regulation pass, before the snap. The snap solve can move voltage after that pass, so the
+    # final one from `snap_and_restore!`, or from the last continuous solve when `snap` is
+    # false. `b_lim` and `current` come from the last regulation pass, before the snap. The snap solve can move voltage after that pass, so the
     # bound can be slightly stale. A failed solve leaves no valid voltage, so its devices are
     # not saturated.
     for d in set.facts
@@ -1161,17 +1163,18 @@ end
 bus, then regulate with the Q limits. Returns whether the last regulation converged."""
 function _regulate_with_back_off!(
     pf, data, set::ControlledDeviceSet, ts::Int, pre::ControlStateSnapshot,
-    scratch::ControlStateSnapshot, with_q::NamedTuple, without_q::NamedTuple,
+    scratch::ControlStateSnapshot, with_q::NamedTuple, without_q::NamedTuple;
+    snap::Bool,
 )::Bool
     _restore_state!(data, ts, pre)
     ok =
         _ctrl_solve!(pf, data, ts; without_q...) &&
-        _regulate_devices!(pf, data, set, ts, scratch; without_q...)
+        _regulate_devices!(pf, data, set, ts, scratch; snap, without_q...)
     if ok
         _back_off_colocated_shunts!(data, set, ts)
         ok =
             _ctrl_solve!(pf, data, ts; with_q...) &&
-            _regulate_devices!(pf, data, set, ts, scratch; with_q...)
+            _regulate_devices!(pf, data, set, ts, scratch; snap, with_q...)
     end
     return ok
 end
@@ -1205,8 +1208,9 @@ function _back_off_colocated_shunts!(data, set::ControlledDeviceSet, ts::Int)
     return
 end
 
-"""Run the steepness continuation and the snap/restore from a converged state. Returns
-whether the final snapped solve converged. `scratch_snap` is overwritten: every use captures
+"""Run the steepness continuation from a converged state. When `snap` is true, also run the
+snap/restore. Returns whether the final solve converged: the snapped one when `snap` is true,
+else the last continuous one. `scratch_snap` is overwritten: every use captures
 the state before reading it."""
 function _regulate_devices!(
     pf,
@@ -1214,6 +1218,7 @@ function _regulate_devices!(
     set::ControlledDeviceSet,
     ts::Int,
     scratch_snap::ControlStateSnapshot;
+    snap::Bool,
     kwargs...,
 )::Bool
     offs = GroupOffsets(set)
@@ -1341,7 +1346,24 @@ function _regulate_devices!(
             MAX_CONTROL_PASSES_PER_STAGE=$(MAX_CONTROL_PASSES_PER_STAGE) passes \
             (S=$S); regulation may be loose at time step $ts"
     end
+    if !snap
+        _ctrl_solve!(pf, data, ts; kwargs...) || return false
+        return _enforce_facts_limits!(pf, data, set, ts; kwargs...)
+    end
     return snap_and_restore!(pf, data, set, ts, dVdp, offs; kwargs...)
+end
+
+"""Solve the AC power flow with the device-control mode `mode`."""
+function _run_device_control!(::LockedControl, pf, data, ts::Int; kwargs...)::Bool
+    return _solve_with_q_limits!(pf, data, ts; kwargs...)
+end
+
+function _run_device_control!(::ContinuousControl, pf, data, ts::Int; kwargs...)::Bool
+    return _legacy_continuous_solve!(pf, data, ts; snap = false, kwargs...)
+end
+
+function _run_device_control!(::DiscreteControl, pf, data, ts::Int; kwargs...)::Bool
+    return _legacy_continuous_solve!(pf, data, ts; snap = true, kwargs...)
 end
 
 function _has_discrete_device(set::ControlledDeviceSet)
