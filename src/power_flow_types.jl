@@ -420,16 +420,26 @@ _default_max_iterations(::Type{GeneralizedAdmittanceACPowerFlow}) = DEFAULT_GA_M
 _validate_solver_specific_settings(::Type{<:ACPowerFlowSolverType}, ::SolutionParameters,
     ::Any, ::Bool) = nothing
 
-function _validate_solver_specific_settings(::Type{GeneralizedAdmittanceACPowerFlow},
-    params::SolutionParameters, generator_slack_participation_factors,
-    distribute_slack_proportional_to_headroom::Bool)
-    if params.check_reactive_power_limits
+_solver_type(::AbstractACPowerFlow{S}) where {S <: ACPowerFlowSolverType} = S
+
+_validate_q_limits_supported(::Type{<:ACPowerFlowSolverType}, ::Bool) = nothing
+
+function _validate_q_limits_supported(::Type{GeneralizedAdmittanceACPowerFlow}, check::Bool)
+    if check
         throw(
             ArgumentError(
                 "GeneralizedAdmittanceACPowerFlow does not support check_reactive_power_limits=true " *
                 "yet."),
         )
     end
+    return
+end
+
+function _validate_solver_specific_settings(::Type{GeneralizedAdmittanceACPowerFlow},
+    params::SolutionParameters, generator_slack_participation_factors,
+    distribute_slack_proportional_to_headroom::Bool)
+    _validate_q_limits_supported(
+        GeneralizedAdmittanceACPowerFlow, params.check_reactive_power_limits)
     if !isnothing(generator_slack_participation_factors) ||
        distribute_slack_proportional_to_headroom
         throw(

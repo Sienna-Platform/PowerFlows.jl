@@ -133,9 +133,9 @@ function run_size(K::Int; reps::Int = 3, seed::Int = 1)
                 "No controlled device moved for K = $K feeders with band \
                  ($BAND_LO, $BAND_HI).")
             push!(moved, n_moved)
-            push!(inner, PF.get_control_inner_solve_count(data))
-            push!(symb, PF.get_control_symbolic_factor_count(data))
-            push!(numf, PF.get_control_numeric_refactor_count(data))
+            push!(inner, PF.get_inner_solve_count(data))
+            push!(symb, PF.get_symbolic_factor_count(data))
+            push!(numf, PF.get_numeric_refactor_count(data))
         end
     end
     return (; K, N = 2K, B = 1 + 2K,

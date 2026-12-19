@@ -548,7 +548,7 @@ end
             1e-8
         @test only(d.current for d in data.controlled_devices.facts) ≈ 0.2252536235 atol =
             1e-8
-        @test PF.get_control_numeric_refactor_count(data) <= 8
+        @test PF.get_numeric_refactor_count(data) <= 8
         @test !isempty(PF._kkt_rows(data, 1))
         @test isempty(_control_root_violations(pf, data, 1))
     end
@@ -575,7 +575,7 @@ end
         )
         @test PF.solve_power_flow!(data)
         @test PF.get_q_limit_round_count(data, 1) >= 1
-        @test iszero(PF.get_control_repivot_count(data))
+        @test iszero(PF.get_repivot_count(data))
         @test only(d.current for d in data.controlled_devices.shunts) ≈ 0.34209309005 atol =
             1e-9
     end

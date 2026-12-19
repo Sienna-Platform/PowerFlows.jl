@@ -241,7 +241,7 @@ end
     pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
-    @test PowerFlows.get_control_symbolic_factor_count(data) == 1
+    @test PowerFlows.get_symbolic_factor_count(data) == 1
 end
 
 @testset "NR cache reuse: rectangular/mixed formulations reuse the linear-solver cache" begin

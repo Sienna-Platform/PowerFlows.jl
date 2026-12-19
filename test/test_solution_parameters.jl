@@ -138,3 +138,23 @@ end
         @test PF.get_solution_parameters(pf).q_limit_violation === PF.StrictViolation()
     end
 end
+
+@testset "solve_power_flow! rejects construction-only keywords" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PF.PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+    for (k, v) in (
+        :dc_warm_start => false,
+        :device_control => PF.DiscreteControl(),
+        :control_kernel => PF.SemismoothBoxMCP(),
+        :band_target => PF.BandMidpoint(),
+        :net_interchange_control => true,
+        :interchange_tolerance => 1e-3,
+        :tie_definition => PF.LinesOnly(),
+        :model_dc_network => false,
+        :n_threads => 2,
+        :threads => 2,
+    )
+        @test_throws ArgumentError PF.solve_power_flow!(data; k => v)
+    end
+    @test PF.solve_power_flow!(data; q_limit_violation = PF.StrictViolation())
+end

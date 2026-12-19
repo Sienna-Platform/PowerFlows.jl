@@ -1007,3 +1007,73 @@ end
     @test x[2 * bus_lookup[3] - 1] ≈ (1.02 + 1.04) / 2
     @test x[2 * bus_lookup[5] - 1] ≈ 1.06
 end
+
+function _collapsing_14_bus_data(pf)
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(pf, sys)
+    data.bus_active_power_withdrawals .*= 20.0
+    data.bus_reactive_power_withdrawals .*= 20.0
+    return data
+end
+
+@testset "Smallest singular value warning on non-convergence" begin
+    for solver in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow),
+        formulation in (ACPolarPowerFlow, ACRectangularPowerFlow, ACMixedPowerFlow)
+
+        pf = formulation{solver}()
+        data = _collapsing_14_bus_data(pf)
+        @test_logs (:warn, r"sigma.*Weakest bus: \d+.*voltage collapse") match_mode = :any min_level =
+            Logging.Warn @test !solve_power_flow!(data; maxIterations = 30)
+    end
+
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}()
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(pf, sys)
+    @test_logs min_level = Logging.Warn @test solve_power_flow!(data)
+
+    # Newton converges but the band check fails: no sigma warning.
+    rect = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}()
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(rect, sys)
+    @test solve_power_flow!(data)
+    pq = data.bus_type[:, 1] .== PSY.ACBusTypes.PQ
+    band = (min = minimum(data.bus_magnitude[pq, 1]) + 1e-3, max = 1.5)
+    data = PowerFlowData(rect, sys)
+    logs = Test.collect_test_logs(; min_level = Logging.Warn) do
+        solve_power_flow!(data; vm_validation_range = band)
+    end
+    @test !last(logs)
+    @test any(l -> occursin("non-physical root", string(l.message)), first(logs))
+    @test !any(l -> occursin("sigma", string(l.message)), first(logs))
+
+    pf = ACPolarPowerFlow{FastDecoupledACPowerFlow}()
+    data = _collapsing_14_bus_data(pf)
+    logs = Test.collect_test_logs(; min_level = Logging.Warn) do
+        solve_power_flow!(data; maxIterations = 5)
+    end
+    @test !last(logs)
+    @test !any(l -> occursin("singular", string(l.message)), first(logs))
+    @test !any(l -> occursin("sigma", string(l.message)), first(logs))
+end
+
+@testset "Singular value diagnostic does not abort on non-finite voltages" begin
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}()
+    data = _collapsing_14_bus_data(pf)
+    data.bus_angles[:, 1] .= Inf
+    logs = Test.collect_test_logs(; min_level = Logging.Warn) do
+        PowerFlows._warn_smallest_singular_value(data, 1, "NewtonRaphsonACPowerFlow")
+    end
+    @test any(l -> occursin("not finite", string(l.message)), first(logs))
+    @test !any(l -> occursin("sigma =", string(l.message)), first(logs))
+
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; time_steps = 2), sys)
+    data.bus_active_power_withdrawals[:, 1] .*= 20.0
+    data.bus_reactive_power_withdrawals[:, 1] .*= 20.0
+    converged = Test.collect_test_logs(; min_level = Logging.Warn) do
+        solve_power_flow!(data; maxIterations = 30)
+    end
+    @test !last(converged)
+    @test !data.converged[1]
+    @test data.converged[2]
+end
