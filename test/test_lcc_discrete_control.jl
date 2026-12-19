@@ -327,10 +327,12 @@ end
 
     # Rectangular-CI carries an e/f state internally but still populates `bus_magnitude`, so
     # the physical quantities compare directly.
+    # The two paths take different sensitivity routes, so they agree to the control tolerance
+    # `CONTROL_PARAM_TOL`, not to the solver tolerance.
     @test _parity(
         data_rect.bus_magnitude[:, 1],
         data_polar.bus_magnitude[:, 1];
-        atol = 1e-6,
+        atol = 5e-5,
     )
     @test _parity(
         data_rect.lcc.rectifier.tap[:, 1], data_polar.lcc.rectifier.tap[:, 1]; atol = 1e-6)

@@ -27,6 +27,10 @@ export PowerFlowEvaluationModel
 export PTDFDCPowerFlow
 export vPTDFDCPowerFlow
 export SolutionParameters
+export QLimitViolationPolicy
+export IgnoreViolation
+export WarnViolation
+export StrictViolation
 export TieDefinition
 export LinesOnly
 export LinesAndLoads

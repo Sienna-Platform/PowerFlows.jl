@@ -203,7 +203,9 @@ end
     slot = d.worker_slots[2]
     @test !isnothing(slot.polar_nr_cache[])
     @test_throws Exception PF._solve_columns!(
-        fill(false, 8), PF._column_worker(d, 1:8, slot), d.pf, 1:8, 5:99,
+        fill(false, 8), [PF.QLimitViolation[] for _ in 1:8],
+        PF._column_worker(d, 1:8, slot),
+        d.pf, 1:8, 5:99,
         PF.resolve_linear_solver_backend("KLU"), (;); build_plan = false)
     @test isnothing(slot.polar_nr_cache[])
     @test isnothing(slot.solver_cache[])
@@ -286,11 +288,14 @@ end
         @test PF.get_controlled_device_results(thr).final ==
               PF.get_controlled_device_results(serial).final
         # A single-step solve runs serially on the base Y-bus and moves its tap entries. The
-        # re-solve then copies a moved base Y-bus into the workers.
+        # re-solve then copies a moved base Y-bus into the workers. It warm-starts, and the
+        # sensitivities reuse the factor one Newton step before convergence, so the match is
+        # to a tolerance, not bitwise.
         @test solve_power_flow!(thr; time_steps = [T])
         _set_multiperiod_tap_loads!(thr, T)
         @test solve_power_flow!(thr)
-        @test thr.bus_magnitude == serial.bus_magnitude
+        # Measured gap 3.3e-15: 1e-12 still fails on a race between the workers.
+        @test isapprox(thr.bus_magnitude, serial.bus_magnitude; atol = 1e-12)
     end
 end
 

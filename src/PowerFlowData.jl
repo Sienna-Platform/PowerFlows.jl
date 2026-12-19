@@ -26,6 +26,108 @@ WorkerSlot() = WorkerSlot(
     Base.RefValue{Union{Nothing, AbstractNRCache}}(nothing),
 )
 
+"""Per-time-step solve counts: counts, not wall-clock. Each vector has the time step as its only
+index, so parallel workers write only the entries of their own time steps. See
+[`get_control_inner_solve_count`](@ref) and the other accessors."""
+struct SolveCounters
+    inner_solves::Vector{Int}
+    symbolic_factors::Vector{Int}
+    numeric_refactors::Vector{Int}
+    sensitivity_refactors::Vector{Int}
+    sensitivity_solves::Vector{Int}
+    repivots::Vector{Int}
+end
+function SolveCounters(n_time_steps::Int)
+    return SolveCounters(
+        zeros(Int, n_time_steps), zeros(Int, n_time_steps), zeros(Int, n_time_steps),
+        zeros(Int, n_time_steps), zeros(Int, n_time_steps), zeros(Int, n_time_steps),
+    )
+end
+
+@inline function _count_inner_solve!(data, ts::Int)
+    data.solve_counters.inner_solves[ts] += 1
+    return
+end
+@inline function _count_symbolic_factor!(data, ts::Int)
+    data.solve_counters.symbolic_factors[ts] += 1
+    return
+end
+@inline function _count_numeric_refactor!(data, ts::Int)
+    data.solve_counters.numeric_refactors[ts] += 1
+    return
+end
+@inline function _count_sensitivity_refactor!(data, ts::Int)
+    data.solve_counters.sensitivity_refactors[ts] += 1
+    return
+end
+@inline function _count_sensitivity_solve!(data, ts::Int)
+    data.solve_counters.sensitivity_solves[ts] += 1
+    return
+end
+@inline function _count_repivot!(data, ts::Int)
+    data.solve_counters.repivots[ts] += 1
+    return
+end
+
+@inline function _count_q_limit_round!(data, ts::Int)
+    data.q_limit_rounds[ts] += 1
+    return
+end
+
+"""Number of inner solves of the Q-limit loop in time step `ts`, summed over every
+`_solve_with_q_limits!` call of the latest solve of `ts`. 0 with Q limits off."""
+function get_q_limit_round_count(data, ts::Int)
+    return data.q_limit_rounds[ts]
+end
+
+function _reset_solve_counters!(data, ts::Int)
+    counters = data.solve_counters
+    counters.inner_solves[ts] = 0
+    counters.symbolic_factors[ts] = 0
+    counters.numeric_refactors[ts] = 0
+    counters.sensitivity_refactors[ts] = 0
+    counters.sensitivity_solves[ts] = 0
+    counters.repivots[ts] = 0
+    return
+end
+
+"""Number of inner `_solve_with_q_limits!` calls of the discrete-control continuation: the sum
+over time steps of each step's latest solve. 0 without a continuation."""
+function get_control_inner_solve_count(data)
+    return sum(data.solve_counters.inner_solves)
+end
+
+"""Number of KLU/AA SYMBOLIC factorizations counted: the sum over time steps of each step's
+latest solve. With `PolarNRCache` symbolic reuse this stays O(1) per continuation even as
+`inner_solves` grows. Counts with or without device control."""
+function get_control_symbolic_factor_count(data)
+    return sum(data.solve_counters.symbolic_factors)
+end
+
+"""Number of per-NR-iteration NUMERIC refactorization attempts: the sum over time steps of each
+step's latest solve. Counts with or without device control."""
+function get_control_numeric_refactor_count(data)
+    return sum(data.solve_counters.numeric_refactors)
+end
+
+"""Number of sensitivity-context factorizations: the sum over time steps of each step's latest
+solve. Counts with or without device control."""
+function get_control_sensitivity_refactor_count(data)
+    return sum(data.solve_counters.sensitivity_refactors)
+end
+
+"""Number of sensitivity `solve!` calls: the sum over time steps of each step's latest solve.
+Counts with or without device control."""
+function get_control_sensitivity_solve_count(data)
+    return sum(data.solve_counters.sensitivity_solves)
+end
+
+"""Number of re-pivot attempts in `_set_Δx_nr!`: the sum over time steps of each step's latest
+solve. Each attempt also counts in the numeric refactor count."""
+function get_control_repivot_count(data)
+    return sum(data.solve_counters.repivots)
+end
+
 """
     PowerFlowData{M <: PNM.PowerNetworkMatrix, N <: Union{PNM.PowerNetworkMatrix, Nothing}}
 
@@ -122,6 +224,10 @@ the respective type of power flow evaluations.
         matrix used for the evaluation of either the power flows or bus angles,
         depending on the method considered.
 - `neighbors::Vector{Set{Int}}`: Vector with the sets of adjacent buses.
+- `solve_counters::SolveCounters`: per-time-step counts of solves and factorizations.
+- `q_limit_flipped::Matrix{Bool}`, `q_limit_vset::Matrix{Float64}`: per `[bus, ts]`, the PV buses
+        that the Q-limit check flipped to PQ and their voltage setpoints. `0 × 0` for DC data.
+- `q_limit_rounds::Vector{Int}`: per time step, the number of inner solves of the Q-limit loop.
 """
 struct PowerFlowData{
     T <: PowerFlowEvaluationModel,
@@ -173,6 +279,12 @@ struct PowerFlowData{
     neighbors::Vector{Set{Int}}
     converged::BitVector
     iterations::Vector{Int}
+    solve_counters::SolveCounters
+    # `[bus, ts]`: PV buses flipped to PQ by the Q-limit check, and their voltage setpoints.
+    # `Matrix{Bool}`, not `BitMatrix`: parallel time steps write neighbouring entries.
+    q_limit_flipped::Matrix{Bool}
+    q_limit_vset::Matrix{Float64}
+    q_limit_rounds::Vector{Int}
     loss_factors::Union{Matrix{Float64}, Nothing}
     voltage_stability_factors::Union{Matrix{Float64}, Nothing}
     arc_active_power_losses::Union{Matrix{Float64}, Nothing}
@@ -408,6 +520,14 @@ _make_arc_active_power_losses(::AbstractDCPowerFlow, n_arcs, n_time_steps) =
     zeros(n_arcs, n_time_steps)
 _make_arc_active_power_losses(::PowerFlowEvaluationModel, n_arcs, n_time_steps) = nothing
 
+_make_q_limit_flipped(::AbstractACPowerFlow, n_buses, n_time_steps) =
+    fill(false, n_buses, n_time_steps)
+_make_q_limit_flipped(::PowerFlowEvaluationModel, n_buses, n_time_steps) =
+    fill(false, 0, 0)
+_make_q_limit_vset(::AbstractACPowerFlow, n_buses, n_time_steps) =
+    zeros(n_buses, n_time_steps)
+_make_q_limit_vset(::PowerFlowEvaluationModel, n_buses, n_time_steps) = zeros(0, 0)
+
 """
 Sets the two `PowerNetworkMatrix` fields and a few others (`time_steps`, `time_step_map`),
 then creates arrays of default values (usually zeros) for the rest.
@@ -480,6 +600,10 @@ function PowerFlowData(
         neighbors,
         falses(n_time_steps), # converged
         zeros(Int, n_time_steps), # iterations
+        SolveCounters(n_time_steps), # solve_counters
+        _make_q_limit_flipped(pf, n_buses, n_time_steps), # q_limit_flipped
+        _make_q_limit_vset(pf, n_buses, n_time_steps), # q_limit_vset
+        zeros(Int, n_time_steps), # q_limit_rounds
         calculate_loss_factors ? zeros(n_buses, n_time_steps) : nothing, # loss_factors
         calculate_voltage_stability_factors ? zeros(n_buses, n_time_steps) : nothing, # voltage_stability_factors
         _make_arc_active_power_losses(pf, n_arcs, n_time_steps), # arc_active_power_losses

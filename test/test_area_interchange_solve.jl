@@ -2588,3 +2588,16 @@ end
     PF._restore_pristine_area_set!(data, nothing)
     @test only(a for a in aid.areas if a.name == "Area2").pdes == [0.06, 0.07]
 end
+
+@testset "control rollback restores the area interchange ΔP column" begin
+    sys = _three_area_transfer_fixture(; slack_area3 = true)
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; net_interchange_control = true)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    delta_p = data.area_interchange.delta_p
+    ref = copy(delta_p[:, 1])
+    snap = PF._snapshot_state(data, 1)
+    delta_p[:, 1] .= 100.0
+    PF._restore_state!(data, 1, snap)
+    @test delta_p[:, 1] == ref
+end

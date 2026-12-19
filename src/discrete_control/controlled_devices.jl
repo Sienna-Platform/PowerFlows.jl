@@ -82,7 +82,7 @@ end
 power is `b·|V|²`. Applied through the constant-Z reactive-withdrawal slot (never the
 Y-bus), so a step does not invalidate a fast-decoupled B″ factorization. `svc` selects the
 limit law (`_facts_b_limit`); `b_lim` is the current effective |b| bound, refreshed each
-outer iteration from the measured controlled-bus voltage. At a susceptance limit the clamp
+outer iteration from the measured terminal bus voltage. At a susceptance limit the clamp
 holds it there — the homotopy equivalent of the PV→PQ Q-limit release."""
 mutable struct ControlledFACTS <: AbstractShuntControl
     name::String
@@ -135,11 +135,6 @@ struct ControlledDeviceSet
     ybus_entries::TapEntries
     ft_entries::TapEntries
     tf_entries::TapEntries
-    # Perf counters for the last `_control_continuation!` (counts, not wall-clock; the regression
-    # harness). symbolic_factors stays O(1) per continuation with PolarNRCache reuse. See getters.
-    inner_solves::Base.RefValue{Int}
-    symbolic_factors::Base.RefValue{Int}
-    numeric_refactors::Base.RefValue{Int}
 end
 function ControlledDeviceSet(
     voltage_taps::Vector{ControlledVoltageTap},
@@ -176,9 +171,6 @@ function ControlledDeviceSet(
         TapEntries(),
         TapEntries(),
         TapEntries(),
-        Ref(0),
-        Ref(0),
-        Ref(0),
     )
 end
 function Base.isempty(s::ControlledDeviceSet)
@@ -304,41 +296,6 @@ function validate_device_store_width(set::ControlledDeviceSet, n_time_steps::Int
     return
 end
 validate_device_store_width(::Nothing, ::Int) = nothing
-
-"""Number of inner `_solve_with_q_limits!` calls the last discrete-control continuation
-performed (0 when the data was built without discrete control)."""
-function get_control_inner_solve_count(data)
-    isnothing(data.controlled_devices) && return 0
-    return data.controlled_devices.inner_solves[]
-end
-
-"""Number of KLU/AA SYMBOLIC factorizations performed inside the last discrete-control
-continuation. With `PolarNRCache` symbolic reuse this stays O(1) per continuation even as
-`inner_solves` grows; without it, it tracks `inner_solves`. 0 when built without control."""
-function get_control_symbolic_factor_count(data)
-    isnothing(data.controlled_devices) && return 0
-    return data.controlled_devices.symbolic_factors[]
-end
-
-# Hot-path instrumentation. The `nothing` (non-control) case — every ordinary AC solve — is a
-# single branch and early return, mirroring `_ctrl_solve!`. Only the continuation path counts.
-@inline function _count_symbolic_factor!(data)
-    cd = data.controlled_devices
-    isnothing(cd) || (cd.symbolic_factors[] += 1)
-    return
-end
-@inline function _count_numeric_refactor!(data)
-    cd = data.controlled_devices
-    isnothing(cd) || (cd.numeric_refactors[] += 1)
-    return
-end
-
-"""Number of per-NR-iteration NUMERIC refactorizations performed inside the last
-discrete-control continuation. 0 when the data was built without discrete control."""
-function get_control_numeric_refactor_count(data)
-    isnothing(data.controlled_devices) && return 0
-    return data.controlled_devices.numeric_refactors[]
-end
 
 controlled_bus_ix(d::AbstractControlledDevice) = d.controlled_ix
 get_controlled_name(d::AbstractControlledDevice) = d.name
@@ -599,7 +556,7 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
     best_steps = 0
     best_positive = true
     @inbounds for positive in (true, false)
-        total = 0.0
+        prefix = 0.0
         steps_taken = 0
         for k in eachindex(d.block_steps, d.block_dB)
             dB = d.block_dB[k]
@@ -609,8 +566,8 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
                 dB < 0.0
             end
             on_side || continue
-            for _ in 1:d.block_steps[k]
-                total += dB
+            for s in 1:d.block_steps[k]
+                total = _block_level(prefix, s, dB)
                 steps_taken += 1
                 if abs(total - target) < abs(best - target)
                     best = total
@@ -618,6 +575,7 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
                     best_positive = positive
                 end
             end
+            prefix += d.block_steps[k] * dB
         end
     end
     # Record the winning side's prefix in block_n; the other side's blocks are 0.
@@ -639,7 +597,190 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
     return best
 end
 
-# Effective |b| bound at the measured controlled-bus voltage (Q = b·V²). SVC is
+# Level after `s` steps of a block of step `dB`, when the earlier blocks of the chain total
+# `prefix`. The last level of a chain equals `b_max` (or `b_min`) bit for bit: enrollment sums
+# `steps .* dB` in the same order.
+_block_level(prefix::Float64, s::Int, dB::Float64) = prefix + s * dB
+
+# The two adjacent grid levels around `p`: `lo <= p <= hi`, `lo == hi` when `p` is on the
+# grid. Outside the grid both ends are the nearest level.
+function _bracketing_levels(d::ControlledBranch, p::Float64)
+    pc = clamp(p, d.p_min, d.p_max)
+    lo = -Inf
+    hi = Inf
+    @inbounds for lv in d.levels
+        if lv <= pc && lv > lo
+            lo = lv
+        end
+        if lv >= pc && lv < hi
+            hi = lv
+        end
+    end
+    return _close_bracket(lo, hi)
+end
+
+function _bracketing_levels(d::ControlledSwitchedShunt, b::Float64)
+    target = clamp(b, d.b_min, d.b_max)
+    lo = -Inf
+    hi = Inf
+    @inbounds for positive in (true, false)
+        prefix = 0.0
+        for k in eachindex(d.block_steps, d.block_dB)
+            dB = d.block_dB[k]
+            on_side = if positive
+                dB > 0.0
+            else
+                dB < 0.0
+            end
+            on_side || continue
+            for s in 1:d.block_steps[k]
+                total = _block_level(prefix, s, dB)
+                if total <= target && total > lo
+                    lo = total
+                end
+                if total >= target && total < hi
+                    hi = total
+                end
+            end
+            prefix += d.block_steps[k] * dB
+        end
+    end
+    # The all-off level 0 is always realizable.
+    if 0.0 <= target && 0.0 > lo
+        lo = 0.0
+    end
+    if 0.0 >= target && 0.0 < hi
+        hi = 0.0
+    end
+    return _close_bracket(lo, hi)
+end
+
+function _close_bracket(lo::Float64, hi::Float64)
+    if isinf(lo)
+        lo = hi
+    end
+    if isinf(hi)
+        hi = lo
+    end
+    return lo, hi
+end
+
+_band_bounds(d::ControlledBranch) = (d.band_lo, d.band_hi)
+_band_bounds(d::ControlledSwitchedShunt) = (d.vset_lo, d.vset_hi)
+
+function _band_violation(d, y::Float64)
+    lo, hi = _band_bounds(d)
+    return max(lo - y, y - hi, 0.0)
+end
+
+# Choose between the two levels around `p` by the band violation of the predicted
+# regulated quantity `y_now + g·(level − p)`. In-band beats out-of-band; ties go to the
+# nearer level.
+function _pick_level(d, p::Float64, y_now::Float64, g::Float64)
+    lo, hi = _bracketing_levels(d, p)
+    lo == hi && return lo
+    p_lo, p_hi = parameter_limits(d)
+    pc = clamp(p, p_lo, p_hi)
+    v_lo = _band_violation(d, y_now + g * (lo - pc))
+    v_hi = _band_violation(d, y_now + g * (hi - pc))
+    if v_lo < v_hi
+        return lo
+    elseif v_hi < v_lo
+        return hi
+    end
+    if abs(lo - pc) <= abs(hi - pc)
+        return lo
+    end
+    return hi
+end
+
+function snap_to_discrete(d::ControlledBranch, p::Float64, y_now::Float64, g::Float64)
+    return _pick_level(d, p, y_now, g)
+end
+
+function snap_to_discrete(
+    d::ControlledSwitchedShunt, b::Float64, y_now::Float64, g::Float64,
+)
+    d.continuous && return clamp(b, d.b_min, d.b_max)
+    # The two-argument method sets `block_n` for the chosen level, which is on the grid.
+    return snap_to_discrete(d, _pick_level(d, b, y_now, g))
+end
+
+# A shunt that regulates its own PV bus has no voltage gain: the bus holds |V|. Its only
+# effect is the generator Q, Q(level) = q + (b_now − level)·|V|².
+function _regulates_own_pv_bus(d::ControlledSwitchedShunt, data, ts::Int)
+    return d.bus_ix == d.controlled_ix &&
+           data.bus_type[d.bus_ix, ts] == PSY.ACBusTypes.PV
+end
+
+function _grid_levels(d::ControlledSwitchedShunt)
+    levels = [0.0]
+    for positive in (true, false)
+        prefix = 0.0
+        for k in eachindex(d.block_steps, d.block_dB)
+            dB = d.block_dB[k]
+            (dB > 0.0) == positive && !iszero(dB) || continue
+            for s in 1:d.block_steps[k]
+                push!(levels, _block_level(prefix, s, dB))
+            end
+            prefix += d.block_steps[k] * dB
+        end
+    end
+    return levels
+end
+
+# The level nearest `b` among the levels that keep the generator Q inside its limits. If no
+# level does, the level with the smallest Q excess.
+function _pick_level_in_q_limits(d::ControlledSwitchedShunt, data, ts::Int, b::Float64)
+    ix = d.bus_ix
+    q = data.bus_reactive_power_injections[ix, ts]
+    q_min, q_max = data.bus_reactive_power_bounds[ix, ts]
+    v2 = data.bus_magnitude[ix, ts]^2
+    target = clamp(b, d.b_min, d.b_max)
+    best = target
+    best_excess = Inf
+    best_dist = Inf
+    for lv in _grid_levels(d)
+        q_lv = q + (d.current - lv) * v2
+        excess = max(q_min - q_lv, q_lv - q_max, 0.0)
+        if excess <= BOUNDS_TOLERANCE
+            excess = 0.0
+        end
+        dist = abs(lv - target)
+        if excess < best_excess || (excess == best_excess && dist < best_dist)
+            best = lv
+            best_excess = excess
+            best_dist = dist
+        end
+    end
+    return best
+end
+
+# After a snap moves a shunt on its own PV bus, the generator Q moves by `(b_old − b_new)·|V|²`.
+# Later shunts on the same bus then pick levels against the updated Q.
+_track_generator_q!(d, data, ts::Int, b_old::Float64) = nothing
+function _track_generator_q!(d::ControlledSwitchedShunt, data, ts::Int, b_old::Float64)
+    _regulates_own_pv_bus(d, data, ts) || return
+    data.bus_reactive_power_injections[d.bus_ix, ts] +=
+        (b_old - d.current) * data.bus_magnitude[d.bus_ix, ts]^2
+    return
+end
+
+# Snap with the bus state. A shunt on its own PV bus picks by the generator Q limits.
+function snap_to_discrete(d, data, ts::Int, p::Float64, y_now::Float64, g::Float64)
+    return snap_to_discrete(d, p, y_now, g)
+end
+
+function snap_to_discrete(
+    d::ControlledSwitchedShunt, data, ts::Int, b::Float64, y_now::Float64, g::Float64,
+)
+    if d.continuous || !_regulates_own_pv_bus(d, data, ts)
+        return snap_to_discrete(d, b, y_now, g)
+    end
+    return snap_to_discrete(d, _pick_level_in_q_limits(d, data, ts, b))
+end
+
+# Effective |b| bound at the measured terminal bus voltage (Q = b·V²). SVC is
 # susceptance-bounded at `rating`, with an independent MVA ceiling `q_cap` that tightens the
 # bound as |Q|=b·V² approaches q_cap. STATCOM is current-limited (|Q|<=V·I_max => b<=I_max/V),
 # subject to the same MVA ceiling.
@@ -654,6 +795,8 @@ end
 
 # Continuous devices: no discrete grid, just clamp into the refreshed voltage-dependent band.
 snap_to_discrete(d::ControlledFACTS, b::Float64) = clamp(b, -d.b_lim, d.b_lim)
+snap_to_discrete(d::ControlledFACTS, b::Float64, ::Float64, ::Float64) =
+    snap_to_discrete(d, b)
 
 # Delivered reactive power Q = b·|V|² in MVA, evaluated at the device's own (sending) bus
 # voltage `vmag` — the susceptance sits there, not at the regulated bus (which may be remote).

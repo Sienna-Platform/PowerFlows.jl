@@ -183,6 +183,7 @@ It preallocates memory for the results and iterates over the sorted time steps.
     Every other field of that time step is undefined: flows, LCC, VSC and area-interchange state, and the controlled-device store.
     To re-solve, reset the start point and load the inputs again (for example, `clear_injection_data!`, then fill the injections and withdrawals).
     This does not reset the controlled-device store. A time step with controlled shunts or FACTS cannot be re-solved this way.
+    Under `StrictViolation`, a time step with a violation keeps its solved values and has `converged = false`. The call throws after all time steps finish.
 
 # Notes
 - If the grid topology changes (e.g., tap positions of transformers or in-service status of branches), the admittance matrices `Yft` and `Ytf` must be updated before that time step's branch flows are computed.
@@ -231,21 +232,24 @@ function solve_power_flow!(
     end
     # preallocate results
     ts_converged = fill(false, length(sorted_time_steps))
+    strict_violations = [QLimitViolation[] for _ in sorted_time_steps]
     validate_device_store_width(get_controlled_devices(data), get_time_steps(data))
     _check_no_lcc_vsc_power(data)
     n_work = min(get_n_threads(pf), length(sorted_time_steps))
     if n_work > 1
         _solve_columns_threaded!(
-            ts_converged, data, pf, sorted_time_steps, n_work, merged_kwargs)
+            ts_converged, strict_violations, data, pf, sorted_time_steps, n_work,
+            merged_kwargs)
     else
         backend = resolve_linear_solver_backend(get(merged_kwargs, :linear_solver, nothing))
         _solve_columns!(
-            ts_converged, data, pf, sorted_time_steps, 1:length(sorted_time_steps),
-            backend, merged_kwargs; build_plan = true)
+            ts_converged, strict_violations, data, pf, sorted_time_steps,
+            1:length(sorted_time_steps), backend, merged_kwargs; build_plan = true)
     end
 
     # Written after the solves: `improve_x0` reads `converged` as of entry.
     data.converged[sorted_time_steps] .= ts_converged
+    _raise_strict_violations!(data, sorted_time_steps, strict_violations)
 
     if !all(ts_converged)
         failed = sorted_time_steps[.!ts_converged]
@@ -286,6 +290,7 @@ Base.IteratorSize(::Type{ClaimedPositions}) = Base.SizeUnknown()
 # next call rebuilds them. A worker holds its slot's refs, so this also clears the slot.
 function _solve_columns!(
     ts_converged::Vector{Bool},
+    strict_violations::Vector{Vector{QLimitViolation}},
     data::ACPowerFlowData,
     pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
     steps::AbstractVector{Int},
@@ -300,9 +305,13 @@ function _solve_columns!(
     try
         for pos in positions
             t = steps[pos]
-            build_plan && _snapshot_start_types!(start_types, data, t)
-            converged = _solve_column!(data, pf, t, flows, cd, merged_kwargs)
+            if build_plan
+                _reset_q_limit_state!(data, t)
+                _snapshot_start_types!(start_types, data, t)
+            end
+            converged, violations = _solve_column!(data, pf, t, flows, cd, merged_kwargs)
             ts_converged[pos] = converged
+            strict_violations[pos] = violations
             build_plan && _settle_lean_plan!(pf, backend, data, t, converged, start_types)
         end
     catch
@@ -377,7 +386,8 @@ end
 end
 
 """Solve one time step and write its column: voltages, injections, branch flows, and LCC flows
-when the solve converges. Touches no other column of `data`."""
+when the solve converges. Touches no other column of `data`. Returns `(converged, violations)`.
+`violations` holds the Q-limit violations under `StrictViolation`; the caller raises them."""
 function _solve_column!(
     data::ACPowerFlowData,
     pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
@@ -391,8 +401,18 @@ function _solve_column!(
 
     load_device_state!(cd, data, time_step)
     data.iterations[time_step] = 0
+    _reset_solve_counters!(data, time_step)
+    data.q_limit_rounds[time_step] = 0
     converged = _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)
     converged = converged && _voltages_in_band(pf, data, time_step, merged_kwargs)
+    violations = QLimitViolation[]
+    if converged &&
+       get(merged_kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
+        violations = _on_limit_violation(
+            get(merged_kwargs, :q_limit_violation, get_q_limit_violation(pf)),
+            _q_limit_violations(data, time_step),
+        )
+    end
     save_device_state!(cd, data, time_step)
     converged && _warn_vsc_limit_violations(data, time_step)
 
@@ -444,7 +464,7 @@ function _solve_column!(
         data.arc_reactive_power_flow_to_from[k, time_step] = imag(s_tf)
         data.arc_angle_differences[k, time_step] = θ[f] - θ[t]
     end
-    return converged
+    return converged, violations
 end
 
 """Solve `steps` on `n_work` tasks. Each task gets a `_column_worker` view of `data`, so its
@@ -465,6 +485,7 @@ tasks finish. The next call's head step then plans it. Each worker merges the ar
 the steps it claimed."""
 function _solve_columns_threaded!(
     ts_converged::Vector{Bool},
+    strict_violations::Vector{Vector{QLimitViolation}},
     data::ACPowerFlowData,
     pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
     steps::AbstractVector{Int},
@@ -480,13 +501,13 @@ function _solve_columns_threaded!(
         pos = Threads.atomic_add!(next, 1)
         push!(claims[1].taken, pos)
         _solve_columns!(
-            ts_converged, workers[1], pf, steps, pos:pos, backend,
+            ts_converged, strict_violations, workers[1], pf, steps, pos:pos, backend,
             merged_kwargs; build_plan = true)
     end
     _seed_workers!(data, workers, first(steps))
     @sync for i in eachindex(workers)
         Threads.@spawn _solve_columns!(
-            ts_converged, workers[i], pf, steps, claims[i], backend,
+            ts_converged, strict_violations, workers[i], pf, steps, claims[i], backend,
             merged_kwargs; build_plan = false)
     end
     for i in eachindex(workers)
@@ -553,9 +574,10 @@ end
 """A `PowerFlowData` sharing every time-indexed array of `data` (each task writes only its own
 columns) with the slot's solver caches, a private `converged` with every step cleared (so
 `improve_x0` never warm-starts from a step), and private copies of the state a solve
-mutates outside its column: the controlled-device scratch and counters, the network matrix when
+mutates outside its column: the controlled-device scratch, the network matrix when
 taps are controlled, the LCC branch admittances, and the area-interchange data when it is active.
-The worker shares `data`'s Jacobian-structure memo. See [`SolutionParameters`](@ref)'s
+The worker shares `data`'s Jacobian-structure memo and its `solve_counters`, which are indexed by
+time step. See [`SolutionParameters`](@ref)'s
 `n_threads` for how results compare to a serial solve."""
 function _column_worker(
     data::D,
@@ -598,9 +620,6 @@ function _worker_devices(cd::ControlledDeviceSet)
         phase_shifters = deepcopy(cd.phase_shifters),
         shunts = deepcopy(cd.shunts),
         facts = deepcopy(cd.facts),
-        inner_solves = Ref(0),
-        symbolic_factors = Ref(0),
-        numeric_refactors = Ref(0),
     )
 end
 
@@ -683,10 +702,14 @@ function _solve_with_q_limits!(
         kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
     converged = false
 
-    for _ in 1:MAX_REACTIVE_POWER_ITERATIONS
+    for round in 1:MAX_REACTIVE_POWER_ITERATIONS
         converged = _newton_power_flow(pf, data, time_step; kwargs...)
+        check_reactive_power_limits && _count_q_limit_round!(data, time_step)
+        # The last round only flips, so a bus that chatters ends PQ at a limit, not PV outside it.
+        allow_return = round < MAX_REACTIVE_POWER_ITERATIONS
         if !converged || !check_reactive_power_limits ||
-           _check_q_limit_bounds!(data, time_step)
+           _check_q_limit_bounds!(data, time_step, allow_return)
+            _log_q_limit_flips(data, time_step)
             return converged
         end
     end
@@ -701,7 +724,87 @@ function _solve_with_q_limits!(
         "reactive power limits still oscillating after $MAX_REACTIVE_POWER_ITERATIONS \
         iterations; pinning the final PV/PQ assignment and solving once more"
     )
-    return _newton_power_flow(pf, data, time_step; kwargs...)
+    _count_q_limit_round!(data, time_step)
+    converged = _newton_power_flow(pf, data, time_step; kwargs...)
+    _log_q_limit_flips(data, time_step)
+    return converged
+end
+
+"""Log the number of buses of column `ts` that the Q-limit loop holds at a limit."""
+function _log_q_limit_flips(data::ACPowerFlowData, ts::Int)
+    n_flipped = count(view(data.q_limit_flipped, :, ts))
+    iszero(n_flipped) ||
+        @info "Q limits: $n_flipped bus(es) held at a reactive power limit" maxlog =
+            PF_MAX_LOG
+    return
+end
+
+"""Buses of column `ts` that break the Q-limit contract, as `(bus number, Q, Qmin, Qmax, reason)`.
+Two kinds count: a PV bus with Q outside its limits, and a bus held at a limit on the wrong
+side of its voltage setpoint, with Q inside its limits. Read-only."""
+function _q_limit_violations(data::ACPowerFlowData, ts::Int)
+    bus_numbers = get_bus_axis(data)
+    violations = QLimitViolation[]
+    for ix in axes(data.bus_type, 1)
+        Q_gen = data.bus_reactive_power_injections[ix, ts]
+        Q_min, Q_max = data.bus_reactive_power_bounds[ix, ts]
+        outside = !(Q_min - BOUNDS_TOLERANCE <= Q_gen <= Q_max + BOUNDS_TOLERANCE)
+        if data.bus_type[ix, ts] == PSY.ACBusTypes.PV && outside
+            push!(violations,
+                (bus_numbers[ix], Q_gen, Q_min, Q_max, "Q outside limits"))
+        elseif _returns_to_pv(data, ix, ts)
+            push!(violations,
+                (bus_numbers[ix], Q_gen, Q_min, Q_max,
+                    "held at a limit on the wrong side of its setpoint"))
+        end
+    end
+    return violations
+end
+
+function _format_q_limit_violations(violations)
+    shown = join(
+        (
+            "bus $(v[1]): $(v[5]), Q = $(v[2]), limits [$(v[3]), $(v[4])]" for
+            v in first(violations, PF_MAX_LOG)
+        ),
+        "; ",
+    )
+    n_more = length(violations) - PF_MAX_LOG
+    n_more > 0 && (shown *= "; and $n_more more")
+    return shown
+end
+
+_on_limit_violation(::IgnoreViolation, violations) = QLimitViolation[]
+
+function _on_limit_violation(::WarnViolation, violations)
+    isempty(violations) && return QLimitViolation[]
+    @warn "Generator Q limit violation after the final solve: " *
+          _format_q_limit_violations(violations)
+    return QLimitViolation[]
+end
+
+_on_limit_violation(::StrictViolation, violations) = violations
+
+# Runs after the solve and the merge, so a strict violation marks its steps not converged
+# and leaves the saved state of every column intact.
+function _raise_strict_violations!(
+    data::ACPowerFlowData,
+    steps::AbstractVector{Int},
+    violations::Vector{Vector{QLimitViolation}},
+)
+    failed = findall(!isempty, violations)
+    isempty(failed) && return
+    data.converged[steps[failed]] .= false
+    error(
+        "Generator Q limit violation after the final solve: " *
+        join(
+            (
+                "time step $(steps[p]): " * _format_q_limit_violations(violations[p])
+                for p in failed
+            ),
+            "; ",
+        ),
+    )
 end
 
 """Dispatch on `data.controlled_devices` so the discrete-control continuation is compiled only
@@ -712,6 +815,7 @@ function _ac_power_flow(
     time_step::Int64;
     kwargs...,
 )
+    _reset_q_limit_state!(data, time_step)
     return _ac_power_flow(data.controlled_devices, data, pf, time_step; kwargs...)
 end
 
@@ -818,31 +922,70 @@ function _ac_power_flow_with_area_relax!(
     end
 end
 
+"""Return each Q-limit-flipped bus of column `ts` to PV at its saved setpoint, then clear the
+flip state. Leaves `q_limit_rounds` alone."""
+function _reset_q_limit_state!(data::ACPowerFlowData, ts::Int)
+    for ix in findall(view(data.q_limit_flipped, :, ts))
+        data.bus_type[ix, ts] = PSY.ACBusTypes.PV
+        data.bus_magnitude[ix, ts] = data.q_limit_vset[ix, ts]
+        data.q_limit_flipped[ix, ts] = false
+        data.q_limit_vset[ix, ts] = 0.0
+    end
+    return
+end
+
+"""Two-sided Q-limit check. A PV bus outside its Q range flips to PQ with Q clamped, and its
+magnitude is saved as the setpoint. A flipped PQ bus returns to PV when its voltage moved past the
+setpoint in the direction that its binding limit cannot hold, unless `allow_return` is false.
+Returns `true` when no bus changed type."""
 function _check_q_limit_bounds!(
     data::ACPowerFlowData,
     time_step::Int64,
+    allow_return::Bool = true,
 )
-    bus_names = data.power_network_matrix.axes[1]
+    bus_numbers = get_bus_axis(data)
     within_limits = true
-    bus_types = view(data.bus_type, :, time_step)
-    for (ix, bt) in enumerate(bus_types)
-        bt != PSY.ACBusTypes.PV && continue
+    for ix in axes(data.bus_type, 1)
+        bt = data.bus_type[ix, time_step]
         Q_gen = data.bus_reactive_power_injections[ix, time_step]
-
-        Q_max = data.bus_reactive_power_bounds[ix, time_step][2]
-        Q_min = data.bus_reactive_power_bounds[ix, time_step][1]
-
-        if !(Q_min - BOUNDS_TOLERANCE <= Q_gen <= Q_max + BOUNDS_TOLERANCE)
-            @info "Bus $(bus_names[ix]) changed to PSY.ACBusTypes.PQ"
+        Q_min, Q_max = data.bus_reactive_power_bounds[ix, time_step]
+        if bt == PSY.ACBusTypes.PV
+            if !(Q_min - BOUNDS_TOLERANCE <= Q_gen <= Q_max + BOUNDS_TOLERANCE)
+                @debug "Bus $(bus_numbers[ix]) changed to PSY.ACBusTypes.PQ"
+                within_limits = false
+                data.bus_type[ix, time_step] = PSY.ACBusTypes.PQ
+                data.q_limit_flipped[ix, time_step] = true
+                data.q_limit_vset[ix, time_step] = data.bus_magnitude[ix, time_step]
+                data.bus_reactive_power_injections[ix, time_step] =
+                    clamp(Q_gen, Q_min, Q_max)
+            end
+        elseif allow_return && _returns_to_pv(data, ix, time_step)
+            vset = data.q_limit_vset[ix, time_step]
+            @debug "Bus $(bus_numbers[ix]) changed back to PSY.ACBusTypes.PV"
             within_limits = false
-            data.bus_type[ix, time_step] = PSY.ACBusTypes.PQ
-            data.bus_reactive_power_injections[ix, time_step] =
-                clamp(Q_gen, Q_min, Q_max)
-        else
-            @debug "Within Limits"
+            data.bus_type[ix, time_step] = PSY.ACBusTypes.PV
+            data.bus_magnitude[ix, time_step] = vset
+            data.q_limit_flipped[ix, time_step] = false
+            data.q_limit_vset[ix, time_step] = 0.0
         end
     end
     return within_limits
+end
+
+"""Whether bus `ix`, held PQ at a Q limit, sits on the side of its setpoint that the generator Q
+can correct: at Qmax with |V| above the setpoint, or at Qmin with |V| below it. A zero Q band
+never returns: the generator has no Q to move, so the bus would flip back each round."""
+function _returns_to_pv(data::ACPowerFlowData, ix::Int, ts::Int)
+    (data.bus_type[ix, ts] == PSY.ACBusTypes.PQ && data.q_limit_flipped[ix, ts]) ||
+        return false
+    Q_gen = data.bus_reactive_power_injections[ix, ts]
+    Q_min, Q_max = data.bus_reactive_power_bounds[ix, ts]
+    Q_max - Q_min > 2 * BOUNDS_TOLERANCE || return false
+    vm = data.bus_magnitude[ix, ts]
+    vset = data.q_limit_vset[ix, ts]
+    at_max = Q_gen >= Q_max - BOUNDS_TOLERANCE && vm > vset
+    at_min = Q_gen <= Q_min + BOUNDS_TOLERANCE && vm < vset
+    return at_max || at_min
 end
 
 function bus_type_idx(
