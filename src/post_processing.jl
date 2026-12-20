@@ -27,25 +27,32 @@ end
 _bus_sources(bus::PSY.ACBus, bus_injectors::Dict{Int, Vector{PSY.StaticInjection}}) =
     get(bus_injectors, PSY.get_number(bus), PSY.StaticInjection[])
 
-# A device whose active power at a REF bus is an input that the redistribution keeps: the DC
-# power order of a converter whose DC network the power flow does not model.
-_holds_active_power_order(::PSY.StaticInjection) = false
-_holds_active_power_order(::PSY.InterconnectingConverter) = true
+"""
+    _holds_fixed_active_power(device::PSY.StaticInjection) -> Bool
 
-function _only_power_orders_error(
+Whether the active power of `device` at a REF bus is fixed, so the redistribution keeps it: the
+DC power order of a converter whose DC network the power flow does not model, or the zero
+active power of a `SynchronousCondenser`.
+"""
+_holds_fixed_active_power(::PSY.StaticInjection) = false
+_holds_fixed_active_power(::PSY.InterconnectingConverter) = true
+_holds_fixed_active_power(::PSY.SynchronousCondenser) = true
+
+function _only_fixed_active_power_error(
     bus::PSY.ACBus,
-    orders::Vector{<:PSY.StaticInjection},
+    fixed::Vector{<:PSY.StaticInjection},
     P_gen::Float64,
 )
     devices = join(
-        ["$(nameof(typeof(d))) $(PSY.get_name(d)) ($(_active_start(d)))" for d in orders],
+        ["$(nameof(typeof(d))) $(PSY.get_name(d)) ($(_active_start(d)))" for d in fixed],
         ", ",
     )
     return ArgumentError(
-        "Bus $(PSY.get_name(bus)) is a REF bus whose only devices hold DC power orders: " *
-        "$devices. The power flow does not model the DC network, so their power is an " *
-        "input, and no device at the bus can take the rest of the solved injection, " *
-        "P = $P_gen. Expected another source at the REF bus, or model the DC network.",
+        "Bus $(PSY.get_name(bus)) is a REF bus whose only devices have a fixed active " *
+        "power: $devices. A converter holds its DC power order when the power flow does " *
+        "not model the DC network, and a synchronous condenser holds zero, so no device " *
+        "at the bus can take the rest of the solved injection, P = $P_gen. Expected " *
+        "another source at the REF bus, or model the DC network.",
     )
 end
 
@@ -111,32 +118,9 @@ function _place_residual!(
     return
 end
 
-"""Give the residual a REF/PV bus's redistribution could not place to `devices`, as
-[`_place_residual!`](@ref) does, reading their powers with `get_power` and writing the ones
-that change with `set_power!`, which takes a value per unit on the system base."""
-function _assign_residual!(
-    devices::Vector{<:PSY.StaticInjection},
-    residual::Float64,
-    get_power::Function,
-    set_power!::Function,
-    get_limits::Function,
-    bus::PSY.ACBus,
-    quantity::String,
-)
-    start = Float64[get_power(d, u"SU") for d in devices]
-    values = copy(start)
-    limits = PSY.MinMax[get_limits(d) for d in devices]
-    _place_residual!(values, limits, residual, devices, bus, quantity)
-    for (device, value, start_value) in zip(devices, values, start)
-        if value != start_value
-            set_power!(device, value)
-        end
-    end
-    return
-end
-
 # A `Source` beside other devices keeps its setpoint, and the other devices share the rest of
-# the bus power. `n_devices` counts the devices at the bus that may share it.
+# the bus power. `n_devices` counts the devices at the bus that may share it: for P the devices
+# without a fixed active power, for Q the contributing devices that regulate.
 _keeps_setpoint(::PSY.StaticInjection, n_devices::Int) = false
 _keeps_setpoint(::PSY.Source, n_devices::Int) = n_devices > 1
 
@@ -150,39 +134,58 @@ reactive power is the setpoint it holds. The active power split has no such rule
 _keeps_reactive_setpoint(device::PSY.StaticInjection) = !_regulates_voltage(device)
 
 _keeps_active_power(device::PSY.StaticInjection, n_devices::Int) =
-    _holds_active_power_order(device) || _keeps_setpoint(device, n_devices)
+    _holds_fixed_active_power(device) || _keeps_setpoint(device, n_devices)
 
 _keeps_reactive_power(device::PSY.StaticInjection, n_devices::Int) =
     !contributes_reactive_power(device) || _keeps_setpoint(device, n_devices) ||
     _keeps_reactive_setpoint(device)
 
+_regulates_reactive_power(device::PSY.StaticInjection) =
+    contributes_reactive_power(device) && !_keeps_reactive_setpoint(device)
+
+"""
+    _regulates_with_setpoint(device::PSY.StaticInjection) -> Bool
+
+Whether `device` would regulate the voltage of its bus once it holds a reactive power
+setpoint ([`_regulates_voltage`](@ref)): its limits from
+[`get_reactive_power_limits_for_power_flow`](@ref) have `max > min`. A `RenewableNonDispatch`
+takes those limits from its setpoint, so it would not. A `Source`, a `Storage` and a
+`SynchronousCondenser` always would.
+"""
+_regulates_with_setpoint(device::PSY.StaticInjection) =
+    _has_reactive_range(get_reactive_power_limits_for_power_flow(device, u"SU"))
+_regulates_with_setpoint(::PSY.RenewableNonDispatch) = false
+_regulates_with_setpoint(::PSY.Source) = true
+_regulates_with_setpoint(::PSY.Storage) = true
+_regulates_with_setpoint(::PSY.SynchronousCondenser) = true
+
 """
     _keeps_null_reactive_setpoint(device::PSY.StaticInjection) -> Bool
 
 Whether the write-back of the Q split leaves the null reactive power setpoint of `device`
-null. A `RenewableNonDispatch` takes its reactive limits in the power flow from its setpoint
-([`get_reactive_power_limits_for_power_flow`](@ref)): without one it regulates with unbounded
-limits, and a written share would fix its reactive power at that share. Such a unit keeps its
-null setpoint, and its share is not written to the `System`.
+null: `device` regulates through its null setpoint, and a written share would end that
+([`_regulates_with_setpoint`](@ref)). Such a unit keeps regulating, and its share is not
+written to the `System`.
 """
-_keeps_null_reactive_setpoint(::PSY.StaticInjection) = false
-_keeps_null_reactive_setpoint(gen::PSY.RenewableNonDispatch) = !_has_reactive_setpoint(gen)
+_keeps_null_reactive_setpoint(device::PSY.StaticInjection) =
+    !_has_reactive_setpoint(device) && !_regulates_with_setpoint(device)
 
-"""The indices of the devices at REF bus `bus` that hold no DC power order, and the part of
-`P_gen` left for them. Errors when DC power orders are the only devices at the bus."""
-function _split_power_orders(
+"""The indices of the devices at REF bus `bus` without a fixed active power
+([`_holds_fixed_active_power`](@ref)), and the part of `P_gen` left for them. Errors when the
+devices with a fixed active power are the only devices at the bus."""
+function _split_fixed_active_power(
     devices::Vector{<:PSY.StaticInjection},
     P_gen::Float64,
     bus::PSY.ACBus,
 )
-    orders = filter(_holds_active_power_order, devices)
-    others = findall(!_holds_active_power_order, devices)
-    if isempty(orders)
+    fixed = filter(_holds_fixed_active_power, devices)
+    others = findall(!_holds_fixed_active_power, devices)
+    if isempty(fixed)
         return others, P_gen
     end
-    P_rest = P_gen - sum(_active_start.(orders))
+    P_rest = P_gen - sum(_active_start.(fixed))
     if isempty(others)
-        throw(_only_power_orders_error(bus, orders, P_rest))
+        throw(_only_fixed_active_power_error(bus, fixed, P_rest))
     end
     return others, P_rest
 end
@@ -241,15 +244,16 @@ Split the active power `P_gen` of REF bus `bus` across `devices`, the available 
 bus. Returns their active power in per unit on the system base, aligned with `devices`. Writes
 nothing to the `System`.
 
-A device with a DC power order keeps its order, and a `Source` beside other devices keeps its
-setpoint; the other devices share the rest. `participation` maps `(component type, name)` to a
-slack participation factor. When a sharing device has a factor, the devices with a factor add
-the rest less the setpoints of the sharing devices to their setpoints, in proportion to their
-factors, and the other devices keep their setpoints. Otherwise, and with
-`participation = nothing`, the devices share the rest in proportion to their maximum active
-power within their limits, and a residual goes to the devices with headroom. When the only
-devices besides DC power orders are several `Source`s, they share the rest as
-[`_sources_active_power`](@ref) does, so the result always sums to `P_gen`.
+A device with a fixed active power keeps it (a converter's DC power order, a condenser's
+zero), and a `Source` beside other devices keeps its setpoint; the other devices share the
+rest. `participation` maps `(component type, name)` to a slack participation factor. When a
+sharing device has a factor, the devices with a factor add the rest less the setpoints of the
+sharing devices to their setpoints, in proportion to their factors, and the other devices keep
+their setpoints. Otherwise, and with `participation = nothing`, the devices share the rest in
+proportion to their maximum active power within their limits, and a residual goes to the
+devices with headroom. When the only devices besides those with a fixed active power are
+several `Source`s, they share the rest as [`_sources_active_power`](@ref) does, so the result
+always sums to `P_gen`.
 """
 function _split_active_power(
     devices::Vector{<:PSY.StaticInjection},
@@ -258,7 +262,7 @@ function _split_active_power(
     bus::PSY.ACBus,
     max_iterations::Int,
 )
-    others, P_rest = _split_power_orders(devices, P_gen, bus)
+    others, P_rest = _split_fixed_active_power(devices, P_gen, bus)
     active_power = Float64[_active_start(d) for d in devices]
     n_others = length(others)
     kept = filter(i -> _keeps_setpoint(devices[i], n_others), others)
@@ -475,16 +479,17 @@ Writes nothing to the `System`.
 
 A device that contributes no reactive power gets 0.0, as `Q_gen` excludes it. A device that
 does not regulate its bus voltage ([`_keeps_reactive_setpoint`](@ref)) and a `Source` beside
-other devices keep their setpoints, and the other devices share the rest: in proportion to
-their active power within their limits, with a residual going to the devices with headroom, or
-in proportion to their base power when the bus has no active power. In the active power share,
-a device with no Q control (both Q limits zero) starts at its setpoint, and the other devices
-share the rest. A residual that they cannot take goes to the devices with headroom
-([`_place_residual!`](@ref)). A nonzero setpoint of a device with no Q control lies outside its
-range, so it counts as headroom toward zero, and the residual can move that device. When every
-device that contributes reactive power keeps its setpoint, each keeps it as far as `Q_gen`
-allows, and the difference goes to the devices with headroom ([`_place_on_sources`](@ref)), so
-the result always sums to `Q_gen`.
+other devices that regulate keep their setpoints, and the other devices share the rest: in
+proportion to their active power within their limits, with a residual going to the devices
+with headroom, or in proportion to their base power when the bus has no active power. In both
+shares, a device with no Q control (both Q limits zero) starts at its setpoint, and the other
+devices share the rest; when no device has Q control, the base-power share covers them all. A
+residual that they cannot take goes to the devices with headroom ([`_place_residual!`](@ref)).
+A nonzero setpoint of a device with no Q control lies outside its range, so it counts as
+headroom toward zero, and the residual can move that device. When every device that
+contributes reactive power keeps its setpoint, each keeps it as far as `Q_gen` allows, and the
+difference goes to the devices with headroom ([`_place_on_sources`](@ref)), so the result
+always sums to `Q_gen`.
 """
 function _split_reactive_power(
     devices::Vector{<:PSY.StaticInjection},
@@ -504,8 +509,8 @@ function _split_reactive_power(
     end
     reactive_power = zeros(length(devices))
     contributing = findall(contributes_reactive_power, devices)
-    n_contributing = length(contributing)
-    keeps = Bool[_keeps_reactive_power(devices[i], n_contributing) for i in contributing]
+    n_regulating = count(_regulates_reactive_power, devices)
+    keeps = Bool[_keeps_reactive_power(devices[i], n_regulating) for i in contributing]
     kept = contributing[keeps]
     sharing = contributing[.!keeps]
     for i in kept
@@ -527,7 +532,7 @@ function _split_reactive_power(
             return reactive_power
         end
         Q_gen -= Q_kept
-        if any(i -> _keeps_setpoint(devices[i], n_contributing), kept)
+        if any(i -> _keeps_setpoint(devices[i], n_regulating), kept)
             @warn(
                 "Found sources and non-source devices at the same bus. Reactive power re-distribution is not well defined for this case. Source reactive power will remain unchanged and remaining reactive power will be re-distributed among non-source devices.",
                 maxlog = PF_MAX_LOG,
@@ -546,6 +551,10 @@ function _split_reactive_power(
     )
     return reactive_power
 end
+
+_has_no_q_control(limits::PSY.MinMax) =
+    isapprox(limits.max, 0.0; atol = BOUNDS_TOLERANCE) &&
+    isapprox(limits.min, 0.0; atol = BOUNDS_TOLERANCE)
 
 function _share_reactive_power(
     devices::Vector{<:PSY.StaticInjection},
@@ -572,22 +581,28 @@ function _share_reactive_power(
         end
     end
 
+    q = Float64[_reactive_start(d) for d in sorted]
+    limits = PSY.MinMax[get_reactive_power_limits_for_power_flow(d) for d in sorted]
+
     if isapprox(total_active_power, 0.0; atol = ISAPPROX_ZERO_TOLERANCE)
         @debug "Total Active Power Output at the bus is $(total_active_power). Using Unit's Base Power"
-        sum_basepower = sum(PSY.get_base_power.(sorted, (u"NU",)))
-        q = [Q_gen * (PSY.get_base_power(d, u"NU") / sum_basepower) for d in sorted]
+        free = findall(!_has_no_q_control, limits)
+        if isempty(free)
+            free = collect(eachindex(sorted))
+            q .= 0.0
+        end
+        held = setdiff(eachindex(sorted), free)
+        base_power = Float64[PSY.get_base_power(d, u"NU") for d in sorted[free]]
+        q[free] .= (Q_gen - sum(q[held])) .* base_power ./ sum(base_power)
         return _in_device_order(q, order)
     end
 
-    q = Float64[_reactive_start(d) for d in sorted]
-    limits = PSY.MinMax[get_reactive_power_limits_for_power_flow(d) for d in sorted]
     q_residual = Q_gen
     units_at_limit = Vector{Int}()
 
     for (ix, d) in enumerate(sorted)
         q_limits = limits[ix]
-        if isapprox(q_limits.max, 0.0; atol = BOUNDS_TOLERANCE) &&
-           isapprox(q_limits.min, 0.0; atol = BOUNDS_TOLERANCE)
+        if _has_no_q_control(q_limits)
             push!(units_at_limit, ix)
             @info(
                 "Unit $(PSY.get_name(d)) has no Q control capability. Q_max = $(q_limits.max) Q_min = $(q_limits.min)",
@@ -689,7 +704,7 @@ function _share_reactive_power(
     return _in_device_order(q, order)
 end
 
-"""Whether the devices at REF bus `bus` other than DC power orders are only `Source`s that
+"""Whether the devices at REF bus `bus` without a fixed active power are only `Source`s that
 already supply `P_gen` and `Q_gen`, so the redistribution leaves them unchanged. Errors when
 they are only `Source`s and do not."""
 function _sources_supply_ref_bus(
@@ -698,7 +713,7 @@ function _sources_supply_ref_bus(
     Q_gen::Float64,
     bus::PSY.ACBus,
 )
-    others, P_rest = _split_power_orders(devices, P_gen, bus)
+    others, P_rest = _split_fixed_active_power(devices, P_gen, bus)
     sources = devices[others]
     n_sources = length(sources)
     if isempty(sources) || !all(d -> _keeps_setpoint(d, n_sources), sources)
@@ -724,31 +739,34 @@ function _sources_supply_ref_bus(
     error(
         "Sources do not match P and/or Q requirements for REF bus $(PSY.get_name(bus)): " *
         "$listed sum to P = $Psources and Q = $Qsources, but the solved bus needs " *
-        "P = $P_rest and Q = $Q_gen from them. Every device at the bus besides DC power " *
-        "orders is a Source that keeps its setpoint, so expected the setpoints to sum to " *
-        "the solved values within 0.001.",
+        "P = $P_rest and Q = $Q_gen from them. Every device at the bus without a fixed " *
+        "active power is a Source that keeps its setpoint, so expected the setpoints to " *
+        "sum to the solved values within 0.001.",
     )
 end
 
-"""Throw when the devices at `bus` that contribute reactive power are several `Source`s whose
-setpoints do not sum to the solved `Q_gen` within 0.001. The redistribution keeps the setpoint
-of each such `Source`, so it has no device to give the difference to. `bus_type` is the type of
-`bus` in the solve."""
+"""Throw when the devices at `bus` that regulate are several `Source`s whose setpoints do not
+sum to the solved `Q_gen`, less the setpoints of the units that do not regulate, within 0.001.
+The redistribution keeps the setpoint of each such device, so it has no device to give the
+difference to. `bus_type` is the type of `bus` in the solve."""
 function _check_sources_supply_reactive_power(
     devices::Vector{<:PSY.StaticInjection},
     Q_gen::Float64,
     bus::PSY.ACBus,
     bus_type::PSY.ACBusTypes.Value,
 )
-    sources = filter(contributes_reactive_power, devices)
+    sources = filter(_regulates_reactive_power, devices)
     n_sources = length(sources)
     if isempty(sources) || !all(d -> _keeps_setpoint(d, n_sources), sources)
         return
     end
+    fixed =
+        filter(d -> contributes_reactive_power(d) && _keeps_reactive_setpoint(d), devices)
+    Q_fixed = sum(_reactive_start, fixed; init = 0.0)
     Q_sources = sum(_reactive_start, sources)
-    if isapprox(Q_sources, Q_gen; atol = 0.001)
+    if isapprox(Q_sources, Q_gen - Q_fixed; atol = 0.001)
         @warn(
-            "Only sources found at $bus_type bus $(PSY.get_name(bus)) --- no " *
+            "Only sources regulate at $bus_type bus $(PSY.get_name(bus)) --- no " *
             "redistribution of reactive power will take place",
             maxlog = PF_MAX_LOG,
         )
@@ -763,9 +781,10 @@ function _check_sources_supply_reactive_power(
     )
     error(
         "Sources do not match Q requirements for $bus_type bus $(PSY.get_name(bus)): " *
-        "$listed sum to Q = $Q_sources, but the solved Q of the bus is $Q_gen. Every " *
-        "device at the bus that contributes reactive power is a Source that keeps its " *
-        "setpoint, so expected the setpoints to sum to the solved Q within 0.001.",
+        "$listed sum to Q = $Q_sources, but the solved Q of the bus is $Q_gen and the " *
+        "units that do not regulate hold Q = $Q_fixed. Every device at the bus that " *
+        "regulates is a Source that keeps its setpoint, so expected the setpoints to sum " *
+        "to the solved Q less the Q of the units that do not regulate, within 0.001.",
     )
 end
 
@@ -776,12 +795,12 @@ function _set_reactive_power_split!(
     devices::Vector{<:PSY.StaticInjection},
     reactive_power::Vector{Float64},
 )
-    n_contributing = count(contributes_reactive_power, devices)
+    n_regulating = count(_regulates_reactive_power, devices)
     for (device, q) in zip(devices, reactive_power)
         writes =
             contributes_reactive_power(device) &&
             !_keeps_null_reactive_setpoint(device) &&
-            (!_keeps_reactive_power(device, n_contributing) || q != _reactive_start(device))
+            (!_keeps_reactive_power(device, n_regulating) || q != _reactive_start(device))
         if writes
             set_reactive_power_input!(device, q)
         end
@@ -807,7 +826,7 @@ function _power_redistribution_ref(
     _sources_supply_ref_bus(devices, P_gen, Q_gen, bus) && return
     _check_sources_supply_reactive_power(devices, Q_gen, bus, PSY.ACBusTypes.REF)
     active_power = _split_active_power(devices, P_gen, nothing, bus, max_iterations)
-    n_others = count(!_holds_active_power_order, devices)
+    n_others = count(!_holds_fixed_active_power, devices)
     for (device, p) in zip(devices, active_power)
         if !_keeps_active_power(device, n_others)
             set_active_power_input!(device, p)
@@ -2183,7 +2202,11 @@ end
      update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
 
 Write the solved `data` onto `sys`, so that a new `PowerFlowData` built from `sys` equals
-`data`. This function writes onto the private copy of the system that the PSS/E exporter
+`data`, with one exception. A unit that regulates through a null reactive power setpoint, and
+would stop regulating with one, keeps its null setpoint
+([`_keeps_null_reactive_setpoint`](@ref)). Its share of the bus Q is not written, so the
+reactive power of the devices at that bus in `sys` falls short of the solved Q by that share.
+This function writes onto the private copy of the system that the PSS/E exporter
 holds. It is internal to the PSS/E export. Do not call it on a user system: the system is
 an input to PowerFlows. Use [`write_outputs`](@ref) to store results. This function assumes
 that `data` was initialized from `sys` and solved with no further modification.

@@ -336,14 +336,10 @@ end
 
 @testset "a residual spills over to the next unit with headroom without a warning" begin
     sys, b1, gens = _ref_bus_with_units([(0.0, 1.0), (0.0, 0.3)])
-    set_active_power_setpoint!(gens[1], 0.9 * u"SU")
-    set_active_power_setpoint!(gens[2], 0.0 * u"SU")
-    @test_logs PF._assign_residual!(
-        gens, 0.35, PF._active_start, PF.set_active_power_input!,
-        PF.get_active_power_limits_for_power_flow, b1, "P",
-    )
-    @test isapprox(get_active_power_setpoint(gens[2], u"SU"), 0.3; atol = 1e-9)
-    @test isapprox(get_active_power_setpoint(gens[1], u"SU"), 0.95; atol = 1e-9)
+    values = [0.9, 0.0]
+    limits = PSY.MinMax[PF.get_active_power_limits_for_power_flow(g) for g in gens]
+    @test_logs PF._place_residual!(values, limits, 0.35, gens, b1, "P")
+    @test isapprox(values, [0.95, 0.3]; atol = 1e-9)
 end
 
 @testset "PV redistribution beside a Source without Q gives the other units the bus Q" begin
@@ -580,6 +576,15 @@ end
         gens, [0.0, 0.0, 0.0], 1.0, b2, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
     )
     @test isapprox(q, [0.4, 0.4, 0.2]; atol = 1e-12)
+
+    # A regulating unit with no Q control holds its setpoint in the base-power share too.
+    sys, b2, gens = _pv_bus_with_units([0.0, 0.0])
+    PSY.set_reactive_power_limits!(gens[1], (min = 0.0 * u"SU", max = 0.0 * u"SU"))
+    PSY.set_reactive_power_setpoint!(gens[1], nothing)
+    q = PF._split_reactive_power(
+        gens, [0.0, 0.0], 0.6, b2, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
+    )
+    @test isapprox(q, [0.0, 0.6]; atol = 1e-12)
 end
 
 @testset "a REF machine with a fixed Q and no P setpoint keeps its P share and its Q" begin
@@ -607,19 +612,63 @@ end
     @test isapprox(get_reactive_power_setpoint(gens[1], u"SU"), 0.2; atol = 1e-12)
 end
 
-@testset "the PV redistribution writes the solved Q to a lone unit with a fixed Q" begin
+@testset "the REF redistribution writes the solved Q to a key bus whose unit has a fixed Q" begin
+    # The key bus of an island stays REF without a regulating unit, so its unit takes the
+    # solved Q past its fixed value.
+    sys, b1, gens = _ref_bus_with_units([(0.0, 1.0)])
+    _fix_reactive_power!(gens[1], 0.2)
+    @test_logs (:warn, r"Q residual .* exceeds") match_mode = :any PF._power_redistribution_ref(
+        sys, 0.6, 0.5, b1, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
+        PF._build_bus_injector_map(_TEST_INJECTOR_PF, sys),
+    )
+    @test isapprox(get_active_power_setpoint(gens[1], u"SU"), 0.6; atol = 1e-12)
+    @test isapprox(get_reactive_power_setpoint(gens[1], u"SU"), 0.5; atol = 1e-12)
+end
+
+@testset "a Source beside only fixed units takes the bus Q less their setpoints" begin
     sys, b2, gens = _pv_bus_with_units([0.5])
     _fix_reactive_power!(gens[1], 0.2)
-    q =
-        @test_logs (:warn, r"outside \[0\.2, 0\.2\]") match_mode = :any PF._split_reactive_power(
-            gens, [0.5], 0.5, b2, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
+    source = _add_simple_source!(sys, b2, 0.0, 0.0)
+    for (devices, active_power, expected) in (
+        (PSY.StaticInjection[gens[1], source], [0.5, 0.0], [0.2, 0.3]),
+        (PSY.StaticInjection[source, gens[1]], [0.0, 0.5], [0.3, 0.2]),
+    )
+        q = PF._split_reactive_power(
+            devices, active_power, 0.5, b2, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
         )
-    @test isapprox(q, [0.5]; atol = 1e-12)
+        @test isapprox(q, expected; atol = 1e-12)
+    end
     PF._reactive_power_redistribution_pv(
         sys, 0.5, b2, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
         PF._build_bus_injector_map(_TEST_INJECTOR_PF, sys),
     )
-    @test isapprox(get_reactive_power_setpoint(gens[1], u"SU"), 0.5; atol = 1e-12)
+    @test get_reactive_power_setpoint(gens[1], u"SU") == 0.2
+    @test isapprox(get_reactive_power_setpoint(source, u"SU"), 0.3; atol = 1e-12)
+end
+
+@testset "the REF redistribution keeps the active power of a condenser" begin
+    sys, b1, gens = _ref_bus_with_units([(0.0, 1.0)])
+    condenser = SynchronousCondenser(;
+        name = "condenser_1",
+        available = true,
+        bus = b1,
+        reactive_power_setpoint = 0.0,
+        rating = 0.5,
+        reactive_power_limits = (min = -0.5, max = 0.5),
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    add_component!(sys, condenser)
+    p = PF._split_active_power(
+        PSY.StaticInjection[condenser, gens[1]], 0.4, nothing, b1,
+        PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
+    )
+    @test p == [0.0, 0.4]
+    PF._power_redistribution_ref(
+        sys, 0.4, 0.1, b1, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
+        PF._build_bus_injector_map(_TEST_INJECTOR_PF, sys),
+    )
+    @test isapprox(get_active_power_setpoint(gens[1], u"SU"), 0.4; atol = 1e-12)
 end
 
 @testset "split_reactive_power leaves the System unchanged" begin
@@ -792,6 +841,18 @@ end
     @test_throws r"Sources do not match Q requirements for REF bus bus_2:" PF._check_sources_supply_reactive_power(
         sources, 0.5, b2, ACBusTypes.REF,
     )
+
+    # A unit that does not regulate holds its Q, so the Sources must supply the rest.
+    thermal = _fix_reactive_power!(_add_simple_thermal_standard!(sys, b2, 0.1, 0.0), 0.3)
+    devices = PSY.StaticInjection[sources..., thermal]
+    @test isnothing(
+        PF._check_sources_supply_reactive_power(devices, 0.6, b2, ACBusTypes.PV),
+    )
+    result =
+        @test_throws r"Sources do not match Q requirements for PV bus bus_2:" PF._check_sources_supply_reactive_power(
+            devices, 0.5, b2, ACBusTypes.PV,
+        )
+    @test occursin("do not regulate hold Q = 0.3", sprint(showerror, result.value))
 end
 
 # A PV bus with a thermal unit (P 0.3, Q range) and a `RenewableNonDispatch` without a Q

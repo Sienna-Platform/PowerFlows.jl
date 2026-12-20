@@ -100,7 +100,6 @@ end
                     ACPowerFlow{ACSolver}(; correct_bustypes = true),
                     sys_null_updated,
                 )
-            # TODO this is the next test failure to address.
             @test IS.compare_values(power_flow_match_fn, data_null_updated, data_original)
 
             # Modified versions should not be the same as unmodified versions
@@ -151,6 +150,28 @@ function set_availability_at_bus(
         ),
         (availability,),
     )
+end
+
+@testset "update_system! on a solved system keeps the voltage regulation of every device" begin
+    sys = deepcopy(build_system(PSISystems, "RTS_GMLC_DA_sys"))
+    # Wind and utility PV units without a Q setpoint and with Q limits (0, 0) regulate.
+    @test !isempty(
+        get_available_components(
+            d -> !PF._has_reactive_setpoint(d),
+            RenewableDispatch,
+            sys,
+        ),
+    )
+    devices = get_available_components(PF._injects_reactive_power, StaticInjection, sys)
+    regulates = Dict((typeof(d), get_name(d)) => PF._regulates_voltage(d) for d in devices)
+    data = PowerFlowData(ACPowerFlow(; correct_bustypes = true), sys)
+    @test solve_power_flow!(data)
+    PF.update_system!(sys, data)
+    changed = [
+        key for (key, before) in regulates if
+        PF._regulates_voltage(get_component(first(key), sys, last(key))) != before
+    ]
+    @test isempty(changed)
 end
 
 @testset "test correct_bustypes" begin
