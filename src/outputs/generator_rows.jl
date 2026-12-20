@@ -48,6 +48,7 @@ _island_matrix(data::ABAPowerFlowData) = get_power_network_matrix(data)
 
 """
     generator_output_rows(::Type{T}, data::PowerFlowData, sys::PSY.System) -> Dict{DataType, GeneratorRows}
+    generator_output_rows(::Type{T}, data::PowerFlowData, sys::PSY.System, start::Vector{PSY.ACBusTypes.Value})
 
 For each device type, the available machines (`Generator`, `Storage`, `Source` and
 `SynchronousCondenser`) at the buses that `data` keeps, and the power of output `T` of each at
@@ -55,11 +56,15 @@ each time step of `data`, per unit on the system base. [`PowerFlowGeneratorActiv
 and [`PowerFlowGeneratorReactivePower`](@ref) list the same machines. A `SynchronousCondenser`
 has zero active power. The function does not write to `sys`.
 
+`start` holds the start type of each bus row, as [`initial_bus_types`](@ref)`(data, sys)`
+returns it; the three-argument form computes it. A caller that builds both outputs passes it,
+so the start types are computed once.
+
 Where the power of a bus row is a state of the solve at a time step, its machines share the
 solved value. Elsewhere each machine holds the setpoint it contributes to the injections.
 
-  - Q is a state at a row whose start type ([`initial_bus_types`](@ref)) is PV or REF, so a
-    bus that a Q-limit check switched from PV to PQ keeps the shares of the clamped Q.
+  - Q is a state at a row whose start type is PV or REF, so a bus that a Q-limit check
+    switched from PV to PQ keeps the shares of the clamped Q.
     [`_split_reactive_power`](@ref) shares it: a machine that does not regulate keeps its
     setpoint, and the regulating machines share the rest.
   - P is a state at a REF row, at the slack bus of a controlled area whose schedule the solve
@@ -72,15 +77,39 @@ At a Q state row, the machines share Q in proportion to their split P where P is
 state, and to their active power setpoints elsewhere. The machines at the buses that a network
 reduction merged into one row share the value of that row. Data that was not solved holds the
 start injections of the build, which the rows split by the same rules. A time step whose solve
-failed holds NaN. DC data holds no reactive power, so its `PowerFlowGeneratorReactivePower`
-rows throw an `ArgumentError`.
+failed holds NaN in every row.
+
+The rows assume that the injections of `data` are those of the data build from `sys`. Throw an
+`ArgumentError`, naming the bus and the time step, where the injection of a row whose power is
+not a state differs from the power that the devices of the row add at the build, as when a
+caller set the injections after the build (`clear_injection_data!`,
+[`add_active_power!`](@ref), [`add_reactive_power!`](@ref)). DC data holds no reactive power,
+so its `PowerFlowGeneratorReactivePower` rows throw an `ArgumentError`. Throw an
+`ArgumentError` when `start` does not have one entry per bus row.
 """
 function generator_output_rows(
     ::Type{T},
     data::PowerFlowData,
     sys::PSY.System,
 ) where {T <: PowerFlowGeneratorOutputType}
-    start = initial_bus_types(data, sys)
+    return generator_output_rows(T, data, sys, initial_bus_types(data, sys))
+end
+
+function generator_output_rows(
+    ::Type{T},
+    data::PowerFlowData,
+    sys::PSY.System,
+    start::Vector{PSY.ACBusTypes.Value},
+) where {T <: PowerFlowGeneratorOutputType}
+    n_rows = length(get_bus_lookup(data))
+    if length(start) != n_rows
+        throw(
+            ArgumentError(
+                "$(entry_name(T)) rows need one start bus type per bus row of the power " *
+                "flow data ($n_rows); got $(length(start)).",
+            ),
+        )
+    end
     row_devices = _row_devices(data, sys)
     buses =
         PSY.ACBus[PSY.get_component(PSY.ACBus, sys, n) for n in bus_axis_labels(data, sys)]
@@ -126,6 +155,7 @@ function generator_output_rows(
     ::Type{PowerFlowGeneratorReactivePower},
     ::PowerFlowData{<:AbstractDCPowerFlow},
     ::PSY.System,
+    ::Vector{PSY.ACBusTypes.Value},
 )
     throw(
         ArgumentError(
@@ -174,8 +204,9 @@ end
 """
 The power of output `T` of the devices at `positions` of a row at `time_step`. Where the
 quantity is a state of the row (P when `splits_active`, Q when `start` is PV or REF), their
-shares of the solved power; elsewhere their setpoints. NaN when the solve of the step failed,
-which leaves NaN in the injections.
+shares of the solved power; elsewhere their setpoints, after
+[`_check_built_injection`](@ref). NaN when the solve of the step failed, which leaves NaN in
+the injections.
 """
 function _row_power(
     ::Type{PowerFlowGeneratorActivePower},
@@ -193,6 +224,14 @@ function _row_power(
         return fill(NaN, length(positions))
     end
     if !splits_active
+        _check_built_injection(
+            PowerFlowGeneratorActivePower,
+            data,
+            devices,
+            bus,
+            P_gen,
+            time_step,
+        )
         return Float64[_active_start(devices[i]) for i in positions]
     end
     active_power = _row_active_power(data, devices, bus, splits_active, P_gen, time_step)
@@ -215,6 +254,14 @@ function _row_power(
         return fill(NaN, length(positions))
     end
     if !_reactive_power_is_state(start)
+        _check_built_injection(
+            PowerFlowGeneratorReactivePower,
+            data,
+            devices,
+            bus,
+            Q_gen,
+            time_step,
+        )
         return Float64[_reactive_start(devices[i]) for i in positions]
     end
     active_power = _row_active_power(data, devices, bus, splits_active, P_gen, time_step)
@@ -226,6 +273,70 @@ function _row_power(
         DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
     )
     return reactive_power[positions]
+end
+
+"""The power of output `T` that `devices`, the devices of one row, add to the injection of
+the row at the data build (`_get_injections!`): the sum of the start values of those
+that inject that power, a converter's DC power order included."""
+function _built_injection(
+    ::Type{PowerFlowGeneratorActivePower},
+    pf::PowerFlowEvaluationModel,
+    devices::Vector{PSY.StaticInjection},
+)
+    total = 0.0
+    for device in devices
+        if _injects_active_power(pf, device)
+            total += _active_start(device)
+        end
+    end
+    return total
+end
+
+function _built_injection(
+    ::Type{PowerFlowGeneratorReactivePower},
+    pf::PowerFlowEvaluationModel,
+    devices::Vector{PSY.StaticInjection},
+)
+    total = 0.0
+    for device in devices
+        if _injects_reactive_power(pf, device)
+            total += _reactive_start(device)
+        end
+    end
+    return total
+end
+
+"""
+Throw an `ArgumentError` when `injection`, the power of output `T` in `data` at a row where
+that power is not a state at `time_step`, differs from the power that `devices`, the devices
+of the row, add at the data build ([`_built_injection`](@ref)) by more than
+`BUILT_INJECTION_TOLERANCE`. The rows of the machines there hold their setpoints in the
+`System`, so they would not sum to the injection that the solve used. That happens when a
+caller sets the injections after the build, for example with `clear_injection_data!` and
+[`add_active_power!`](@ref). Where P is not a state, the solved P of the row is its injection.
+"""
+function _check_built_injection(
+    ::Type{T},
+    data::PowerFlowData,
+    devices::Vector{PSY.StaticInjection},
+    bus::PSY.ACBus,
+    injection::Float64,
+    time_step::Int,
+) where {T <: PowerFlowGeneratorOutputType}
+    built = _built_injection(T, get_pf(data), devices)
+    if abs(injection - built) > BUILT_INJECTION_TOLERANCE
+        throw(
+            ArgumentError(
+                "$(entry_name(T)) rows of $(_bus_label(bus)) at time step $time_step: the " *
+                "devices there add $built pu (system base) to the injection at the data " *
+                "build from the System, but the injection in the power flow data is " *
+                "$injection pu. The rows hold the System setpoints where the power is not " *
+                "a state of the solve, so the injections must be those of the data build, " *
+                "not injections set after it (for example with `add_active_power!`).",
+            ),
+        )
+    end
+    return
 end
 
 """The active power of every device of a row at `time_step`, aligned with `devices`: the

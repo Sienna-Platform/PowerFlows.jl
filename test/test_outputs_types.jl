@@ -27,6 +27,25 @@ end
     end
 end
 
+@testset "generator output types name their axis subset and cover every generator type" begin
+    @test PF.axis_subset(PF.PowerFlowGeneratorActivePower) == "active_power"
+    @test PF.axis_subset(PF.PowerFlowGeneratorReactivePower) == "reactive_power"
+    @test Set(PF.GENERATOR_OUTPUT_TYPES) ==
+          Set(_concrete_subtypes(PF.PowerFlowGeneratorOutputType))
+end
+
+@testset "AC data has both generator outputs and DC data has only the active one" begin
+    sys = build_system(PSITestSystems, "c_sys5"; add_forecasts = false)
+    ac = PowerFlowData(ACPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+    @test PF.has_output(PF.PowerFlowGeneratorActivePower, ac)
+    @test PF.has_output(PF.PowerFlowGeneratorReactivePower, ac)
+    for pf in (DCPowerFlow(), PTDFDCPowerFlow(), vPTDFDCPowerFlow())
+        dc = PowerFlowData(pf, sys)
+        @test PF.has_output(PF.PowerFlowGeneratorActivePower, dc)
+        @test !PF.has_output(PF.PowerFlowGeneratorReactivePower, dc)
+    end
+end
+
 @testset "has_output follows the stored field" begin
     sys = build_system(PSITestSystems, "c_sys5"; add_forecasts = false)
     data = PowerFlowData(ACPowerFlow{NewtonRaphsonACPowerFlow}(), sys)

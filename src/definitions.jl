@@ -53,6 +53,10 @@ const LARGE_RESIDUAL = 10 # threshold for "bad initial guess": default
 # norm(residual, 1)/length(residual) > 10.
 
 const ISAPPROX_ZERO_TOLERANCE = 1e-6
+# Largest difference, in per unit on the system base, between the injection of a row in the
+# data and the power its devices add at the data build, where the generator outputs write
+# setpoints.
+const BUILT_INJECTION_TOLERANCE = 1e-6
 
 # Lower bound on |V|² (e² + f²) where a term divides by |V|²
 const V_FLOOR2 = 1e-16

@@ -127,6 +127,12 @@ end
 
     time_axis_name(model) = IS.axis_name(first(IS.get_axes(model)))
     @test time_axis_name(pffp_model) == time_axis_name(pf_model)
+    pffp_generator_datasets = [
+        d for d in IS.get_datasets(pffp_model) if
+        startswith(IS.get_entry_type(d), "PowerFlowGenerator")
+    ]
+    @test Set(IS.get_entry_type.(pffp_generator_datasets)) ==
+          Set(["PowerFlowGeneratorActivePower", "PowerFlowGeneratorReactivePower"])
 
     for pffp in IS.get_datasets(pffp_model)
         entry = IS.get_entry_type(pffp)
@@ -138,6 +144,8 @@ end
         @test length(matches) == 1
         pf = only(matches)
         @testset "$(IS.get_name(pffp))" begin
+            @test IS.get_name(pffp) == IS.get_name(pf)
+            @test IS.get_axis_names(pffp) == IS.get_axis_names(pf)
             @test IS.get_entry_type(pffp) == IS.get_entry_type(pf)
             @test IS.get_quantity_kind(pffp) == IS.get_quantity_kind(pf)
             @test IS.get_unit_system(pffp) == IS.get_unit_system(pf)
@@ -145,6 +153,18 @@ end
             @test IS.get_dtype(pffp) == IS.get_dtype(pf)
             @test IS.component_column_types(pffp_model, pffp) ==
                   IS.component_column_types(pf_model, pf)
+        end
+    end
+
+    # The case file rounds its solved generator powers to 0.01 per unit.
+    @testset "both list the same generators with the same values" begin
+        for pffp in pffp_generator_datasets
+            axis = last(IS.get_axis_names(pffp))
+            @test IS.get_labels(IS.read_axis_data(pf_reader, "model", axis)) ==
+                  IS.get_labels(IS.read_axis_data(pffp_reader, "model", axis))
+            (pffp_values, _) = IS.read_dataset(pffp_reader, "model", IS.get_name(pffp))
+            (pf_values, _) = IS.read_dataset(pf_reader, "model", IS.get_name(pffp))
+            @test isapprox(pf_values, pffp_values; atol = 1e-2)
         end
     end
 end

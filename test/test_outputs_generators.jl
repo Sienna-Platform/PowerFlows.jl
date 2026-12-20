@@ -218,6 +218,84 @@ end
     @test _value(p_groups, ThermalStandard, "Bus3") == 0.0
 end
 
+@testset "a participation factor that a time step adds makes that step's P a share" begin
+    sys = _c_sys14()
+    step_factors = [
+        Dict{Tuple{DataType, String}, Float64}((ThermalStandard, "Bus1") => 1.0),
+        Dict{Tuple{DataType, String}, Float64}(
+            (ThermalStandard, "Bus1") => 1.0,
+            (ThermalStandard, "Bus3") => 1.0,
+        ),
+    ]
+    pf = ACPowerFlow(; time_steps = 2, generator_slack_participation_factors = step_factors)
+    data = PowerFlowData(pf, sys)
+    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.1
+    @test solve_power_flow!(data)
+    p3 = _values(PF.generator_output_rows(_GEN_P, data, sys), ThermalStandard, "Bus3")
+    @test p3[1] ==
+          get_active_power_setpoint(get_component(ThermalStandard, sys, "Bus3"), u"SU")
+    @test isapprox(p3[2], _generation_from_voltages(data, _row(data, sys, "Bus 3"), 2);
+        atol = 1e-5)
+    @test !isapprox(p3[2], p3[1]; atol = 1e-3)
+end
+
+@testset "the machines of buses that a network reduction merged share the row's power" begin
+    sys = deepcopy(PSB.build_system(PSB.PSITestSystems, "case11_network_reductions"))
+    # A radial reduction merges leaf bus 8, a PQ bus, into PV bus 1.
+    bus8 = only(b for b in get_components(ACBus, sys) if get_number(b) == 8)
+    @test get_bustype(bus8) == ACBusTypes.PQ
+    _add_simple_thermal_standard!(sys, bus8, 0.1, 0.05)
+    pf =
+        ACPolarPowerFlow(; network_reductions = PNM.NetworkReduction[PNM.RadialReduction()])
+    data = _solved_data(pf, sys)
+    @test PNM.get_bus_reduction_map(PF.get_network_reduction_data(data))[1] == Set([8])
+    q_groups = PF.generator_output_rows(_GEN_Q, data, sys)
+    p_groups = PF.generator_output_rows(_GEN_P, data, sys)
+    merged = ["generator-1-1", "generator-1-2", "thermal_standard_8"]
+    @test merged ⊆ PF.get_names(q_groups[ThermalStandard])
+    @test _names_by_type(p_groups) == _names_by_type(q_groups)
+    row = PF.get_bus_lookup(data)[1]
+    @test isapprox(
+        sum(_value(q_groups, ThermalStandard, name) for name in merged),
+        PF.get_bus_reactive_power_injections(data)[row, 1];
+        atol = 1e-9,
+    )
+    @test _value(p_groups, ThermalStandard, "thermal_standard_8") == 0.1
+end
+
+@testset "the Q residual of a REF bus of fixed units goes to the first unit by type and name" begin
+    fixed_q = Dict("alpha" => 0.1, "zeta" => 0.2)
+    for order in (["alpha", "zeta"], ["zeta", "alpha"])
+        sys, b1, _, b3 = _small_system(; ref_units = false)
+        for name in order
+            _add_machine!(sys, b1, name; p = 0.3, q = fixed_q[name], p_max = 1.0,
+                q_limits = (min = fixed_q[name], max = fixed_q[name]))
+        end
+        _add_machine!(sys, b3, "pv"; p = 0.2, q = 0.0, p_max = 1.0,
+            q_limits = (min = -1.0, max = 1.0))
+        data = _solved_data(ACPowerFlow(), sys)
+        Q_bus = PF.get_bus_reactive_power_injections(data)[_row(data, sys, "bus_1"), 1]
+        @test !isapprox(Q_bus, 0.3; atol = 1e-3)
+        q_groups = PF.generator_output_rows(_GEN_Q, data, sys)
+        @test isapprox(_value(q_groups, ThermalStandard, "alpha"), Q_bus - 0.2; atol = 1e-9)
+        @test _value(q_groups, ThermalStandard, "zeta") == 0.2
+
+        PF.update_system!(sys, data)
+        alpha = get_component(ThermalStandard, sys, "alpha")
+        zeta = get_component(ThermalStandard, sys, "zeta")
+        @test isapprox(get_reactive_power_setpoint(alpha, u"SU"), Q_bus - 0.2; atol = 1e-9)
+        @test get_reactive_power_setpoint(zeta, u"SU") == 0.2
+    end
+end
+
+@testset "generator rows need one start bus type per row" begin
+    sys = _c_sys14()
+    data = PowerFlowData(ACPowerFlow(), sys)
+    start = PF.initial_bus_types(data, sys)
+    @test_throws r"one start bus type per bus row of the power flow data \(14\); got 13" PF.generator_output_rows(
+        _GEN_P, data, sys, start[1:(end - 1)])
+end
+
 @testset "an enforced area slack writes its share of the solved P" begin
     sys = _three_area_transfer_fixture(; slack_area3 = true)
     data = _solved_data(
@@ -275,13 +353,21 @@ end
     ac_names = _names_by_type(
         PF.generator_output_rows(_GEN_P, PowerFlowData(ACPowerFlow(), sys), sys),
     )
+    # A DC power flow is lossless, so the REF unit supplies the loads less the other units.
+    swing = get_component(ThermalStandard, sys, "Bus1")
+    lossless_swing =
+        sum(get_active_power(l, u"SU") for l in get_components(PowerLoad, sys)) - sum(
+            get_active_power_setpoint(g, u"SU") for
+            g in get_components(ThermalStandard, sys) if get_name(g) != "Bus1"
+        )
+    @test !isapprox(lossless_swing, get_active_power_setpoint(swing, u"SU"); atol = 1e-3)
     for pf in (DCPowerFlow(), PTDFDCPowerFlow(), vPTDFDCPowerFlow())
         data = PowerFlowData(pf, sys)
         solve_power_flow!(data)
         p_groups = PF.generator_output_rows(_GEN_P, data, sys)
         @test _names_by_type(p_groups) == ac_names
-        @test _value(p_groups, ThermalStandard, "Bus1") ==
-              PF.get_bus_active_power_injections(data)[_row(data, sys, "Bus 1"), 1]
+        @test isapprox(_value(p_groups, ThermalStandard, "Bus1"), lossless_swing;
+            atol = 1e-9)
         @test _value(p_groups, ThermalStandard, "Bus2") == 0.4
         @test_throws r"DC power flow" PF.generator_output_rows(_GEN_Q, data, sys)
     end

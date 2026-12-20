@@ -13,13 +13,19 @@ function _is_available_source(x, bus::PSY.ACBus)
 end
 
 """Available non-load, non-FACTS injectors bucketed by bus number, built once so REF/PV
-redistribution does not rescan every `StaticInjection` in `sys` per bus."""
+redistribution does not rescan every `StaticInjection` in `sys` per bus. The devices of each
+bus are sorted by type name, then name, so that a split that breaks a tie by device order
+gives the same device for any component order of `sys`, in the generator outputs and in
+`update_system!` alike."""
 function _build_bus_injector_map(pf::PowerFlowEvaluationModel, sys::PSY.System)
     bus_injectors = Dict{Int, Vector{PSY.StaticInjection}}()
     for x in PSY.get_available_components(PSY.StaticInjection, sys)
         _counts_as_source(pf, x) || continue
         bus_no = PSY.get_number(PSY.get_bus(x))
         push!(get!(() -> PSY.StaticInjection[], bus_injectors, bus_no), x)
+    end
+    for devices in values(bus_injectors)
+        sort!(devices; by = d -> (nameof(typeof(d)), PSY.get_name(d)))
     end
     return bus_injectors
 end

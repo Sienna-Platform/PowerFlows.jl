@@ -27,6 +27,11 @@ const LCC_OUTPUT_TYPES = (
     PowerFlowLCCInverterThyristorAngle,
 )
 
+const GENERATOR_OUTPUT_TYPES = (
+    PowerFlowGeneratorReactivePower,
+    PowerFlowGeneratorActivePower,
+)
+
 _branch_circuits(::Type{<:PSY.ThreeWindingTransformer}) = 1:3
 _branch_circuits(::Type{<:PSY.ACTransmission}) = 1:1
 
@@ -159,11 +164,17 @@ function _output_descriptor(
     )
 end
 
-function _component_axis(sys::PSY.System, ::Type{U}, labels::Vector{String}) where {U}
+function _component_axis(
+    sys::PSY.System,
+    ::Type{U},
+    labels::Vector{String},
+    subset::String = "",
+) where {U}
     (ids, _) = IS.resolve_ids_and_names(sys, U, labels)
     axis = IS.ComponentAxis(
         [IS.ComponentAxisColumn(string(nameof(U)))],
         length(labels),
+        subset,
     )
     axis_data = IS.AxisData(
         reshape(Vector{Int64}(ids), 1, :),
@@ -191,13 +202,25 @@ end
 Write the solved `data` as an outputs artifact in `dir`: `outputs.json`, `outputs.h5`, and the
 bundle of `sys`. The artifact has one model `"model"` of type `"power_flow"`. It holds the bus
 voltages, the branch flows per concrete branch type, the loss and voltage stability factors when
-`data` holds them, the LCC taps and thyristor angles of AC data with LCCs, the per-step
-`PowerFlowConverged` flag, and the `solver_stats` table. It holds no bus injection or withdrawal
-rows. Each dataset is named `<entry type>__<component type>`, and `PowerFlowConverged` by its
-entry type. The branch entries of a `ThreeWindingTransformer` are one dataset with a `winding`
-axis after the transformer axis, one slice per circuit. A slice of an unavailable circuit is zero.
-Power values are on the system base. The model settings name the formulation and the solver, and
-for AC data the tolerance and the iteration cap.
+`data` holds them, the LCC taps and thyristor angles of AC data with LCCs, the power of every
+available machine, the per-step `PowerFlowConverged` flag, and the `solver_stats` table. It
+holds no bus injection or withdrawal rows. Each dataset is named
+`<entry type>__<component type>`, and `PowerFlowConverged` by its entry type. The branch entries
+of a `ThreeWindingTransformer` are one dataset with a `winding` axis after the transformer axis,
+one slice per circuit. A slice of an unavailable circuit is zero. Power values are on the system
+base. The model settings name the formulation and the solver, and for AC data the tolerance and
+the iteration cap.
+
+The machine entries `PowerFlowGeneratorReactivePower` (QG) and `PowerFlowGeneratorActivePower`
+(PG) hold the rows of [`generator_output_rows`](@ref), per unit on the system base, with one
+dataset per machine type. Each dataset has its own component axis,
+`<machine type>__reactive_power` or `<machine type>__active_power`, with the machine names
+sorted, as the file parser writes them. Both entries list the same machines: the solved share
+of a machine where its power is a state of the solve, and its setpoint elsewhere. A bus that a
+Q-limit check switched from PV to PQ keeps its machines in QG with the clamped Q, and the
+artifact does not record the switch. DC data writes PG only. Throw an `ArgumentError` when the
+injections of `data` are not those of the data build from `sys` at a row where they are
+setpoints, as when a caller set them after the build. The call does not write to `sys`.
 
 Without `initial_timestamp` and `resolution`, the time axis is the label axis `"time_step"`
 with the time step names of `data`. PowerAnalytics cannot read that form yet. With them, the
@@ -206,10 +229,11 @@ time axis is a `TimeAxis`. `resolution` is a `Dates.FixedPeriod`; calendar perio
 
 The call writes values as stored: system base (SU), component base (CU), and radians. A step that
 did not converge has `PowerFlowConverged` false. A non-converged AC solve sets the bus voltages,
-the angles, and the branch flows computed from them to NaN. The LCC state keeps its last values.
-Data that was never solved writes the System state with `PowerFlowConverged` false.
-`load_outputs!` refuses unconverged steps unless `allow_unconverged = true`, and errors on NaN
-values. DC data has no reactive power and no voltage magnitude outputs.
+the angles, the branch flows computed from them, and the PG and QG of every machine to NaN. The
+LCC state keeps its last values. Data that was never solved writes the System state with
+`PowerFlowConverged` false. `load_outputs!` refuses unconverged steps unless
+`allow_unconverged = true`, and errors on NaN values. DC data has no reactive power and no
+voltage magnitude outputs.
 
 A branch that a network reduction (radial, Ward, and others) removed has no row on its axis,
 because the solved data does not hold its flow. Throw an `ArgumentError` when `dir` already holds
@@ -305,6 +329,25 @@ function _write_outputs(
                 IS.OutputAxis[time_ax, lcc_axis],
                 output_array(T, data),
             )
+        end
+    end
+
+    start = initial_bus_types(data, sys)
+    for T in GENERATOR_OUTPUT_TYPES
+        if has_output(T, data)
+            groups = generator_output_rows(T, data, sys, start)
+            for U in sort!(collect(keys(groups)); by = nameof)
+                rows = groups[U]
+                (axis, axis_datum) =
+                    _component_axis(sys, U, get_names(rows), axis_subset(T))
+                add_component_axis!(axis, axis_datum)
+                add_dataset!(
+                    T,
+                    _dataset_name(T, string(nameof(U))),
+                    IS.OutputAxis[time_ax, axis],
+                    get_values(rows),
+                )
+            end
         end
     end
 

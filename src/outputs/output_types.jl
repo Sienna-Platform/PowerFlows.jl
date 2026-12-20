@@ -9,6 +9,8 @@ named by `entry_name`. The methods on the type give its descriptor and its value
   - `has_output`: true when the `PowerFlowData` holds the values of the type.
   - `output_array`: the values in `PowerFlowData` (bus types) or in `BranchFlowRows`
     (branch types).
+  - `axis_subset`: for a generator type, the subset of its component axis, which names the
+    axis `<device type>__<subset>`, as the file parser names it.
 
 The subgroups set the axes: [`PowerFlowBusOutputType`](@ref) (time × bus),
 [`PowerFlowBranchOutputType`](@ref) (time × branch, with a winding axis for a three-winding transformer),
@@ -152,6 +154,16 @@ has_output(::Type{PowerFlowVoltageStabilityFactors}, data::PowerFlowData) =
 has_output(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData{<:AbstractACPowerFlow}) =
     get_lcc_count(data) > 0
 has_output(::Type{<:PowerFlowLCCOutputType}, ::PowerFlowData{<:AbstractDCPowerFlow}) =
+    false
+
+axis_subset(::Type{PowerFlowGeneratorActivePower}) = "active_power"
+axis_subset(::Type{PowerFlowGeneratorReactivePower}) = "reactive_power"
+
+# A DC power flow solves no reactive power, so its machines have no reactive output.
+has_output(
+    ::Type{PowerFlowGeneratorReactivePower},
+    ::PowerFlowData{<:AbstractDCPowerFlow},
+) =
     false
 
 _is_reactive(::Type{<:PowerFlowOutputType}) = false
