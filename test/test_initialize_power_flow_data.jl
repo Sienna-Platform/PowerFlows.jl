@@ -319,6 +319,19 @@ end
     @test headroom[(ThermalStandard, "Bus2")] ≈ 1.4 - 0.4
 end
 
+@testset "headroom slack builds with a REF Source without a P setpoint" begin
+    # A Source has no active power limits in the power flow, so headroom never weights it.
+    sys = _c_sys14()
+    source = _add_simple_source!(sys, get_bus(sys, 1), 0.0, 0.0)
+    set_active_power_setpoint!(source, nothing)
+    data =
+        PowerFlowData(ACPowerFlow(; distribute_slack_proportional_to_headroom = true), sys)
+    @test data.bus_active_power_range[_row(data, 1), 1] ≈ 3.332 - 2.0
+    headroom = first(PF.get_computed_gspf(data))
+    @test !haskey(headroom, (Source, get_name(source)))
+    @test headroom[(ThermalStandard, "Bus1")] ≈ 3.332 - 2.0
+end
+
 @testset "get_active_and_reactive_power_from_generator reads a null P as 0.0" begin
     _, gen = _sys14_null_ref_p()
     pg, qg = PF.get_active_and_reactive_power_from_generator(gen)

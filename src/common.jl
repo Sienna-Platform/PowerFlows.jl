@@ -212,6 +212,10 @@ function _headroom_setpoint(source::PSY.StaticInjection)
     )
 end
 
+# A `Source` has no active power limits in the power flow, so `_has_finite_headroom` drops it
+# and its setpoint is never weighed.
+_headroom_setpoint(source::PSY.Source) = _active_start(source)
+
 """Compute per-bus active power range R_k = sum(P_max - P_setpoint) for generators at
 REF/PV buses. Used for headroom-proportional distributed slack. A generator at such a bus
 without an `active_power_setpoint` is an error.
@@ -482,8 +486,7 @@ function _get_reactive_power_bound!(
         PSY.get_number(bus) in removed_buses && continue
         bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
         reactive_power_limits = get_reactive_power_limits_for_power_flow(source)
-        if !isnothing(reactive_power_limits) && !isinf(reactive_power_limits.min) &&
-           !isinf(reactive_power_limits.max)
+        if !isinf(reactive_power_limits.min) && !isinf(reactive_power_limits.max)
             bus_reactive_power_bounds[bus_ix] = (
                 bus_reactive_power_bounds[bus_ix][1] + reactive_power_limits.min,
                 bus_reactive_power_bounds[bus_ix][2] + reactive_power_limits.max,

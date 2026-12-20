@@ -66,10 +66,14 @@ _is_listed_machine(::PSY.SynchronousCondenser) = true
 
 """
 Return the reactive power limits that should be used in power flow calculations and PSS/E
-exports. Redirects to `PSY.get_reactive_power_limits` in all but special cases.
+exports. Redirects to `PSY.get_reactive_power_limits` in all but special cases. A device
+without reactive power limits is unbounded, `(min = -Inf, max = Inf)`.
 """
 get_reactive_power_limits_for_power_flow(gen::PSY.Device, units = u"SU") =
-    PSY.get_reactive_power_limits(gen, units)
+    _limits_or_unbounded(PSY.get_reactive_power_limits(gen, units))
+
+_limits_or_unbounded(limits::PSY.MinMax) = limits
+_limits_or_unbounded(::Nothing) = (min = -Inf, max = Inf)
 
 _zero_if_nothing(x::Float64) = x
 _zero_if_nothing(::Nothing) = 0.0
@@ -83,12 +87,6 @@ function get_reactive_power_limits_for_power_flow(
     _has_reactive_setpoint(gen) || return (min = -Inf, max = Inf)
     val = _reactive_start(gen, units)
     return (min = val, max = val)
-end
-
-function get_reactive_power_limits_for_power_flow(gen::PSY.Storage, units = u"SU")
-    limits = PSY.get_reactive_power_limits(gen, units)
-    isnothing(limits) && return (min = -Inf, max = Inf)  # TODO decide on proper behavior in this case
-    return limits
 end
 
 """
@@ -185,7 +183,6 @@ _regulates_voltage(::PSY.Source) = true
 _regulates_voltage(::PSY.Storage) = true
 _regulates_voltage(::PSY.SynchronousCondenser) = true
 
-_has_reactive_range(::Nothing) = true
 _has_reactive_range(limits::PSY.MinMax) = limits.max > limits.min
 
 _regulating_device(device::PSY.StaticInjection) =

@@ -231,9 +231,10 @@ function test_ac_multiple_sources_at_ref(ACSolver)
     set_active_power_setpoint!(s1, -0.4 * u"SU")
     data = PowerFlowData(ACPowerFlow{ACSolver}(), sys)
     @test solve_power_flow!(data)
-    @test_throws ErrorException(
-        "Sources do not match P and/or Q requirements for reference bus.",
-    ) PowerFlows.update_system!(sys, data)
+    @test_throws r"Sources do not match P and/or Q requirements for REF bus bus_1:" PowerFlows.update_system!(
+        sys,
+        data,
+    )
 end
 
 @testset "AC Multiple sources at ref" begin
@@ -262,7 +263,7 @@ function test_ac_multiple_sources_at_pv(ACSolver)
     set_reactive_power_setpoint!(s3, -0.5 * u"SU")
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
-    @test_throws ErrorException("Sources do not match Q requirements for PV bus.") PowerFlows.update_system!(
+    @test_throws r"Sources do not match Q requirements for PV bus bus_2:" PowerFlows.update_system!(
         sys,
         data,
     )
@@ -286,8 +287,8 @@ function test_ac_source_and_non_source_at_ref(ACSolver)
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
     PowerFlows.update_system!(sys, data)
-    @test isapprox(get_active_power(s1, u"SU"), 0.5; atol = 0.001)
-    @test isapprox(get_reactive_power(s1, u"SU"), 0.1; atol = 0.001)
+    @test isapprox(get_active_power_setpoint(s1, u"SU"), 0.5; atol = 0.001)
+    @test isapprox(get_reactive_power_setpoint(s1, u"SU"), 0.1; atol = 0.001)
 end
 
 @testset "AC PowerFlow Source + non-source at Ref" begin
@@ -311,8 +312,8 @@ function test_ac_source_and_non_source_at_pv(ACSolver)
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
     PowerFlows.update_system!(sys, data)
-    @test isapprox(get_active_power(s2, u"SU"), 0.5; atol = 0.001)
-    @test isapprox(get_reactive_power(s2, u"SU"), 1.1; atol = 0.001)
+    @test isapprox(get_active_power_setpoint(s2, u"SU"), 0.5; atol = 0.001)
+    @test isapprox(get_reactive_power_setpoint(s2, u"SU"), 1.1; atol = 0.001)
 end
 
 @testset "AC PowerFlow Source + non-source at PV" begin

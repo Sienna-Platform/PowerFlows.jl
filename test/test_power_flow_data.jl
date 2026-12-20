@@ -64,28 +64,17 @@ end
           PF.vPTDFPowerFlowData
 end
 
-# A null reactive setpoint frees the Q of a renewable's bus, and `update_system!` writes a
-# setpoint into every device it redistributes Q to, so a null does not round-trip. Give every
-# reactive injection the setpoint 0.0 that the data build starts a null at.
-function _fill_null_reactive_setpoints!(sys::System)
-    for device in get_available_components(StaticInjection, sys)
-        if PF.contributes_reactive_power(device) &&
-           PF.reactive_power_contribution_type(device) ==
-           PF.PowerContributionType.INJECTION &&
-           !PF._has_reactive_setpoint(device)
-            set_reactive_power_setpoint!(device, 0.0 * u"SU")
-        end
-    end
-    return sys
-end
-
 @testset "System <-> PowerFlowData round trip" begin
     # TODO currently only tested with ACPowerFlow
     # TODO test that update_system! errors if the PowerFlowData doesn't correspond to the system
     for ACSolver in AC_SOLVERS_TO_TEST
         @testset "AC Solver: $(ACSolver)" begin
-            sys_original = _fill_null_reactive_setpoints!(
-                deepcopy(build_system(PSISystems, "RTS_GMLC_DA_sys")),
+            # The rooftop PV units (`RenewableNonDispatch`) have no Q setpoint, so they
+            # regulate with unbounded reactive limits; `update_system!` must keep them so.
+            sys_original = deepcopy(build_system(PSISystems, "RTS_GMLC_DA_sys"))
+            @test any(
+                !PF._has_reactive_setpoint(d) for
+                d in get_available_components(RenewableNonDispatch, sys_original)
             )
             data_original =
                 PowerFlowData(
