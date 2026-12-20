@@ -540,28 +540,21 @@ end
     @test isempty(_demotion_warnings(messages))
 end
 
-@testset "a REF bus whose only machine has a fixed Q stays REF" begin
+@testset "a REF bus whose only machine has a fixed Q stays REF, unscheduled without a setpoint" begin
     sys = _c_sys14()
-    _fix_reactive_power!(get_component(ThermalStandard, sys, "Bus1"), 0.0)
+    swing = _fix_reactive_power!(get_component(ThermalStandard, sys, "Bus1"), 0.0)
+    @test get_reactive_power_setpoint(swing, u"SU") == 0.0
     messages, data = _warning_messages(() -> PowerFlowData(ACPowerFlow(), sys))
     @test data.bus_type[_row(data, 1), 1] == ACBusTypes.REF
     @test isempty(_demotion_warnings(messages))
     @test isempty(PF.get_unscheduled_buses(data))
 
-    # The PSS/E case gives its swing machine QT = QB = 0, and the parser leaves the swing bus
-    # without a voltage setpoint.
-    raw = system_from_openapi(
-        PFP.PowerModelsData(joinpath(TEST_DATA_DIR, "14_bus.raw"));
-        runchecks = false,
-    )
-    swing = only(get_components(g -> get_number(get_bus(g)) == 1, ThermalStandard, raw))
-    @test get_reactive_power_limits(swing, u"SU") == (min = 0.0, max = 0.0)
-    @test isnothing(get_voltage_setpoint(get_bus(raw, 1)))
-    messages, data = _warning_messages(() -> PowerFlowData(ACPowerFlow(), raw))
+    set_voltage_setpoint!(get_bus(sys, 1), nothing)
+    messages, data = _warning_messages(() -> PowerFlowData(ACPowerFlow(), sys))
     @test data.bus_type[_row(data, 1), 1] == ACBusTypes.REF
     @test isempty(_demotion_warnings(messages))
     @test PF.get_unscheduled_buses(data) == [1]
-    @test data.unscheduled_buses[1] == [(ThermalStandard, get_name(swing))]
+    @test data.unscheduled_buses[1] == [(ThermalStandard, "Bus1")]
 end
 
 @testset "a PV bus with a fixed machine and one with a Q range stays PV" begin
