@@ -559,8 +559,11 @@ end
     filter!(d -> !(IS.get_entry_type(d) in voltage_entries), IS.get_datasets(model))
 
     target = PowerFlowData(pf, sys)
-    PF.get_bus_angles(target)[:, 2] .= NaN
+    PF.get_bus_angles(target)[:, 2] .= 0.1
+    PF.get_bus_angles(target)[4, 2] = NaN
+    PF.get_bus_magnitude(target)[:, 2] .= 0.97
     PF.get_bus_magnitude(target)[3, 2] = NaN
+    @test !any(==(0.97), PF.get_bus_voltage_setpoint(target)[:, 2])
     column_1 =
         (copy(PF.get_bus_angles(target)[:, 1]), copy(PF.get_bus_magnitude(target)[:, 1]))
     load_outputs!(target, reader, sys)
@@ -582,7 +585,8 @@ end
         PSY.get_bustype(b) == PSY.ACBusTypes.REF
     )
     pf = ACPowerFlow(; time_steps = 2)
-    dir = write_outputs(mktempdir(), _solved_two_step_data(pf, sys), sys)
+    source = _solved_two_step_data(pf, sys)
+    dir = write_outputs(mktempdir(), source, sys)
 
     failed = PowerFlowData(pf, sys)
     PF.get_bus_active_power_withdrawals(failed)[:, 2] .*= 10.0
@@ -606,4 +610,44 @@ end
     @test PF.get_bus_magnitude(failed)[pv_row, 2] == 1.03
     @test PF.get_bus_magnitude(failed)[ref_row, 2] == PSY.get_voltage_setpoint(ref_bus)
     @test PF.get_bus_angles(failed)[ref_row, 2] == 0.0
+    bus_type = PF.get_bus_type(failed)[:, 2]
+    non_ref = bus_type .!= PSY.ACBusTypes.REF
+    pq = bus_type .== PSY.ACBusTypes.PQ
+    @test PF.get_bus_angles(failed)[non_ref, 2] == PF.get_bus_angles(source)[non_ref, 2]
+    @test PF.get_bus_magnitude(failed)[pq, 2] == PF.get_bus_magnitude(source)[pq, 2]
+end
+
+@testset "load_outputs! prefers PowerFlowVoltage* over Voltage*" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    power_flow_entries = (
+        (200, "PowerFlowVoltageAngle", "Angle", IS.NU, "rad", "aux_variables"),
+        (300, "PowerFlowVoltageMagnitude", "Voltage", IS.CU, "", "aux_variables"),
+    )
+    for entries in (
+        (_POM_VOLTAGE_ENTRIES..., power_flow_entries...),
+        (power_flow_entries..., _POM_VOLTAGE_ENTRIES...),
+    )
+        (dir, names) = _write_pom_voltage_artifact(mktempdir(), sys; entries = entries)
+        data = PowerFlowData(ACPowerFlow(; time_steps = _POM_HORIZON), sys)
+        rows = PF.bus_row_index(data, sys, names)
+        bus_type = PF.get_bus_type(data)
+        load_outputs!(data, dir, sys; execution = 2)
+        for t in 1:_POM_HORIZON, (i, row) in enumerate(rows)
+            if bus_type[row, t] != PSY.ACBusTypes.REF
+                @test PF.get_bus_angles(data)[row, t] == _pom_value(200, 2, t, i)
+            end
+            if bus_type[row, t] == PSY.ACBusTypes.PQ
+                @test PF.get_bus_magnitude(data)[row, t] == _pom_value(300, 2, t, i)
+            end
+        end
+    end
+end
+
+@testset "load_outputs! errors on two unqualified datasets of one entry" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    (dir, _) = _write_pom_voltage_artifact(mktempdir(), sys; subsets = ("", "rest"))
+    _test_failed_load_keeps_data(
+        r"2 VoltageAngle datasets on ACBus without qualifiers.*Expected one",
+        PowerFlowData(ACPowerFlow(; time_steps = _POM_HORIZON), sys), dir, sys;
+        execution = 2)
 end

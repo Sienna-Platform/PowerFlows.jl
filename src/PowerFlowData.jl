@@ -635,11 +635,12 @@ _clear_off_area_loads!(::PowerFlowData) = nothing
 """
     reset_nan_voltages!(data::PowerFlowData)
 
-Reset each time step column of `data` that holds a NaN voltage to the start of the data build.
-An angle column resets to 0.0. A magnitude column resets to `bus_voltage_setpoint`, which holds
-the magnitude the build gave each bus: the voltage setpoint of a PV or REF bus, 1.0 for a bus
-without a setpoint (see [`get_unscheduled_buses`](@ref)), and the start magnitude of a PQ bus. A
-failed AC solve leaves NaN in the whole column of its time step.
+Reset each time step column of `data` that holds a NaN voltage to a start value.
+An angle column resets to 0.0. A magnitude column resets to the current voltage setpoints
+(`bus_voltage_setpoint`): the voltage setpoint of a PV or REF bus as built or as last written by
+a caller, 1.0 for a bus without a setpoint (see [`get_unscheduled_buses`](@ref)) until a caller
+writes one, and the start magnitude of a PQ bus. A failed AC solve leaves NaN in the whole column
+of its time step.
 """
 function reset_nan_voltages!(data::PowerFlowData)
     angles = get_bus_angles(data)

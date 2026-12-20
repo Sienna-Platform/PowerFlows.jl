@@ -21,6 +21,7 @@ using DataStructures
 import SparseArrays
 import SparseArrays: SparseMatrixCSC, sparse, sprandn, sprand
 import Aqua
+import PowerOutputSchemas
 
 import InfrastructureSystems as IS
 import PowerSystemCaseBuilder as PSB

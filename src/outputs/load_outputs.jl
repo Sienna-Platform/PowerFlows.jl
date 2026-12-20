@@ -373,16 +373,16 @@ artifact directory or an `IS.OutputsReader`. `model` names the model to load. Wi
 The call finds each dataset by its entry type and its component axis, not by its name. It reads
 only a dataset with no qualifiers whose one component axis holds the component type (`ACBus` for
 voltages, `TwoTerminalLCCLine` for LCC state). A voltage entry that the model holds only with
-qualifiers is an error, not a missing dataset.
+qualifiers is an error, not a missing dataset. More than one such dataset for an entry that the
+call reads is an error.
 
 The time steps of the model must agree with the time steps of `data`. For a decision model,
 `execution` selects the execution, and its horizon steps become the time steps. The call does
 not keep the timestamps.
 
 The call never changes the injection or withdrawal arrays of `data`. Before the voltage datasets
-load, each time step column of `data` that holds a NaN voltage resets to the start of the data
-build ([`reset_nan_voltages!`](@ref)): angle 0, and the magnitude the build gave each bus, which
-is the voltage setpoint at a PV or REF bus.
+load, each time step column of `data` that holds a NaN voltage resets
+([`reset_nan_voltages!`](@ref)): angle 0, and the current voltage setpoint of each bus.
 
 The voltage angles (`PowerFlowVoltageAngle`, else `VoltageAngle`) go into the non-REF rows. The
 voltage magnitudes (`PowerFlowVoltageMagnitude`, else `VoltageMagnitude`) go into the PQ rows.

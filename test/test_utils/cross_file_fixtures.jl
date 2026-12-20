@@ -616,3 +616,94 @@ function _load_solved_state!(data, solved)
     copyto!(data.lcc.inverter.thyristor_angle, solved.lcc.inverter.thyristor_angle)
     return
 end
+
+# --- POM-style voltage artifact (test_outputs_load, test_outputs_load_pom) ---
+
+# Julia axes (horizon, ACBus, execution), with the POM entries `VoltageAngle` and
+# `VoltageMagnitude` in `variables`.
+const _POM_EXECUTIONS = 2
+const _POM_HORIZON = 3
+
+# Each entry: (k, entry type, quantity kind, unit system, natural units, container).
+const _POM_VOLTAGE_ENTRIES = (
+    (0, "VoltageAngle", "Angle", IS.NU, "rad", "variables"),
+    (100, "VoltageMagnitude", "Voltage", IS.CU, "", "variables"),
+)
+
+# Value of dataset number `k` for the bus at sorted position `i`; independent of write order.
+_pom_value(k, e, t, i) = k + 0.01e + 0.001t + 1e-4i
+
+# With several `subsets`, the sorted buses split into one block per subset, each on its own
+# ACBus axis, and each entry has one dataset per block.
+function _write_pom_voltage_artifact(
+    dir,
+    sys;
+    entries = _POM_VOLTAGE_ENTRIES,
+    subsets = ("",),
+)
+    names = sort!([PSY.get_name(b) for b in PSY.get_components(PSY.ACBus, sys)])
+    (ids, _) = IS.resolve_ids_and_names(sys, PSY.ACBus, names)
+    blocks = collect(
+        Iterators.partition(eachindex(names), cld(length(names), length(subsets))),
+    )
+    bus_axes = [
+        IS.ComponentAxis([IS.ComponentAxisColumn("ACBus")], length(block), subset)
+        for (subset, block) in zip(subsets, blocks)
+    ]
+    exec_axis = IS.ExecutionAxis(Dates.DateTime(2024, 1, 1), Dates.Day(1), _POM_EXECUTIONS)
+    horizon_axis = IS.HorizonAxis(Dates.Hour(1), _POM_HORIZON)
+    datasets = [
+        # Descriptor axes are in file order, the reverse of the Julia order.
+        IS.dataset_descriptor("$(entry)__$(IS.axis_name(bus_axis))", entry,
+            IS.OutputAxis[exec_axis, bus_axis, horizon_axis];
+            quantity_kind = kind, unit_system = unit_system, natural_units = natural,
+            annotations = Dict("container" => container))
+        for (_, entry, kind, unit_system, natural, container) in entries
+        for bus_axis in bus_axes
+    ]
+
+    uuid = string(PSY.get_system_uuid(sys))
+    bundle = IS.system_bundle_dirname(uuid)
+    model = IS.OutputsModel(;
+        name = "decision_model",
+        model_type = "decision",
+        source_data_uuid = uuid,
+        supports_realized_values_post_calculation = false,
+        settings = Dict{String, Any}(
+            "base_power" => PSY.get_base_power(sys, u"NU"),
+            "network_resolution" => "nodal",
+        ),
+        axes = IS.OutputAxis[exec_axis, horizon_axis, bus_axes...],
+        datasets = datasets,
+        tables = IS.OutputTable[],
+    )
+    doc = IS.OutputsDocument(
+        "single",
+        IS.ProducerInfo("POM", "test", "julia $(VERSION)"),
+        Dict(uuid => bundle),
+        [model],
+    )
+    axis_data = Dict(
+        ("decision_model", IS.axis_name(bus_axis)) => IS.AxisData(
+            reshape(Vector{Int64}(ids[block]), 1, :),
+            reshape(names[block], 1, :),
+        ) for (bus_axis, block) in zip(bus_axes, blocks)
+    )
+    writer = IS.open_outputs_writer(dir, doc; axis_data = axis_data,
+        check = PowerOutputSchemas.check_power_convention)
+    try
+        for (k, entry, _, _, _, _) in entries, (bus_axis, block) in zip(bus_axes, blocks),
+            e in 1:_POM_EXECUTIONS
+
+            slice = [_pom_value(k, e, t, i) for t in 1:_POM_HORIZON, i in block]
+            IS.write_execution!(writer, "decision_model",
+                "$(entry)__$(IS.axis_name(bus_axis))", slice, e)
+        end
+        PSY.to_file(sys, joinpath(dir, bundle))
+        IS.finalize!(writer; status = IS.Simulation.RunStatus.SUCCESSFULLY_FINALIZED)
+    catch
+        IS.abort!(writer)
+        rethrow()
+    end
+    return (dir, names)
+end
