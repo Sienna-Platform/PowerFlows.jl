@@ -679,10 +679,10 @@ end
     no_lcc = mktempdir()
     cp(dir, no_lcc; force = true)
     path = joinpath(no_lcc, "outputs.json")
-    document = JSON3.read(read(path, String), Dict{String, Any})
+    document = JSON.parse(read(path, String); dicttype = Dict{String, Any})
     lcc_entries = PF.entry_name.(PF.LCC_OUTPUT_TYPES)
     filter!(d -> !(d["entry_type"] in lcc_entries), document["models"][1]["datasets"])
-    write(path, JSON3.write(document))
+    write(path, JSON.json(document))
     dc_pf = DCPowerFlow(; time_steps = 2)
     dc_full = PowerFlowData(dc_pf, sys)
     dc_lcc_start = _lcc_state(dc_full)
@@ -747,12 +747,12 @@ end
     partial = mktempdir()
     cp(dir, partial; force = true)
     path = joinpath(partial, "outputs.json")
-    document = JSON3.read(read(path, String), Dict{String, Any})
+    document = JSON.parse(read(path, String); dicttype = Dict{String, Any})
     filter!(
         d -> d["entry_type"] != "PowerFlowLCCRectifierTap",
         document["models"][1]["datasets"],
     )
-    write(path, JSON3.write(document))
+    write(path, JSON.json(document))
     target = PowerFlowData(pf, sys)
     before = (_lcc_state(target), _load_state(target))
     @test_throws r"some but not all LCC state rows.*PowerFlowLCCRectifierTap" load_outputs!(

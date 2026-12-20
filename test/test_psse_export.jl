@@ -388,15 +388,12 @@ end
 # The `System(::AbstractString, ::Dict)` method is defined in PSCB's
 # `parsers/psse_metadata_reimport.jl`.
 function read_system_with_metadata(raw_path, metadata_path)
-    # PSCB's re-import constructor requires a concrete Dict, while JSON3 can
-    # return a JSON.Object when reading directly from a metadata file path.
-    md = Dict(JSON3.read(read(metadata_path, String), Dict))
+    md = JSON.parse(read(metadata_path, String))
     sys = System(raw_path, md)
     return sys
 end
 
-# Exercise automatic export-path discovery while keeping metadata conversion in the helper
-# above. PSCB's one-argument convenience method passes JSON3's JSON.Object directly to System.
+# Exercise automatic export-path discovery with the metadata conversion of the helper above.
 function read_system_with_metadata(export_subdir)
     raw_path, metadata_path = get_psse_export_paths(export_subdir)
     return read_system_with_metadata(raw_path, metadata_path)
@@ -454,8 +451,8 @@ function test_psse_export_strict_equality(
     exclude_metadata_keys = ["case_name"],
     exclude_export_settings_keys = ["original_name"],
 )
-    parsed1 = JSON3.read(read(metadata1, String), Dict)
-    parsed2 = JSON3.read(read(metadata2, String), Dict)
+    parsed1 = JSON.parse(read(metadata1, String))
+    parsed2 = JSON.parse(read(metadata2, String))
     case_name1 = parsed1["case_name"]
     case_name2 = parsed2["case_name"]
 
@@ -819,7 +816,7 @@ end
     @test isfile(raw_path)
     @test isfile(metadata_path)
 
-    md = JSON3.read(read(metadata_path, String), Dict)
+    md = JSON.parse(read(metadata_path, String))
     transformer_ckt_mapping = md["transformer_ckt_mapping"]
     branch_name_mapping = md["branch_name_mapping"]
 
@@ -904,7 +901,7 @@ end
     @test isfile(raw_path)
     @test isfile(metadata_path)
 
-    md = JSON3.read(read(metadata_path, String), Dict)
+    md = JSON.parse(read(metadata_path, String))
     branch_name_mapping = md["branch_name_mapping"]
     bus_number_mapping = md["bus_number_mapping"]
     I = bus_number_mapping["1"]
@@ -944,7 +941,7 @@ end
     @test isfile(raw_path)
     @test isfile(metadata_path)
 
-    md = JSON3.read(read(metadata_path, String), Dict)
+    md = JSON.parse(read(metadata_path, String))
     @test isempty(md["branch_name_mapping"])
 end
 
