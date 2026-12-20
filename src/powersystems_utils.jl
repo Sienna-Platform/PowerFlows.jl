@@ -158,18 +158,57 @@ function must_be_PV(sys::System)
     return gen_buses
 end
 
-"""Return set of all bus numbers that can be PV: i.e. have an available generator,
-or certain voltage regulation devices."""
+"""Return the set of bus numbers that can be PV: those with an available device that injects
+reactive power, and those that [`must_be_PV`](@ref) returns."""
 function can_be_PV(sys::System)
     pv_buses = must_be_PV(sys)
-    for source in PSY.get_available_components(PSY.Source, sys)
-        push!(pv_buses, PSY.get_number(PSY.get_bus(source)))
-    end
-    # Storage can also be considered PV (and are not Generator)
-    for gen in PSY.get_available_components(PSY.Storage, sys)
-        push!(pv_buses, PSY.get_number(PSY.get_bus(gen)))
+    for device in
+        PSY.get_available_components(_injects_reactive_power, PSY.StaticInjection, sys)
+        push!(pv_buses, PSY.get_number(PSY.get_bus(device)))
     end
     return pv_buses
+end
+
+"""
+    _regulates_voltage(device::PSY.StaticInjection) -> Bool
+
+Whether `device`, which injects reactive power, holds the voltage of its bus: its
+`reactive_power_setpoint` is null, or its limits from
+[`get_reactive_power_limits_for_power_flow`](@ref) are absent or have `max > min`. A `Source`, a
+`Storage` and a `SynchronousCondenser` always regulate. A device that does not regulate holds
+its reactive power setpoint.
+"""
+_regulates_voltage(device::PSY.StaticInjection) =
+    !_has_reactive_setpoint(device) ||
+    _has_reactive_range(get_reactive_power_limits_for_power_flow(device, u"SU"))
+_regulates_voltage(::PSY.Source) = true
+_regulates_voltage(::PSY.Storage) = true
+_regulates_voltage(::PSY.SynchronousCondenser) = true
+
+_has_reactive_range(::Nothing) = true
+_has_reactive_range(limits::PSY.MinMax) = limits.max > limits.min
+
+_regulating_device(device::PSY.StaticInjection) =
+    _injects_reactive_power(device) && _regulates_voltage(device)
+
+"""
+    regulating_buses(sys::PSY.System) -> Set{Int}
+
+The numbers of the buses whose voltage an available device holds: a device that injects
+reactive power and regulates ([`_regulates_voltage`](@ref)), or a switched admittance, which
+PSS/E counts as PV. A PV or REF bus outside this set with an available device is PQ in the
+power flow, unless it is the key bus of an island (see [`_start_bus_types`](@ref)).
+"""
+function regulating_buses(sys::System)
+    buses = Set{Int}()
+    for device in
+        PSY.get_available_components(_regulating_device, PSY.StaticInjection, sys)
+        push!(buses, PSY.get_number(PSY.get_bus(device)))
+    end
+    for sa in PSY.get_available_components(PSY.SwitchedAdmittance, sys)
+        push!(buses, PSY.get_number(PSY.get_bus(sa)))
+    end
+    return buses
 end
 
 # The scheduled from→to DC flow of a line, from its setpoints.

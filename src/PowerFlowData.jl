@@ -309,16 +309,29 @@ be marked again when a later load replaces its magnitude. A bus outside the reco
 """
 function mark_scheduled!(data::PowerFlowData, bus_number::Int)
     if !haskey(data.unscheduled_buses, bus_number)
-        throw(
-            ArgumentError(
-                "mark_scheduled!: bus $bus_number is not a PV or REF bus without a voltage " *
-                "setpoint in this PowerFlowData, so it has no magnitude to supply. The " *
-                "recorded buses are $(sort!(collect(keys(data.unscheduled_buses)))).",
-            ),
-        )
+        throw(ArgumentError(_not_recorded_message(bus_number, data.unscheduled_buses)))
     end
     push!(data.filled_buses, bus_number)
     return
+end
+
+function _not_recorded_message(
+    bus_number::Int,
+    record::Dict{Int, Vector{Tuple{DataType, String}}},
+)
+    recorded = sort!(collect(keys(record)))
+    n = length(recorded)
+    shown = first(recorded, MAX_UNSCHEDULED_BUSES_SHOWN)
+    if n == 1
+        listing = "1 bus: $shown"
+    elseif n <= MAX_UNSCHEDULED_BUSES_SHOWN
+        listing = "$n buses: $shown"
+    else
+        listing = "$n buses, the first $(length(shown)): $shown"
+    end
+    return "mark_scheduled!: bus $bus_number is not a PV or REF bus without a voltage " *
+           "setpoint in this PowerFlowData, so it has no magnitude to supply. The record " *
+           "holds $listing. A reduced node is recorded under its representative bus."
 end
 
 get_bus_angles(pfd::PowerFlowData) = pfd.bus_angles
@@ -748,15 +761,26 @@ end
 _irreducible_component_selector(pf::PowerFlowEvaluationModel) =
     PSY.make_selector(_dc_converter_selector(), get_irreducible_components(pf))
 
-# `PNM.find_subnetworks(sys)` builds a second, default Ybus only to find the islands; the one
-# already built stores them, keyed by reference bus. A reduced Ybus has reduced bus axes, so
+# `PNM.find_subnetworks(sys)` builds a second, default Ybus only to find the islands; a matrix
+# already built stores them, keyed by reference bus. A reduced matrix has reduced bus axes, so
 # reductions keep the `sys` path.
-function _subnetworks(pf::PowerFlowEvaluationModel, sys::PSY.System, ybus::PNM.Ybus)
+function _subnetworks(
+    pf::PowerFlowEvaluationModel,
+    sys::PSY.System,
+    matrix::PNM.PowerNetworkMatrix,
+)
     if !isempty(get_network_reductions(pf))
         return PNM.find_subnetworks(sys)
     end
-    return Dict{Int, Set{Int}}(k => Set(first(ax)) for (k, ax) in ybus.subnetwork_axes)
+    return _island_buses(matrix)
 end
+
+_island_buses(ybus::PNM.Ybus) =
+    Dict{Int, Set{Int}}(k => Set(first(ax)) for (k, ax) in ybus.subnetwork_axes)
+
+# An ABA matrix leaves the reference bus of each island out of the island's axis.
+_island_buses(aba::PNM.ABA_Matrix) =
+    Dict{Int, Set{Int}}(k => push!(Set(first(ax)), k) for (k, ax) in aba.subnetwork_axes)
 
 # Build the signed arc-bus incidence from PNM's `IncidenceMatrix`, permuted to align its rows/cols
 # with `metadata_matrix`'s axes (= `get_arc_axis(data)`/`get_bus_lookup(data)` at solve time);

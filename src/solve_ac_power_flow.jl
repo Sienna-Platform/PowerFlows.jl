@@ -164,6 +164,8 @@ end
 """
 The message of the error for an AC solve with unscheduled buses: the count, then the first
 `MAX_UNSCHEDULED_BUSES_SHOWN` buses of `buses` with the machines that `record` lists for them.
+When a shown bus has no machine, the message names the two ways a bus without one is PV or
+REF.
 """
 function _unscheduled_buses_message(
     buses::Vector{Int},
@@ -181,9 +183,16 @@ function _unscheduled_buses_message(
             "$n PV or REF buses without a voltage target, the first " *
             "$(length(shown)): $listing. They have"
     end
-    return "The AC power flow has $head no voltage setpoint (remote regulation or a " *
-           "machine at fixed reactive power); `load_outputs!` on an artifact of the solved " *
-           "case supplies the magnitude."
+    message =
+        "The AC power flow has $head no voltage setpoint (remote regulation or a " *
+        "machine at fixed reactive power); `load_outputs!` on an artifact of the solved " *
+        "case supplies the magnitude."
+    if any(bus -> isempty(record[bus]), shown)
+        message *=
+            " A bus with no machine is the key bus of an island, made REF, or a PV bus " *
+            "held by a switched admittance; set its `voltage_setpoint`."
+    end
+    return message
 end
 
 # The AC solve holds a PV or REF bus at its magnitude, so a bus without one cannot be solved.

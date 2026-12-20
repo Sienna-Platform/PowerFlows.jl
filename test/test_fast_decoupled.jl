@@ -989,6 +989,7 @@ end
                 handoff_solver = NewtonRaphsonACPowerFlow),
         )
         data = PowerFlowData(pf, sys)
+        @test isempty(PF.get_unscheduled_buses(data))
         result, fd_iters, _ = _fd_loop(
             Val(:decoupled), pf, data, 1;
             tol = 1e-9,

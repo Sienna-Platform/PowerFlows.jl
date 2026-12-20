@@ -19,9 +19,12 @@ _injects_active_power(pf::PowerFlowEvaluationModel, source::PSY.StaticInjection)
     _contributes_active_power(pf, source) &&
     active_power_contribution_type(source) == PowerContributionType.INJECTION
 
-_injects_reactive_power(pf::PowerFlowEvaluationModel, source::PSY.StaticInjection) =
-    considers_reactive_power(pf) && contributes_reactive_power(source) &&
+_injects_reactive_power(source::PSY.StaticInjection) =
+    contributes_reactive_power(source) &&
     reactive_power_contribution_type(source) == PowerContributionType.INJECTION
+
+_injects_reactive_power(pf::PowerFlowEvaluationModel, source::PSY.StaticInjection) =
+    considers_reactive_power(pf) && _injects_reactive_power(source)
 
 """
 Values that replace the setpoints of some devices in the injection sum, keyed by
@@ -493,14 +496,10 @@ function _get_reactive_power_bound!(
     return
 end
 
-_voltage_or_flat(vm::Float64) = vm
-_voltage_or_flat(::Nothing) = 1.0
-
-_initial_bus_magnitude(vm::Float64, ::PSY.ACBus, ::PSY.ACBusTypes.Value) = vm
-
 # A bus without a setpoint starts at 1.0. The build records a PV or REF bus among these in
 # `unscheduled_buses`, and an AC solve throws until its magnitude is supplied.
-_initial_bus_magnitude(::Nothing, ::PSY.ACBus, ::PSY.ACBusTypes.Value) = 1.0
+_voltage_or_flat(vm::Float64) = vm
+_voltage_or_flat(::Nothing) = 1.0
 
 _magnitude_is_target(bus_type::PSY.ACBusTypes.Value) =
     bus_type == PSY.ACBusTypes.PV || bus_type == PSY.ACBusTypes.REF
@@ -567,8 +566,6 @@ function _set_bus_angles_and_magnitudes!(
     bus_reduction_map::Dict{Int, Set{Int}},
     reverse_bus_search_map::Dict{Int, Int},
     temp_bus_map::Dict{Int, String},
-    subnetwork_keys::Base.KeySet{Int, Dict{Int, Set{Int}}},
-    main_ref_bus::Int,
     sys::PSY.System,
 )
     for bus_no in keys(bus_reduction_map)
@@ -596,8 +593,6 @@ function _set_bus_angles_and_magnitudes!(
     bus_reduction_map::Dict{Int, Set{Int}},
     reverse_bus_search_map::Dict{Int, Int},
     temp_bus_map::Dict{Int, String},
-    subnetwork_keys::Base.KeySet{Int, Dict{Int, Set{Int}}},
-    main_ref_bus::Int,
     sys::PSY.System,
 )
     for bus_no in keys(bus_reduction_map)
@@ -607,7 +602,7 @@ function _set_bus_angles_and_magnitudes!(
         bus_angles[ix] = 0.0
         vset = _node_voltage_setpoint(bus, bus_reduction_map[bus_no], temp_bus_map, sys)
         _record_unscheduled!(unscheduled_buses, bus_no, bus_type[ix], vset)
-        bus_vm = _initial_bus_magnitude(vset, bus, bus_type[ix])
+        bus_vm = _voltage_or_flat(vset)
         # prevent unfeasible starting values for voltage magnitude at PQ buses (for PV and REF buses we cannot do this):
         if bus_type[ix] == PSY.ACBusTypes.PQ &&
            bus_vm < BUS_VOLTAGE_MAGNITUDE_CUTOFF_MIN
@@ -689,26 +684,65 @@ end
 _warn_slack_demoted_to_pq(::AbstractDCPowerFlow, ::String) = nothing
 
 """SLACK marks a bus for area-interchange redistribution (PSS/E ISW), not a formulation
-bus type; normalize it at ingestion like PV/REF: PV if the bus has an in-service
-voltage-regulating source, else PQ (DC demotes silently — see `_warn_slack_demoted_to_pq`).
-A SLACK bus that normalizes to PQ cannot serve as an area slack; the area-interchange
-enrollment guard then de-enrolls its area."""
+bus type; normalize it at ingestion like PV/REF: PV if an available device at the bus regulates
+its voltage (`regulating`, from [`regulating_buses`](@ref)), else PQ (DC demotes silently — see
+`_warn_slack_demoted_to_pq`). A SLACK bus that normalizes to PQ cannot serve as an area slack;
+the area-interchange enrollment guard then de-enrolls its area."""
 function _normalize_slack_bustype(
     pf::PowerFlowEvaluationModel,
     bt::PSY.ACBusTypes.Value,
     bus_no::Int,
     bus_name::String,
-    possible_PV::Set{Int},
+    regulating::Set{Int},
 )
     if bt != PSY.ACBusTypes.SLACK
         return bt
     end
-    if bus_no in possible_PV
+    if bus_no in regulating
         return PSY.ACBusTypes.PV
     end
     _warn_slack_demoted_to_pq(pf, bus_name)
     return PSY.ACBusTypes.PQ
 end
+
+"""
+The warning for the PV or REF buses `demoted` that a build treats as PQ because none of their
+available devices regulates voltage: the count, then the first `MAX_DEMOTED_BUSES_SHOWN` buses.
+"""
+function _demoted_buses_message(demoted::Vector{Int}, temp_bus_map::Dict{Int, String})
+    n = length(demoted)
+    shown = first(sort(demoted), MAX_DEMOTED_BUSES_SHOWN)
+    listing = join(("bus $(temp_bus_map[bus]) (number $bus)" for bus in shown), "; ")
+    if n == 1
+        head =
+            "1 PV or REF bus has available devices but none that regulates voltage, so " *
+            "the power flow treats it as PQ: $listing."
+    elseif n <= MAX_DEMOTED_BUSES_SHOWN
+        head =
+            "$n PV or REF buses have available devices but none that regulates voltage, " *
+            "so the power flow treats them as PQ: $listing."
+    else
+        head =
+            "$n PV or REF buses have available devices but none that regulates voltage, " *
+            "so the power flow treats them as PQ; the first $(length(shown)): $listing."
+    end
+    return head * " A device regulates when its `reactive_power_setpoint` is null or its " *
+           "reactive power limits have max > min; a Source, Storage or SynchronousCondenser " *
+           "always does."
+end
+
+"""Voltage regulation is irrelevant to DC power flow, so the demotion of PV or REF buses
+without a regulating device warns only for AC evaluation models; DC demotes silently."""
+function _warn_demoted_to_pq(
+    ::AbstractACPowerFlow{<:ACPowerFlowSolverType},
+    demoted::Vector{Int},
+    temp_bus_map::Dict{Int, String},
+)
+    isempty(demoted) && return
+    @warn _demoted_buses_message(demoted, temp_bus_map)
+    return
+end
+_warn_demoted_to_pq(::AbstractDCPowerFlow, ::Vector{Int}, ::Dict{Int, String}) = nothing
 
 function _initialize_bus_data!(
     pf::PowerFlowEvaluationModel,
@@ -722,6 +756,61 @@ function _initialize_bus_data!(
     sys::PSY.System,
     correct_bustypes::Bool = false;
     subnetworks::Dict{Int, Set{Int}} = PNM.find_subnetworks(sys),
+)
+    demoted = Int[]
+    bus_type .= _start_bus_types(
+        pf,
+        bus_lookup,
+        bus_reduction_map,
+        reverse_bus_search_map,
+        sys,
+        correct_bustypes,
+        subnetworks;
+        demoted = demoted,
+    )
+    temp_bus_map = Dict{Int, String}(
+        PSY.get_number(bus) => PSY.get_name(bus) for
+        bus in PSY.get_components(PSY.ACBus, sys)
+    )
+    _warn_demoted_to_pq(pf, demoted, temp_bus_map)
+    # fill in the bus angles and magnitudes: for DC power flow, we only
+    # care about the angle at the reference bus(es).
+    _set_bus_angles_and_magnitudes!(
+        pf,
+        bus_type,
+        bus_angles,
+        bus_magnitude,
+        unscheduled_buses,
+        bus_lookup,
+        bus_reduction_map,
+        reverse_bus_search_map,
+        temp_bus_map,
+        sys,
+    )
+    return
+end
+
+"""
+The type of each bus of the power flow data when the solve starts, in the row order of
+`bus_lookup`. `_initialize_bus_data!` and [`initial_bus_types`](@ref) share it.
+
+A SLACK bus is normalized ([`_normalize_slack_bustype`](@ref)). The key bus of each island
+other than the main one becomes REF. A PV or REF bus without an available device becomes PQ
+when `correct_bustypes` is set, and is an error otherwise (a DC power flow checks only the REF
+buses). A PV or REF bus whose available devices include none that regulates voltage
+([`regulating_buses`](@ref)) becomes PQ whatever `correct_bustypes` says, and its number is
+pushed to `demoted`; the key bus of an island, the main one included, keeps its type. The buses
+that a network reduction merged into one row take the highest of their types, REF > PV > PQ.
+"""
+function _start_bus_types(
+    pf::PowerFlowEvaluationModel,
+    bus_lookup::Dict{Int, Int},
+    bus_reduction_map::Dict{Int, Set{Int}},
+    reverse_bus_search_map::Dict{Int, Int},
+    sys::PSY.System,
+    correct_bustypes::Bool,
+    subnetworks::Dict{Int, Set{Int}};
+    demoted::Vector{Int} = Int[],
 )
     # correct/validate the bus types. We don't care about PV vs PQ for DC power flow,
     # but due to the network reduction logic, it's simpler to handle the bus types the same
@@ -741,20 +830,17 @@ function _initialize_bus_data!(
     )
     main_ref_bus =
         argmax(x -> (x[1] in system_ref_buses, length(x[2]), -x[1]), subnetworks)[1]
-    # correct/validate the bus types.
     forced_PV = must_be_PV(sys)
     possible_PV = can_be_PV(sys)
+    regulating = regulating_buses(sys)
     bus_numbers = PSY.get_bus_numbers(sys)
     temp_bus_types = Dict{Int, PSY.ACBusTypes.Value}()
     sizehint!(temp_bus_types, length(bus_numbers))
-    temp_bus_map = Dict{Int, String}()
-    sizehint!(temp_bus_map, length(bus_numbers))
     for bus in PSY.get_components(PSY.ACBus, sys)
         bt = PSY.get_bustype(bus)
         bus_no = PSY.get_number(bus)
         bus_name = PSY.get_name(bus)
-        temp_bus_map[bus_no] = bus_name
-        bt = _normalize_slack_bustype(pf, bt, bus_no, bus_name, possible_PV)
+        bt = _normalize_slack_bustype(pf, bt, bus_no, bus_name, regulating)
         if bus_no in subnetwork_keys && bus_no != main_ref_bus
             bt = PSY.ACBusTypes.REF
             @warn("Island detected, containing $(summary(bus)).", maxlog = PF_MAX_LOG)
@@ -779,6 +865,10 @@ function _initialize_bus_data!(
                     ),
                 )
             end
+        elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
+               !(bus_no in regulating) && bus_no != main_ref_bus
+            push!(demoted, bus_no)
+            bt = PSY.ACBusTypes.PQ
         elseif bt == PSY.ACBusTypes.PQ && bus_no in forced_PV && _considers_bustype(pf, bt)
             @warn "Active generators found at bus $bus_name of bus" *
                   " type 1 (PQ), i.e. different than 2 (PV). Consider checking your data " *
@@ -787,6 +877,7 @@ function _initialize_bus_data!(
         temp_bus_types[bus_no] = bt
     end
 
+    bus_type = Vector{PSY.ACBusTypes.Value}(undef, length(bus_lookup))
     for (bus_no, reduced_bus_nos) in bus_reduction_map
         # pick the "highest" bus type among the reduced buses, where REF > PV > PQ.
         corrected_bus_types =
@@ -796,23 +887,7 @@ function _initialize_bus_data!(
         ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_no)
         bus_type[ix] = combined_bus_type
     end
-    # fill in the bus angles and magnitudes: for DC power flow, we only
-    # care about the angle at the reference bus(es).
-    _set_bus_angles_and_magnitudes!(
-        pf,
-        bus_type,
-        bus_angles,
-        bus_magnitude,
-        unscheduled_buses,
-        bus_lookup,
-        bus_reduction_map,
-        reverse_bus_search_map,
-        temp_bus_map,
-        subnetwork_keys,
-        main_ref_bus,
-        sys,
-    )
-    return
+    return bus_type
 end
 
 handle_zip_loads!(

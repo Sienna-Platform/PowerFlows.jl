@@ -5,6 +5,10 @@ const NO_SETPOINT_SENTENCE =
     "no voltage setpoint (remote regulation or a machine at fixed reactive power); " *
     "`load_outputs!` on an artifact of the solved case supplies the magnitude"
 
+const NO_MACHINE_SENTENCE =
+    "A bus with no machine is the key bus of an island, made REF, or a PV bus held by a " *
+    "switched admittance; set its `voltage_setpoint`."
+
 _c_sys14() =
     deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
 
@@ -158,4 +162,21 @@ end
     )
     @test !occursin("bus 16", message)
     @test occursin(NO_SETPOINT_SENTENCE, message)
+    @test occursin(NO_MACHINE_SENTENCE, message)
+    message = PF._unscheduled_buses_message([11, 12], record)
+    @test occursin(NO_SETPOINT_SENTENCE, message)
+    @test !occursin(NO_MACHINE_SENTENCE, message)
+end
+
+@testset "mark_scheduled! names the count and at most five recorded buses" begin
+    data = PowerFlowData(ACPowerFlow(), _sys14_without_setpoint(2))
+    for bus in 101:106
+        data.unscheduled_buses[bus] = Tuple{DataType, String}[]
+    end
+    message = _argument_error_message(() -> PF.mark_scheduled!(data, 3))
+    @test occursin("bus 3", message)
+    @test occursin("7 buses", message)
+    @test occursin("[2, 101, 102, 103, 104]", message)
+    @test !occursin("105", message)
+    @test occursin("representative bus", message)
 end

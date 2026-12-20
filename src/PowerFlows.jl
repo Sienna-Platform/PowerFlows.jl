@@ -134,6 +134,7 @@ include("GeneralizedAdmittance/ga_method.jl")
 include("post_processing.jl")
 include("outputs/output_types.jl")
 include("outputs/output_axes.jl")
+include("outputs/generator_rows.jl")
 include("outputs/write_outputs.jl")
 include("outputs/load_outputs.jl")
 end

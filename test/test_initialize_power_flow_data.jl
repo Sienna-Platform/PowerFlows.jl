@@ -1,5 +1,6 @@
 # A null setpoint starts at 0.0 where the solve treats the quantity as a state (P at a REF bus,
-# Q at a PV or REF bus) and is an error where the quantity is a target.
+# Q at a PV or REF bus) and is an error where the quantity is a target. A PV or REF bus whose
+# devices all hold a fixed reactive power is PQ.
 
 _c_sys14() =
     deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
@@ -52,9 +53,14 @@ function _add_unit!(
 end
 
 # A `LogicalGenerationUnit` injects power but is none of the machine types that the outputs
-# artifact lists (`Generator`, `Storage`, `Source`, `SynchronousCondenser`), and `can_be_PV`
-# does not count it.
-function _add_logical_unit!(sys::System, bus::ACBus, active_power, reactive_power)
+# artifact lists (`Generator`, `Storage`, `Source`, `SynchronousCondenser`).
+function _add_logical_unit!(
+    sys::System,
+    bus::ACBus,
+    active_power,
+    reactive_power;
+    reactive_power_limits = (min = -1.0, max = 1.0),
+)
     unit = LogicalGenerationUnit(;
         name = "logical_unit",
         available = true,
@@ -66,7 +72,7 @@ function _add_logical_unit!(sys::System, bus::ACBus, active_power, reactive_powe
         prime_mover_type = PrimeMovers.CC,
         fuel = ThermalFuels.NATURAL_GAS,
         active_power_limits = (min = 0.0, max = 1.0),
-        reactive_power_limits = (min = -1.0, max = 1.0),
+        reactive_power_limits = reactive_power_limits,
         ramp_limits = nothing,
         power_trajectory = nothing,
         time_limits = nothing,
@@ -190,11 +196,17 @@ end
     end
 end
 
-@testset "a null Q at a SLACK bus that normalizes to PQ is an error" begin
+@testset "a null Q makes a SLACK bus PV, where a device outside the listed types is an error" begin
     sys = _c_sys14()
     bus = get_bus(sys, 4)
     set_bustype!(bus, ACBusTypes.SLACK)
-    unit = _add_logical_unit!(sys, bus, 0.1, 0.0)
+    unit = _add_logical_unit!(
+        sys,
+        bus,
+        0.1,
+        0.0;
+        reactive_power_limits = (min = 0.0, max = 0.0),
+    )
     data = PowerFlowData(ACPowerFlow(), sys)
     @test data.bus_type[_row(data, 4), 1] == ACBusTypes.PQ
     set_reactive_power_setpoint!(unit, nothing)
@@ -205,8 +217,9 @@ end
             "LogicalGenerationUnit",
             "logical_unit",
             "(number 4)",
-            "PQ",
+            "PV",
             "reactive_power_setpoint",
+            "Generator, Storage, Source or SynchronousCondenser",
         ),
     )
     @test get_bustype(bus) == ACBusTypes.SLACK
@@ -358,4 +371,213 @@ end
     end
     data = PowerFlowData(ACPowerFlow(), sys)
     @test PF.n_vsc_converters(PF.get_dc_network(data)) == 3
+end
+
+function _fix_reactive_power!(gen::StaticInjection, q::Float64)
+    set_reactive_power_limits!(gen, (min = q * u"SU", max = q * u"SU"))
+    set_reactive_power_setpoint!(gen, q * u"SU")
+    return gen
+end
+
+"""The messages of the warnings that `f` logs, and the value of `f`."""
+function _warning_messages(f::Function)
+    logs, value = Test.collect_test_logs(f; min_level = Logging.Warn)
+    return String[string(log.message) for log in logs if log.level == Logging.Warn], value
+end
+
+_demotion_warnings(messages::Vector{String}) =
+    filter(message -> occursin("none that regulates voltage", message), messages)
+
+@testset "_regulates_voltage: a null Q or a Q range regulates; Source, Storage and condensers always" begin
+    sys = _c_sys14()
+    gen = get_component(ThermalStandard, sys, "Bus6")
+    @test PF._regulates_voltage(gen)
+    _fix_reactive_power!(gen, 0.1)
+    @test !PF._regulates_voltage(gen)
+    set_reactive_power_setpoint!(gen, nothing)
+    @test PF._regulates_voltage(gen)
+    unlimited = _add_unit!(sys, get_bus(sys, 6), "unlimited", 0.1, 0.0;
+        reactive_power_limits = nothing)
+    @test PF._regulates_voltage(unlimited)
+    source = _add_simple_source!(sys, get_bus(sys, 6), 0.0, 0.05)
+    @test get_reactive_power_limits(source, u"SU") == (min = 0.0, max = 0.0)
+    @test PF._regulates_voltage(source)
+    re = RenewableNonDispatch(;
+        name = "re_6",
+        available = true,
+        bus = get_bus(sys, 6),
+        active_power_setpoint = 0.2,
+        reactive_power_setpoint = 0.0,
+        rating = 1.0,
+        prime_mover_type = PrimeMovers.WT,
+        power_factor_setpoint = 1.0,
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    add_component!(sys, re)
+    @test !PF._regulates_voltage(re)
+    set_reactive_power_setpoint!(re, nothing)
+    @test PF._regulates_voltage(re)
+end
+
+@testset "the PV and REF buses of c_sys14 and c_sys5 keep their types" begin
+    pf = ACPowerFlow(; correct_bustypes = false)
+    for name in ("c_sys14", "c_sys5")
+        sys = PSB.build_system(PSB.PSITestSystems, name; add_forecasts = false)
+        messages, data = _warning_messages(() -> PowerFlowData(pf, sys))
+        @test isempty(_demotion_warnings(messages))
+        for bus in get_components(ACBus, sys)
+            @test data.bus_type[_row(data, get_number(bus)), 1] == get_bustype(bus)
+        end
+        @test count(==(ACBusTypes.REF), data.bus_type[:, 1]) == 1
+    end
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(pf, sys)
+    pv = sort!([bus for bus in 1:14 if data.bus_type[_row(data, bus), 1] == ACBusTypes.PV])
+    @test pv == [2, 3, 6, 8]
+    @test data.bus_type[_row(data, 1), 1] == ACBusTypes.REF
+end
+
+@testset "a PV bus whose only machine has a fixed Q is PQ, with one warning naming it" begin
+    sys = _c_sys14()
+    _fix_reactive_power!(get_component(ThermalStandard, sys, "Bus6"), 0.1)
+    pf = ACPowerFlow(; correct_bustypes = false)
+    messages, data = _warning_messages(() -> PowerFlowData(pf, sys))
+    ix = _row(data, 6)
+    @test data.bus_type[ix, 1] == ACBusTypes.PQ
+    @test data.bus_reactive_power_injections[ix, 1] ≈ 0.1
+    warnings = _demotion_warnings(messages)
+    @test length(warnings) == 1
+    _test_message_contains(only(warnings), ("1 PV or REF bus", "Bus 6 (number 6)"))
+    @test solve_power_flow!(data)
+    @test get_bustype(get_bus(sys, 6)) == ACBusTypes.PV
+
+    _fix_reactive_power!(get_component(ThermalStandard, sys, "Bus8"), 0.05)
+    messages, data = _warning_messages(() -> PowerFlowData(pf, sys))
+    @test data.bus_type[_row(data, 8), 1] == ACBusTypes.PQ
+    warnings = _demotion_warnings(messages)
+    @test length(warnings) == 1
+    _test_message_contains(
+        only(warnings),
+        ("2 PV or REF buses", "Bus 6 (number 6)", "Bus 8 (number 8)"),
+    )
+
+    messages, data = _warning_messages(() -> PowerFlowData(DCPowerFlow(), sys))
+    @test data.bus_type[_row(data, 6), 1] == ACBusTypes.PQ
+    @test isempty(_demotion_warnings(messages))
+end
+
+@testset "a PV bus with no available device is an error, or PQ under correct_bustypes" begin
+    sys = _c_sys14()
+    set_available!(get_component(ThermalStandard, sys, "Bus6"), false)
+    message = _argument_error_message(
+        () -> PowerFlowData(ACPowerFlow(; correct_bustypes = false), sys),
+    )
+    _test_message_contains(message, ("No available sources", "Bus 6"))
+    messages, data = _warning_messages(
+        () -> PowerFlowData(ACPowerFlow(; correct_bustypes = true), sys),
+    )
+    @test data.bus_type[_row(data, 6), 1] == ACBusTypes.PQ
+    @test isempty(_demotion_warnings(messages))
+end
+
+@testset "a REF bus whose only machine has a fixed Q stays REF" begin
+    sys = _c_sys14()
+    _fix_reactive_power!(get_component(ThermalStandard, sys, "Bus1"), 0.0)
+    messages, data = _warning_messages(() -> PowerFlowData(ACPowerFlow(), sys))
+    @test data.bus_type[_row(data, 1), 1] == ACBusTypes.REF
+    @test isempty(_demotion_warnings(messages))
+    @test isempty(PF.get_unscheduled_buses(data))
+
+    # The PSS/E case gives its swing machine QT = QB = 0, and the parser leaves the swing bus
+    # without a voltage setpoint.
+    raw = system_from_openapi(
+        PFP.PowerModelsData(joinpath(TEST_DATA_DIR, "14_bus.raw"));
+        runchecks = false,
+    )
+    swing = only(get_components(g -> get_number(get_bus(g)) == 1, ThermalStandard, raw))
+    @test get_reactive_power_limits(swing, u"SU") == (min = 0.0, max = 0.0)
+    @test isnothing(get_voltage_setpoint(get_bus(raw, 1)))
+    messages, data = _warning_messages(() -> PowerFlowData(ACPowerFlow(), raw))
+    @test data.bus_type[_row(data, 1), 1] == ACBusTypes.REF
+    @test isempty(_demotion_warnings(messages))
+    @test PF.get_unscheduled_buses(data) == [1]
+    @test data.unscheduled_buses[1] == [(ThermalStandard, get_name(swing))]
+end
+
+@testset "a PV bus with a fixed machine and one with a Q range stays PV" begin
+    sys = _c_sys14()
+    _fix_reactive_power!(get_component(ThermalStandard, sys, "Bus6"), 0.1)
+    _add_unit!(sys, get_bus(sys, 6), "with_range", 0.1, 0.0)
+    messages, data = _warning_messages(() -> PowerFlowData(ACPowerFlow(), sys))
+    @test data.bus_type[_row(data, 6), 1] == ACBusTypes.PV
+    @test isempty(_demotion_warnings(messages))
+end
+
+@testset "a PV bus holding only a Source with limits (0, 0) stays PV" begin
+    sys = _c_sys14()
+    set_available!(get_component(ThermalStandard, sys, "Bus6"), false)
+    source = _add_simple_source!(sys, get_bus(sys, 6), 0.0, 0.05)
+    @test get_reactive_power_limits(source, u"SU") == (min = 0.0, max = 0.0)
+    messages, data = _warning_messages(() -> PowerFlowData(ACPowerFlow(), sys))
+    @test data.bus_type[_row(data, 6), 1] == ACBusTypes.PV
+    @test isempty(_demotion_warnings(messages))
+end
+
+@testset "a PV bus holding only a LogicalGenerationUnit is PV when it regulates, else PQ" begin
+    sys = _c_sys14()
+    set_available!(get_component(ThermalStandard, sys, "Bus6"), false)
+    unit = _add_logical_unit!(sys, get_bus(sys, 6), 0.1, 0.0)
+    pf = ACPowerFlow(; correct_bustypes = false)
+    data = PowerFlowData(pf, sys)
+    @test data.bus_type[_row(data, 6), 1] == ACBusTypes.PV
+    set_reactive_power_limits!(unit, (min = 0.0 * u"SU", max = 0.0 * u"SU"))
+    messages, data = _warning_messages(() -> PowerFlowData(pf, sys))
+    @test data.bus_type[_row(data, 6), 1] == ACBusTypes.PQ
+    _test_message_contains(only(_demotion_warnings(messages)), ("Bus 6 (number 6)",))
+end
+
+@testset "a SLACK bus with only fixed machines is PQ and its area does not enroll" begin
+    pf = ACPolarPowerFlow(; net_interchange_control = true)
+    sys = _make_two_area_system()
+    _set_slack!(sys, "Bus 6")
+    data = PowerFlowData(pf, sys)
+    area = only(PF.get_area_interchange_data(data).areas)
+    @test area.name == "Area2"
+    @test area.slack_bus_ix == _row(data, 6)
+
+    _fix_reactive_power!(get_component(ThermalStandard, sys, "Bus6"), 0.1)
+    data = @test_logs(
+        (
+            :warn,
+            r"Area \"Area2\": SLACK bus Bus 6 has no in-service voltage-regulating component",
+        ),
+        match_mode = :any,
+        PowerFlowData(pf, sys),
+    )
+    @test data.bus_type[_row(data, 6), 1] == ACBusTypes.PQ
+    @test isempty(PF.get_area_interchange_data(data).areas)
+end
+
+@testset "initial_bus_types repeats the start bus types of the build without warning" begin
+    sys = _c_sys14()
+    _fix_reactive_power!(get_component(ThermalStandard, sys, "Bus6"), 0.1)
+    start = Dict(
+        1 => ACBusTypes.REF,
+        2 => ACBusTypes.PV,
+        3 => ACBusTypes.PV,
+        8 => ACBusTypes.PV,
+    )
+    for pf in (ACPowerFlow(), DCPowerFlow(), PTDFDCPowerFlow(), vPTDFDCPowerFlow())
+        data = PowerFlowData(pf, sys)
+        expected = Vector{ACBusTypes.Value}(undef, 14)
+        for bus_number in 1:14
+            expected[_row(data, bus_number)] = get(start, bus_number, ACBusTypes.PQ)
+        end
+        @test PF.get_bus_type(data)[:, 1] == expected
+        types = @test_logs min_level = Logging.Warn PF.initial_bus_types(data, sys)
+        @test types == expected
+        PF.get_bus_type(data)[_row(data, 2), 1] = ACBusTypes.PQ
+        @test PF.initial_bus_types(data, sys) == expected
+    end
 end
