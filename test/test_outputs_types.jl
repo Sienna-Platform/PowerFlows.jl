@@ -45,4 +45,7 @@ end
     @test PF.has_output(PF.PowerFlowLossFactors, data_lf)
     @test_throws ErrorException PF.output_array(PF.PowerFlowVoltageStabilityFactors, data)
     @test PF.output_array(PF.PowerFlowLossFactors, data_lf) isa Matrix{Float64}
+    for pf in (PTDFDCPowerFlow(), vPTDFDCPowerFlow())
+        @test !PF.has_output(PF.PowerFlowGeneratorReactivePower, PowerFlowData(pf, sys))
+    end
 end

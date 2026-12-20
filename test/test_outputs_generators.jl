@@ -258,12 +258,15 @@ end
 end
 
 @testset "the Q residual of a REF bus of fixed units goes to the first unit by type and name" begin
-    for (alpha_q, zeta_q) in ((0.1, 0.2), (0.2, 0.1))
+    # The passes swap both the insertion order and the setpoints, so only the name decides
+    # which unit takes the residual.
+    for units in ((("alpha", 0.1), ("zeta", 0.2)), (("zeta", 0.1), ("alpha", 0.2)))
         sys, b1, _, b3 = _small_system(; ref_units = false)
-        for (name, q) in (("alpha", alpha_q), ("zeta", zeta_q))
+        for (name, q) in units
             _add_machine!(sys, b1, name; p = 0.3, q = q, p_max = 1.0,
                 q_limits = (min = q, max = q))
         end
+        zeta_q = Dict(units)["zeta"]
         _add_machine!(sys, b3, "pv"; p = 0.2, q = 0.0, p_max = 1.0,
             q_limits = (min = -1.0, max = 1.0))
         data = _solved_data(ACPowerFlow(), sys)
@@ -287,6 +290,14 @@ end
         )
         @test get_reactive_power_setpoint(zeta, u"SU") == zeta_q
     end
+end
+
+@testset "generator rows need one start bus type per row" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    start = PF.initial_bus_types(data, sys)[1:(end - 1)]
+    @test_throws r"one start bus type per bus row .* \(14\); got 13" PF.generator_output_rows(
+        _GEN_P, data, sys, start)
 end
 
 @testset "an enforced area slack writes its share of the solved P" begin
