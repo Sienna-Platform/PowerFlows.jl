@@ -171,17 +171,27 @@ end
     _regulates_voltage(device::PSY.StaticInjection) -> Bool
 
 Whether `device`, which injects reactive power, holds the voltage of its bus: its
-`reactive_power_setpoint` is null, or its limits from
-[`get_reactive_power_limits_for_power_flow`](@ref) are absent or have `max > min`. A `Source`, a
-`Storage` and a `SynchronousCondenser` always regulate. A device that does not regulate holds
-its reactive power setpoint.
+`reactive_power_setpoint` is null, or it regulates with a setpoint
+([`_regulates_with_setpoint`](@ref)). A device that does not regulate holds its reactive power
+setpoint.
 """
 _regulates_voltage(device::PSY.StaticInjection) =
-    !_has_reactive_setpoint(device) ||
+    !_has_reactive_setpoint(device) || _regulates_with_setpoint(device)
+
+"""
+    _regulates_with_setpoint(device::PSY.StaticInjection) -> Bool
+
+Whether `device` regulates the voltage of its bus while it holds a reactive power setpoint:
+its limits from [`get_reactive_power_limits_for_power_flow`](@ref) have `max > min`. A
+`RenewableNonDispatch` takes those limits from its setpoint, so it does not. A `Source`, a
+`Storage` and a `SynchronousCondenser` always do.
+"""
+_regulates_with_setpoint(device::PSY.StaticInjection) =
     _has_reactive_range(get_reactive_power_limits_for_power_flow(device, u"SU"))
-_regulates_voltage(::PSY.Source) = true
-_regulates_voltage(::PSY.Storage) = true
-_regulates_voltage(::PSY.SynchronousCondenser) = true
+_regulates_with_setpoint(::PSY.RenewableNonDispatch) = false
+_regulates_with_setpoint(::PSY.Source) = true
+_regulates_with_setpoint(::PSY.Storage) = true
+_regulates_with_setpoint(::PSY.SynchronousCondenser) = true
 
 _has_reactive_range(limits::PSY.MinMax) = limits.max > limits.min
 

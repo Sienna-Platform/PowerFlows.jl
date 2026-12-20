@@ -231,7 +231,7 @@ function test_ac_multiple_sources_at_ref(ACSolver)
     set_active_power_setpoint!(s1, -0.4 * u"SU")
     data = PowerFlowData(ACPowerFlow{ACSolver}(), sys)
     @test solve_power_flow!(data)
-    @test_throws r"Sources do not match P and/or Q requirements for REF bus bus_1:" PowerFlows.update_system!(
+    @test_throws r"Sources do not match P requirements for REF bus bus_1:" PowerFlows.update_system!(
         sys,
         data,
     )

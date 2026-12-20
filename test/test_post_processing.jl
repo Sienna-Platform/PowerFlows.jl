@@ -671,6 +671,69 @@ end
     @test isapprox(get_active_power_setpoint(gens[1], u"SU"), 0.4; atol = 1e-12)
 end
 
+# A REF bus with two Sources (P 0.3 and -0.1, Q 0.1 each) and a condenser at Q 0.3.
+function _ref_bus_with_sources_and_condenser()
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    sources =
+        [_add_simple_source!(sys, b1, 0.3, 0.1), _add_simple_source!(sys, b1, -0.1, 0.1)]
+    condenser = SynchronousCondenser(;
+        name = "condenser_1",
+        available = true,
+        bus = b1,
+        reactive_power_setpoint = 0.3,
+        rating = 1.0,
+        reactive_power_limits = (min = -1.0, max = 1.0),
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    add_component!(sys, condenser)
+    return sys, b1, sources, condenser
+end
+
+@testset "a condenser beside Sources at a REF bus takes the bus Q less their setpoints" begin
+    for (Q_gen, expected) in ((0.6, 0.4), (0.2, 0.0))
+        sys, b1, sources, condenser = _ref_bus_with_sources_and_condenser()
+        for (devices, p, q) in (
+            (
+                PSY.StaticInjection[sources..., condenser],
+                [0.3, -0.1, 0.0],
+                [0.1, 0.1, expected],
+            ),
+            (
+                PSY.StaticInjection[condenser, sources...],
+                [0.0, 0.3, -0.1],
+                [expected, 0.1, 0.1],
+            ),
+        )
+            active_power = PF._split_active_power(
+                devices, 0.2, nothing, b1, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
+            )
+            @test isapprox(active_power, p; atol = 1e-12)
+            @test isapprox(
+                PF._split_reactive_power(
+                    devices, active_power, Q_gen, b1,
+                    PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
+                ),
+                q;
+                atol = 1e-12,
+            )
+        end
+        PF._power_redistribution_ref(
+            sys, 0.2, Q_gen, b1, PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
+            PF._build_bus_injector_map(_TEST_INJECTOR_PF, sys),
+        )
+        @test isapprox(
+            get_reactive_power_setpoint(condenser, u"SU"),
+            expected;
+            atol = 1e-12,
+        )
+        @test get_reactive_power_setpoint.(sources, (u"SU",)) == [0.1, 0.1]
+        written = get_reactive_power_setpoint.([sources..., condenser], (u"SU",))
+        @test isapprox(sum(written), Q_gen; atol = 1e-12)
+    end
+end
+
 @testset "split_reactive_power leaves the System unchanged" begin
     active_power = [0.2, 0.3, 0.5]
     sys, b2, gens = _pv_bus_with_units(active_power)
