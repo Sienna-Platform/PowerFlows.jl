@@ -12,7 +12,8 @@ named by `entry_name`. The methods on the type give its descriptor and its value
 
 The subgroups set the axes: [`PowerFlowBusOutputType`](@ref) (time × bus),
 [`PowerFlowBranchOutputType`](@ref) (time × branch, with a winding axis for a three-winding transformer),
-[`PowerFlowLCCOutputType`](@ref) (time × LCC), and
+[`PowerFlowLCCOutputType`](@ref) (time × LCC),
+[`PowerFlowGeneratorOutputType`](@ref) (time × device, one dataset per device type), and
 [`PowerFlowStepOutputType`](@ref) (time only).
 """
 abstract type PowerFlowOutputType end
@@ -34,6 +35,12 @@ angles, which are state variables of the AC solve. `load_outputs!` reads them ba
 state of the solve.
 """
 abstract type PowerFlowLCCOutputType <: PowerFlowOutputType end
+
+"""
+Outputs with one value per device and time step: the power of the machines that
+[`generator_output_rows`](@ref) lists, with one dataset per device type.
+"""
+abstract type PowerFlowGeneratorOutputType <: PowerFlowOutputType end
 
 """
 Outputs with one value per time step.
@@ -60,6 +67,11 @@ struct PowerFlowLCCRectifierThyristorAngle <: PowerFlowLCCOutputType end
 "Inverter thyristor angle of each LCC (`get_lcc_inverter_thyristor_angle`), in radians."
 struct PowerFlowLCCInverterThyristorAngle <: PowerFlowLCCOutputType end
 
+"Active power of each machine that [`generator_output_rows`](@ref) lists, per unit on the system base."
+struct PowerFlowGeneratorActivePower <: PowerFlowGeneratorOutputType end
+"Reactive power of each machine that [`generator_output_rows`](@ref) lists, per unit on the system base."
+struct PowerFlowGeneratorReactivePower <: PowerFlowGeneratorOutputType end
+
 struct PowerFlowConverged <: PowerFlowStepOutputType end
 
 entry_name(::Type{T}) where {T <: PowerFlowOutputType} = string(nameof(T))
@@ -81,9 +93,12 @@ quantity_kind(::Type{PowerFlowLCCRectifierTap}) = "Dimensionless"
 quantity_kind(::Type{PowerFlowLCCInverterTap}) = "Dimensionless"
 quantity_kind(::Type{PowerFlowLCCRectifierThyristorAngle}) = "Angle"
 quantity_kind(::Type{PowerFlowLCCInverterThyristorAngle}) = "Angle"
+quantity_kind(::Type{PowerFlowGeneratorActivePower}) = "ActivePower"
+quantity_kind(::Type{PowerFlowGeneratorReactivePower}) = "ReactivePower"
 quantity_kind(::Type{PowerFlowConverged}) = "Dimensionless"
 
 output_unit_system(::Type{<:PowerFlowBranchOutputType}) = IS.SU
+output_unit_system(::Type{<:PowerFlowGeneratorOutputType}) = IS.SU
 output_unit_system(::Type{PowerFlowVoltageMagnitude}) = IS.CU
 output_unit_system(::Type{PowerFlowVoltageAngle}) = IS.NU
 output_unit_system(::Type{PowerFlowLossFactors}) = IS.NU

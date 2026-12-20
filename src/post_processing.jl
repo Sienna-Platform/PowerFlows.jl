@@ -1287,6 +1287,25 @@ function _area_beyond_limits(
     return !(p_min - BOUNDS_TOLERANCE <= p_bus_effective <= p_max + BOUNDS_TOLERANCE)
 end
 
+"""The names of the controlled areas that the relax loop de-enrolled at `time_step`."""
+_relaxed_area_names(aid::AreaInterchangeData, time_step::Int) =
+    Set{String}(r.name for r in get(aid.relaxed, time_step, RelaxedAreaRecord[]))
+
+"""The converged `ΔP_a` of `area` at `time_step`, per unit on the system base: 0.0 for an area
+in `relaxed_names`, which the relax loop de-enrolled at that step. An enforced area reads
+`pristine_delta_p`, not the working `delta_p`, which a relaxed step resets."""
+function _solved_area_delta_p(
+    aid::AreaInterchangeData,
+    area::ControlledArea,
+    relaxed_names::Set{String},
+    time_step::Int,
+)
+    if area.name in relaxed_names
+        return 0.0
+    end
+    return aid.pristine_delta_p[area.tail_ix, time_step]
+end
+
 """
     area_interchange_results_dataframe(sys, data, time_step) -> DataFrame
 
@@ -1310,8 +1329,7 @@ function area_interchange_results_dataframe(
     isempty(aid.pristine_areas) && return empty_area_interchange_results()
 
     sys_basepower = PSY.get_base_power(sys)
-    relaxed_names =
-        Set(r.name for r in get(aid.relaxed, time_step, RelaxedAreaRecord[]))
+    relaxed_names = _relaxed_area_names(aid, time_step)
     bus_axis = PNM.get_bus_axis(data.power_network_matrix)
     bus_of_number = Dict{Int, PSY.ACBus}(
         PSY.get_number(b) => b for b in PSY.get_components(PSY.ACBus, sys)
@@ -1324,12 +1342,10 @@ function area_interchange_results_dataframe(
             area.tail_ix, data, time_step,
         )
         schedule_status = :enforced
-        delta_p_pu = 0.0
         if area.name in relaxed_names
             schedule_status = :relaxed
-        else
-            delta_p_pu = aid.pristine_delta_p[area.tail_ix, time_step]
         end
+        delta_p_pu = _solved_area_delta_p(aid, area, relaxed_names, time_step)
         bus = bus_of_number[bus_axis[area.slack_bus_ix]]
         # The field already includes this bus's distributed-slack share; `delta_p_pu` is the
         # only missing term (0.0 for a relaxed area). See `_area_beyond_limits`'s docstring.

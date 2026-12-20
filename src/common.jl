@@ -981,6 +981,42 @@ function _add_gspf_to_ijv!(
     return
 end
 
+"""
+The slack participation `factors` keyed by the concrete type and the name of each component,
+so that a device's factor is found under `(typeof(device), PSY.get_name(device))`. A key may
+name its component with an abstract type, such as `PSY.ThermalGen`, which `PSY.get_component`
+resolves. Throws an `ArgumentError` for a key that names no component of `sys`, whatever its
+factor, and for two keys that name the same component.
+"""
+function _concrete_participation_factors(
+    sys::System,
+    factors::Dict{Tuple{DataType, String}, Float64},
+)
+    concrete = Dict{Tuple{DataType, String}, Float64}()
+    for ((gen_type, gen_name), val) in factors
+        gen = PSY.get_component(gen_type, sys, gen_name)
+        if isnothing(gen)
+            throw(
+                ArgumentError(
+                    "Slack participation factor for $(nameof(gen_type)) $gen_name: the " *
+                    "system has no such component.",
+                ),
+            )
+        end
+        key = (typeof(gen), PSY.get_name(gen))
+        if haskey(concrete, key)
+            throw(
+                ArgumentError(
+                    "Slack participation factors name $(nameof(key[1])) $(key[2]) more " *
+                    "than once; expected one factor per component.",
+                ),
+            )
+        end
+        concrete[key] = val
+    end
+    return concrete
+end
+
 function make_bus_slack_participation_factors!(
     data::PowerFlowData,
     sys::System,
@@ -996,12 +1032,14 @@ function make_bus_slack_participation_factors!(
     J = Int[]
     V = Float64[]
 
+    factors =
+        _concrete_participation_factors(sys, generator_slack_participation_factors_input)
     _add_gspf_to_ijv!(
         I,
         J,
         V,
         sys,
-        generator_slack_participation_factors_input,
+        factors,
         bus_lookup,
         reverse_bus_search_map,
         removed_buses,
@@ -1009,10 +1047,7 @@ function make_bus_slack_participation_factors!(
     )
 
     data.bus_slack_participation_factors .= sparse(I, J, V, n_buses, time_steps)
-    append!(
-        get_computed_gspf(data),
-        repeat([generator_slack_participation_factors_input], time_steps),
-    )
+    append!(get_computed_gspf(data), repeat([factors], time_steps))
     return
 end
 
@@ -1060,10 +1095,11 @@ function make_bus_slack_participation_factors!(
             ),
         )
     end
-    append!(
-        get_computed_gspf(data),
-        generator_slack_participation_factors_input,
-    )
+    step_factors = [
+        _concrete_participation_factors(sys, factors) for
+        factors in generator_slack_participation_factors_input
+    ]
+    append!(get_computed_gspf(data), step_factors)
 
     # A sparse matrix constructor is used here, and the duplicates at the same locations are summed by default.
     # This way, the generator slack participation factors are aggregated per bus.
@@ -1071,7 +1107,7 @@ function make_bus_slack_participation_factors!(
     J = Int[]
     V = Float64[]
 
-    for (time_step, factors) in enumerate(generator_slack_participation_factors_input)
+    for (time_step, factors) in enumerate(step_factors)
         _add_gspf_to_ijv!(
             I,
             J,
