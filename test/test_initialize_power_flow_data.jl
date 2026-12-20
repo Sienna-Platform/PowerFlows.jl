@@ -388,6 +388,48 @@ end
 _demotion_warnings(messages::Vector{String}) =
     filter(message -> occursin("none that regulates voltage", message), messages)
 
+# A storage unit whose reactive limits are both `q`, with Q setpoint `q`: by the generic rule
+# it would hold a fixed reactive power.
+function _add_fixed_storage!(sys::System, bus::ACBus, q::Float64)
+    storage = EnergyReservoirStorage(;
+        name = "storage_$(get_number(bus))",
+        available = true,
+        bus = bus,
+        prime_mover_type = PrimeMovers.BA,
+        storage_technology_type = StorageTech.OTHER_CHEM,
+        storage_capacity = 1.0,
+        storage_level_limits = (min = 0.0, max = 1.0),
+        initial_storage_capacity_level = 0.5,
+        rating = 1.0,
+        active_power_setpoint = 0.0,
+        input_active_power_limits = (min = 0.0, max = 1.0),
+        output_active_power_limits = (min = 0.0, max = 1.0),
+        efficiency = (in = 1.0, out = 1.0),
+        reactive_power_setpoint = q,
+        reactive_power_limits = (min = q, max = q),
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    add_component!(sys, storage)
+    return storage
+end
+
+# A synchronous condenser whose reactive limits are both `q`, with Q setpoint `q`.
+function _add_fixed_condenser!(sys::System, bus::ACBus, q::Float64)
+    condenser = SynchronousCondenser(;
+        name = "condenser_$(get_number(bus))",
+        available = true,
+        bus = bus,
+        reactive_power_setpoint = q,
+        rating = 0.5,
+        reactive_power_limits = (min = q, max = q),
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    add_component!(sys, condenser)
+    return condenser
+end
+
 @testset "_regulates_voltage: a null Q or a Q range regulates; Source, Storage and condensers always" begin
     sys = _c_sys14()
     gen = get_component(ThermalStandard, sys, "Bus6")
@@ -418,6 +460,23 @@ _demotion_warnings(messages::Vector{String}) =
     @test !PF._regulates_voltage(re)
     set_reactive_power_setpoint!(re, nothing)
     @test PF._regulates_voltage(re)
+    storage = _add_fixed_storage!(sys, get_bus(sys, 6), 0.05)
+    @test get_reactive_power_limits(storage, u"SU") == (min = 0.05, max = 0.05)
+    @test PF._regulates_voltage(storage)
+    condenser = _add_fixed_condenser!(sys, get_bus(sys, 6), 0.05)
+    @test get_reactive_power_limits(condenser, u"SU") == (min = 0.05, max = 0.05)
+    @test PF._regulates_voltage(condenser)
+end
+
+@testset "a PV bus holding only a storage unit or a condenser with fixed limits stays PV" begin
+    for add_device! in (_add_fixed_storage!, _add_fixed_condenser!)
+        sys = _c_sys14()
+        set_available!(get_component(ThermalStandard, sys, "Bus6"), false)
+        add_device!(sys, get_bus(sys, 6), 0.05)
+        messages, data = _warning_messages(() -> PowerFlowData(ACPowerFlow(), sys))
+        @test data.bus_type[_row(data, 6), 1] == ACBusTypes.PV
+        @test isempty(_demotion_warnings(messages))
+    end
 end
 
 @testset "the PV and REF buses of c_sys14 and c_sys5 keep their types" begin
