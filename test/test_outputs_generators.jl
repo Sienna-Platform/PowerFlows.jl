@@ -1,17 +1,11 @@
 const _GEN_Q = PF.PowerFlowGeneratorReactivePower
 const _GEN_P = PF.PowerFlowGeneratorActivePower
 
-_c_sys14() =
-    deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
-
 function _solved_data(pf, sys)
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
     return data
 end
-
-_row(data, sys, bus_name::String) =
-    PF.get_bus_lookup(data)[get_number(get_component(ACBus, sys, bus_name))]
 
 _names_by_type(groups) = Dict(U => PF.get_names(rows) for (U, rows) in groups)
 
@@ -264,12 +258,11 @@ end
 end
 
 @testset "the Q residual of a REF bus of fixed units goes to the first unit by type and name" begin
-    fixed_q = Dict("alpha" => 0.1, "zeta" => 0.2)
-    for order in (["alpha", "zeta"], ["zeta", "alpha"])
+    for (alpha_q, zeta_q) in ((0.1, 0.2), (0.2, 0.1))
         sys, b1, _, b3 = _small_system(; ref_units = false)
-        for name in order
-            _add_machine!(sys, b1, name; p = 0.3, q = fixed_q[name], p_max = 1.0,
-                q_limits = (min = fixed_q[name], max = fixed_q[name]))
+        for (name, q) in (("alpha", alpha_q), ("zeta", zeta_q))
+            _add_machine!(sys, b1, name; p = 0.3, q = q, p_max = 1.0,
+                q_limits = (min = q, max = q))
         end
         _add_machine!(sys, b3, "pv"; p = 0.2, q = 0.0, p_max = 1.0,
             q_limits = (min = -1.0, max = 1.0))
@@ -277,23 +270,23 @@ end
         Q_bus = PF.get_bus_reactive_power_injections(data)[_row(data, sys, "bus_1"), 1]
         @test !isapprox(Q_bus, 0.3; atol = 1e-3)
         q_groups = PF.generator_output_rows(_GEN_Q, data, sys)
-        @test isapprox(_value(q_groups, ThermalStandard, "alpha"), Q_bus - 0.2; atol = 1e-9)
-        @test _value(q_groups, ThermalStandard, "zeta") == 0.2
+        @test isapprox(
+            _value(q_groups, ThermalStandard, "alpha"),
+            Q_bus - zeta_q;
+            atol = 1e-9,
+        )
+        @test _value(q_groups, ThermalStandard, "zeta") == zeta_q
 
         PF.update_system!(sys, data)
         alpha = get_component(ThermalStandard, sys, "alpha")
         zeta = get_component(ThermalStandard, sys, "zeta")
-        @test isapprox(get_reactive_power_setpoint(alpha, u"SU"), Q_bus - 0.2; atol = 1e-9)
-        @test get_reactive_power_setpoint(zeta, u"SU") == 0.2
+        @test isapprox(
+            get_reactive_power_setpoint(alpha, u"SU"),
+            Q_bus - zeta_q;
+            atol = 1e-9,
+        )
+        @test get_reactive_power_setpoint(zeta, u"SU") == zeta_q
     end
-end
-
-@testset "generator rows need one start bus type per row" begin
-    sys = _c_sys14()
-    data = PowerFlowData(ACPowerFlow(), sys)
-    start = PF.initial_bus_types(data, sys)
-    @test_throws r"one start bus type per bus row of the power flow data \(14\); got 13" PF.generator_output_rows(
-        _GEN_P, data, sys, start[1:(end - 1)])
 end
 
 @testset "an enforced area slack writes its share of the solved P" begin

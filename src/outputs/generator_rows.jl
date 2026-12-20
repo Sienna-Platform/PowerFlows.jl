@@ -313,7 +313,8 @@ of the row, add at the data build ([`_built_injection`](@ref)) by more than
 `BUILT_INJECTION_TOLERANCE`. The rows of the machines there hold their setpoints in the
 `System`, so they would not sum to the injection that the solve used. That happens when a
 caller sets the injections after the build, for example with `clear_injection_data!` and
-[`add_active_power!`](@ref). Where P is not a state, the solved P of the row is its injection.
+[`add_active_power!`](@ref) or [`add_reactive_power!`](@ref). Where P is not a state, the
+solved P of the row is its injection.
 """
 function _check_built_injection(
     ::Type{T},
@@ -332,12 +333,17 @@ function _check_built_injection(
                 "build from the System, but the injection in the power flow data is " *
                 "$injection pu. The rows hold the System setpoints where the power is not " *
                 "a state of the solve, so the injections must be those of the data build, " *
-                "not injections set after it (for example with `add_active_power!`).",
+                "not injections set after it (for example with `$(_injection_setter(T))`).",
             ),
         )
     end
     return
 end
+
+"""The name of the function that adds to the injection of output `T` in power flow data:
+[`add_active_power!`](@ref) or [`add_reactive_power!`](@ref)."""
+_injection_setter(::Type{PowerFlowGeneratorActivePower}) = "add_active_power!"
+_injection_setter(::Type{PowerFlowGeneratorReactivePower}) = "add_reactive_power!"
 
 """The active power of every device of a row at `time_step`, aligned with `devices`: the
 split of the solved `P_gen` when `splits_active` ([`_split_active_power`](@ref), with the

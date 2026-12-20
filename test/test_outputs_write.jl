@@ -151,12 +151,6 @@ function _machine_setpoints(sys)
     )
 end
 
-_c_sys14_copy() =
-    deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
-
-_row_of_bus(data, sys, bus_name) =
-    PF.get_bus_lookup(data)[PSY.get_number(PSY.get_component(PSY.ACBus, sys, bus_name))]
-
 # Data over 2 steps, the second with 10% more withdrawal.
 function _solved_two_step_data(sys)
     data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
@@ -230,38 +224,12 @@ end
 end
 
 @testset "write_outputs writes QG and PG of every available machine of AC data" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    setpoints = _machine_setpoints(sys)
-    data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
-    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.1
-    solve_power_flow!(data)
-    dir = write_outputs(mktempdir(), data, sys)
-    @test isnothing(_check_power_convention(dir))
-
-    reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
-    @test Set(IS.get_name.(_generator_datasets(reader))) == Set([
-        "PowerFlowGeneratorReactivePower__ThermalStandard",
-        "PowerFlowGeneratorActivePower__ThermalStandard",
-    ])
-    machines = ["Bus1", "Bus2", "Bus3", "Bus6", "Bus8"]
-    @test _axis_labels(reader, "ThermalStandard__reactive_power") == machines
-    @test _axis_labels(reader, "ThermalStandard__active_power") == machines
-    (p, _) =
-        IS.read_dataset(reader, "model", "PowerFlowGeneratorActivePower__ThermalStandard")
-    @test size(p) == (5, 2)
-    # Bus1 is the REF unit, which supplies the extra withdrawal of step 2.
-    @test p[1, 2] > p[1, 1]
-    _test_generator_datasets(reader, data, sys)
-    _test_dataset_identity(reader)
-    IS.validate_components(reader, "model", sys.data)
-    @test _machine_setpoints(sys) == setpoints
-end
-
-@testset "write_outputs writes one generator dataset per entry and device type" begin
-    sys = _c_sys14_copy()
+    sys = _c_sys14()
     _add_simple_source!(sys, PSY.get_component(PSY.ACBus, sys, "Bus 2"), 0.0, 0.1)
+    setpoints = _machine_setpoints(sys)
     n_time_steps = PF.PF_MAX_LOG + 2
     data = PowerFlowData(ACPowerFlow(; time_steps = n_time_steps), sys)
+    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.1
     solve_power_flow!(data)
     dir = mktempdir()
     (logs, _) = Test.collect_test_logs(; min_level = Logging.Warn) do
@@ -271,19 +239,31 @@ end
         r -> occursin("Found sources and non-source devices", string(r.message)),
         logs,
     ) == PF.PF_MAX_LOG
-    reader = IS.open_outputs_reader(dir)
+    @test isnothing(_check_power_convention(dir))
+
+    reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
     @test Set(IS.get_name.(_generator_datasets(reader))) == Set([
         "PowerFlowGeneratorReactivePower__ThermalStandard",
         "PowerFlowGeneratorReactivePower__Source",
         "PowerFlowGeneratorActivePower__ThermalStandard",
         "PowerFlowGeneratorActivePower__Source",
     ])
+    machines = ["Bus1", "Bus2", "Bus3", "Bus6", "Bus8"]
+    @test _axis_labels(reader, "ThermalStandard__reactive_power") == machines
+    @test _axis_labels(reader, "ThermalStandard__active_power") == machines
+    (p, _) =
+        IS.read_dataset(reader, "model", "PowerFlowGeneratorActivePower__ThermalStandard")
+    @test size(p) == (5, n_time_steps)
+    # Bus1 is the REF unit, which supplies the extra withdrawal of step 2.
+    @test p[1, 2] > p[1, 1]
     # A Source beside a regulating unit keeps its setpoints.
     (source_q, _) =
         IS.read_dataset(reader, "model", "PowerFlowGeneratorReactivePower__Source")
     @test source_q == fill(0.1, 1, n_time_steps)
     _test_generator_datasets(reader, data, sys)
     _test_dataset_identity(reader)
+    IS.validate_components(reader, "model", sys.data)
+    @test _machine_setpoints(sys) == setpoints
 end
 
 @testset "write_outputs writes the generator rows of a step that did not converge as NaN" begin
@@ -302,7 +282,7 @@ end
 
 @testset "write_outputs throws for injections that did not come from the System" begin
     @testset "active power at a PV bus" begin
-        sys = _c_sys14_copy()
+        sys = _c_sys14()
         data = PowerFlowData(ACPowerFlow(), sys)
         PF.add_active_power!(
             data,
@@ -311,25 +291,25 @@ end
         )
         solve_power_flow!(data)
         dir = mktempdir()
-        @test_throws r"bus Bus 2 \(number 2\) at time step 1.* 0\.4 .* 0\.5" write_outputs(
+        @test_throws r"bus Bus 2 \(number 2\) at time step 1.* 0\.4 .* 0\.5 .*`add_active_power!`" write_outputs(
             dir, data, sys)
         @test isempty(readdir(dir))
     end
     @testset "reactive power at a PQ bus" begin
-        sys = _c_sys14_copy()
+        sys = _c_sys14()
         unit = _add_simple_thermal_standard!(
             sys, PSY.get_component(PSY.ACBus, sys, "Bus 4"), 0.1, 0.05)
         data = PowerFlowData(ACPowerFlow(), sys)
         PF.add_reactive_power!(data, unit, [0.02])
         solve_power_flow!(data)
-        @test_throws r"bus Bus 4 \(number 4\) at time step 1.* 0\.05 .* 0\.07" write_outputs(
+        @test_throws r"bus Bus 4 \(number 4\) at time step 1.* 0\.05 .* 0\.07 .*`add_reactive_power!`" write_outputs(
             mktempdir(), data, sys)
     end
 end
 
 # c_sys14 with the thermal unit at `bus_name` out of service and two Sources there.
 function _sources_only_bus_system(bus_name::String, thermal_name::String)
-    sys = _c_sys14_copy()
+    sys = _c_sys14()
     PSY.set_available!(PSY.get_component(PSY.ThermalStandard, sys, thermal_name), false)
     bus = PSY.get_component(PSY.ACBus, sys, bus_name)
     _add_simple_source!(sys, bus, 0.2, 0.1)
@@ -346,7 +326,7 @@ end
             @test _axis_labels(reader, axis) == ["source_2", "source_2_2"]
         end
         (q, _) = IS.read_dataset(reader, "model", "PowerFlowGeneratorReactivePower__Source")
-        row = _row_of_bus(data, sys, "Bus 2")
+        row = _row(data, sys, "Bus 2")
         @test vec(sum(q; dims = 1)) ≈ PF.get_bus_reactive_power_injections(data)[row, :] atol =
             1e-9
         (p, _) = IS.read_dataset(reader, "model", "PowerFlowGeneratorActivePower__Source")
@@ -357,7 +337,7 @@ end
         sys = _sources_only_bus_system("Bus 1", "Bus1")
         data = _solved_two_step_data(sys)
         reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
-        row = _row_of_bus(data, sys, "Bus 1")
+        row = _row(data, sys, "Bus 1")
         for (axis, name, bus_values) in (
             ("Source__reactive_power", "PowerFlowGeneratorReactivePower__Source",
                 PF.get_bus_reactive_power_injections(data)),
@@ -373,7 +353,7 @@ end
 end
 
 @testset "write_outputs splits Q across devices without reactive power limits" begin
-    sys = _c_sys14_copy()
+    sys = _c_sys14()
     bus2 = PSY.get_component(PSY.ACBus, sys, "Bus 2")
     unlimited = [
         PSY.get_component(PSY.ThermalStandard, sys, "Bus2"),
@@ -393,7 +373,7 @@ end
         rows = [findfirst(==(name), labels) for name in names]
         @test vec(sum(q[rows, :]; dims = 1)) ≈
               PF.get_bus_reactive_power_injections(data)[
-            _row_of_bus(data, sys, bus_name),
+            _row(data, sys, bus_name),
             :,
         ] atol =
             1e-9
@@ -414,11 +394,11 @@ end
 end
 
 @testset "write_outputs writes the clamped Q of a bus that a Q-limit check switched to PQ" begin
-    sys = _c_sys14_copy()
+    sys = _c_sys14()
     pf = ACPowerFlow(; check_reactive_power_limits = true)
     limited = PowerFlowData(pf, sys)
     @test solve_power_flow!(limited)
-    row = _row_of_bus(limited, sys, "Bus 8")
+    row = _row(limited, sys, "Bus 8")
     @test PF.get_bus_type(limited)[row, 1] == PSY.ACBusTypes.PQ
     reader = IS.open_outputs_reader(write_outputs(mktempdir(), limited, sys))
     (q, _) =

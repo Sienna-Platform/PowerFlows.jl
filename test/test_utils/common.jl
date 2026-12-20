@@ -195,6 +195,15 @@ function _check_name(sys::System, name::String, component_type::DataType)
     return name
 end
 
+"""A copy of the c_sys14 test system, which a test may change."""
+_c_sys14() =
+    deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
+
+"""The row of `data` that holds bus number `bus_number`, or the bus named `bus_name` in `sys`."""
+_row(data::PowerFlowData, bus_number::Int) = PF.get_bus_lookup(data)[bus_number]
+_row(data::PowerFlowData, sys::System, bus_name::String) =
+    _row(data, get_number(get_component(ACBus, sys, bus_name)))
+
 """An `ACBus` that no system holds, for a regulated bus that the network does not contain."""
 function _make_detached_bus(number::Int)
     return ACBus(; input_basis = u"CU",

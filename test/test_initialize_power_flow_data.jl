@@ -2,11 +2,6 @@
 # Q at a PV or REF bus) and is an error where the quantity is a target. A PV or REF bus whose
 # devices all hold a fixed reactive power is PQ.
 
-_c_sys14() =
-    deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
-
-_row(data::PowerFlowData, bus_number::Int) = PF.get_bus_lookup(data)[bus_number]
-
 """The message of the `ArgumentError` that `f` throws, or "" when it throws none."""
 function _argument_error_message(f::Function)
     try

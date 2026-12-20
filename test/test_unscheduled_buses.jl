@@ -9,11 +9,6 @@ const NO_MACHINE_SENTENCE =
     "A bus with no machine is the key bus of an island, made REF, or a PV bus held by a " *
     "switched admittance; set its `voltage_setpoint`."
 
-_c_sys14() =
-    deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
-
-_row(data::PowerFlowData, bus_number::Int) = PF.get_bus_lookup(data)[bus_number]
-
 """The message of the `ArgumentError` that `f` throws, or "" when it throws none."""
 function _argument_error_message(f::Function)
     try
