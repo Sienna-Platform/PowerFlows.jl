@@ -632,6 +632,30 @@ end
 
 _clear_off_area_loads!(::PowerFlowData) = nothing
 
+"""
+    reset_nan_voltages!(data::PowerFlowData)
+
+Reset each time step column of `data` that holds a NaN voltage to the start of the data build.
+An angle column resets to 0.0. A magnitude column resets to `bus_voltage_setpoint`, which holds
+the magnitude the build gave each bus: the voltage setpoint of a PV or REF bus, 1.0 for a bus
+without a setpoint (see [`get_unscheduled_buses`](@ref)), and the start magnitude of a PQ bus. A
+failed AC solve leaves NaN in the whole column of its time step.
+"""
+function reset_nan_voltages!(data::PowerFlowData)
+    angles = get_bus_angles(data)
+    magnitudes = get_bus_magnitude(data)
+    setpoints = get_bus_voltage_setpoint(data)
+    for t in axes(angles, 2)
+        if any(isnan, view(angles, :, t))
+            angles[:, t] .= 0.0
+        end
+        if any(isnan, view(magnitudes, :, t))
+            magnitudes[:, t] .= view(setpoints, :, t)
+        end
+    end
+    return
+end
+
 function clear_injection_data!(pfd::PowerFlowData)
     pfd.bus_active_power_injections .= 0.0
     pfd.bus_converter_active_power .= 0.0
@@ -642,12 +666,7 @@ function clear_injection_data!(pfd::PowerFlowData)
     pfd.bus_reactive_power_withdrawals .= 0.0
     pfd.bus_reactive_power_constant_current_withdrawals .= 0.0
     pfd.bus_reactive_power_constant_impedance_withdrawals .= 0.0
-    for col in eachcol(pfd.bus_angles)
-        any(isnan, col) && (col .= 0.0)
-    end
-    for col in eachcol(pfd.bus_magnitude)
-        any(isnan, col) && (col .= 1.0)
-    end
+    reset_nan_voltages!(pfd)
     _clear_off_area_loads!(pfd)
     _reset_facts_state!(get_controlled_devices(pfd))
     return

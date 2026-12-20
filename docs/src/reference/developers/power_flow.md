@@ -49,11 +49,10 @@ keys(solve_power_flow(DCPowerFlow(), sys, FlowReporting.ARC_FLOWS))
 
 ### 2. Solve a `PowerFlowData` and write outputs
 
-`solve_power_flow` builds a [`PowerFlowData`](@ref) from `sys`
-for each call. To reuse the data, or to keep the solved state, build it yourself.
-`solve_power_flow!` solves it in place and returns `true` or `false` for convergence,
-which is useful in scripts and validation loops. [`write_outputs`](@ref) saves the
-solved data, and [`load_outputs!`](@ref) reads it back.
+`solve_power_flow` builds a [`PowerFlowData`](@ref) from `sys` for each call.
+To reuse the data, or to keep the solved state, build it yourself.
+`solve_power_flow!` solves it in place and returns `true` or `false` for convergence, which is useful in scripts and validation loops.
+[`write_outputs`](@ref) saves the solved data, and [`load_outputs!`](@ref) reads its voltages and LCC state back as a start point.
 
 ```@example dev_pf
 data = PowerFlows.PowerFlowData(pf, sys)

@@ -40,6 +40,4 @@ end
     @test PF.has_output(PF.PowerFlowLossFactors, data_lf)
     @test_throws ErrorException PF.output_array(PF.PowerFlowVoltageStabilityFactors, data)
     @test PF.output_array(PF.PowerFlowLossFactors, data_lf) isa Matrix{Float64}
-    @test PF.output_array(PF.PowerFlowHVDCNetPower, data) ===
-          PF.get_bus_generic_hvdc_power(data)
 end

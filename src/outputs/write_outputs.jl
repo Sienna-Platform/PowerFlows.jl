@@ -8,15 +8,6 @@ const SOLVER_STATS_TABLE = "solver_stats"
 const BUS_OUTPUT_TYPES = (
     PowerFlowVoltageMagnitude,
     PowerFlowVoltageAngle,
-    PowerFlowActivePowerInjection,
-    PowerFlowReactivePowerInjection,
-    PowerFlowActivePowerWithdrawal,
-    PowerFlowReactivePowerWithdrawal,
-    PowerFlowActivePowerConstantCurrentWithdrawal,
-    PowerFlowReactivePowerConstantCurrentWithdrawal,
-    PowerFlowActivePowerConstantImpedanceWithdrawal,
-    PowerFlowReactivePowerConstantImpedanceWithdrawal,
-    PowerFlowHVDCNetPower,
     PowerFlowLossFactors,
     PowerFlowVoltageStabilityFactors,
 )
@@ -133,16 +124,6 @@ _branch_array(
 ) where {T <: PowerFlowBranchOutputType, U <: PSY.ACTransmission} =
     _aligned_branch_array(T, sys, groups, (U, 1), names, n_time_steps)
 
-_written_bus_array(::Type{T}, data::PowerFlowData, ::PSY.System) where {T} =
-    output_array(T, data)
-# The artifact row `PowerFlowActivePowerInjection` excludes InterconnectingConverter power. The
-# data row holds it only when the model counts converters as injections.
-_written_bus_array(
-    T::Type{PowerFlowActivePowerInjection},
-    data::PowerFlowData,
-    sys::PSY.System,
-) = output_array(T, data) .- get_bus_converter_active_power(data)
-
 _solver_name(::AbstractACPowerFlow{S}) where {S} = string(nameof(S))
 _solver_name(pf::AbstractDCPowerFlow) = string(nameof(typeof(pf)))
 
@@ -209,16 +190,14 @@ end
 
 Write the solved `data` as an outputs artifact in `dir`: `outputs.json`, `outputs.h5`, and the
 bundle of `sys`. The artifact has one model `"model"` of type `"power_flow"`. It holds the bus
-voltages, the bus input rows, the branch flows per concrete branch type, the loss and voltage
-stability factors when `data` holds them, the LCC taps and thyristor angles of AC data with
-LCCs, the per-step `PowerFlowConverged` flag, and the
-`solver_stats` table. Each dataset is named `<entry type>__<component type>`, and
-`PowerFlowConverged` by its entry type. The branch entries of a `ThreeWindingTransformer` are one
-dataset with a `winding` axis after the transformer axis, one slice per circuit. A slice of an
-unavailable circuit is zero. Power values are on the system base. `PowerFlowHVDCNetPower` is
-`bus_generic_hvdc_power`: the generic two-terminal HVDC power only, without the LCC and VSC power.
-`PowerFlowActivePowerInjection` excludes the InterconnectingConverter power. The model settings name
-the formulation and the solver, and for AC data the tolerance and the iteration cap.
+voltages, the branch flows per concrete branch type, the loss and voltage stability factors when
+`data` holds them, the LCC taps and thyristor angles of AC data with LCCs, the per-step
+`PowerFlowConverged` flag, and the `solver_stats` table. It holds no bus injection or withdrawal
+rows. Each dataset is named `<entry type>__<component type>`, and `PowerFlowConverged` by its
+entry type. The branch entries of a `ThreeWindingTransformer` are one dataset with a `winding`
+axis after the transformer axis, one slice per circuit. A slice of an unavailable circuit is zero.
+Power values are on the system base. The model settings name the formulation and the solver, and
+for AC data the tolerance and the iteration cap.
 
 Without `initial_timestamp` and `resolution`, the time axis is the label axis `"time_step"`
 with the time step names of `data`. PowerAnalytics cannot read that form yet. With them, the
@@ -226,16 +205,11 @@ time axis is a `TimeAxis`. `resolution` is a `Dates.FixedPeriod`; calendar perio
 `Year`) are not supported.
 
 The call writes values as stored: system base (SU), component base (CU), and radians. A step that
-did not converge has `PowerFlowConverged` false. A non-converged AC solve sets only the bus
-voltages, the angles, the active and reactive power injections, and the branch flows computed from
-them to NaN. The withdrawals, the ZIP rows, and the HVDC and LCC state keep their last values. Data
-that was never solved writes the System state with `PowerFlowConverged` false. `load_outputs!`
-refuses unconverged steps unless `allow_unconverged = true`, and errors on NaN values. A reader of
-this artifact for injections needs the nine bus input rows. DC data has no reactive power and no
-voltage magnitude outputs.
-
-AC `write_results` adds the fixed-admittance power into `bus_*_power_withdrawals` with `+=`. Do not
-call `write_outputs` on data that AC `write_results` already used.
+did not converge has `PowerFlowConverged` false. A non-converged AC solve sets the bus voltages,
+the angles, and the branch flows computed from them to NaN. The LCC state keeps its last values.
+Data that was never solved writes the System state with `PowerFlowConverged` false.
+`load_outputs!` refuses unconverged steps unless `allow_unconverged = true`, and errors on NaN
+values. DC data has no reactive power and no voltage magnitude outputs.
 
 A branch that a network reduction (radial, Ward, and others) removed has no row on its axis,
 because the solved data does not hold its flow. Throw an `ArgumentError` when `dir` already holds
@@ -291,7 +265,7 @@ function _write_outputs(
                 T,
                 _dataset_name(T, string(nameof(PSY.ACBus))),
                 IS.OutputAxis[time_ax, bus_axis],
-                _written_bus_array(T, data, sys),
+                output_array(T, data),
             )
         end
     end

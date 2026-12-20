@@ -77,7 +77,7 @@ function _test_case_loads(case::AbstractString)
     end
     @test !isempty(seeded)
 
-    @test load_outputs!(data, dir, sys; injections = false) === data
+    @test load_outputs!(data, dir, sys) === data
 
     magnitudes = PF.get_bus_magnitude(data)
     angles = PF.get_bus_angles(data)

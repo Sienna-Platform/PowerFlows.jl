@@ -1,17 +1,3 @@
-const BUS_INPUT_TYPES = (
-    PowerFlowActivePowerInjection,
-    PowerFlowReactivePowerInjection,
-    PowerFlowActivePowerWithdrawal,
-    PowerFlowReactivePowerWithdrawal,
-    PowerFlowActivePowerConstantCurrentWithdrawal,
-    PowerFlowReactivePowerConstantCurrentWithdrawal,
-    PowerFlowActivePowerConstantImpedanceWithdrawal,
-    PowerFlowReactivePowerConstantImpedanceWithdrawal,
-    PowerFlowHVDCNetPower,
-)
-
-const REACTIVE_INPUT_TYPES = filter(_is_reactive, BUS_INPUT_TYPES)
-
 # In order of precedence: the PowerFlows entry, then the POM entry.
 const VOLTAGE_ANGLE_ENTRIES = ("PowerFlowVoltageAngle", "VoltageAngle")
 const VOLTAGE_MAGNITUDE_ENTRIES = ("PowerFlowVoltageMagnitude", "VoltageMagnitude")
@@ -90,19 +76,6 @@ function _check_base_power(reader::IS.OutputsReader, model_name::String, sys::PS
         error(
             "Model $model_name has base_power $artifact_base, but the system has " *
             "base_power $system_base. The load does not convert values between bases.",
-        )
-    end
-    return
-end
-
-_check_no_off_area_loads(::PowerFlowData) = nothing
-function _check_no_off_area_loads(data::ACPowerFlowData)
-    loads = get_pristine_off_area_loads(get_area_interchange_data(data))
-    if !isempty(loads)
-        error(
-            "The power flow data has $(length(loads)) off-area load records " *
-            "(first: \"$(get_off_area_load_name(first(loads)))\"). Bus rows cannot rebuild per-load " *
-            "off-area records, so the call cannot load injections. Use `injections = false`.",
         )
     end
     return
@@ -205,62 +178,6 @@ function _check_loaded_value(value::Float64, entry, model_name, data, t::Int, la
         )
     end
     return
-end
-
-# The full input array of `T`: every row gets a value, and labels on one row add.
-function _read_bus_input(
-    ::Type{T},
-    bus_axes::BusAxisCache,
-    reader::IS.OutputsReader,
-    model_name::String,
-    data::PowerFlowData,
-    sys::PSY.System,
-    execution::Int,
-) where {T <: PowerFlowBusInputType}
-    entry = entry_name(T)
-    (values, labels, rows, _, has_row) =
-        _read_bus_dataset(bus_axes, reader, model_name, entry, data, sys, execution)
-    buffer = zeros(size(output_array(T, data)))
-    covered = falses(size(buffer, 1))
-    for t in axes(values, 2), (i, row) in enumerate(rows)
-        value = values[i, t]
-        _check_loaded_value(value, entry, model_name, data, t, labels[i])
-        if !has_row[i]
-            if !iszero(value)
-                error(
-                    "Dataset $entry of model $model_name holds the nonzero value $value " *
-                    "at time step \"$(get_time_step_map(data)[t])\" for bus \"$(labels[i])\", " *
-                    "which has no row in the power flow data (the power flow network does not include it: a " *
-                    "network reduction removed it, or it is isolated or unavailable).",
-                )
-            end
-            continue
-        end
-        buffer[row, t] += value
-        covered[row] = true
-    end
-    if !all(covered)
-        bus = bus_axis_labels(data, sys)[findfirst(!, covered)]
-        error(
-            "Dataset $entry of model $model_name has no value for bus \"$bus\". " *
-            "Every bus row of the power flow data needs one.",
-        )
-    end
-    return buffer
-end
-
-# Inverse of `_written_bus_array`: data that counts converters as injections also holds their
-# power in the active injection row.
-_loaded_bus_array!(::Type, buffer::Matrix{Float64}, ::PowerFlowData, ::PSY.System) = buffer
-
-function _loaded_bus_array!(
-    ::Type{PowerFlowActivePowerInjection},
-    buffer::Matrix{Float64},
-    data::PowerFlowData,
-    sys::PSY.System,
-)
-    buffer .+= get_bus_converter_active_power(data)
-    return buffer
 end
 
 # The LCC state of `T` as a `n_lcc × n_time_steps` matrix in the row order of `data`. The labels
@@ -415,40 +332,6 @@ function _push_bus_voltage!(
     return
 end
 
-_reactive_guess(
-    ::Type{PowerFlowReactivePowerInjection},
-    active::Dict{DataType, Matrix{Float64}},
-    ::Float64,
-) = zero(active[PowerFlowActivePowerInjection])
-_reactive_guess(
-    ::Type{PowerFlowReactivePowerWithdrawal},
-    active::Dict{DataType, Matrix{Float64}},
-    tan_angle::Float64,
-) = tan_angle .* active[PowerFlowActivePowerWithdrawal]
-_reactive_guess(
-    ::Type{PowerFlowReactivePowerConstantCurrentWithdrawal},
-    active::Dict{DataType, Matrix{Float64}},
-    tan_angle::Float64,
-) = tan_angle .* active[PowerFlowActivePowerConstantCurrentWithdrawal]
-_reactive_guess(
-    ::Type{PowerFlowReactivePowerConstantImpedanceWithdrawal},
-    active::Dict{DataType, Matrix{Float64}},
-    tan_angle::Float64,
-) = tan_angle .* active[PowerFlowActivePowerConstantImpedanceWithdrawal]
-
-_check_no_controlled_susceptance(::Nothing) = nothing
-function _check_no_controlled_susceptance(set::ControlledDeviceSet)
-    if !isempty(set.shunts) || !isempty(set.facts)
-        error(
-            "The power flow data has $(length(set.shunts)) switched shunts and " *
-            "$(length(set.facts)) FACTS devices under discrete control. The per-bus " *
-            "reactive constant-impedance row holds their solved susceptance, and the load " *
-            "cannot recover it from that row. Use `injections = false`.",
-        )
-    end
-    return
-end
-
 # A power flow model that PowerFlows wrote must hold the `solver_stats` table; a missing one means
 # a damaged artifact. A power flow model from another producer (a parsed case) makes no
 # convergence claim, so a missing table is fine, but a table it holds is checked. A model of
@@ -479,82 +362,40 @@ function _check_converged(reader::IS.OutputsReader, model_name::String)
     return
 end
 
-# True when `data` needs the reactive rows and the model declares none of them. A model that
-# declares only some of them is malformed and throws.
-function _guesses_reactive(model::IS.OutputsModel, data::PowerFlowData)
-    if !all(T -> has_output(T, data), REACTIVE_INPUT_TYPES)
-        return false
-    end
-    missing_types =
-        filter(
-            T -> !_has_entry_dataset(model, entry_name(T), PSY.ACBus),
-            REACTIVE_INPUT_TYPES,
-        )
-    if isempty(missing_types)
-        return false
-    elseif length(missing_types) < length(REACTIVE_INPUT_TYPES)
-        error(
-            "Model $(IS.get_name(model)) declares some but not all reactive input rows. " *
-            "It has no $(join(entry_name.(missing_types), ", ")) dataset on ACBus.",
-        )
-    end
-    return true
-end
-
 """
-    load_outputs!(data, source, sys; model = "", execution = 1, injections = true,
-        reactive_power_factor = 0.95, allow_unconverged = false)
+    load_outputs!(data, source, sys; model = "", execution = 1, allow_unconverged = false)
 
-Load the bus inputs and the start voltages of `data` from an outputs artifact. `source` is the
+Load the start voltages and the LCC state of `data` from an outputs artifact. `source` is the
 artifact directory or an `IS.OutputsReader`. `model` names the model to load. With the default
 `""`, the artifact must hold exactly one model. The component axes of the model must agree with
 `sys` (`IS.validate_components`).
 
 The call finds each dataset by its entry type and its component axis, not by its name. It reads
 only a dataset with no qualifiers whose one component axis holds the component type (`ACBus` for
-bus rows, `TwoTerminalLCCLine` for LCC state). Throw an error when the model has no such dataset
-or more than one for an entry that the call needs. A voltage entry that the model holds only with
+voltages, `TwoTerminalLCCLine` for LCC state). A voltage entry that the model holds only with
 qualifiers is an error, not a missing dataset.
 
 The time steps of the model must agree with the time steps of `data`. For a decision model,
 `execution` selects the execution, and its horizon steps become the time steps. The call does
 not keep the timestamps.
 
-With `injections = true`, the call clears the injection data of `data` and copies the bus input
-datasets (`PowerFlowActivePowerInjection`, ..., `PowerFlowHVDCNetPower`) into it. Every input
-that `data` uses must be in the model and must give a value for every bus row of `data`. Values
-on buses that one reduced row represents add. A bus of the dataset that the power flow network
-does not include (a network reduction removed it, or it is isolated or unavailable) has no row. Its
-value must be zero. A POM artifact needs the nine per-bus input rows
-for this. `PowerFlowHVDCNetPower` holds the generic two-terminal HVDC power only, and the call
-copies it into `bus_generic_hvdc_power`. The fixed LCC and VSC power of DC `data`
-(`bus_lcc_vsc_power`) does not change.
-When `data` counts InterconnectingConverters as injections, the call also adds their power
-to `PowerFlowActivePowerInjection`, because the artifact row excludes it.
-With `injections = true`, voltage columns of `data` that hold NaN also reset to a flat start
-(angle 0, magnitude 1) before the voltage datasets load. With `injections = false`, the
-injection arrays do not change and the call loads voltages only.
-
-A DC model writes only the active rows. If `data` needs the reactive rows and the model has none
-of them, the call guesses them and logs a warning after the load. Each reactive withdrawal is
-its active withdrawal times `tan(acos(reactive_power_factor))`. The reactive injection is zero.
-`reactive_power_factor` (default 0.95, lagging) must be in (0, 1]. If the model has some but not
-all reactive rows, the call throws an error. If the model has all of them, the call ignores
-`reactive_power_factor`. The AC solve can fail on a guessed input.
+The call never changes the injection or withdrawal arrays of `data`. Before the voltage datasets
+load, each time step column of `data` that holds a NaN voltage resets to the start of the data
+build ([`reset_nan_voltages!`](@ref)): angle 0, and the magnitude the build gave each bus, which
+is the voltage setpoint at a PV or REF bus.
 
 The voltage angles (`PowerFlowVoltageAngle`, else `VoltageAngle`) go into the non-REF rows. The
 voltage magnitudes (`PowerFlowVoltageMagnitude`, else `VoltageMagnitude`) go into the PQ rows.
 Only the label of the representative bus of a reduced row sets its voltage. Voltage datasets may
 hold buses that the power flow network does not include (a network reduction removed them, or they
-are isolated or unavailable). Such a label has no row and is skipped. Input datasets keep their
-error for these buses unless the value is zero. When the model has
-no voltage dataset, the voltages of `data` do not change, except for the NaN reset above.
+are isolated or unavailable). Such a label has no row and is skipped. When the model has no
+voltage dataset, the voltages of `data` do not change, except for the NaN reset above.
 
 An AC `data` with LCCs also takes the LCC taps and thyristor angles (`PowerFlowLCCRectifierTap`,
-..., `PowerFlowLCCInverterThyristorAngle`), whatever `injections` is. They are the start state of
-the solve. The labels of these datasets must be the LCC names of `data`. The call leaves the LCC
-state of `data` unchanged when the model holds none of the four datasets, or `data` is DC or has no
-LCC. A model with only some of the four throws an error.
+..., `PowerFlowLCCInverterThyristorAngle`). They are the start state of the solve. The labels of
+these datasets must be the LCC names of `data`. The call leaves the LCC state of `data` unchanged
+when the model holds none of the four datasets, or `data` is DC or has no LCC. A model with only
+some of the four throws an error.
 
 The call does not load or restore bus types. A PV bus that a solve with
 `check_reactive_power_limits` changed to PQ stays PQ.
@@ -567,17 +408,12 @@ POM artifact) makes no convergence claim and is not checked. `allow_unconverged 
 disables this check. A failed step has
 `PowerFlowConverged` false and can hold NaN.
 
-With `injections = true`, the call throws an error when `data` has switched shunts or FACTS
-devices under discrete control. The reactive constant-impedance row holds their solved
-susceptance, and the load cannot recover it from the per-bus row.
+When the call loads voltages or LCC state, it sets `get_converged(data)` to false and
+`get_iterations(data)` to 0 for all steps. The loaded state has not been solved.
 
-When the call changes injections, voltages or LCC state, it sets `get_converged(data)` to false
-and `get_iterations(data)` to 0 for all steps. The loaded state has not been solved.
-
-Throw an error for a NaN value, a missing input dataset, a missing row, a bus
-that no row covers, a voltage dataset with no value for a row it seeds, a `base_power` that differs
-from `sys`, off-area load records in `data` with `injections = true`, a `reactive_power_factor` outside (0, 1], a mismatch in the time steps, or
-`execution != 1` for a model without an execution axis. An error leaves `data` unchanged. Return `data`.
+Throw an error for a NaN value, a voltage dataset with no value for a row it seeds, a `base_power`
+that differs from `sys`, a mismatch in the time steps, or `execution != 1` for a model without an
+execution axis. An error leaves `data` unchanged. Return `data`.
 """
 function load_outputs!(
     data::PowerFlowData,
@@ -585,8 +421,6 @@ function load_outputs!(
     sys::PSY.System;
     model::String = "",
     execution::Int = 1,
-    injections::Bool = true,
-    reactive_power_factor::Real = 0.95,
     allow_unconverged::Bool = false,
 )
     return load_outputs!(
@@ -598,8 +432,6 @@ function load_outputs!(
         sys;
         model = model,
         execution = execution,
-        injections = injections,
-        reactive_power_factor = reactive_power_factor,
         allow_unconverged = allow_unconverged,
     )
 end
@@ -610,18 +442,8 @@ function load_outputs!(
     sys::PSY.System;
     model::String = "",
     execution::Int = 1,
-    injections::Bool = true,
-    reactive_power_factor::Real = 0.95,
     allow_unconverged::Bool = false,
 )
-    reactive_power_factor = Float64(reactive_power_factor)
-    if !(0.0 < reactive_power_factor <= 1.0)
-        throw(
-            ArgumentError(
-                "reactive_power_factor must be in (0, 1], got $reactive_power_factor.",
-            ),
-        )
-    end
     model_name = _outputs_model_name(reader, model)
     IS.validate_components(reader, model_name, sys.data)
     _check_base_power(reader, model_name, sys)
@@ -632,28 +454,6 @@ function load_outputs!(
     # Read and check everything before the first change to `data`, so that an error leaves
     # `data` as it was.
     bus_axes = BusAxisCache()
-    inputs = Pair{Matrix{Float64}, Matrix{Float64}}[]
-    guess = false
-    if injections
-        _check_no_off_area_loads(data)
-        _check_no_controlled_susceptance(get_controlled_devices(data))
-        guess = _guesses_reactive(outputs_model, data)
-        tan_angle = tan(acos(reactive_power_factor))
-        active = Dict{DataType, Matrix{Float64}}()
-        for T in BUS_INPUT_TYPES
-            if !has_output(T, data)
-                continue
-            end
-            if guess && _is_reactive(T)
-                buffer = _reactive_guess(T, active, tan_angle)
-            else
-                buffer = _read_bus_input(
-                    T, bus_axes, reader, model_name, data, sys, execution)
-                active[T] = buffer
-            end
-            push!(inputs, output_array(T, data) => _loaded_bus_array!(T, buffer, data, sys))
-        end
-    end
     voltages = Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Int}}[]
     _push_bus_voltage!(voltages, bus_axes, get_bus_angles(data), _seeds_angle,
         VOLTAGE_ANGLE_ENTRIES, outputs_model, reader, model_name, data, sys, execution)
@@ -664,16 +464,7 @@ function load_outputs!(
     end
     lcc_states = _read_lcc_states(outputs_model, reader, model_name, data, execution)
 
-    if injections
-        converter_power = copy(get_bus_converter_active_power(data))
-        clear_injection_data!(data)
-        copyto!(get_bus_converter_active_power(data), converter_power)
-        for (dest, buffer) in inputs
-            copyto!(dest, buffer)
-        end
-        # The DC solve reads only constant power, so fold the ZIP rows as the data build does.
-        handle_zip_loads!(data, get_pf(data))
-    end
+    reset_nan_voltages!(data)
     for (dest, buffer, first_label) in voltages
         for i in eachindex(dest, buffer, first_label)
             if !iszero(first_label[i])
@@ -684,14 +475,9 @@ function load_outputs!(
     for (dest, buffer) in lcc_states
         copyto!(dest, buffer)
     end
-    if injections || !isempty(voltages) || !isempty(lcc_states)
+    if !isempty(voltages) || !isempty(lcc_states)
         fill!(get_converged(data), false)
         fill!(get_iterations(data), 0)
-    end
-    if injections && guess
-        @warn "Model $model_name has no reactive power rows. The reactive values are a " *
-              "guess: reactive withdrawals use power factor $reactive_power_factor, " *
-              "reactive injections are zero."
     end
     return data
 end

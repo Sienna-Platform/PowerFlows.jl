@@ -1,5 +1,18 @@
 import PowerOutputSchemas
 
+# The entry names of the bus injection and withdrawal rows, which the artifact does not hold.
+const _BUS_INJECTION_ENTRIES = (
+    "PowerFlowActivePowerInjection",
+    "PowerFlowReactivePowerInjection",
+    "PowerFlowActivePowerWithdrawal",
+    "PowerFlowReactivePowerWithdrawal",
+    "PowerFlowActivePowerConstantCurrentWithdrawal",
+    "PowerFlowReactivePowerConstantCurrentWithdrawal",
+    "PowerFlowActivePowerConstantImpedanceWithdrawal",
+    "PowerFlowReactivePowerConstantImpedanceWithdrawal",
+    "PowerFlowHVDCNetPower",
+)
+
 _outputs_model(reader) = IS.get_model(reader, "model")
 
 _dataset_entries(reader) = Set(IS.get_entry_type.(IS.get_datasets(_outputs_model(reader))))
@@ -129,6 +142,7 @@ end
         _dataset_entries(reader),
         ("PowerFlowLossFactors", "PowerFlowVoltageStabilityFactors"),
     )
+    @test isdisjoint(_dataset_entries(reader), _BUS_INJECTION_ENTRIES)
     (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged")
     @test converged == [true, true]
     stats = IS.read_table(reader, "model", "solver_stats")
@@ -247,15 +261,12 @@ end
     entries = _dataset_entries(reader)
     for name in (
         "PowerFlowVoltageMagnitude",
-        "PowerFlowReactivePowerInjection",
-        "PowerFlowReactivePowerWithdrawal",
-        "PowerFlowReactivePowerConstantCurrentWithdrawal",
-        "PowerFlowReactivePowerConstantImpedanceWithdrawal",
         "PowerFlowBranchReactivePowerFromTo",
         "PowerFlowBranchReactivePowerToFrom",
     )
         @test !(name in entries)
     end
+    @test isdisjoint(entries, _BUS_INJECTION_ENTRIES)
     (angles, _) = IS.read_dataset(reader, "model", "PowerFlowVoltageAngle__ACBus")
     @test angles == PF.get_bus_angles(data)
     (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged")
@@ -381,46 +392,6 @@ end
         d -> ["TwoTerminalLCCLine"] in IS.component_column_types(model, d),
         IS.get_datasets(model),
     )
-end
-
-_hvdc_row(dir) = first(
-    IS.read_dataset(
-        IS.open_outputs_reader(dir), "model",
-        _dataset_name(PF.PowerFlowHVDCNetPower, "ACBus"),
-    ),
-)
-
-# The HVDC row holds the generic two-terminal HVDC power only. Neither system has a
-# TwoTerminalGenericHVDCLine, so the row is zero at every bus and step.
-@testset "write_outputs, the DC HVDC row ignores a VSC changed after the build" begin
-    sys = _build_vsc_system()
-    @test isempty(PSY.get_components(PSY.TwoTerminalGenericHVDCLine, sys))
-    data = PowerFlowData(DCPowerFlow(), sys)
-    solve_power_flow!(data)
-    vsc = PSY.get_component(PSY.TwoTerminalVSCLine, sys, "vsc_test")
-    PSY.set_dc_power_setpoint_from!(vsc, -0.2u"SU")
-    row = _hvdc_row(write_outputs(mktempdir(), data, sys))
-    @test row == zeros(size(row))
-end
-
-@testset "write_outputs, the DC HVDC row ignores LCC power that a caller writes" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false)
-    @test isempty(PSY.get_components(PSY.TwoTerminalGenericHVDCLine, sys))
-    data = PowerFlowData(DCPowerFlow(), sys)
-    @test !all(iszero, PF.get_bus_lcc_vsc_power(data))
-    # Power flow in the loop replaces the LCC power with an optimized flow: here 80 % of it.
-    PF.get_bus_lcc_vsc_power(data) .*= 0.8
-    solve_power_flow!(data)
-    row = _hvdc_row(write_outputs(mktempdir(), data, sys))
-    @test row == zeros(size(row))
-
-    # The solve counts the LCC power once: moved into the injection row, it gives the same
-    # angles.
-    moved = PowerFlowData(DCPowerFlow(), sys)
-    PF.get_bus_active_power_injections(moved) .+= 0.8 .* PF.get_bus_lcc_vsc_power(moved)
-    PF.get_bus_lcc_vsc_power(moved) .= 0.0
-    solve_power_flow!(moved)
-    @test isapprox(PF.get_bus_angles(moved), PF.get_bus_angles(data); atol = 1e-10)
 end
 
 # The recompute of a direct-branch row from the PSY component, as before the solved arc flows.
