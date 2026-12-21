@@ -2,9 +2,11 @@ import PowerOutputSchemas
 
 const SOLVED_MATPOWER_CASE = joinpath(TEST_DATA_DIR, "matpower_solved_antiparallel.m")
 
-# The case file's bus rows read as text: bus number => (VM, VA in radians).
+# The case file's bus rows read as text: bus number => (VM, VA in radians), and the VA of its
+# one REF bus (Matpower bus type 3).
 function _file_bus_voltages(path::AbstractString)
     voltages = Dict{Int, Tuple{Float64, Float64}}()
+    reference_angles = Float64[]
     in_bus_block = false
     for line in eachline(path)
         if occursin(r"^\s*mpc\.bus\s*=\s*\[", line)
@@ -13,11 +15,29 @@ function _file_bus_voltages(path::AbstractString)
             break
         elseif in_bus_block
             columns = split(strip(rstrip(strip(line), ';')))
-            voltages[parse(Int, columns[1])] =
-                (parse(Float64, columns[8]), deg2rad(parse(Float64, columns[9])))
+            va = deg2rad(parse(Float64, columns[9]))
+            voltages[parse(Int, columns[1])] = (parse(Float64, columns[8]), va)
+            if parse(Int, columns[2]) == 3
+                push!(reference_angles, va)
+            end
         end
     end
-    return voltages
+    return (voltages, only(reference_angles))
+end
+
+# A copy of the case with every VA moved by `shift` degrees, so its REF bus has a nonzero VA.
+function _shifted_angle_case(dir::AbstractString, shift::Float64)
+    path = joinpath(dir, "matpower_shifted_angles.m")
+    lines = readlines(SOLVED_MATPOWER_CASE)
+    first_row = findfirst(l -> occursin(r"^\s*mpc\.bus\s*=\s*\[", l), lines) + 1
+    last_row = findnext(l -> occursin("]", l), lines, first_row) - 1
+    for i in first_row:last_row
+        columns = split(strip(rstrip(strip(lines[i]), ';')))
+        columns[9] = string(parse(Float64, columns[9]) + shift)
+        lines[i] = "\t" * join(columns, '\t') * ";"
+    end
+    write(path, join(lines, "\n") * "\n")
+    return path
 end
 
 # A copy of the case with bus 3 declared isolated (Matpower bus type 4).
@@ -68,7 +88,7 @@ function _test_case_loads(case::AbstractString)
     PF.get_bus_magnitude(data) .= 1.0
     PF.get_bus_angles(data) .= 0.0
 
-    reference = _file_bus_voltages(case)
+    (reference, va_ref) = _file_bus_voltages(case)
     bus_lookup = PF.get_bus_lookup(data)
     bus_type = PF.get_bus_type(data)
     seeded = Tuple{Int, Float64, Float64}[]
@@ -77,7 +97,7 @@ function _test_case_loads(case::AbstractString)
             row = bus_lookup[number]
             if bus_type[row, 1] == PSY.ACBusTypes.PQ
                 @test vm != 1.0
-                @test va != 0.0
+                @test va != va_ref
                 push!(seeded, (row, vm, va))
             end
         end
@@ -86,17 +106,22 @@ function _test_case_loads(case::AbstractString)
 
     @test load_outputs!(data, dir, sys) === data
 
+    # The angles load relative to the VA of the REF bus, whose angle stays 0.0.
     magnitudes = PF.get_bus_magnitude(data)
     angles = PF.get_bus_angles(data)
     for (row, vm, va) in seeded
         @test magnitudes[row, 1] == vm
-        @test angles[row, 1] == va
+        @test angles[row, 1] == va - va_ref
     end
     # The loader seeds every angle but the REF bus's, and the magnitudes of PQ buses only.
     for (number, (vm, va)) in reference
-        if haskey(bus_lookup, number) &&
-           bus_type[bus_lookup[number], 1] != PSY.ACBusTypes.REF
-            @test angles[bus_lookup[number], 1] == va
+        if haskey(bus_lookup, number)
+            row = bus_lookup[number]
+            if bus_type[row, 1] == PSY.ACBusTypes.REF
+                @test angles[row, 1] == 0.0
+            else
+                @test angles[row, 1] == va - va_ref
+            end
         end
     end
     return (sys, data, reference)
@@ -105,6 +130,15 @@ end
 @testset "a parsed case loads" begin
     (sys, data, reference) = _test_case_loads(SOLVED_MATPOWER_CASE)
     @test Set(keys(PF.get_bus_lookup(data))) == Set(keys(reference))
+end
+
+@testset "a parsed case with a nonzero REF angle loads its angles relative to it" begin
+    (_, unshifted, _) = _test_case_loads(SOLVED_MATPOWER_CASE)
+    case = _shifted_angle_case(mktempdir(), 10.0)
+    (_, va_ref) = _file_bus_voltages(case)
+    @test va_ref == deg2rad(10.0)
+    (_, data, _) = _test_case_loads(case)
+    @test isapprox(PF.get_bus_angles(data), PF.get_bus_angles(unshifted); atol = 1e-12)
 end
 
 @testset "a parsed case with an isolated bus loads" begin

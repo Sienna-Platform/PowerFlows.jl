@@ -1185,3 +1185,13 @@ end
     _test_load_argument_error(["VoltageAngle", "decision_model", "REF bus \"Bus 1\""],
         data, dir, sys; execution = 2)
 end
+
+@testset "load_outputs! errors on a NaN angle at a REF bus" begin
+    sys = _c_sys14()
+    (dir, _) = _write_pom_voltage_artifact(mktempdir(), sys; nan = ("Bus 1",))
+    data = PowerFlowData(ACPowerFlow(; time_steps = _POM_HORIZON), sys)
+    @test PF.get_bus_type(data)[_row(data, sys, "Bus 1"), 1] == PSY.ACBusTypes.REF
+    _test_failed_load_keeps_data(
+        r"Dataset VoltageAngle of model decision_model holds NaN at time step .* for bus \"Bus 1\"",
+        data, dir, sys; execution = 2)
+end

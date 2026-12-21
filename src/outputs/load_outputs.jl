@@ -903,6 +903,8 @@ Before the voltage datasets load, each time step column of `data` that holds a N
 The voltage angles (`PowerFlowVoltageAngle`, else `VoltageAngle`) go into the non-REF rows.
 Each loaded angle is its difference, in the artifact, to the angle of the first REF row of its island in row order, which the AC solve takes as the reference of the island.
 The build holds every REF angle at 0.0, and the call does not change it, so the angles of an artifact with another REF angle load shifted by that angle.
+DC data anchors each island on the subnetwork key of its ABA matrix: the REF bus with the lowest number, which is also the first REF row.
+With two REF buses in one island, the second keeps the angle that `data` holds, 0.0 after the build.
 An island without a REF row (DC data of a `System` without a REF bus) takes the angles of the artifact as they are.
 The voltage magnitudes (`PowerFlowVoltageMagnitude`, else `VoltageMagnitude`) go into the PQ rows.
 Only the label of the representative bus of a reduced row sets its voltage.
@@ -944,7 +946,8 @@ The other injections of `data` do not change.
 The rebuilt sums come from the `System`, not from `data`.
 So, at the rows where rule 5 took a value, and in every row of a column that a failed solve left with NaN, they replace the injections that a caller set after the build (from time series, or by POM).
 
-After the load of an artifact of the same case, an AC polar solve starts at its solution when every machine whose power is a state of the solve has no setpoint for it, whatever the REF angle of the artifact.
+After the load of an artifact of the same case, an AC polar solve starts at its solution when every machine whose power is a state of the solve has no setpoint for it and the REF angles of `data` are 0.0, as the build leaves them.
+The REF angle of the artifact does not matter, since the angles load relative to it.
 A machine with a setpoint starts from its setpoint, and the solve moves it.
 
 The call does not load or restore bus types.
@@ -961,7 +964,7 @@ A failed step has `PowerFlowConverged` false and can hold NaN.
 When the call loads voltages or LCC state, or changes injections, it sets `get_converged(data)` to false and `get_iterations(data)` to 0 for all steps.
 The loaded state has not been solved.
 
-Throw an error for a NaN value that the call takes, a voltage dataset with no value for a row it seeds, a `base_power` that differs from `sys`, a mismatch in the time steps, or `execution != 1` for a model without an execution axis.
+Throw an error for a NaN value that the call takes or that the angles of an island load relative to, a voltage dataset with no value for a row it seeds, a `base_power` that differs from `sys`, a mismatch in the time steps, or `execution != 1` for a model without an execution axis.
 Throw an `ArgumentError` for an angle dataset with no value for the REF row of an island, which names its bus.
 Throw an `ArgumentError` for a machine dataset that is not in per unit on the system base, and for the cases of the rules above.
 An error leaves `data` unchanged.

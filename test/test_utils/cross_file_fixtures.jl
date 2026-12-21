@@ -635,13 +635,14 @@ _pom_value(k, e, t, i) = k + 0.01e + 0.001t + 1e-4i
 
 # With several `subsets`, the sorted buses split into one block per subset, each on its own
 # ACBus axis, and each entry has one dataset per block. The artifact holds no row for the buses
-# named in `skip`.
+# named in `skip`, and NaN in every value of the buses named in `nan`.
 function _write_pom_voltage_artifact(
     dir,
     sys;
     entries = _POM_VOLTAGE_ENTRIES,
     subsets = ("",),
     skip = (),
+    nan = (),
 )
     names = sort!([
         PSY.get_name(b) for
@@ -701,6 +702,7 @@ function _write_pom_voltage_artifact(
             e in 1:_POM_EXECUTIONS
 
             slice = [_pom_value(k, e, t, i) for t in 1:_POM_HORIZON, i in block]
+            slice[:, [names[i] in nan for i in block]] .= NaN
             IS.write_execution!(writer, "decision_model",
                 "$(entry)__$(IS.axis_name(bus_axis))", slice, e)
         end
