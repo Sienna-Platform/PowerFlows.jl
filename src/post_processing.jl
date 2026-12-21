@@ -939,20 +939,20 @@ function _solve_series_interior_voltages(
 end
 
 """
-    _segment_flow_entry(segment, V_from, V_to, nrd)
+    _segment_flow_entry(segment, V_from, V_to, y)
 
-Compute a `BranchFlowEntry` for a single segment given its endpoint voltages. Returns the
-from-to and to-from complex power flows, plus losses. For non-line segments, the
-reactive loss is the sum of the terminal reactive powers from the complete branch
-admittance model.
+Compute a `BranchFlowEntry` for a single segment given its endpoint voltages and its Y-bus
+entries `y = (Y11, Y12, Y21, Y22)`. Returns the from-to and to-from complex power flows, plus
+losses. For non-line segments, the reactive loss is the sum of the terminal reactive powers
+from the complete branch admittance model.
 """
 function _segment_flow_entry(
     segment::PSY.ACTransmission,
     V_from::ComplexF64,
     V_to::ComplexF64,
-    nrd::PNM.NetworkReductionData,
+    y::NTuple{4, ComplexF64},
 )
-    (y11, y12, y21, y22) = PNM.ybus_branch_entries(segment, nrd)
+    (y11, y12, y21, y22) = y
     S_ft = V_from * conj(y11 * V_from + y12 * V_to)
     S_tf = V_to * conj(y21 * V_from + y22 * V_to)
     arc_tuple = PNM.get_arc_tuple(segment)
@@ -971,20 +971,20 @@ function _segment_flow_entry(
 end
 
 """
-    _segment_flow_entry(segment::PSY.Line, V_from, V_to, nrd)
+    _segment_flow_entry(segment::PSY.Line, V_from, V_to, y)
 
-Compute a `BranchFlowEntry` for a transmission line using its endpoint voltages.
-Terminal active and reactive powers use the complete line admittance model. Active
-losses and reactive losses are reported from the series element, excluding line
+Compute a `BranchFlowEntry` for a transmission line using its endpoint voltages and its Y-bus
+entries `y`. Terminal active and reactive powers use the complete line admittance model.
+Active losses and reactive losses are reported from the series element, excluding line
 charging and line-connected shunt contributions.
 """
 function _segment_flow_entry(
     segment::PSY.Line,
     V_from::ComplexF64,
     V_to::ComplexF64,
-    nrd::PNM.NetworkReductionData,
+    y::NTuple{4, ComplexF64},
 )
-    (y11, y12, y21, y22) = PNM.ybus_branch_entries(segment, nrd)
+    (y11, y12, y21, y22) = y
     S_ft = V_from * conj(y11 * V_from + y12 * V_to)
     S_tf = V_to * conj(y21 * V_from + y22 * V_to)
     S_ft_series = V_from * conj(y12 * (V_to - V_from))
@@ -1019,7 +1019,10 @@ function _append_segment_entries!(
     ::Int,
     nrd::PNM.NetworkReductionData,
 )
-    push!(entries, _segment_flow_entry(member, V_from, V_to, nrd))
+    push!(
+        entries,
+        _segment_flow_entry(member, V_from, V_to, PNM.ybus_branch_entries(member, nrd)),
+    )
     return entries
 end
 
@@ -1099,20 +1102,77 @@ function _get_arc_endpoint_voltages(
     return (V_from, V_to)
 end
 
-"""
-    _compute_segment_flows(arc_entry, data, arc, time_step) -> Vector{BranchFlowEntry}
+# The key of a branch segment in the outputs: its component type with its circuit index, and
+# its name. A two-terminal branch has circuit index 1.
+const _BranchOutputKey = Tuple{Tuple{DataType, Int}, String}
 
-Compute per-segment branch flow entries from arc-level data and endpoint voltages.
-Dispatches on the arc entry type (direct, 3WT, parallel, series).
+_branch_output_key(segment::PSY.ACTransmission) =
+    ((typeof(segment), 1), PSY.get_name(segment))
+
+function _branch_output_key(segment::PNM.ThreeWindingTransformerCircuit)
+    transformer = PNM.get_transformer(segment)
+    return (
+        (typeof(transformer), PNM.get_winding_number(segment)),
+        PSY.get_name(transformer),
+    )
+end
+
+_branch_output_key(d::ControlledBranch) =
+    ((get_transformer_type(d), get_circuit_index(d)), get_transformer_name(d))
+
+const _SolvedBranchTerms = Dict{_BranchOutputKey, NTuple{3, ComplexF64}}
+
+"""The Y-bus entries `(Y11, Y12, Y21)` of each controlled branch circuit at its solved setting
+of `time_step`, keyed by `_branch_output_key`. The PSY component keeps its own tap and angle, so
+the flow of a controlled circuit is computed from these entries. `Y22` does not depend on the
+setting."""
+_solved_branch_terms(::PowerFlowData, ::Int) = _SolvedBranchTerms()
+_solved_branch_terms(data::ACPowerFlowData, time_step::Int) =
+    _solved_branch_terms(get_controlled_devices(data), time_step)
+_solved_branch_terms(::Nothing, ::Int) = _SolvedBranchTerms()
+
+function _solved_branch_terms(set::ControlledDeviceSet, time_step::Int)
+    terms = _SolvedBranchTerms()
+    for devices in (set.voltage_taps, set.flow_taps, set.phase_shifters),
+        (i, d) in enumerate(devices)
+
+        (yff, yft, ytf) = _branch_terms(d, stored_current(set, d, i, time_step))
+        terms[_branch_output_key(d)] = (yff + d.y_fr, yft, ytf)
+    end
+    return terms
+end
+
+function _solved_ybus_entries(
+    segment::PSY.ACTransmission,
+    nrd::PNM.NetworkReductionData,
+    solved::_SolvedBranchTerms,
+)
+    y = PNM.ybus_branch_entries(segment, nrd)
+    key = _branch_output_key(segment)
+    if haskey(solved, key)
+        (y11, y12, y21) = solved[key]
+        return (y11, y12, y21, y[4])
+    end
+    return y
+end
+
+"""
+    _compute_segment_flows(arc_entry, data, arc, time_step, solved) -> Vector{BranchFlowEntry}
+
+Compute per-segment branch flow entries from arc-level data and endpoint voltages. A controlled
+circuit takes its entries from `solved` ([`_solved_branch_terms`](@ref)). Dispatches on the arc
+entry type (direct, 3WT, parallel, series).
 """
 function _compute_segment_flows(
     arc_entry::Union{PSY.ACTransmission, PNM.ThreeWindingTransformerCircuit},
     data::ACPowerFlowData,
     arc::Tuple{Int, Int},
     time_step::Int,
+    solved::_SolvedBranchTerms,
 )
     (V_from, V_to) = _get_arc_endpoint_voltages(data, arc, time_step)
-    return [_segment_flow_entry(arc_entry, V_from, V_to, get_network_reduction_data(data))]
+    y = _solved_ybus_entries(arc_entry, get_network_reduction_data(data), solved)
+    return [_segment_flow_entry(arc_entry, V_from, V_to, y)]
 end
 
 function _compute_segment_flows(
@@ -1120,6 +1180,7 @@ function _compute_segment_flows(
     data::ACPowerFlowData,
     arc::Tuple{Int, Int},
     time_step::Int,
+    solved::_SolvedBranchTerms,
 )
     nrd = get_network_reduction_data(data)
     entries = BranchFlowEntry[]
@@ -1135,17 +1196,21 @@ function _compute_segment_flows(
                 data,
                 PNM.get_arc_tuple(member, nrd),
                 time_step,
+                solved,
             ),
         )
     end
     return entries
 end
 
+# Discrete control never enrolls a circuit inside a chain, since its interior buses leave the
+# network, so the chain segments keep their PSY entries.
 function _compute_segment_flows(
     arc_entry::PNM.BranchesSeries,
     data::ACPowerFlowData,
     arc::Tuple{Int, Int},
     time_step::Int,
+    ::_SolvedBranchTerms,
 )
     V_endpoints = _get_arc_endpoint_voltages(data, arc, time_step)
     nrd = get_network_reduction_data(data)
@@ -1804,6 +1869,7 @@ function _all_branch_flow_entries(
 )
     nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
     arc_lookup = get_arc_lookup(data)
+    solved = _solved_branch_terms(data, time_step)
     out = Tuple{BranchFlowEntry, Int}[]
     sizehint!(
         out,
@@ -1824,6 +1890,7 @@ function _all_branch_flow_entries(
                 entry,
                 data,
                 arc,
+                solved,
                 arc_lookup,
                 arc_P_from_to,
                 arc_Q_from_to,
@@ -1846,6 +1913,7 @@ function _branch_flow_entries(
     entry,
     data::PowerFlowData,
     arc::Tuple{Int, Int},
+    ::_SolvedBranchTerms,
     arc_lookup::Dict{Tuple{Int, Int}, Int},
     arc_P_from_to::Vector{Float64},
     arc_Q_from_to::Vector{Float64},
@@ -1875,6 +1943,7 @@ function _branch_flow_entries(
     entry,
     data::ACPowerFlowData,
     arc::Tuple{Int, Int},
+    solved::_SolvedBranchTerms,
     ::Dict{Tuple{Int, Int}, Int},
     ::Vector{Float64},
     ::Vector{Float64},
@@ -1883,7 +1952,7 @@ function _branch_flow_entries(
     ::Vector{Float64},
     time_step::Int,
 )
-    return _compute_segment_flows(entry, data, arc, time_step)
+    return _compute_segment_flows(entry, data, arc, time_step, solved)
 end
 
 """Distribute pre-computed arc-level flows to individual branches for non-AC power flow,

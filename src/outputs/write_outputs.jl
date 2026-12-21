@@ -239,9 +239,9 @@ A branch that a network reduction (radial, Ward, and others) removed has no row 
 because the solved data does not hold its flow. Throw an `ArgumentError` when `dir` already holds
 an artifact or the bundle directory of `sys`. Throw an error when a reduction removed an available
 circuit of a three-winding transformer and another circuit of the same transformer kept its row,
-because the missing circuit then needs a value and zero would be false. Throw an error when a
-controlled device in a parallel or series group has a solved setting that differs from its PSY
-value. AC rows of direct branches hold the solved arc flows. Return `dir`.
+because the missing circuit then needs a value and zero would be false. The row of a controlled
+transformer circuit comes from its solved tap ratio or phase shift, not from the PSY component.
+Return `dir`.
 """
 function write_outputs(dir::AbstractString, data::PowerFlowData, sys::PSY.System)
     return _write_outputs(dir, data, sys, time_axis(data))
@@ -294,7 +294,6 @@ function _write_outputs(
         end
     end
 
-    _check_controls_in_groups(data, sys)
     groups = branch_output_rows(data)
     n_time_steps = length(get_time_step_map(data))
     for (U, names) in _branch_axis_names(groups)

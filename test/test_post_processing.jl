@@ -209,12 +209,13 @@ end
 
     nrd = PNM.get_network_reduction_data(PF.get_power_network_matrix(data))
     arc_lookup = PF.get_arc_lookup(data)
+    solved = PF._solved_branch_terms(data, 1)
 
     # Test direct branches: single entry matching arc flow.
     # Tolerance is 1e-3 because Float32 matrix entries with large admittances (~10k)
     # introduce rounding errors around 1e-4.
     for (arc, branch) in PNM.get_direct_branch_map(nrd)
-        entries = PF._compute_segment_flows(branch, data, arc, 1)
+        entries = PF._compute_segment_flows(branch, data, arc, 1, solved)
         @test length(entries) == 1
         arc_ix = arc_lookup[arc]
         @test isapprox(
@@ -231,7 +232,7 @@ end
 
     # Test parallel branches: individual segment flows should sum to arc flow
     for (arc, parallel) in PNM.get_parallel_branch_map(nrd)
-        entries = PF._compute_segment_flows(parallel, data, arc, 1)
+        entries = PF._compute_segment_flows(parallel, data, arc, 1, solved)
         @test length(entries) == PNM.length(parallel)
         arc_ix = arc_lookup[arc]
         total_P_ft = sum(e.P_from_to for e in entries)

@@ -100,17 +100,6 @@ output_array(::Type{PowerFlowBranchReactivePowerFromTo}, rows::BranchFlowRows) =
 output_array(::Type{PowerFlowBranchReactivePowerToFrom}, rows::BranchFlowRows) =
     rows.Q_to_from
 
-_branch_output_key(segment::PSY.ACTransmission) =
-    ((typeof(segment), 1), PSY.get_name(segment))
-
-function _branch_output_key(segment::PNM.ThreeWindingTransformerCircuit)
-    transformer = PNM.get_transformer(segment)
-    return (
-        (typeof(transformer), PNM.get_winding_number(segment)),
-        PSY.get_name(transformer),
-    )
-end
-
 _arc_active_power_losses(losses::Matrix{Float64}, ::PowerFlowData, time_step::Int) =
     losses[:, time_step]
 
@@ -130,117 +119,6 @@ function _recomputed_branch_flow_entries(data::PowerFlowData, time_step::Int)
         _arc_active_power_losses(get_arc_active_power_losses(data), data, time_step),
         time_step,
     )
-end
-
-# The `_branch_output_key` of each controlled branch circuit of AC data.
-const _BranchOutputKey = Tuple{Tuple{DataType, Int}, String}
-_controlled_branch_circuits(::PowerFlowData) = Set{_BranchOutputKey}()
-function _controlled_branch_circuits(data::ACPowerFlowData)
-    circuits = Set{_BranchOutputKey}()
-    set = get_controlled_devices(data)
-    if isnothing(set)
-        return circuits
-    end
-    for devices in (set.voltage_taps, set.flow_taps, set.phase_shifters), d in devices
-        push!(
-            circuits,
-            ((get_transformer_type(d), get_circuit_index(d)), get_transformer_name(d)),
-        )
-    end
-    return circuits
-end
-
-_output_branch_flow_entries(data::PowerFlowData, time_step::Int) =
-    _recomputed_branch_flow_entries(data, time_step)
-
-# The recompute from the PSY component uses the PSY tap and angle, not the solved setting of a
-# controlled device. A direct row of a controlled circuit takes the stored solved arc flows. Other
-# rows keep the Float64 recompute: the stored flows use Float32 arc admittances. Direct entries
-# come first in `_all_branch_flow_entries`, one per arc of the direct branch map.
-function _output_branch_flow_entries(data::ACPowerFlowData, time_step::Int)
-    entries = _recomputed_branch_flow_entries(data, time_step)
-    controlled = _controlled_branch_circuits(data)
-    if isempty(controlled)
-        return entries
-    end
-    nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
-    arc_lookup = get_arc_lookup(data)
-    for (k, arc) in enumerate(keys(PNM.get_direct_branch_map(nrd)))
-        (entry, ix_arc) = entries[k]
-        if !(_branch_output_key(entry.segment) in controlled)
-            continue
-        end
-        IS.@assert_op ix_arc == arc_lookup[arc]
-        P_from_to = get_arc_active_power_flow_from_to(data)[ix_arc, time_step]
-        P_to_from = get_arc_active_power_flow_to_from(data)[ix_arc, time_step]
-        entries[k] = (
-            merge(
-                entry,
-                (
-                    P_from_to = P_from_to,
-                    P_to_from = P_to_from,
-                    P_losses = P_from_to + P_to_from,
-                    Q_from_to = get_arc_reactive_power_flow_from_to(data)[
-                        ix_arc,
-                        time_step,
-                    ],
-                    Q_to_from = get_arc_reactive_power_flow_to_from(data)[
-                        ix_arc,
-                        time_step,
-                    ],
-                ),
-            ),
-            ix_arc,
-        )
-    end
-    return entries
-end
-
-_psy_actuator_value(circuit::PSY.TransformerCircuit, ::ControlledBranch{TapRatio}) =
-    PSY.get_tap(circuit)
-_psy_actuator_value(circuit::PSY.TransformerCircuit, ::ControlledBranch{PhaseAngle}) =
-    PSY.get_alpha(circuit)
-
-# A group row (parallel or series) recomputes its flow from the PSY component. A solved
-# setting that differs from the PSY value would give a wrong flow, so the write errors.
-_check_controls_in_groups(::PowerFlowData, ::PSY.System) = nothing
-function _check_controls_in_groups(data::ACPowerFlowData, sys::PSY.System)
-    set = get_controlled_devices(data)
-    if isnothing(set)
-        return
-    end
-    nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
-    direct_keys = Set(_branch_output_key(b) for b in values(PNM.get_direct_branch_map(nrd)))
-    for devices in (set.voltage_taps, set.flow_taps, set.phase_shifters),
-        (i, d) in enumerate(devices)
-
-        name = get_transformer_name(d)
-        circuit_index = get_circuit_index(d)
-        if !_has_tap_circuit(sys, d)
-            error(
-                "Controlled device \"$(get_controlled_name(d))\" has no circuit $circuit_index " *
-                "on a transformer named \"$name\" in the system.",
-            )
-        end
-        transformer_type = typeof(_lookup_tap_transformer(sys, name))
-        if ((transformer_type, circuit_index), name) in direct_keys
-            continue
-        end
-        psy_value = _psy_actuator_value(_tap_circuit(sys, d), d)
-        for t in 1:get_time_steps(data)
-            final = stored_current(set, d, i, t)
-            if abs(final - psy_value) > BOUNDS_TOLERANCE
-                error(
-                    "Controlled device \"$(get_controlled_name(d))\" sits in a parallel or " *
-                    "series group, whose flow rows come from the PSY component. Its solved " *
-                    "$(control_actuator(d)) $final at time step " *
-                    "\"$(get_time_step_map(data)[t])\" differs from the PSY value " *
-                    "$psy_value. Write the outputs from data without that reduction.",
-                )
-            end
-        end
-    end
-    return
 end
 
 # Reduction equivalents (e.g. Ward) have no PSY branch. Their arcs either stand alone or
@@ -275,14 +153,13 @@ end
 Per-branch flows of all time steps, from the same traversal as `write_results` with
 `FlowReporting.BRANCH_FLOWS`, grouped by `(component type, circuit index)`. A two-terminal
 branch has circuit index 1. A `ThreeWindingTransformer` has one group per circuit index 1..3,
-with rows named by the transformer. A direct row of a controlled transformer circuit holds the
-solved arc flows. Throw an error if an arc has no PSY branch. The function does not check
-controlled devices in parallel or series groups; `write_outputs` does.
+with rows named by the transformer. A controlled transformer circuit's row comes from its solved
+tap ratio or phase shift. Throw an error if an arc has no PSY branch.
 """
 function branch_output_rows(data::PowerFlowData)
     _check_branch_arcs(data)
     n_time_steps = length(get_time_step_map(data))
-    first_entries = _output_branch_flow_entries(data, 1)
+    first_entries = _recomputed_branch_flow_entries(data, 1)
     names = OrderedDict{Tuple{DataType, Int}, Vector{String}}()
     entry_keys = Vector{Tuple{DataType, Int}}(undef, length(first_entries))
     entry_rows = Vector{Int}(undef, length(first_entries))
@@ -302,7 +179,7 @@ function branch_output_rows(data::PowerFlowData)
     ]
     _write_branch_step!(slots, first_entries, 1)
     for t in 2:n_time_steps
-        _write_branch_step!(slots, _output_branch_flow_entries(data, t), t)
+        _write_branch_step!(slots, _recomputed_branch_flow_entries(data, t), t)
     end
     return groups
 end

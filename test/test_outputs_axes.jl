@@ -153,7 +153,7 @@ end
     line = PSY.get_component(PSY.Line, sys, "line_1_3")
     PSY.set_name!(sys, line, "flow_tap_1_2")
     data = PowerFlowData(ACPowerFlow(; control_discrete_devices = true), sys)
-    controlled = PF._controlled_branch_circuits(data)
-    @test controlled == Set([((PSY.TwoWindingTransformer, 1), "flow_tap_1_2")])
+    controlled = keys(PF._solved_branch_terms(data, 1))
+    @test Set(controlled) == Set([((PSY.TwoWindingTransformer, 1), "flow_tap_1_2")])
     @test !(((PSY.Line, 1), "flow_tap_1_2") in controlled)
 end

@@ -399,6 +399,7 @@ included in `Y_ff`. The analytic sensitivity `dS_f/dp` adds the explicit change 
 share a controlled bus, so they never split the correction.
 
 The solve does not write the solved setting to the `System`.
+The per-branch flows of [`write_outputs`](@ref) and `write_results` use the solved setting of each controlled circuit, alone or in a parallel group.
 For a single-time-step solve, [`update_exporter!`](@ref) writes it to the private copy of the `System` that the PSS/E exporter holds, with `PSY.set_tap!` for a `TapRatio` device and `PSY.set_alpha!` for a `PhaseAngle` device.
 
 ### `SwitchedAdmittance` → `ControlledSwitchedShunt`
