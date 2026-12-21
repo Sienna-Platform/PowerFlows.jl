@@ -1,18 +1,3 @@
-import PowerOutputSchemas
-
-# The entry names of the bus injection and withdrawal rows, which the artifact does not hold.
-const _BUS_INJECTION_ENTRIES = (
-    "PowerFlowActivePowerInjection",
-    "PowerFlowReactivePowerInjection",
-    "PowerFlowActivePowerWithdrawal",
-    "PowerFlowReactivePowerWithdrawal",
-    "PowerFlowActivePowerConstantCurrentWithdrawal",
-    "PowerFlowReactivePowerConstantCurrentWithdrawal",
-    "PowerFlowActivePowerConstantImpedanceWithdrawal",
-    "PowerFlowReactivePowerConstantImpedanceWithdrawal",
-    "PowerFlowHVDCNetPower",
-)
-
 _outputs_model(reader) = IS.get_model(reader, "model")
 
 _dataset_entries(reader) = Set(IS.get_entry_type.(IS.get_datasets(_outputs_model(reader))))
@@ -190,11 +175,18 @@ end
             @test axis_names == ["ACBus", "time_step"]
         end
     end
-    @test isdisjoint(
-        _dataset_entries(reader),
-        ("PowerFlowLossFactors", "PowerFlowVoltageStabilityFactors"),
-    )
-    @test isdisjoint(_dataset_entries(reader), _BUS_INJECTION_ENTRIES)
+    @test _dataset_entries(reader) == Set([
+        "PowerFlowVoltageMagnitude",
+        "PowerFlowVoltageAngle",
+        "PowerFlowBranchActivePowerFromTo",
+        "PowerFlowBranchActivePowerToFrom",
+        "PowerFlowBranchActivePowerLoss",
+        "PowerFlowBranchReactivePowerFromTo",
+        "PowerFlowBranchReactivePowerToFrom",
+        "PowerFlowGeneratorActivePower",
+        "PowerFlowGeneratorReactivePower",
+        "PowerFlowConverged",
+    ])
     (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged")
     @test converged == [true, true]
     stats = IS.read_table(reader, "model", "solver_stats")
@@ -512,17 +504,14 @@ end
 
     reader = IS.open_outputs_reader(dir)
     @test isnothing(_check_power_convention(dir))
-    entries = _dataset_entries(reader)
-    for name in (
-        "PowerFlowVoltageMagnitude",
-        "PowerFlowBranchReactivePowerFromTo",
-        "PowerFlowBranchReactivePowerToFrom",
-    )
-        @test !(name in entries)
-    end
-    @test isdisjoint(entries, _BUS_INJECTION_ENTRIES)
-    @test "PowerFlowGeneratorActivePower" in entries
-    @test !("PowerFlowGeneratorReactivePower" in entries)
+    @test _dataset_entries(reader) == Set([
+        "PowerFlowVoltageAngle",
+        "PowerFlowBranchActivePowerFromTo",
+        "PowerFlowBranchActivePowerToFrom",
+        "PowerFlowBranchActivePowerLoss",
+        "PowerFlowGeneratorActivePower",
+        "PowerFlowConverged",
+    ])
     _test_generator_datasets(reader, data, sys)
     (angles, _) = IS.read_dataset(reader, "model", "PowerFlowVoltageAngle__ACBus")
     @test angles == PF.get_bus_angles(data)

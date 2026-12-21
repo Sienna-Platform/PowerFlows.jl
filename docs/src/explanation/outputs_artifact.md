@@ -82,7 +82,7 @@ The AC power flow has 1 PV or REF bus without a voltage target: bus 2 (ThermalSt
 ```
 
 The message gives the number of buses and names at most five.
-When a bus it names has no machine, it adds that such a bus is the key bus of an island, made REF, or a PV bus held by a switched admittance, and asks for its `voltage_setpoint`.
+When a bus it names has no machine (Generator, Storage, Source or SynchronousCondenser), it adds that such a bus is the key bus of an island, made REF, a PV bus held by a switched admittance, or a PV bus that a device of another type regulates, and asks for its `voltage_setpoint`.
 
 [`load_outputs!`](@ref) fills these buses on every call.
 It writes the artifact magnitude of each, at every time step, into both the magnitude and the voltage setpoint of `data`, since the rectangular and mixed solves read the second.
@@ -90,7 +90,7 @@ For a merged node, the magnitude is that of its representative bus.
 It marks each bus scheduled ([`mark_scheduled!`](@ref)) and logs one warning per call, for example:
 
 ```text
-load_outputs! sets the voltage target of 1 PV or REF bus from the magnitudes of model model: bus 2. It has no voltage setpoint (remote regulation or a machine at fixed reactive power). PowerFlows does not model remote regulation, so the solve holds the bus at that magnitude.
+load_outputs! sets the voltage targets of 1 PV or REF bus from the magnitudes of model model: bus 2. It has no voltage setpoint (remote regulation or a machine at fixed reactive power). PowerFlows does not model remote regulation, so the solve holds each such bus at its magnitude.
 ```
 
 The warning gives the number of buses and at most five bus numbers, in row order.
@@ -159,15 +159,15 @@ The loader takes each non-REF angle as its difference, in the artifact, to the a
 A REF angle that `data` already holds stays, and the other angles do not follow it.
 So the loaded angles are the solution only while the REF angles of `data` are 0.0.
 
-Before it writes, the loader resets each time step that a failed solve left with NaN voltages: angle 0.0, and the voltage setpoint as magnitude.
+Before it writes, the loader resets each time step that a failed AC solve left with NaN voltages: angle 0.0, and the voltage setpoint as magnitude.
 It also sums the injections again from the `System`, with the loaded machine values in place, at each bus where rule 5 took a value and in each time step whose injections hold NaN.
-So data whose solve failed solves again after a load.
+So data whose AC solve failed solves again after a load.
 The loader does not change bus types, the withdrawals, or the `System`.
 
 After the load of an artifact that PowerFlows wrote for the same case, a polar AC solve starts at its solution when the REF angles of `data` are 0.0 and no machine that takes a share of a solved power has a setpoint for that power.
 A machine that keeps its setpoint in the split, such as a unit without reactive power control or a `Source` beside other devices, writes that setpoint as its row, so it does not move the start.
 A machine that takes a share and has a setpoint starts from its setpoint, so the solve takes at least one iteration to move it.
-Under distributed slack or an enforced area, the machines that share the P of a bus other than REF always have setpoints, so the solve always moves them.
+Under distributed slack or an enforced area, the machines that share the P of a bus other than REF always have setpoints, so the solve moves them unless the share is zero.
 This holds for polar solves; a rectangular or mixed solve meets the PV magnitudes to its tolerance, so a reload can take an iteration.
 
 ## Related reading

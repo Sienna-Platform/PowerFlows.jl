@@ -154,11 +154,38 @@ end
 
 _machine_label(machine::Tuple{DataType, String}) = "$(nameof(machine[1])) $(machine[2])"
 
-function _unscheduled_bus_label(bus_number::Int, machines::Vector{Tuple{DataType, String}})
+function _machines_label(machines::Vector{Tuple{DataType, String}})
     if isempty(machines)
-        return "bus $bus_number (no machine)"
+        return "no machine"
     end
-    return "bus $bus_number ($(join(_machine_label.(machines), ", ")))"
+    return join(_machine_label.(machines), ", ")
+end
+
+_unscheduled_bus_label(bus_number::Int, machines::Vector{Tuple{DataType, String}}) =
+    "bus $bus_number ($(_machines_label(machines)))"
+
+_unscheduled_bus_label(
+    bus_number::Int,
+    name::String,
+    machines::Vector{Tuple{DataType, String}},
+) = "bus $bus_number \"$name\" ($(_machines_label(machines)))"
+
+# "1 PV or REF bus <qualifier>: <listing>", or the count of `n` buses, with "the first ..."
+# once `listing` stops at `MAX_UNSCHEDULED_BUSES_SHOWN` buses.
+function _pv_ref_buses_head(n::Int, qualifier::String, listing::String)
+    if n == 1
+        return "1 PV or REF bus $qualifier: $listing"
+    elseif n <= MAX_UNSCHEDULED_BUSES_SHOWN
+        return "$n PV or REF buses $qualifier: $listing"
+    end
+    return "$n PV or REF buses $qualifier, the first $MAX_UNSCHEDULED_BUSES_SHOWN: $listing"
+end
+
+function _they_have(n::Int)
+    if n == 1
+        return "It has"
+    end
+    return "They have"
 end
 
 """
@@ -174,23 +201,16 @@ function _unscheduled_buses_message(
     n = length(buses)
     shown = first(buses, MAX_UNSCHEDULED_BUSES_SHOWN)
     listing = join((_unscheduled_bus_label(bus, record[bus]) for bus in shown), "; ")
-    if n == 1
-        head = "1 PV or REF bus without a voltage target: $listing. It has"
-    elseif n <= MAX_UNSCHEDULED_BUSES_SHOWN
-        head = "$n PV or REF buses without a voltage target: $listing. They have"
-    else
-        head =
-            "$n PV or REF buses without a voltage target, the first " *
-            "$(length(shown)): $listing. They have"
-    end
+    head = _pv_ref_buses_head(n, "without a voltage target", listing)
     message =
-        "The AC power flow has $head no voltage setpoint (remote regulation or a " *
-        "machine at fixed reactive power); `load_outputs!` on an artifact of the solved " *
-        "case supplies the magnitude."
+        "The AC power flow has $head. $(_they_have(n)) no voltage setpoint (remote " *
+        "regulation or a machine at fixed reactive power); `load_outputs!` on an artifact " *
+        "of the solved case supplies the magnitude."
     if any(bus -> isempty(record[bus]), shown)
         message *=
-            " A bus with no machine is the key bus of an island, made REF, or a PV bus " *
-            "held by a switched admittance; set its `voltage_setpoint`."
+            " A bus with no machine (Generator, Storage, Source or SynchronousCondenser) is " *
+            "the key bus of an island, made REF, a PV bus held by a switched admittance, or " *
+            "a PV bus that a device of another type regulates; set its `voltage_setpoint`."
     end
     return message
 end

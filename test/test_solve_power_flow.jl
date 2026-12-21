@@ -439,7 +439,8 @@ end
         solution_parameters = SolutionParameters(; maxIterations = 200, factor = 0.1),
     )
     data_tr = PowerFlowData(pf_tr, sys)
-    # From the voltage setpoints TR reports convergence at a point with |V| far below 0.9.
+    # TR started from the voltage setpoints reports convergence at |V| far below 0.9; start
+    # from the solved point.
     load_outputs!(data_tr, outputs, sys)
     solve_power_flow!(data_tr)
     @test all(data_tr.bus_magnitude[:, 1] .<= 1.1)

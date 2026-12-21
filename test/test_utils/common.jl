@@ -195,25 +195,6 @@ function _check_name(sys::System, name::String, component_type::DataType)
     return name
 end
 
-"""
-Whether the installed PowerFlowFileParser writes the machine datasets (`QG` and `PG` of each
-in-service machine) into the outputs artifact of a parsed case. A testset that loads them runs
-only when it does.
-"""
-function pffp_writes_machine_rows()
-    dir = joinpath(mktempdir(), "artifact")
-    PFP.write_power_flow_case(
-        dir,
-        joinpath(TEST_DATA_DIR, "matpower_solved_antiparallel.m"),
-    )
-    reader = IS.open_outputs_reader(dir)
-    model = only(IS.get_models(IS.get_document(reader)))
-    return any(
-        d -> IS.get_entry_type(d) == "PowerFlowGeneratorReactivePower",
-        IS.get_datasets(model),
-    )
-end
-
 """A copy of the c_sys14 test system, which a test may change."""
 _c_sys14() =
     deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))

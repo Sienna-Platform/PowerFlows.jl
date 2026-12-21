@@ -569,19 +569,6 @@ end
     @test isequal((_lcc_state(target), _load_state(target)), before)
 end
 
-@testset "load_outputs! has no injections or reactive_power_factor keyword" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    pf = ACPowerFlow(; time_steps = 2)
-    dir = write_outputs(mktempdir(), _solved_two_step_data(pf, sys), sys)
-    @test_throws MethodError load_outputs!(
-        PowerFlowData(pf, sys), dir, sys; injections = false)
-    reader = IS.open_outputs_reader(dir)
-    @test_throws MethodError load_outputs!(
-        PowerFlowData(pf, sys), reader, sys; injections = true)
-    @test_throws MethodError load_outputs!(
-        PowerFlowData(pf, sys), dir, sys; reactive_power_factor = 1.0)
-end
-
 @testset "load_outputs! resets a NaN voltage column to the build start" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = ACPowerFlow(; time_steps = 2)

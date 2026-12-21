@@ -7,8 +7,9 @@ const NO_SETPOINT_SENTENCE =
     "`load_outputs!` on an artifact of the solved case supplies the magnitude"
 
 const NO_MACHINE_SENTENCE =
-    "A bus with no machine is the key bus of an island, made REF, or a PV bus held by a " *
-    "switched admittance; set its `voltage_setpoint`."
+    "A bus with no machine (Generator, Storage, Source or SynchronousCondenser) is the key " *
+    "bus of an island, made REF, a PV bus held by a switched admittance, or a PV bus that a " *
+    "device of another type regulates; set its `voltage_setpoint`."
 
 """The message of the `ArgumentError` that `f` throws, or "" when it throws none."""
 function _argument_error_message(f::Function)

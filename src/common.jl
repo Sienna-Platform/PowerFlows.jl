@@ -93,7 +93,8 @@ _active_power_is_state(bus_type::PSY.ACBusTypes.Value) = bus_type == PSY.ACBusTy
 _reactive_power_is_state(bus_type::PSY.ACBusTypes.Value) =
     bus_type == PSY.ACBusTypes.PV || bus_type == PSY.ACBusTypes.REF
 
-_bus_label(bus::PSY.ACBus) = "bus $(PSY.get_name(bus)) (number $(PSY.get_number(bus)))"
+_bus_label(name::String, number::Int) = "bus $name (number $number)"
+_bus_label(bus::PSY.ACBus) = _bus_label(PSY.get_name(bus), PSY.get_number(bus))
 
 function _null_setpoint_error(
     device::PSY.StaticInjection,
@@ -568,13 +569,11 @@ function _set_bus_angles_and_magnitudes!(
     bus_lookup::Dict{Int, Int},
     bus_reduction_map::Dict{Int, Set{Int}},
     reverse_bus_search_map::Dict{Int, Int},
-    temp_bus_map::Dict{Int, String},
-    sys::PSY.System,
+    ::Dict{Int, String},
+    ::PSY.System,
 )
     for bus_no in keys(bus_reduction_map)
         ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_no)
-        bus_name = temp_bus_map[bus_no]
-        bus = PSY.get_component(PSY.ACBus, sys, bus_name)
         bus_angles[ix] = 0.0
         bus_magnitude[ix] = 1.0  # DC power flow: voltage magnitude is always 1.0 p.u.
     end
@@ -638,18 +637,20 @@ function _node_voltage_setpoint(
 )
     vset = PSY.get_voltage_setpoint(bus)
     isnothing(vset) || return vset
-    best_key = (typemin(Int), typemin(Int))
-    for bus_no in reduced_bus_nos
-        member = PSY.get_component(PSY.ACBus, sys, temp_bus_map[bus_no])
-        member_vset = PSY.get_voltage_setpoint(member)
-        isnothing(member_vset) && continue
-        key = (get(BUS_TYPE_PRIORITIES, PSY.get_bustype(member), 0), -bus_no)
-        if key > best_key
-            best_key = key
-            vset = member_vset
-        end
-    end
-    return vset
+    members = [
+        PSY.get_component(PSY.ACBus, sys, temp_bus_map[bus_no]) for
+        bus_no in reduced_bus_nos
+    ]
+    filter!(member -> !isnothing(PSY.get_voltage_setpoint(member)), members)
+    isempty(members) && return nothing
+    best = argmax(
+        member -> (
+            get(BUS_TYPE_PRIORITIES, PSY.get_bustype(member), 0),
+            -PSY.get_number(member),
+        ),
+        members,
+    )
+    return PSY.get_voltage_setpoint(best)
 end
 
 # A PV or REF bus holds its `voltage_setpoint` when set; `magnitude` stays the initial guess
@@ -715,7 +716,7 @@ available devices regulates voltage: the count, then the first `MAX_DEMOTED_BUSE
 function _demoted_buses_message(demoted::Vector{Int}, temp_bus_map::Dict{Int, String})
     n = length(demoted)
     shown = first(sort(demoted), MAX_DEMOTED_BUSES_SHOWN)
-    listing = join(("bus $(temp_bus_map[bus]) (number $bus)" for bus in shown), "; ")
+    listing = join((_bus_label(temp_bus_map[bus], bus) for bus in shown), "; ")
     if n == 1
         head =
             "1 PV or REF bus has available devices but none that regulates voltage, so " *

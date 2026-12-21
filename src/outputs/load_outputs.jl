@@ -848,17 +848,6 @@ function _push_bus_voltage!(
     return
 end
 
-function _target_bus_label(
-    bus::Int,
-    name::String,
-    machines::Vector{Tuple{DataType, String}},
-)
-    if isempty(machines)
-        return "bus $bus \"$name\" (no machine)"
-    end
-    return "bus $bus \"$name\" ($(join(_machine_label.(machines), ", ")))"
-end
-
 # Every bus of `targets` needs a magnitude: `first_label` gives, per entry, the label that holds
 # it (0: none). `missing_what` says what the model lacks.
 function _check_voltage_targets(
@@ -879,20 +868,16 @@ function _check_voltage_targets(
     shown = first(absent, MAX_UNSCHEDULED_BUSES_SHOWN)
     listing = join(
         (
-            _target_bus_label(bus, labels[bus_lookup[bus]], data.unscheduled_buses[bus])
+            _unscheduled_bus_label(
+                bus,
+                labels[bus_lookup[bus]],
+                data.unscheduled_buses[bus],
+            )
             for bus in shown
         ),
         "; ",
     )
-    if n == 1
-        head = "1 PV or REF bus without a voltage setpoint: $listing"
-    elseif n <= MAX_UNSCHEDULED_BUSES_SHOWN
-        head = "$n PV or REF buses without a voltage setpoint: $listing"
-    else
-        head =
-            "$n PV or REF buses without a voltage setpoint, the first " *
-            "$(length(shown)): $listing"
-    end
+    head = _pv_ref_buses_head(n, "without a voltage setpoint", listing)
     throw(
         ArgumentError(
             "Model $model_name has no $missing_what for $head. The load takes the " *
@@ -948,27 +933,25 @@ function _push_bus_magnitude!(
     return
 end
 
+function _bus_numbers_label(buses::Vector{Int})
+    if length(buses) == 1
+        return "bus $(only(buses))"
+    end
+    return "buses $(join(buses, ", "))"
+end
+
 # The warning of a load that sets the voltage targets of `buses` (row order) from the magnitudes
 # of model `model_name`: the count, then the first `MAX_UNSCHEDULED_BUSES_SHOWN` bus numbers.
 function _voltage_targets_message(buses::Vector{Int}, model_name::String)
     n = length(buses)
-    shown = join(first(buses, MAX_UNSCHEDULED_BUSES_SHOWN), ", ")
-    source = "from the magnitudes of model $model_name"
-    if n == 1
-        head = "the voltage target of 1 PV or REF bus $source: bus $shown. It has"
-        held = "the bus at that magnitude"
-    elseif n <= MAX_UNSCHEDULED_BUSES_SHOWN
-        head = "the voltage targets of $n PV or REF buses $source: buses $shown. They have"
-        held = "each bus at its magnitude"
-    else
-        head =
-            "the voltage targets of $n PV or REF buses $source, the first " *
-            "$MAX_UNSCHEDULED_BUSES_SHOWN: buses $shown. They have"
-        held = "each bus at its magnitude"
-    end
-    return "load_outputs! sets $head no voltage setpoint (remote regulation or a machine " *
-           "at fixed reactive power). PowerFlows does not model remote regulation, so the " *
-           "solve holds $held."
+    head = _pv_ref_buses_head(
+        n, "from the magnitudes of model $model_name",
+        _bus_numbers_label(first(buses, MAX_UNSCHEDULED_BUSES_SHOWN)),
+    )
+    return "load_outputs! sets the voltage targets of $head. $(_they_have(n)) no voltage " *
+           "setpoint (remote regulation or a machine at fixed reactive power). PowerFlows " *
+           "does not model remote regulation, so the solve holds each such bus at its " *
+           "magnitude."
 end
 
 # A power flow model that PowerFlows wrote must hold the `solver_stats` table; a missing one means
@@ -1038,9 +1021,9 @@ The magnitude of a PV or REF bus with a voltage setpoint stays that setpoint, wh
 
 A PV or REF bus without a voltage setpoint ([`get_unscheduled_buses`](@ref)) takes its voltage target from the artifact on every call.
 Such a bus has no setpoint because of remote regulation, which PowerFlows does not model, or a machine at fixed reactive power.
-The call writes its magnitude at every time step into both `bus_magnitude` and `bus_voltage_setpoint`, which the rectangular and mixed solves read, and marks the bus scheduled ([`mark_scheduled!`](@ref)).
+The call writes the artifact magnitude of each time step into `bus_magnitude` and into `bus_voltage_setpoint`, which the rectangular and mixed solves read, and marks the bus scheduled ([`mark_scheduled!`](@ref)).
 For a reduced node, the magnitude is that of its representative bus.
-The call then logs one warning with the number of these buses and the first five bus numbers.
+The call then logs one warning with the number of these buses and the first five bus numbers in row order.
 A model that gives no magnitude for such a bus, in its magnitude dataset or because it has none, throws an `ArgumentError` that names the bus and its machines.
 DC data has no such bus.
 When the model has no voltage dataset and `data` has no such bus, the voltages of `data` do not change, except for the NaN reset above.
@@ -1073,10 +1056,10 @@ That power is still a state of the solve, so the solve reaches the same solution
 
 The call sums the injections of each row again, with the filters of the data build and each value that rule 5 takes in place of the start value of its device.
 That sum replaces the P or Q injection of each row and time step where rule 5 took a value, so the rows where the power is not a state of the solve keep their injections.
-It also replaces the whole column of a time step whose P or Q injections hold a NaN (a failed solve leaves them), so that the loaded data solves again.
+It also replaces the whole column of a time step whose P or Q injections hold a NaN (a failed AC solve leaves them), so that the loaded data solves again.
 The other injections of `data` do not change.
 The rebuilt sums come from the `System`, not from `data`.
-So, at the rows where rule 5 took a value, and in every row of a column that a failed solve left with NaN, they replace the injections that a caller set after the build (from time series, or by POM).
+So, at the rows where rule 5 took a value, and in every row of a column that a failed AC solve left with NaN, they replace the injections that a caller set after the build (from time series, or by POM).
 
 After the load of an artifact of the same case, an AC polar solve starts at its solution when the REF angles of `data` are 0.0, as the build leaves them, and no machine that takes a share of a solved power in [`write_outputs`](@ref) has a setpoint for that power.
 The REF angle of the artifact does not matter, since the angles load relative to it.
@@ -1151,9 +1134,10 @@ function load_outputs!(
     _push_bus_voltage!(voltages, bus_axes, get_bus_angles(data), _seeds_angle.(bus_type),
         _island_reference_rows(data), VOLTAGE_ANGLE_ENTRIES, outputs_model, reader,
         model_name, data, sys, execution)
-    # A DC build records no bus without a voltage setpoint, so `targets` is empty for DC data.
-    targets = _recorded_buses(data)
+    # The recorded buses are marked scheduled below only when their magnitudes are written here.
+    targets = Int[]
     if has_output(PowerFlowVoltageMagnitude, data)
+        targets = _recorded_buses(data)
         _push_bus_magnitude!(voltages, bus_axes, targets, outputs_model, reader, model_name,
             data, sys, execution)
     end
