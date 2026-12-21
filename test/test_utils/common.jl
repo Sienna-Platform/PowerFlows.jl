@@ -218,6 +218,42 @@ end
 _c_sys14() =
     deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
 
+# The published IEEE 14-bus solution: bus number => (|V| in pu, angle in degrees).
+const IEEE14_PUBLISHED_VOLTAGES = Dict(
+    1 => (1.060, 0.0),
+    2 => (1.045, -4.98),
+    3 => (1.010, -12.72),
+    4 => (1.019, -10.33),
+    5 => (1.020, -8.78),
+    6 => (1.070, -14.22),
+    7 => (1.062, -13.37),
+    8 => (1.090, -13.36),
+    9 => (1.056, -14.94),
+    10 => (1.051, -15.10),
+    11 => (1.057, -14.79),
+    12 => (1.055, -15.07),
+    13 => (1.050, -15.16),
+    14 => (1.036, -16.04),
+)
+
+"""
+Start `data`, built from c_sys14, at the published IEEE 14-bus solution in every time step:
+every bus angle and the magnitude of every PQ bus. The PV and REF magnitudes are the voltage
+setpoints of the build, which equal the published ones.
+"""
+function _start_at_published_ieee14!(data::PowerFlowData)
+    lookup = PF.get_bus_lookup(data)
+    bus_type = PF.get_bus_type(data)
+    for (bus, (magnitude, angle)) in IEEE14_PUBLISHED_VOLTAGES
+        row = lookup[bus]
+        PF.get_bus_angles(data)[row, :] .= deg2rad(angle)
+        if bus_type[row, 1] == ACBusTypes.PQ
+            PF.get_bus_magnitude(data)[row, :] .= magnitude
+        end
+    end
+    return data
+end
+
 """The row of `data` that holds bus number `bus_number`, or the bus named `bus_name` in `sys`."""
 _row(data::PowerFlowData, bus_number::Int) = PF.get_bus_lookup(data)[bus_number]
 _row(data::PowerFlowData, sys::System, bus_name::String) =

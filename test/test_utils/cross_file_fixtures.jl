@@ -238,10 +238,27 @@ const MIXED_PARITY_ATOL_2K = 1e-5
 
 _mixed_pf_settings() = SolutionParameters(; validate_voltage_magnitudes = false)
 
+"""
+Solve `pf` on `sys` and return the results of `solve_power_flow`, or `missing` when the solve
+does not converge. With an outputs artifact directory, the solve starts from the operating
+point the artifact holds (`load_outputs!`); with `nothing`, from the `System`.
+"""
+_solve_power_flow_from(pf, sys::PSY.System, ::Nothing) = solve_power_flow(pf, sys)
+
+function _solve_power_flow_from(pf, sys::PSY.System, outputs::AbstractString)
+    data = PowerFlowData(pf, sys)
+    load_outputs!(data, outputs, sys)
+    if !solve_power_flow!(data)
+        return missing
+    end
+    return write_results(pf, sys, data, 1, PF.FlowReporting.ARC_FLOWS)
+end
+
 # Assert MCPB matches polar (and, when requested, rectangular CI) on the four
 # reported bus quantities, for an arbitrary AC solver. Mirrors
 # `_rect_polar_parity`, parametrized over `solver` so the same fixture matrix
 # validates Newton-Raphson and Trust-Region against the MCPB Jacobian.
+# `outputs`, an outputs artifact directory of the case, gives every solve its start.
 function _mixed_polar_parity(
     sys_p::PSY.System,
     sys_h::PSY.System;
@@ -249,14 +266,15 @@ function _mixed_polar_parity(
     pf_kwargs::NamedTuple = NamedTuple(),
     atol::Float64 = MIXED_PARITY_ATOL,
     solver = NewtonRaphsonACPowerFlow,
+    outputs::Union{Nothing, String} = nothing,
 )
     pf_p = ACPowerFlow{solver}(; pf_kwargs...)
     pf_h = ACMixedPowerFlow{solver}(;
         pf_kwargs...,
         solution_parameters = _mixed_pf_settings(),
     )
-    res_p = solve_power_flow(pf_p, sys_p)
-    res_h = solve_power_flow(pf_h, sys_h)
+    res_p = _solve_power_flow_from(pf_p, sys_p, outputs)
+    res_h = _solve_power_flow_from(pf_h, sys_h, outputs)
     @test res_p !== missing
     @test res_h !== missing
     bus_p = res_p["bus_results"]
@@ -275,7 +293,7 @@ function _mixed_polar_parity(
             pf_kwargs...,
             solution_parameters = _mixed_pf_settings(),
         )
-        res_r = solve_power_flow(pf_r, sys_r)
+        res_r = _solve_power_flow_from(pf_r, sys_r, outputs)
         @test res_r !== missing
         bus_r = res_r["bus_results"]
         @test maximum(abs.(bus_r.Vm .- bus_h.Vm)) < atol

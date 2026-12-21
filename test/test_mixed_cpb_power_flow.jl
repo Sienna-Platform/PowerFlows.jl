@@ -100,9 +100,12 @@ end
 # is a meaningfully different (and harder) initial condition than the System
 # setpoints. Asserts the MCPB NR solver converges from `enhanced_flat_start =
 # true` and matches polar NR within MIXED_PARITY_ATOL_2K on Vm/θ. One solve
-# per formulation (no loop) — the suite already builds 2k elsewhere.
+# per formulation (no loop) — the suite already builds 2k elsewhere. Both solves
+# start from the solved operating point of the case file, which its outputs
+# artifact holds.
 @testset "Mixed CPB Power Flow: 2k flat-start parity (ACTIVSg2000)" begin
-    sys_p = PSB.build_system(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
+    (sys_p, outputs) =
+        PSB.build_system_with_outputs(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
     sys_h = PSB.build_system(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
     pf_p = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
         correct_bustypes = true,
@@ -113,8 +116,8 @@ end
         enhanced_flat_start = true,
         solution_parameters = _mixed_pf_settings(),
     )
-    res_p = solve_power_flow(pf_p, sys_p)
-    res_h = solve_power_flow(pf_h, sys_h)
+    res_p = _solve_power_flow_from(pf_p, sys_p, outputs)
+    res_h = _solve_power_flow_from(pf_h, sys_h, outputs)
     @test res_p !== missing
     @test res_h !== missing
     bus_p = res_p["bus_results"]

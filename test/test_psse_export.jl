@@ -1224,16 +1224,19 @@ end
 end
 
 @testset "PSSE Exporter: generic HVDC synthetic generators follow PF's own injection sign" begin
+    # Both line ends sit on PQ buses: a machine at a REF bus re-parses without an active
+    # power setpoint, since its PG is a solved value.
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
     b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 0.0, 0.0)
     hvdc = TwoTerminalGenericHVDCLine(;
-        name = "hvdc_1_2",
+        name = "hvdc_2_3",
         available = true,
         active_power_setpoint = 30.0,
-        arc = Arc(b1, b2),
+        arc = Arc(b2, b3),
         rating = 100.0,
         reactive_power_limits_from = (min = 0.0, max = 0.0),
         reactive_power_limits_to = (min = 0.0, max = 0.0),

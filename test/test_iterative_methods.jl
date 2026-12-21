@@ -445,7 +445,8 @@ end
 # step must still hand the caller a J and residual at its `x` (accepted, damped, reverted, or
 # rejected), or the next Newton step solves with a stale Jacobian.
 function _step_state(pf, sys)
-    data = PowerFlowData(pf, sys)
+    # Perturbed from the flat start, no Iwamoto step is a full fused step.
+    data = _start_at_published_ieee14!(PowerFlowData(pf, sys))
     residual = PF.ACPowerFlowResidual(data, 1)
     J = PF.ACPowerFlowJacobian(data, residual, 1)
     x0 = PF.calculate_x0(data, 1)

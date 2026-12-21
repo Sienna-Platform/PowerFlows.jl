@@ -190,20 +190,21 @@ end
         TEST_DATA_DIR,
         "WECC240_v04_DPV_RE20_v33_6302_xfmr_DPbuscode_PFadjusted_V32_noRemoteVctrl.raw",
     )
-    system = system_from_openapi(
-        PFP.PowerModelsData(
-            file;
-            bus_name_formatter = x ->
-                strip(string(x["name"])) * "-" * string(x["index"]),
-        );
-        runchecks = false,
+    case_data() = PFP.PowerModelsData(
+        file;
+        bus_name_formatter = x -> strip(string(x["name"])) * "-" * string(x["index"]),
     )
+    system = system_from_openapi(case_data(); runchecks = false)
+    # The artifact holds the solved operating point of the case file. Its magnitudes also give
+    # the voltage targets of three PV buses held by switched shunts, which have no setpoint.
+    outputs = joinpath(mktempdir(), "artifact")
+    PFP.write_power_flow_case(outputs, case_data())
 
     pf_bus_result_file = joinpath(TEST_DATA_DIR, "pf_bus_results.csv")
 
     pf = ACPowerFlow(; correct_bustypes = true)
 
-    pf_result_df = solve_power_flow(pf, system)
+    pf_result_df = _solve_power_flow_from(pf, system, outputs)
 
     v_diff, angle_diff, number = psse_bus_results_compare(pf_bus_result_file, pf_result_df)
 
@@ -423,7 +424,7 @@ end
 end
 
 @testset "AC PF 10k bus system: voltage magnitudes" begin
-    sys = PSB.build_system(
+    (sys, outputs) = PSB.build_system_with_outputs(
         PSB.MatpowerTestSystems,
         "matpower_ACTIVSg10k_sys";
         force_build = false,
@@ -438,6 +439,8 @@ end
         solution_parameters = SolutionParameters(; maxIterations = 200, factor = 0.1),
     )
     data_tr = PowerFlowData(pf_tr, sys)
+    # The solve starts from the solved operating point of the case file.
+    load_outputs!(data_tr, outputs, sys)
     solve_power_flow!(data_tr)
     @test all(data_tr.bus_magnitude[:, 1] .<= 1.1)
     @test all(data_tr.bus_magnitude[:, 1] .>= 0.9)
