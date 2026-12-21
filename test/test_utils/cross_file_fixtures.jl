@@ -266,7 +266,7 @@ function _mixed_polar_parity(
     pf_kwargs::NamedTuple = NamedTuple(),
     atol::Float64 = MIXED_PARITY_ATOL,
     solver = NewtonRaphsonACPowerFlow,
-    outputs::Union{Nothing, String} = nothing,
+    outputs::Union{Nothing, AbstractString} = nothing,
 )
     pf_p = ACPowerFlow{solver}(; pf_kwargs...)
     pf_h = ACMixedPowerFlow{solver}(;

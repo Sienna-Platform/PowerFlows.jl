@@ -24,10 +24,7 @@ function _mixed_perturb!(data::PowerFlowData; vm = 0.7, apq = -0.7, apv = 0.6)
 end
 
 @testset "Mixed CPB flat start: hard fixture converges and matches polar" begin
-    sys_h = PSB.build_system(PSB.PSITestSystems, "c_sys5")
-    # Deterministic reference: polar on the *unperturbed* system (same physical
-    # solution; only the hard fixture's initial guess differs).
-    sys_ref = PSB.build_system(PSB.PSITestSystems, "c_sys5")
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
 
     pf_h = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(;
         enhanced_flat_start = true,
@@ -35,10 +32,12 @@ end
     )
     pf_ref = ACPowerFlow{NewtonRaphsonACPowerFlow}()
 
-    data_h = _mixed_perturb!(PowerFlowData(pf_h, sys_h))
+    data_h = _mixed_perturb!(PowerFlowData(pf_h, sys))
     @test solve_power_flow!(data_h)
-    res_h = write_results(pf_h, sys_h, data_h, 1, PF.FlowReporting.ARC_FLOWS)
-    res_ref = solve_power_flow(pf_ref, sys_ref)
+    res_h = write_results(pf_h, sys, data_h, 1, PF.FlowReporting.ARC_FLOWS)
+    # Deterministic reference: polar from the *unperturbed* start (same physical
+    # solution; only the hard fixture's initial guess differs).
+    res_ref = solve_power_flow(pf_ref, sys)
     @test res_ref !== missing
 
     bus_h = res_h["bus_results"]
@@ -48,7 +47,7 @@ end
     @test maximum(abs.(bus_ref.Vm .- bus_h.Vm)) < MIXED_FS_PARITY_ATOL
     @test maximum(abs.(bus_ref.θ .- bus_h.θ)) < MIXED_FS_PARITY_ATOL
     # P_gen/Q_gen are in MW/MVAr: two solves converged to tol (pu) differ by up to tol·base.
-    atol_mw = MIXED_FS_PARITY_ATOL * PSY.get_base_power(sys_ref)
+    atol_mw = MIXED_FS_PARITY_ATOL * PSY.get_base_power(sys)
     @test maximum(abs.(bus_ref.P_gen .- bus_h.P_gen)) < atol_mw
     @test maximum(abs.(bus_ref.Q_gen .- bus_h.Q_gen)) < atol_mw
 end

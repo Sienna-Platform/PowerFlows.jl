@@ -96,13 +96,11 @@ end
     )
 end
 
-# 2k flat-start sanity: ACTIVSg2000 is large enough that an enhanced flat start
-# is a meaningfully different (and harder) initial condition than the System
-# setpoints. Asserts the MCPB NR solver converges from `enhanced_flat_start =
-# true` and matches polar NR within MIXED_PARITY_ATOL_2K on Vm/θ. One solve
-# per formulation (no loop) — the suite already builds 2k elsewhere. Both solves
-# start from the solved operating point of the case file, which its outputs
-# artifact holds.
+# MCPB NR and polar NR, both with `enhanced_flat_start = true`, start from the
+# solved operating point of the case file, which its outputs artifact holds, and
+# agree within MIXED_PARITY_ATOL_2K on Vm/θ. That start is below the
+# LARGE_RESIDUAL gate, so the enhanced flat start does not run. One solve per
+# formulation (no loop) — the suite already builds 2k elsewhere.
 @testset "Mixed CPB Power Flow: 2k flat-start parity (ACTIVSg2000)" begin
     (sys_p, outputs) =
         PSB.build_system_with_outputs(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
