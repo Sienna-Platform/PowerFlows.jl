@@ -163,9 +163,6 @@ function flatten_power_flow_evaluation_model(pfem::PowerFlowEvaluationModel)
     end
 end
 
-"""Solved voltage magnitude (per unit) and angle (radians) of one bus."""
-const SolvedBusVoltage = @NamedTuple{magnitude::Float64, angle::Float64}
-
 """
 Structure to perform an export from a Sienna System, plus optional updates from
 `PowerFlowData`, to the PSS/E format.
@@ -223,9 +220,11 @@ mutable struct PSSEExporter <: SystemPowerFlowContainer
     # keyword can override the parameters; see `write_solution_records`.
     source_model::Union{Nothing, PowerFlowEvaluationModel}
     source_parameters::Union{Nothing, SolutionParameters}
-    # The solved voltage of each bus by bus number, set by `update_exporter!` with the data of
-    # a solve. The System holds no solved voltages, so the bus records read them from here.
-    solved_voltages::Dict{Int, SolvedBusVoltage}
+    # The solved angle (radians) and magnitude (per unit) of each bus by bus number, set by
+    # `update_exporter!` with the data of a solve. The System holds no solved voltages, so the
+    # bus records read them from here. DC data has no magnitudes and fills only the angles.
+    solved_angles::Dict{Int, Float64}
+    solved_magnitudes::Dict{Int, Float64}
 
     function PSSEExporter(
         base_system::PSY.System,
@@ -260,7 +259,8 @@ mutable struct PSSEExporter <: SystemPowerFlowContainer
             Dict{String, Any}(),
             nothing,
             nothing,
-            Dict{Int, SolvedBusVoltage}(),
+            Dict{Int, Float64}(),
+            Dict{Int, Float64}(),
         )
     end
 end
@@ -299,7 +299,12 @@ end
 Update the `PSSEExporter` with new `data`.
 
 The export then writes the solved voltage magnitude and angle of each bus at time step 1. A
-generator at a bus without a voltage setpoint takes the solved magnitude as its `VS`.
+generator at a bus without a voltage setpoint takes the solved magnitude as its `VS`. A DC solve
+has no magnitudes, so after one the export writes the solved angles and keeps the voltage
+setpoints (1.0 without one).
+
+Throw an `ArgumentError`, before any change to the exporter, when time step 1 did not converge:
+a failed solve leaves NaN in that step.
 
 # Arguments:
   - `exporter::PSSEExporter`: the exporter to update
@@ -307,6 +312,15 @@ generator at a bus without a voltage setpoint takes the solved magnitude as its 
     [`PowerSystems.System`](@extref) with which the exporter was constructed.
 """
 function update_exporter!(exporter::PSSEExporter, data::PowerFlowData)
+    if !first(get_converged(data))
+        throw(
+            ArgumentError(
+                "update_exporter! exports time step 1 of the data, which did not converge " *
+                "(time step \"$(first(get_time_step_map(data)))\"). Export a converged " *
+                "solve, or update the exporter from the System.",
+            ),
+        )
+    end
     if !isnothing(get_controlled_devices(data))
         # exporter.system is a deepcopy: applying the solved device settings here keeps
         # the exported case self-consistent without touching the user's system.
@@ -325,7 +339,8 @@ end
 # Time step 1, as `update_system!` writes. A bus that the network reduction removed keeps no
 # entry, so its record falls back to its setpoint.
 function _store_solved_voltages!(exporter::PSSEExporter, data::PowerFlowData)
-    empty!(exporter.solved_voltages)
+    empty!(exporter.solved_angles)
+    empty!(exporter.solved_magnitudes)
     nrd = get_network_reduction_data(data)
     removed_buses = PNM.get_removed_buses(nrd)
     bus_lookup = get_bus_lookup(data)
@@ -333,23 +348,33 @@ function _store_solved_voltages!(exporter::PSSEExporter, data::PowerFlowData)
     for bus in PSY.get_components(in_power_flow, PSY.ACBus, exporter.system)
         number = PSY.get_number(bus)
         row = bus_lookup[PNM.get_mapped_bus_number(nrd, number)]
-        exporter.solved_voltages[number] = (
-            magnitude = data.bus_magnitude[row, 1],
-            angle = data.bus_angles[row, 1],
-        )
+        exporter.solved_angles[number] = data.bus_angles[row, 1]
+        _store_solved_magnitude!(exporter, data, number, row)
     end
     return
 end
 
-# VM and VA (degrees) of a bus record: the solved voltage after a solve, otherwise the voltage
-# setpoint (1.0 without one) at angle 0.
+function _store_solved_magnitude!(
+    exporter::PSSEExporter,
+    data::ACPowerFlowData,
+    number::Int,
+    row::Int,
+)
+    exporter.solved_magnitudes[number] = data.bus_magnitude[row, 1]
+    return
+end
+
+# The magnitudes of DC data are a placeholder 1.0.
+_store_solved_magnitude!(::PSSEExporter, ::PowerFlowData, ::Int, ::Int) = nothing
+
+# VM and VA (degrees) of a bus record: the solved magnitude and angle after a solve, otherwise
+# the voltage setpoint (1.0 without one) and angle 0.
 function _bus_record_voltage(exporter::PSSEExporter, bus::PSY.ACBus)
     number = PSY.get_number(bus)
-    if haskey(exporter.solved_voltages, number)
-        solved = exporter.solved_voltages[number]
-        return (solved.magnitude, rad2deg(solved.angle))
+    magnitude = get(exporter.solved_magnitudes, number) do
+        _voltage_or_flat(PSY.get_voltage_setpoint(bus))
     end
-    return (_voltage_or_flat(PSY.get_voltage_setpoint(bus)), 0.0)
+    return (magnitude, rad2deg(get(exporter.solved_angles, number, 0.0)))
 end
 
 # The export is one snapshot, and `update_system!` writes time step 1. The AREA INTERCHANGE
@@ -438,7 +463,8 @@ function update_exporter!(exporter::PSSEExporter, data::PSY.System)
         ),
     )
     exporter.system = PSY.fast_deepcopy_system(data)
-    empty!(exporter.solved_voltages)
+    empty!(exporter.solved_angles)
+    empty!(exporter.solved_magnitudes)
     reset_caches(exporter)
     return
 end

@@ -1291,6 +1291,51 @@ end
     @test parse(Float64, strip(gen_fields[2][7])) == 1.0
 end
 
+@testset "PSSE Exporter: an export after a DC solve keeps the voltage setpoints" begin
+    sys = _c_sys14()
+    data = PowerFlowData(DCPowerFlow(), sys)
+    solve_power_flow!(data)
+    @test all(PF.get_converged(data))
+    export_location = joinpath(test_psse_export_dir, "v33", "dc_solved_voltages")
+    exporter = PSSEExporter(sys, :v33, export_location; write_comments = true)
+    update_exporter!(exporter, data)
+    write_export(exporter, "dc"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "dc"))
+    (bus_fields, gen_fields) = _v33_bus_and_generator_fields(raw_path)
+    # The DC magnitude is a placeholder 1.0, so a PV or REF record keeps its setpoint.
+    for (number, vset) in (1 => 1.06, 2 => 1.045, 3 => 1.01, 6 => 1.07, 8 => 1.09)
+        @test parse(Float64, strip(bus_fields[number][8])) ≈ vset rtol = 1e-6  # VM
+        @test parse(Float64, strip(gen_fields[number][7])) ≈ vset rtol = 1e-6  # VS
+    end
+    for (number, fields) in bus_fields
+        @test parse(Float64, strip(fields[9])) ≈
+              rad2deg(data.bus_angles[_row(data, number), 1]) atol = 1e-4  # VA
+    end
+    @test parse(Float64, strip(bus_fields[2][9])) < -1.0
+end
+
+@testset "PSSE Exporter: an update from a failed AC solve throws and writes no NaN" begin
+    sys = _c_sys14()
+    data = PowerFlowData(ACPowerFlow(), sys)
+    PF.get_bus_active_power_withdrawals(data) .*= 10.0
+    PF.get_bus_reactive_power_withdrawals(data) .*= 10.0
+    @test_logs(
+        (:error, r"did not converge in"),
+        match_mode = :any,
+        min_level = Logging.Error,
+        solve_power_flow!(data)
+    )
+    @test !PF.get_converged(data)[1]
+    export_location = joinpath(test_psse_export_dir, "v33", "failed_solve")
+    exporter = PSSEExporter(sys, :v33, export_location; write_comments = true)
+    @test_throws r"time step 1 .*did not converge" update_exporter!(exporter, data)
+    write_export(exporter, "failed"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "failed"))
+    @test !occursin("NaN", read(raw_path, String))
+    (bus_fields, _) = _v33_bus_and_generator_fields(raw_path)
+    @test all(parse(Float64, strip(f[9])) == 0.0 for f in values(bus_fields))
+end
+
 @testset "PSSE Exporter: 3W transformer built from star circuits writes no `nothing` field" begin
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
