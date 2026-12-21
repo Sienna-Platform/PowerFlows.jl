@@ -666,6 +666,11 @@ end
             IS.read_dataset(reader, "model", _dataset_name(T, "TwoWindingTransformer"))
         @test values[row, 1] ≈ stored[ix, 1] atol = 1e-6
     end
+    (losses, _) = IS.read_dataset(
+        reader, "model", "PowerFlowBranchActivePowerLoss__TwoWindingTransformer")
+    @test losses[row, 1] ≈
+          PF.get_arc_active_power_flow_from_to(data)[ix, 1] +
+          PF.get_arc_active_power_flow_to_from(data)[ix, 1] atol = 1e-6
 
     # At the PSY tap the row would differ from the one written.
     tx = PSY.get_component(PSY.TwoWindingTransformer, sys, "tap_1_2")

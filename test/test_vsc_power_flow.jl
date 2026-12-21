@@ -268,6 +268,7 @@ end
         setter!(only(PSY.get_components(PSY.TwoTerminalVSCLine, sys)), nothing)
         @test_throws "TwoTerminalVSCLine vsc_i1 has no reactive_power_setpoint_$side" PowerFlowData(
             ACPowerFlow(), sys)
+        @test_throws ArgumentError PowerFlowData(ACPowerFlow(), sys)
     end
 end
 

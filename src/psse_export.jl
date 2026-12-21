@@ -336,8 +336,9 @@ function update_exporter!(exporter::PSSEExporter, data::PowerFlowData)
     return
 end
 
-# Time step 1, as `update_system!` writes. A bus that the network reduction removed keeps no
-# entry, so its record falls back to its setpoint.
+# Time step 1, as `update_system!` writes. `update_system!` rejects every network reduction, so
+# the only bus without an entry is an ISOLATED one, which PNM records as removed; its record
+# falls back to its setpoint.
 function _store_solved_voltages!(exporter::PSSEExporter, data::PowerFlowData)
     empty!(exporter.solved_angles)
     empty!(exporter.solved_magnitudes)
@@ -455,6 +456,10 @@ Update the `PSSEExporter` with new `data`.
   [`PowerSystems.System`](@extref) as the one with which the exporter was
     constructed, just with different values — this is the user's responsibility, we do not
     exhaustively verify it.
+
+The update drops the solved voltages that an earlier [`update_exporter!`](@ref) with
+`PowerFlowData` stored, so the bus records go back to the voltage setpoints (1.0 without one)
+and angle 0.
 """
 function update_exporter!(exporter::PSSEExporter, data::PSY.System)
     _validate_same_system(exporter, data) || throw(

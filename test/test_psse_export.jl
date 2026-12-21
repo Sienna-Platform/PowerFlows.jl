@@ -1191,6 +1191,7 @@ end
     exporter = PSSEExporter(sys, :v35, export_location; overwrite = true)
     @test_throws "TwoTerminalLCCLine $(get_name(lcc)) has no power_transfer_setpoint" write_export(
         exporter, "lcc"; overwrite = true)
+    @test_throws ArgumentError write_export(exporter, "lcc"; overwrite = true)
 
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
@@ -1289,6 +1290,34 @@ end
     @test all(parse(Float64, strip(f[9])) == 0.0 for f in values(bus_fields))
     @test parse(Float64, strip(bus_fields[2][8])) == 1.0
     @test parse(Float64, strip(gen_fields[2][7])) == 1.0
+end
+
+@testset "PSSE Exporter: an export after a solve writes the solved star-bus voltage" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 138.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 0.1, 0.05)
+    _add_simple_load!(sys, b3, 0.05, 0.02)
+    xfmr = _add_simple_transformer_3w!(sys, b1, b2, b3, 90; available_tertiary = true)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(data)
+
+    export_location = joinpath(test_psse_export_dir, "v33", "solved_star_bus")
+    exporter = PSSEExporter(sys, :v33, export_location; write_comments = true)
+    update_exporter!(exporter, data)
+    write_export(exporter, "star"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "star"))
+    lines = readlines(raw_path)
+    first_record = findfirst(l -> occursin("Begin Transformer Data", l), lines) + 1
+    # Line 2 of the three-winding record holds VMSTAR and ANSTAR as its fields 10 and 11.
+    record2 = PF._split_record(lines[first_record + 1])
+    star_row = _row(data, PSY.get_number(PSY.get_star_bus(xfmr)))
+    @test parse(Float64, strip(record2[10])) ≈ data.bus_magnitude[star_row, 1] rtol = 1e-6
+    @test parse(Float64, strip(record2[11])) ≈ rad2deg(data.bus_angles[star_row, 1]) atol =
+        1e-4
+    @test data.bus_magnitude[star_row, 1] != 1.0
 end
 
 @testset "PSSE Exporter: an export after a DC solve keeps the voltage setpoints" begin

@@ -39,7 +39,8 @@ for (case, base) in ROUNDTRIP_PFFP_CASES
         # the machine rows of the artifact put the reload at its solution.
         @test solve_power_flow!(reloaded)
         @test PF.get_iterations(reloaded) == [0]
-        # Both voltages come from the same artifact, so only float formatting separates them.
+        # The reload starts at the solution of `data`, which the artifact holds in Float64, and
+        # takes no iteration, so the voltages agree to round-off.
         dvm = PF.get_bus_magnitude(reloaded) .- PF.get_bus_magnitude(data)
         dva = _angles_from_reference(reloaded) .- _angles_from_reference(data)
         @test maximum(abs, dvm) <= 1e-8

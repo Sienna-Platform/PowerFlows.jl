@@ -191,7 +191,7 @@ end
 """
 The message of the error for an AC solve with unscheduled buses: the count, then the first
 `MAX_UNSCHEDULED_BUSES_SHOWN` buses of `buses` with the machines that `record` lists for them.
-When a shown bus has no machine, the message names the two ways a bus without one is PV or
+When a shown bus has no machine, the message names the three ways a bus without one is PV or
 REF.
 """
 function _unscheduled_buses_message(

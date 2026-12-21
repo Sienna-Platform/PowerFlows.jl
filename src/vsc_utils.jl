@@ -395,8 +395,11 @@ _clamped_vsc_setpoint(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, li
 
 _required_setpoint(value::Float64, ::Any, ::Symbol) = value
 function _required_setpoint(::Nothing, device, field::Symbol)
-    error(
-        "$(nameof(typeof(device))) $(PSY.get_name(device)) has no $(field) for its control mode.",
+    throw(
+        ArgumentError(
+            "$(nameof(typeof(device))) $(PSY.get_name(device)) has no $(field) for its " *
+            "control mode.",
+        ),
     )
 end
 
