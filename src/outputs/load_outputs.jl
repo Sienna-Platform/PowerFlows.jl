@@ -444,7 +444,7 @@ end
 # Rules 2 to 4 of `load_outputs!`, in order: the load takes the listed value of `device` only
 # when its bus is in the power flow network, the power flow takes that power from its type, the
 # power is a state of the solve at the start type of its row, and `device` has no setpoint for
-# it. A machine with a setpoint keeps it, so a listed value never replaces an input.
+# it. The System value of a machine with a setpoint takes precedence over the artifact.
 function _applies_listed_value(
     ::Type{T},
     data::PowerFlowData,
@@ -509,8 +509,9 @@ function _read_generator_overrides(
     return (overrides, changed)
 end
 
-# A device with a null setpoint at a state row that the model does not list, when the model
-# lists the entry at all: its start value would be 0.0, which is no solved value.
+# The devices with a null setpoint at a state row that the model does not list, when the model
+# lists the entry at all: their start value would be 0.0, which is no solved value. A model
+# without the entry makes no claim about them, so they keep that build start.
 function _check_listed_null_setpoints(
     ::Type{T},
     listed::ListedMachines,
@@ -522,16 +523,45 @@ function _check_listed_null_setpoints(
     if !listed.declared || isempty(null_setpoints)
         return
     end
-    device = first(null_setpoints)
-    bus_type = start[_device_row(data, device)]
     entry = entry_name(T)
     field = _setpoint_field(T)
+    missing_rows = sort(
+        null_setpoints;
+        by = d -> (
+            PSY.get_number(PSY.get_bus(d)),
+            string(nameof(typeof(d))),
+            PSY.get_name(d),
+        ),
+    )
+    n = length(missing_rows)
+    if n == 1
+        device = only(missing_rows)
+        throw(
+            ArgumentError(
+                "$(_device_at_bus(device)), which the power flow types as " *
+                "$(start[_device_row(data, device)]) at the start of the solve, has no " *
+                "`$field`, and model $model_name lists no $entry for it. Its power is a " *
+                "start value of the solve there: expected a row for it in the $entry " *
+                "dataset on $(nameof(typeof(device))), or a `$field`.",
+            ),
+        )
+    end
+    shown = first(missing_rows, MAX_MISSING_MACHINE_ROWS_SHOWN)
+    listing = join(
+        ("$(_device_at_bus(d)) ($(start[_device_row(data, d)]))" for d in shown),
+        "; ",
+    )
+    if n > length(shown)
+        separator = "; the first $(length(shown)): "
+    else
+        separator = ": "
+    end
     throw(
         ArgumentError(
-            "$(_device_at_bus(device)), which the power flow types as $bus_type at the " *
-            "start of the solve, has no `$field`, and model $model_name lists no $entry for " *
-            "it. Its power is a start value of the solve there: expected a row for it in " *
-            "the $entry dataset on $(nameof(typeof(device))), or a `$field`.",
+            "$n devices have no `$field`, and model $model_name lists no $entry for " *
+            "them$separator$listing. The power of each is a start value of the solve at " *
+            "the start type of its bus (in parentheses): expected a row for each in the " *
+            "$entry dataset of its device type, or a `$field`.",
         ),
     )
 end
@@ -823,18 +853,25 @@ The call checks each listed row with these rules, in order:
  2. A device at a bus that the power flow network does not include, or of a type that the power flow takes no such power from (a `SynchronousCondenser` for P, any device for Q in DC data), is skipped.
  3. A Q row at a row whose start type ([`initial_bus_types`](@ref)) is not PV or REF, or a P row at a row whose start type is not REF, is skipped.
     There the power is a target of the solve, not a start value.
- 4. A device with a setpoint for that power is skipped: the setpoint is an input, and a listed value never replaces it.
+ 4. A device with a setpoint for that power is skipped: the System value takes precedence over the artifact.
+    At a state row that setpoint is a start value, which the solve moves.
  5. Otherwise the listed value is the start value of the device in the injection sum of its row.
 
 A NaN in a value that rule 5 takes throws an `ArgumentError`.
 A NaN in a skipped row is ignored.
-When the model holds an entry, every device at a state row of that entry without a setpoint for its power needs a row in it, else the call throws an `ArgumentError` that names the device, its bus and the entry.
-A model without an entry leaves those devices at their start value of the build, 0.0.
+When the model holds an entry, every device at a state row of that entry without a setpoint for its power needs a row in it.
+Else the call throws an `ArgumentError` that names the device, its bus and the entry; for several devices, it gives their number and names at most five of them.
+The error applies only to an entry that the model holds.
+A model without the entry, such as an artifact with voltages only (POM) or a DC artifact (which holds no Q), loads without that error.
+The devices then keep their start value of the build, 0.0.
+That power is still a state of the solve, so the solve reaches the same solution from a start farther from it.
 
 The call sums the injections of each row again, with the filters of the data build and each value that rule 5 takes in place of the start value of its device.
 That sum replaces the P or Q injection of each row and time step where rule 5 took a value, so the rows where the power is not a state of the solve keep their injections.
 It also replaces the whole column of a time step whose P or Q injections hold a NaN (a failed solve leaves them), so that the loaded data solves again.
 The other injections of `data` do not change.
+The rebuilt sums come from the `System`, not from `data`.
+So, at the rows where rule 5 took a value, and in every row of a column that a failed solve left with NaN, they replace the injections that a caller set after the build (from time series, or by POM).
 
 After the load of an artifact of the same case, an AC polar solve starts at its solution when every machine whose power is a state of the solve has no setpoint for it.
 A machine with a setpoint starts from its setpoint, and the solve moves it.

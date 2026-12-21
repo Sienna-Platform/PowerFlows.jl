@@ -885,6 +885,60 @@ end
         PowerFlowData(ACPowerFlow(), sys), dir, sys)
 end
 
+@testset "load_outputs! counts the machines without a reactive power setpoint that have no row" begin
+    sys = _c_sys14()
+    bus2 = PSY.get_component(PSY.ACBus, sys, "Bus 2")
+    listed = _add_simple_thermal_standard!(sys, bus2, 0.1, 0.05)
+    _add_simple_thermal_standard!(sys, bus2, 0.1, 0.05)
+    for gen in PSY.get_components(PSY.ThermalStandard, sys)
+        if gen !== listed
+            PSY.set_reactive_power_setpoint!(gen, nothing)
+        end
+    end
+    dir = _write_generator_artifact(mktempdir(), sys, 1;
+        reactive = _ListedValues([(PSY.ThermalStandard, PSY.get_name(listed)) => [0.3]]))
+    data = PowerFlowData(ACPowerFlow(), sys)
+    before = _load_state(data)
+    ex = @test_throws ArgumentError load_outputs!(data, dir, sys)
+    message = sprint(showerror, ex.value)
+    @test occursin("6 devices", message)
+    @test occursin("the first 5:", message)
+    @test count(r"ThermalStandard \S+ at bus", message) == 5
+    @test occursin("reactive_power_setpoint", message)
+    @test occursin(_GENERATOR_Q_ENTRY, message)
+    @test isequal(_load_state(data), before)
+end
+
+# The missing-row error applies only to an entry that the model holds: a model with voltages
+# only, or a DC model (no reactive power), leaves the machines at their build start.
+@testset "load_outputs! keeps the build start of a machine whose power the model does not list" begin
+    sys = _c_sys14()
+    for gen in PSY.get_components(PSY.ThermalStandard, sys)
+        PSY.set_reactive_power_setpoint!(gen, nothing)
+    end
+    pf = ACPowerFlow(; time_steps = 2)
+    voltages_only = IS.open_outputs_reader(
+        write_outputs(mktempdir(), _solved_two_step_data(pf, sys), sys),
+    )
+    filter!(
+        d -> !startswith(IS.get_entry_type(d), "PowerFlowGenerator"),
+        IS.get_datasets(only(IS.get_models(IS.get_document(voltages_only)))),
+    )
+    dc_dir = write_outputs(
+        mktempdir(), _solved_two_step_data(DCPowerFlow(; time_steps = 2), sys), sys)
+    for source in (voltages_only, dc_dir)
+        data = _two_step_data(pf, sys)
+        rows = [
+            _row(data, sys, PSY.get_name(PSY.get_bus(gen))) for
+            gen in PSY.get_components(PSY.ThermalStandard, sys)
+        ]
+        before = _injection_state(data)
+        @test all(iszero, PF.get_bus_reactive_power_injections(data)[rows, :])
+        @test load_outputs!(data, source, sys) === data
+        @test _injection_state(data) == before
+    end
+end
+
 @testset "load_outputs! ignores the rows of power that the solve does not take from a machine" begin
     sys = _c_sys14()
     bus1 = PSY.get_component(PSY.ACBus, sys, "Bus 1")
@@ -958,6 +1012,47 @@ end
     _test_load_argument_error(
         ["PowerFlowGeneratorReactivePower__ThermalStandard", "CU", "SU"],
         PowerFlowData(ACPowerFlow(), sys), dir, sys)
+end
+
+@testset "load_outputs! reads the one unqualified machine dataset of a device type" begin
+    sys = _c_sys14()
+    PSY.set_reactive_power_setpoint!(_thermal(sys, "Bus3"), nothing)
+    dir = _write_generator_artifact(mktempdir(), sys, 1;
+        reactive = _ListedValues([(PSY.ThermalStandard, "Bus3") => [0.25]]))
+    function with_copy(qualifiers)
+        reader = IS.open_outputs_reader(dir)
+        model = only(IS.get_models(IS.get_document(reader)))
+        dataset = only(IS.get_datasets(model))
+        axes = IS.OutputAxis[
+            IS.get_axis(reader, "model", name) for name in IS.get_axis_names(dataset)
+        ]
+        push!(
+            IS.get_datasets(model),
+            IS.dataset_descriptor("copy", _GENERATOR_Q_ENTRY, axes;
+                quantity_kind = "ReactivePower", unit_system = IS.SU,
+                qualifiers = qualifiers),
+        )
+        return (reader, dataset)
+    end
+    pf = ACPowerFlow()
+
+    # Beside a qualified dataset of the entry, the unqualified one loads.
+    (reader, _) = with_copy(Dict("bound" => "lower"))
+    data = PowerFlowData(pf, sys)
+    load_outputs!(data, reader, sys)
+    @test PF.get_bus_reactive_power_injections(data)[_row(data, sys, "Bus 3"), 1] == 0.25
+
+    (reader, _) = with_copy(Dict{String, String}())
+    _test_failed_load_keeps_data(
+        r"2 PowerFlowGeneratorReactivePower datasets on ThermalStandard without qualifiers.*Expected one",
+        PowerFlowData(pf, sys), reader, sys)
+
+    # An entry that the model holds only with qualifiers is an error, not a missing dataset.
+    (reader, dataset) = with_copy(Dict("bound" => "lower"))
+    IS.get_qualifiers(dataset)["bound"] = "upper"
+    _test_failed_load_keeps_data(
+        r"no PowerFlowGeneratorReactivePower dataset on ThermalStandard without qualifiers",
+        PowerFlowData(pf, sys), reader, sys)
 end
 
 function _generator_values(dir)

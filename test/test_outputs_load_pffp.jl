@@ -31,6 +31,23 @@ function _isolated_bus_case(dir::AbstractString)
     return path
 end
 
+# The system base that the case file declares, read as text: `mpc.baseMVA` of a Matpower case,
+# SBASE (the second field of the first line) of a PSS/E case.
+function _file_base_power(case::AbstractString)
+    if endswith(case, ".m")
+        for line in eachline(case)
+            m = match(r"^\s*mpc\.baseMVA\s*=\s*([0-9.eE+-]+)\s*;", line)
+            if !isnothing(m)
+                return parse(Float64, m.captures[1])
+            end
+        end
+        error("No baseMVA in $case")
+    end
+    return parse(Float64, strip(split(first(eachline(case)), ',')[2]))
+end
+
+# The System is built on the base of the case file, not on the base of the artifact, so that
+# the base power check of the load still guards the base that the parser writes.
 function _write_case(case::AbstractString)
     dir = joinpath(mktempdir(), "artifact")
     PFP.write_power_flow_case(dir, case)
@@ -38,7 +55,7 @@ function _write_case(case::AbstractString)
     model = only(IS.get_models(IS.get_document(reader)))
     sys = PSY.from_file(
         joinpath(dir, IS.system_bundle_dirname(IS.get_source_data_uuid(model)));
-        base_power = Float64(IS.get_settings(model)["base_power"]),
+        base_power = _file_base_power(case),
     )
     return (dir, sys)
 end
@@ -203,6 +220,19 @@ function _listed_machine_values(dir::AbstractString)
         end
     end
     return listed
+end
+
+@testset "a parsed case loads only into a System on the base of the case" begin
+    (dir, sys) = _write_case(SOLVED_MATPOWER_CASE)
+    base = _file_base_power(SOLVED_MATPOWER_CASE)
+    @test base == 50.0
+    @test PSY.get_base_power(sys, u"NU") == base
+    reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
+    settings = IS.get_settings(only(IS.get_models(IS.get_document(reader))))
+    @test settings["base_power"] == base
+    settings["base_power"] = 2 * base
+    @test_throws Regex("base_power $(2 * base), but the system has base_power $base") load_outputs!(
+        PowerFlowData(ACPowerFlow(), sys), reader, sys)
 end
 
 const _Q_ENTRY = "PowerFlowGeneratorReactivePower"
