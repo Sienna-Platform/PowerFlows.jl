@@ -57,9 +57,11 @@ with an `ArgumentError` for combinations that are not yet supported:
 [Multiperiod solves](@ref discrete-control-multiperiod)).
 
 Per-device data problems (unresolvable controlled buses, degenerate tap/step
-ranges, unsupported shunt control modes, implausible voltage setpoints) never abort
+ranges, unsupported shunt control modes, implausible voltage setpoints) do not abort
 construction: the device is de-enrolled with a `@warn` and stays at its current
 setting — the same *warn and lock* posture PSS/E takes for bad control data.
+A device that lacks a field its control law requires (a target or actuator band,
+or the `regulated_bus` of a voltage-controlled circuit) is an error.
 
 `ControlledFACTS` is enrolled unconditionally (no flag); its metadata sourcing
 caveats are noted in [Metadata sourcing](@ref discrete-control-metadata).
@@ -338,15 +340,15 @@ regulating objectives are described [below](@ref discrete-control-flow-circuits)
 
 | Parameter      | First-class field on the circuit                |
 |:-------------- |:----------------------------------------------- |
-| Controlled bus | `regulated_bus` (`nothing` ⇒ to bus)            |
+| Controlled bus | `regulated_bus` (required)                      |
 | Orientation    | `regulated_bus_orientation` (UNDEFINED/FROM/TO) |
 | Tap ratio min  | `tap_ratio_limits.min`                          |
 | Tap ratio max  | `tap_ratio_limits.max`                          |
 | Tap positions  | `number_of_tap_positions`                       |
 | Voltage band   | `controlled_voltage_limits` (VMI/VMA)           |
 
-A set `regulated_bus` wins for the controlled bus, otherwise the
-to-bus is used. The tap is held anywhere inside the VMA/VMI band and regulates
+The controlled bus is `regulated_bus`; a circuit without one is an error that names
+the transformer. The tap is held anywhere inside the VMA/VMI band and regulates
 toward its midpoint on an excursion — the same posture as a switched shunt's
 VSWLO/VSWHI. The discrete tap levels are `range(p_min, p_max; length=NTP)`,
 collected once at construction. The phase shift is taken from
