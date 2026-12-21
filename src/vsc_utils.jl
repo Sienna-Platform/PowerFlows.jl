@@ -396,7 +396,7 @@ _clamped_vsc_setpoint(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, li
 _required_setpoint(value::Float64, ::Any, ::Symbol) = value
 function _required_setpoint(::Nothing, device, field::Symbol)
     error(
-        "$(typeof(device)) $(PSY.get_name(device)) has no $(field) for its control mode.",
+        "$(nameof(typeof(device))) $(PSY.get_name(device)) has no $(field) for its control mode.",
     )
 end
 
@@ -423,6 +423,41 @@ function _vsc_dc_set_to(line::PSY.TwoTerminalVSCLine)
     end
     return _required_setpoint(
         PSY.get_dc_power_setpoint_to(line, u"SU"), line, :dc_power_setpoint_to,
+    )
+end
+
+# `q_set` of `_push_converter!`. Where the mode holds |V_ac|, Q is a state and the setpoint is
+# only its start value; in every other mode the second row is `Q_c - Q_set`, a target.
+function _vsc_q_set(
+    line::PSY.TwoTerminalVSCLine,
+    mode::VSCControlMode,
+    setpoint,
+    limits::NamedTuple,
+    field::Symbol,
+)
+    if controls_ac_voltage(mode)
+        return _clamped_vsc_setpoint(setpoint, limits)
+    end
+    return _required_setpoint(setpoint, line, field)
+end
+
+function _vsc_q_set_from(line::PSY.TwoTerminalVSCLine)
+    mode = _vsc_control_mode(PSY.get_dc_control_from(line), PSY.get_ac_control_from(line))
+    return _vsc_q_set(
+        line, mode,
+        PSY.get_reactive_power_setpoint_from(line, u"SU"),
+        PSY.get_reactive_power_limits_from(line, u"SU"),
+        :reactive_power_setpoint_from,
+    )
+end
+
+function _vsc_q_set_to(line::PSY.TwoTerminalVSCLine)
+    mode = _vsc_control_mode(PSY.get_dc_control_to(line), PSY.get_ac_control_to(line))
+    return _vsc_q_set(
+        line, mode,
+        PSY.get_reactive_power_setpoint_to(line, u"SU"),
+        PSY.get_reactive_power_limits_to(line, u"SU"),
+        :reactive_power_setpoint_to,
     )
 end
 
@@ -511,10 +546,7 @@ function _lower_vsc_lines!(
             PSY.get_reactive_power_limits_from(line, u"SU"),
             _vsc_dc_set_from(line),
             _vsc_ac_set_from(line),
-            _clamped_vsc_setpoint(
-                PSY.get_reactive_power_setpoint_from(line, u"SU"),
-                PSY.get_reactive_power_limits_from(line, u"SU"),
-            ),
+            _vsc_q_set_from(line),
         )
         _push_converter!(
             b, "$(PSY.get_name(line)) (to)", to_ix, to_number, nt,
@@ -532,10 +564,7 @@ function _lower_vsc_lines!(
             _symmetric_limits(PSY.get_rating_to(line, u"SU")),
             PSY.get_reactive_power_limits_to(line, u"SU"), _vsc_dc_set_to(line),
             _vsc_ac_set_to(line),
-            _clamped_vsc_setpoint(
-                PSY.get_reactive_power_setpoint_to(line, u"SU"),
-                PSY.get_reactive_power_limits_to(line, u"SU"),
-            ),
+            _vsc_q_set_to(line),
         )
         push!(b.branch_from, nf)
         push!(b.branch_to, nt)

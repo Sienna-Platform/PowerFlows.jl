@@ -259,6 +259,37 @@ function _vsc_system(;
     return (sys, PSY.get_number(pq[1]), PSY.get_number(pq[2]))
 end
 
+@testset "VSC: a null reactive power setpoint is an error where Q is a target" begin
+    for (side, setter!) in (
+        ("from", PSY.set_reactive_power_setpoint_from!),
+        ("to", PSY.set_reactive_power_setpoint_to!),
+    )
+        sys = _build_vsc_pq_system()
+        setter!(only(PSY.get_components(PSY.TwoTerminalVSCLine, sys)), nothing)
+        @test_throws "TwoTerminalVSCLine vsc_i1 has no reactive_power_setpoint_$side" PowerFlowData(
+            ACPowerFlow(), sys)
+    end
+end
+
+@testset "VSC: a null reactive power setpoint starts at zero where the converter holds |V_ac|" begin
+    sys, _, _ = _vsc_system(;
+        reactive_power_setpoint_from = nothing,
+        reactive_power_setpoint_to = nothing,
+        dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
+        ac_control_from = PSY.VSCACControlModes.AC_VOLTAGE,
+        dc_voltage_setpoint_from = 1.05,
+        rated_dc_voltage = 400.0,
+        ac_voltage_setpoint_from = 1.01,
+        dc_control_to = PSY.VSCDCControlModes.DC_POWER,
+        ac_control_to = PSY.VSCACControlModes.AC_VOLTAGE,
+        dc_power_setpoint_to = 0.25,
+        ac_voltage_setpoint_to = 1.0,
+    )
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test PF.get_dc_network(data).q_set[:, 1] == [0.0, 0.0]
+    @test solve_power_flow!(data)
+end
+
 @testset "VSC I2: DC-voltage droop — both converters follow V_dc = V_set + k·P_c" begin
     sys, _, _ = _vsc_system(;
         g = 1 / 32.0,

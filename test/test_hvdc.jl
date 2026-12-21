@@ -124,6 +124,33 @@ end
     )
 end
 
+@testset "a null transfer setpoint of an HVDC line is an error naming the line and field" begin
+    sys, lcc = simple_lcc_system()
+    set_power_transfer_setpoint!(lcc, nothing)
+    lcc_message = "TwoTerminalLCCLine $(get_name(lcc)) has no power_transfer_setpoint"
+    @test_throws lcc_message PF.hvdc_injections_natural_units(lcc, 100.0)
+    # POWER mode schedules the line from the setpoint in both formulations.
+    for pf in (ACPowerFlow(), DCPowerFlow())
+        @test_throws lcc_message PowerFlowData(pf, sys)
+    end
+    set_control_mode!(lcc, PSY.LCCControlMode.CURRENT)
+    set_current_transfer_setpoint!(lcc, nothing)
+    @test_throws "TwoTerminalLCCLine $(get_name(lcc)) has no current_transfer_setpoint" PowerFlowData(
+        DCPowerFlow(), sys)
+
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 1.0, 0.0)
+    _add_simple_load!(sys, b2, 0.3, 0.1)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.05, 0.02)
+    vsc = _add_simple_vsc!(sys, b1, b2)
+    set_dc_power_setpoint_from!(vsc, nothing)
+    set_dc_power_setpoint_to!(vsc, nothing)
+    @test_throws "TwoTerminalVSCLine $(get_name(vsc)) has neither dc_power_setpoint_from " *
+                 "nor dc_power_setpoint_to" PowerFlowData(DCPowerFlow(), sys)
+end
+
 @testset "Test AC on generic HVDC" begin
     sys = build_system(MatpowerTestSystems, "matpower_case5_dc_sys")
 

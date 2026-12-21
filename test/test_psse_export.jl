@@ -1179,6 +1179,38 @@ end
           PSY.get_power_transfer_setpoint(lcc, u"CU")
 end
 
+@testset "PSSE Exporter: a null HVDC transfer setpoint is an error naming the line and field" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 0.1, 0.05)
+    lcc = _add_simple_lcc!(sys, b1, b2, 0.01, 0.01, 0.01)
+    set_power_transfer_setpoint!(lcc, nothing)
+    export_location = joinpath(test_psse_export_dir, "v35", "null_transfer")
+    exporter = PSSEExporter(sys, :v35, export_location; overwrite = true)
+    @test_throws "TwoTerminalLCCLine $(get_name(lcc)) has no power_transfer_setpoint" write_export(
+        exporter, "lcc"; overwrite = true)
+
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 0.1, 0.05)
+    vsc = _add_simple_vsc!(sys, b1, b2)
+    PSY.set_dc_control_from!(vsc, PSY.VSCDCControlModes.DC_VOLTAGE)
+    PSY.set_rated_dc_voltage!(vsc, 300.0)
+    PSY.set_dc_voltage_setpoint_from!(vsc, 1.0)
+    for dc_control in
+        (PSY.VSCDCControlModes.DC_POWER, PSY.VSCDCControlModes.DC_VOLTAGE_DROOP)
+        PSY.set_dc_control_to!(vsc, dc_control)
+        PSY.set_dc_power_setpoint_to!(vsc, nothing)
+        exporter = PSSEExporter(sys, :v35, export_location; overwrite = true)
+        @test_throws "TwoTerminalVSCLine $(get_name(vsc)) has no dc_power_setpoint_to" write_export(
+            exporter, "vsc"; overwrite = true)
+    end
+end
+
 @testset "PSSE Exporter: a null setpoint exports as 0.0 without a prior update_exporter!" begin
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)

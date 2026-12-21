@@ -75,9 +75,6 @@ get_reactive_power_limits_for_power_flow(gen::PSY.Device, units = u"SU") =
 _limits_or_unbounded(limits::PSY.MinMax) = limits
 _limits_or_unbounded(::Nothing) = (min = -Inf, max = Inf)
 
-_zero_if_nothing(x::Float64) = x
-_zero_if_nothing(::Nothing) = 0.0
-
 # A RenewableNonDispatch holds its reactive setpoint. Without one, a regulating unit lets Q
 # float so that its bus holds its voltage, like storage without reactive limits.
 function get_reactive_power_limits_for_power_flow(
@@ -222,17 +219,24 @@ end
 _hvdc_flow_input(hvdc::PSY.TwoTerminalGenericHVDCLine, units) =
     PSY.get_active_power_setpoint(hvdc, units)
 
-_hvdc_flow_input(hvdc::PSY.TwoTerminalLCCLine, units) =
-    _zero_if_nothing(PSY.get_power_transfer_setpoint(hvdc, units))
+_hvdc_flow_input(hvdc::PSY.TwoTerminalLCCLine, units) = _required_setpoint(
+    PSY.get_power_transfer_setpoint(hvdc, units), hvdc, :power_transfer_setpoint,
+)
 
 # The setpoints are AC-side injections (positive supplies the AC network), so the from→to flow
 # is minus the from order. With only a to order, the flow is that order; converter losses are
 # not undone.
-_vsc_flow_input(from::Float64, ::Any) = -from
-_vsc_flow_input(::Nothing, to::Float64) = to
-_vsc_flow_input(::Nothing, ::Nothing) = 0.0
+_vsc_flow_input(::PSY.TwoTerminalVSCLine, from::Float64, ::Any) = -from
+_vsc_flow_input(::PSY.TwoTerminalVSCLine, ::Nothing, to::Float64) = to
+function _vsc_flow_input(hvdc::PSY.TwoTerminalVSCLine, ::Nothing, ::Nothing)
+    error(
+        "TwoTerminalVSCLine $(PSY.get_name(hvdc)) has neither dc_power_setpoint_from nor " *
+        "dc_power_setpoint_to, so its flow is not scheduled.",
+    )
+end
 
 _hvdc_flow_input(hvdc::PSY.TwoTerminalVSCLine, units) = _vsc_flow_input(
+    hvdc,
     PSY.get_dc_power_setpoint_from(hvdc, units),
     PSY.get_dc_power_setpoint_to(hvdc, units),
 )

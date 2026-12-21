@@ -2454,9 +2454,15 @@ BLOCKED."""
 function _psse_lcc_setvl(dcline::PSY.TwoTerminalLCCLine)
     mode = PSY.get_control_mode(dcline)
     if mode == PSY.LCCControlMode.POWER
-        return PSY.get_power_transfer_setpoint(dcline, u"NU")
+        return _required_setpoint(
+            PSY.get_power_transfer_setpoint(dcline, u"NU"), dcline, :power_transfer_setpoint,
+        )
     elseif mode == PSY.LCCControlMode.CURRENT
-        return 1000.0 * PSY.get_current_transfer_setpoint(dcline)
+        current = _required_setpoint(
+            PSY.get_current_transfer_setpoint(dcline), dcline,
+            :current_transfer_setpoint,
+        )
+        return 1000.0 * current
     end
     return 0.0
 end
@@ -2647,7 +2653,8 @@ end
 # scheduled active-power demand (NOT the droop reference voltage, which the record cannot hold).
 # The DC setpoint convention is positive == supplies the AC network at that bus: from
 # withdraws (negative), to supplies (positive). A DC-voltage setpoint is per unit of
-# `rated_dc_voltage` and scales back to kV; a DC-power setpoint reads in MW.
+# `rated_dc_voltage` and scales back to kV; a DC-power setpoint reads in MW. A terminal exported
+# as MW control without a `dc_power_setpoint` is an error: the System holds no MW order for it.
 # `rated_dc_voltage == 0` (unspecified) writes the DC-voltage setpoint through unchanged.
 function _vsc_export_dcset(
     vscline::PSY.TwoTerminalVSCLine,
@@ -2666,9 +2673,13 @@ function _vsc_export_dcset(
         return dc_setpoint * vdc_base
     end
     if side == :from
-        return _zero_if_nothing(PSY.get_dc_power_setpoint_from(vscline, u"NU"))
+        return _required_setpoint(
+            PSY.get_dc_power_setpoint_from(vscline, u"NU"), vscline, :dc_power_setpoint_from,
+        )
     end
-    return _zero_if_nothing(PSY.get_dc_power_setpoint_to(vscline, u"NU"))
+    return _required_setpoint(
+        PSY.get_dc_power_setpoint_to(vscline, u"NU"), vscline, :dc_power_setpoint_to,
+    )
 end
 
 function _vsc_dc_voltage_setpoint(vscline::PSY.TwoTerminalVSCLine, side::Symbol)
