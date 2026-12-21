@@ -11,17 +11,6 @@ const NO_MACHINE_SENTENCE =
     "bus of an island, made REF, a PV bus held by a switched admittance, or a PV bus that a " *
     "device of another type regulates; set its `voltage_setpoint`."
 
-"""The message of the `ArgumentError` that `f` throws, or "" when it throws none."""
-function _argument_error_message(f::Function)
-    try
-        f()
-    catch e
-        e isa ArgumentError || rethrow()
-        return sprint(showerror, e)
-    end
-    return ""
-end
-
 function _sys14_without_setpoint(bus_numbers...)
     sys = _c_sys14()
     for bus_number in bus_numbers

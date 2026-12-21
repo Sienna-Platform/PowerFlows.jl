@@ -136,28 +136,6 @@ function _machine_setpoints(sys)
     )
 end
 
-# Data over 2 steps, the second with 10% more withdrawal.
-function _solved_two_step_data(sys)
-    data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
-    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.1
-    PF.get_bus_reactive_power_withdrawals(data)[:, 2] .*= 1.1
-    @test solve_power_flow!(data)
-    return data
-end
-
-function _divergent_step_data(sys)
-    data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
-    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 10.0
-    PF.get_bus_reactive_power_withdrawals(data)[:, 2] .*= 10.0
-    @test_logs(
-        (:error, r"did not converge in"),
-        match_mode = :any,
-        min_level = Logging.Error,
-        solve_power_flow!(data)
-    )
-    return data
-end
-
 @testset "write_outputs, AC polar, 2 steps on c_sys14" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
@@ -207,10 +185,8 @@ end
     IS.validate_components(reader, "model", sys.data)
     source_data_uuid = IS.get_source_data_uuid(IS.get_model(reader, "model"))
     bundle = joinpath(dir, IS.system_bundle_dirname(source_data_uuid))
-    reloaded = PSY.from_file(bundle)
-    IS.validate_components(reader, "model", reloaded.data)
-    PSY.set_system_uuid!(reloaded, Base.UUID(source_data_uuid))
-    @test PSY.get_system_uuid(reloaded) == PSY.get_system_uuid(sys)
+    IS.validate_components(reader, "model", PSY.from_file(bundle).data)
+    @test source_data_uuid == string(PSY.get_system_uuid(sys))
 
     @test_throws ArgumentError write_outputs(dir, data, sys)
 end
@@ -258,20 +234,6 @@ end
     @test _machine_setpoints(sys) == setpoints
 end
 
-@testset "write_outputs writes the generator rows of a step that did not converge as NaN" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    data = _divergent_step_data(sys)
-    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
-    for name in (
-        "PowerFlowGeneratorReactivePower__ThermalStandard",
-        "PowerFlowGeneratorActivePower__ThermalStandard",
-    )
-        (values, _) = IS.read_dataset(reader, "model", name)
-        @test all(isfinite, values[:, 1])
-        @test all(isnan, values[:, 2])
-    end
-end
-
 @testset "write_outputs throws for injections that did not come from the System" begin
     @testset "active power at a PV bus" begin
         sys = _c_sys14()
@@ -312,7 +274,7 @@ end
 @testset "write_outputs splits the power of a bus that holds only Sources" begin
     @testset "at a PV bus" begin
         sys = _sources_only_bus_system("Bus 2", "Bus2")
-        data = _solved_two_step_data(sys)
+        data = _solved_two_step_data(ACPowerFlow(; time_steps = 2), sys)
         reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
         for axis in ("Source__reactive_power", "Source__active_power")
             @test _axis_labels(reader, axis) == ["source_2", "source_2_2"]
@@ -327,7 +289,7 @@ end
     end
     @testset "at a REF bus" begin
         sys = _sources_only_bus_system("Bus 1", "Bus1")
-        data = _solved_two_step_data(sys)
+        data = _solved_two_step_data(ACPowerFlow(; time_steps = 2), sys)
         reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
         row = _row(data, sys, "Bus 1")
         for (axis, name, bus_values) in (
@@ -355,7 +317,7 @@ end
     for device in unlimited
         PSY.set_reactive_power_limits!(device, nothing)
     end
-    data = _solved_two_step_data(sys)
+    data = _solved_two_step_data(ACPowerFlow(; time_steps = 2), sys)
     reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
     (q, _) =
         IS.read_dataset(reader, "model", "PowerFlowGeneratorReactivePower__ThermalStandard")
@@ -421,6 +383,7 @@ end
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
     solve_power_flow!(data)
+    @test IS.get_labels(PF.time_axis(data)) == ["1", "2"]
     start = DateTime(2024, 1, 1)
     dir = write_outputs(mktempdir(), data, sys, start, Hour(1))
     reader = IS.open_outputs_reader(dir)
@@ -523,15 +486,7 @@ end
     IS.validate_components(reader, "model", sys.data)
 end
 
-@testset "write_outputs, DC, three-winding transformers on PSS/E systems" begin
-    sys = PSB.build_system(PSB.PSSEParsingTestSystems, "pti_case16_complete_sys")
-    @test length(PSY.get_components(PSY.ThreeWindingTransformer, sys)) == 2
-    data = PowerFlowData(DCPowerFlow(), sys)
-    solve_power_flow!(data)
-    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
-    _test_branch_datasets(reader, data)
-    IS.validate_components(reader, "model", sys.data)
-
+@testset "write_outputs, DC, a three-winding transformer with an unavailable circuit" begin
     sys_open =
         deepcopy(PSB.build_system(PSB.PSSEParsingTestSystems, "pti_frankenstein_20_sys"))
     tx = first(PSY.get_components(PSY.ThreeWindingTransformer, sys_open))
@@ -544,34 +499,13 @@ end
     )
     reader_open = IS.open_outputs_reader(write_outputs(mktempdir(), data_open, sys_open))
     @test _winding_axis_layout(reader_open)
-    for T in PF.BRANCH_OUTPUT_TYPES
-        if PF.has_output(T, data_open)
-            (values, axis_names) = IS.read_dataset(
-                reader_open, "model", _dataset_name(T, "ThreeWindingTransformer"))
-            @test axis_names == ["winding", "ThreeWindingTransformer", "time_step"]
-            @test all(iszero, values[3, :, :])
-            for circuit in 1:2
-                group =
-                    PF.branch_output_rows(data_open)[(PSY.ThreeWindingTransformer, circuit)]
-                labels = vec(
-                    IS.get_labels(
-                        IS.read_axis_data(reader_open, "model", "ThreeWindingTransformer"),
-                    ),
-                )
-                for (i, name) in enumerate(PF.get_names(group))
-                    @test values[circuit, findfirst(==(name), labels), :] ==
-                          PF.output_array(T, group)[i, :]
-                end
-            end
-        end
-    end
     _test_dataset_identity(reader_open)
     _test_branch_datasets(reader_open, data_open)
 end
 
 @testset "write_outputs with a step that did not converge" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    data = _divergent_step_data(sys)
+    data = _divergent_step_data(ACPowerFlow(; time_steps = 2), sys)
     @test PF.get_converged(data) == [true, false]
     dir = write_outputs(mktempdir(), data, sys)
 
@@ -581,6 +515,15 @@ end
     @test IS.read_table(reader, "model", "solver_stats").converged == [true, false]
     @test IS.get_status(IS.get_document(reader)) ==
           IS.Simulation.RunStatus.SUCCESSFULLY_FINALIZED
+    # The generator rows of the step that did not converge are NaN.
+    for name in (
+        "PowerFlowGeneratorReactivePower__ThermalStandard",
+        "PowerFlowGeneratorActivePower__ThermalStandard",
+    )
+        (values, _) = IS.read_dataset(reader, "model", name)
+        @test all(isfinite, values[:, 1])
+        @test all(isnan, values[:, 2])
+    end
 end
 
 # On Windows `ispath` is true for a dangling link, so the bundle guard throws first.

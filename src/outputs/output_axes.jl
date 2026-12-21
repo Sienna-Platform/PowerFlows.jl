@@ -28,8 +28,8 @@ error if a bus has no row. A bus has no row when the power flow network does not
 reduction removed it, or it is isolated or unavailable.
 """
 function bus_row_index(data::PowerFlowData, sys::PSY.System, labels::Vector{String})
-    (rows, _, has_row) = _bus_rows(data, sys, labels)
-    i = findfirst(!, has_row)
+    (rows, _) = _bus_rows(data, sys, labels)
+    i = findfirst(iszero, rows)
     if !isnothing(i)
         error(_no_row_message(data, sys, labels[i]))
     end
@@ -44,23 +44,21 @@ function _no_row_message(data::PowerFlowData, sys::PSY.System, label::String)
            "it, or it is isolated or unavailable)."
 end
 
-# The rows of `bus_row_index`, per label whether the bus is the representative of its row, and
-# per label whether the bus has a row. The row of a bus without one is 0.
+# The rows of `bus_row_index`, 0 for a bus without one, and per label whether the bus is the
+# representative of its row.
 function _bus_rows(data::PowerFlowData, sys::PSY.System, labels::Vector{String})
     (_, names) = IS.resolve_ids_and_names(sys, PSY.ACBus, labels)
     bus_lookup = get_bus_lookup(data)
     nrd = get_network_reduction_data(data)
     rows = Vector{Int}(undef, length(names))
     is_representative = Vector{Bool}(undef, length(names))
-    has_row = Vector{Bool}(undef, length(names))
     for (i, name) in enumerate(names)
         number = PSY.get_number(PSY.get_bus(sys, name))
         row_number = PNM.get_mapped_bus_number(nrd, number)
-        has_row[i] = haskey(bus_lookup, row_number)
         rows[i] = get(bus_lookup, row_number, 0)
-        is_representative[i] = has_row[i] && row_number == number
+        is_representative[i] = !iszero(rows[i]) && row_number == number
     end
-    return (rows, is_representative, has_row)
+    return (rows, is_representative)
 end
 
 """

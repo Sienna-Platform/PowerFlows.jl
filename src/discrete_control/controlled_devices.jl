@@ -342,7 +342,6 @@ function get_control_numeric_refactor_count(data)
 end
 
 controlled_bus_ix(d::AbstractControlledDevice) = d.controlled_ix
-get_controlled_name(d::AbstractControlledDevice) = d.name
 get_transformer_name(d::ControlledBranch) = d.device_name
 get_transformer_type(d::ControlledBranch) = d.transformer_type
 get_circuit_index(d::ControlledBranch) = d.circuit_index

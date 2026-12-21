@@ -1350,15 +1350,7 @@ end
 
 @testset "PSSE Exporter: an update from a failed AC solve throws and writes no NaN" begin
     sys = _c_sys14()
-    data = PowerFlowData(ACPowerFlow(), sys)
-    PF.get_bus_active_power_withdrawals(data) .*= 10.0
-    PF.get_bus_reactive_power_withdrawals(data) .*= 10.0
-    @test_logs(
-        (:error, r"did not converge in"),
-        match_mode = :any,
-        min_level = Logging.Error,
-        solve_power_flow!(data)
-    )
+    data = _divergent_step_data(ACPowerFlow(), sys)
     @test !PF.get_converged(data)[1]
     export_location = joinpath(test_psse_export_dir, "v33", "failed_solve")
     exporter = PSSEExporter(sys, :v33, export_location; write_comments = true)

@@ -30,12 +30,6 @@ _declares_entry(model::IS.OutputsModel, entry::String, ::Type{U}) where {U} =
         IS.get_datasets(model),
     )
 
-_has_entry_dataset(model::IS.OutputsModel, entry::String, ::Type{U}) where {U} =
-    !isempty(_entry_datasets(model, entry, string(nameof(U))))
-
-_entry_dataset_name(model::IS.OutputsModel, entry::String, ::Type{U}) where {U} =
-    _entry_dataset_name(model, entry, string(nameof(U)))
-
 function _entry_dataset_name(model::IS.OutputsModel, entry::String, type_name::String)
     found = _entry_datasets(model, entry, type_name)
     if isempty(found)
@@ -113,8 +107,7 @@ function _check_base_power(reader::IS.OutputsReader, model_name::String, sys::PS
     return
 end
 
-const BusAxisCache =
-    Dict{String, Tuple{Vector{String}, Vector{Int}, Vector{Bool}, Vector{Bool}}}
+const BusAxisCache = Dict{String, Tuple{Vector{String}, Vector{Int}, Vector{Bool}}}
 
 # Values of `entry` on its one `U` axis as a `n_labels × n_time_steps` matrix, and the name of
 # that axis. `axis_labels(axis_name)` gives the labels of the axis; `noun` names a label in errors.
@@ -130,7 +123,7 @@ function _read_component_matrix(
 ) where {U}
     axis_of(name) = IS.get_axis(reader, model_name, name)
     model = IS.get_model(reader, model_name)
-    dataset_name = _entry_dataset_name(model, entry, U)
+    dataset_name = _entry_dataset_name(model, entry, string(nameof(U)))
     selection = Colon()
     if any(name -> IS.is_append_axis(axis_of(name)),
         IS.get_axis_names(IS.get_dataset(model, dataset_name)))
@@ -192,21 +185,19 @@ function _read_bus_dataset(
     ) do name
         (axis_labels, _, _) = get!(bus_axes, name) do
             labels_of_axis = vec(IS.get_labels(IS.read_axis_data(reader, model_name, name)))
-            (axis_rows, axis_is_representative, axis_has_row) =
-                _bus_rows(data, sys, labels_of_axis)
-            return (labels_of_axis, axis_rows, axis_is_representative, axis_has_row)
+            return (labels_of_axis, _bus_rows(data, sys, labels_of_axis)...)
         end
         return axis_labels
     end
-    (labels, rows, is_representative, has_row) = bus_axes[axis_name]
-    return (matrix, labels, rows, is_representative, has_row)
+    (labels, rows, is_representative) = bus_axes[axis_name]
+    return (matrix, labels, rows, is_representative)
 end
 
-function _check_loaded_value(value::Float64, entry, model_name, data, t::Int, label)
+function _check_loaded_value(value::Float64, entry, model_name, data, t, noun, label)
     if isnan(value)
         error(
             "Dataset $entry of model $model_name holds NaN at time step " *
-            "\"$(get_time_step_map(data)[t])\" for bus \"$label\".",
+            "\"$(get_time_step_map(data)[t])\" for $noun \"$label\".",
         )
     end
     return
@@ -242,14 +233,8 @@ function _read_lcc_state(
     row_of = Dict(name => i for (i, name) in enumerate(names))
     buffer = zeros(length(names), n_steps)
     for t in 1:n_steps, (i, label) in enumerate(labels)
-        value = matrix[i, t]
-        if isnan(value)
-            error(
-                "Dataset $entry of model $model_name holds NaN at time step " *
-                "\"$(get_time_step_map(data)[t])\" for LCC \"$label\".",
-            )
-        end
-        buffer[row_of[label], t] = value
+        _check_loaded_value(matrix[i, t], entry, model_name, data, t, "LCC", label)
+        buffer[row_of[label], t] = matrix[i, t]
     end
     return buffer
 end
@@ -267,7 +252,7 @@ function _read_lcc_states(
         return Pair{Matrix{Float64}, Matrix{Float64}}[]
     end
     missing_types = filter(
-        T -> !_has_entry_dataset(model, entry_name(T), PSY.TwoTerminalLCCLine),
+        T -> isempty(_entry_datasets(model, entry_name(T), "TwoTerminalLCCLine")),
         LCC_OUTPUT_TYPES,
     )
     if length(missing_types) == length(LCC_OUTPUT_TYPES)
@@ -293,9 +278,6 @@ struct ListedMachines
     declared::Bool
     by_type::Vector{Pair{DataType, Vector{PSY.StaticInjection}}}
 end
-
-_device_at_bus(device::PSY.StaticInjection) =
-    "$(nameof(typeof(device))) $(PSY.get_name(device)) at $(_bus_label(PSY.get_bus(device)))"
 
 # The device type names of the datasets of `entry`, whatever their qualifiers.
 function _generator_type_names(model::IS.OutputsModel, model_name::String, entry::String)
@@ -441,6 +423,11 @@ _injects(::Type{PowerFlowGeneratorActivePower}, pf, device::PSY.StaticInjection)
     _injects_active_power(pf, device)
 _injects(::Type{PowerFlowGeneratorReactivePower}, pf, device::PSY.StaticInjection) =
     _injects_reactive_power(pf, device)
+
+_start(::Type{PowerFlowGeneratorActivePower}, device::PSY.StaticInjection) =
+    _active_start(device)
+_start(::Type{PowerFlowGeneratorReactivePower}, device::PSY.StaticInjection) =
+    _reactive_start(device)
 
 _power_is_state(::Type{PowerFlowGeneratorActivePower}, bus_type::PSY.ACBusTypes.Value) =
     _active_power_is_state(bus_type)
@@ -736,16 +723,16 @@ function _read_bus_voltage(
     sys::PSY.System,
     execution::Int,
 )
-    (values, labels, rows, is_representative, has_row) =
+    (values, labels, rows, is_representative) =
         _read_bus_dataset(bus_axes, reader, model_name, entry, data, sys, execution)
     buffer = zeros(size(reads))
     first_label = zeros(Int, size(reads))
     for t in axes(values, 2), (i, row) in enumerate(rows)
-        if !has_row[i] || !is_representative[i] || !reads[row, t]
+        if !is_representative[i] || !reads[row, t]
             continue
         end
         value = values[i, t]
-        _check_loaded_value(value, entry, model_name, data, t, labels[i])
+        _check_loaded_value(value, entry, model_name, data, t, "bus", labels[i])
         j = first_label[row, t]
         if iszero(j)
             first_label[row, t] = i
@@ -987,105 +974,32 @@ end
 """
     load_outputs!(data, source, sys; model = "", execution = 1, allow_unconverged = false)
 
-Load the start state of a power flow into `data` from an outputs artifact: the voltages, the voltage targets of the PV and REF buses without a voltage setpoint, the LCC state, and the solved power of the machines that the `System` gives no setpoint for.
-`source` is the artifact directory or an `IS.OutputsReader`.
-`model` names the model to load.
-With the default `""`, the artifact must hold exactly one model.
-The component axes of the model must agree with `sys` (`IS.validate_components`).
-The call never changes `sys`.
+Load the start state of a power flow into `data` from an outputs artifact: the voltages, the voltage targets of the PV and REF buses without a voltage setpoint, the LCC state, and the solved power of the machines that `sys` gives no setpoint for.
+A value in `sys` takes precedence over the artifact.
+See [Setpoints and the Outputs Artifact](@ref) for the rules of each dataset.
 
-The call finds each dataset by its entry type and its component axis, not by its name.
-It reads only a dataset with no qualifiers whose one component axis holds the component type (`ACBus` for voltages, `TwoTerminalLCCLine` for LCC state, a device type for machine values).
-A voltage entry, or a machine entry on a device type, that the model holds only with qualifiers is an error, not a missing dataset.
-More than one such dataset for an entry that the call reads is an error.
+# Arguments
 
-The time steps of the model must agree with the time steps of `data`.
-For a decision model, `execution` selects the execution, and its horizon steps become the time steps.
-The call does not keep the timestamps.
+  - `data::PowerFlowData`: the data to load into.
+  - `source`: the artifact directory, or an `IS.OutputsReader`.
+  - `sys::PSY.System`: the system of `data`. The component axes of the model must agree with it (`IS.validate_components`). The call never changes it.
+  - `model::String`: the model to load. With the default `""`, the artifact must hold exactly one model.
+  - `execution::Int`: for a decision model, the execution whose horizon steps become the time steps. The time steps of the model must agree with those of `data`.
+  - `allow_unconverged::Bool`: skip the convergence check of the `solver_stats` table. The call checks the table of a `"power_flow"` model, which a model that PowerFlows wrote must hold. It does not check a model of another type, such as a POM artifact.
 
-The call never changes the withdrawal arrays of `data`.
-Before the voltage datasets load, each time step column of `data` that holds a NaN voltage resets ([`reset_nan_voltages!`](@ref)): angle 0, and the current voltage setpoint of each bus.
-
-The voltage angles (`PowerFlowVoltageAngle`, else `VoltageAngle`) go into the non-REF rows.
-Each loaded angle is its difference, in the artifact, to the angle of the first REF row of its island in row order, which the AC solve takes as the reference of the island.
-The build holds every REF angle at 0.0, and the call does not change it, so the angles of an artifact with another REF angle load shifted by that angle.
-A REF angle that a caller set in `data` before the call stays, and the loaded angles do not follow it.
-DC data anchors each island on the subnetwork key of its ABA matrix: the REF bus with the lowest number, which is also the first REF row.
-With two REF buses in one island, the second keeps the angle that `data` holds, 0.0 after the build.
-An island without a REF row (DC data of a `System` without a REF bus) takes the angles of the artifact as they are.
-The voltage magnitudes (`PowerFlowVoltageMagnitude`, else `VoltageMagnitude`) go into the PQ rows.
-Only the label of the representative bus of a reduced row sets its voltage.
-Voltage datasets may hold buses that the power flow network does not include (a network reduction removed them, or they are isolated or unavailable).
-Such a label has no row and is skipped.
-The magnitude of a PV or REF bus with a voltage setpoint stays that setpoint, whatever the artifact holds.
-
-A PV or REF bus without a voltage setpoint ([`get_unscheduled_buses`](@ref)) takes its voltage target from the artifact on every call.
-Such a bus has no setpoint because of remote regulation, which PowerFlows does not model, or a machine at fixed reactive power.
-The call writes the artifact magnitude of each time step into `bus_magnitude` and into `bus_voltage_setpoint`, which the rectangular and mixed solves read, and marks the bus scheduled ([`mark_scheduled!`](@ref)).
-For a reduced node, the magnitude is that of its representative bus.
-The call then logs one warning with the number of these buses and the first five bus numbers in row order.
-A model that gives no magnitude for such a bus, in its magnitude dataset or because it has none, throws an `ArgumentError` that names the bus and its machines.
-DC data has no such bus.
-When the model has no voltage dataset and `data` has no such bus, the voltages of `data` do not change, except for the NaN reset above.
-
-An AC `data` with LCCs also takes the LCC taps and thyristor angles (`PowerFlowLCCRectifierTap`, ..., `PowerFlowLCCInverterThyristorAngle`).
-They are the start state of the solve.
-The labels of these datasets must be the LCC names of `data`.
-The call leaves the LCC state of `data` unchanged when the model holds none of the four datasets, or `data` is DC or has no LCC.
-A model with only some of the four throws an error.
-
-The machine entries `PowerFlowGeneratorReactivePower` (Q) and `PowerFlowGeneratorActivePower` (P) hold one dataset per device type, in per unit on the system base.
-The call checks each listed row with these rules, in order:
-
- 1. A device that `sys` does not hold, or marks unavailable, throws an `ArgumentError` that names it.
- 2. A device at a bus that the power flow network does not include, or of a type that the power flow takes no such power from (a `SynchronousCondenser` for P, any device for Q in DC data), is skipped.
- 3. A Q row at a row whose start type ([`initial_bus_types`](@ref)) is not PV or REF, or a P row at a row whose start type is not REF, is skipped.
-    There the power is a target of the solve, not a start value.
- 4. A device with a setpoint for that power is skipped: the System value takes precedence over the artifact.
-    At a state row that setpoint is a start value, which the solve moves.
- 5. Otherwise the listed value is the start value of the device in the injection sum of its row.
-
-A NaN in a value that rule 5 takes throws an `ArgumentError`.
-A NaN in a skipped row is ignored.
-When the model holds an entry, every device at a state row of that entry without a setpoint for its power needs a row in it.
-Else the call throws an `ArgumentError` that names the device, its bus and the entry; for several devices, it gives their number and names at most five of them.
-The error applies only to an entry that the model holds.
-A model without the entry, such as an artifact with voltages only (POM) or a DC artifact (which holds no Q), loads without that error.
-The devices then keep their start value of the build, 0.0.
-That power is still a state of the solve, so the solve reaches the same solution from a start farther from it.
-
-The call sums the injections of each row again, with the filters of the data build and each value that rule 5 takes in place of the start value of its device.
-That sum replaces the P or Q injection of each row and time step where rule 5 took a value, so the rows where the power is not a state of the solve keep their injections.
-It also replaces the whole column of a time step whose P or Q injections hold a NaN (a failed AC solve leaves them), so that the loaded data solves again.
-The other injections of `data` do not change.
-The rebuilt sums come from the `System`, not from `data`.
-So, at the rows where rule 5 took a value, and in every row of a column that a failed AC solve left with NaN, they replace the injections that a caller set after the build (from time series, or by POM).
-
-After the load of an artifact of the same case, an AC polar solve starts at its solution when the REF angles of `data` are 0.0, as the build leaves them, and no machine that takes a share of a solved power in [`write_outputs`](@ref) has a setpoint for that power.
-The REF angle of the artifact does not matter, since the angles load relative to it.
-A machine that keeps its setpoint in the split writes that setpoint as its row, so it does not move the start.
-A machine that takes a share and has a setpoint starts from its setpoint, and the solve moves it.
-
-The call does not load or restore bus types.
-A PV bus that a solve with `check_reactive_power_limits` changed to PQ stays PQ, and its machines take their Q rows by its start type.
-
-The call reads the `solver_stats` table first.
-It throws an error when any step did not converge.
-A model of type `\"power_flow\"` that PowerFlows wrote must hold the table, else the call throws an error.
-A `\"power_flow\"` model from another producer, such as a parsed case file, carries no convergence claim and needs no table, but a table it holds is checked.
-A model of another type (a POM artifact) makes no convergence claim and is not checked.
-`allow_unconverged = true` disables this check.
-A failed step has `PowerFlowConverged` false and can hold NaN.
-
-When the call loads voltages or LCC state, or changes injections, it sets `get_converged(data)` to false and `get_iterations(data)` to 0 for all steps.
-The loaded state has not been solved.
-
-Throw an error for a NaN value that the call takes or that the angles of an island load relative to, a voltage dataset with no value for a row it seeds, a `base_power` that differs from `sys`, a mismatch in the time steps, or `execution != 1` for a model without an execution axis.
-Throw an `ArgumentError` for an angle dataset with no value for the REF row of an island, which names its bus.
-Throw an `ArgumentError` for a PV or REF bus without a voltage setpoint that the model gives no magnitude for, which names the bus and its machines.
-Throw an `ArgumentError` for a machine dataset that is not in per unit on the system base, and for the cases of the rules above.
-An error leaves `data` unchanged, its voltage setpoints and scheduled buses included.
+The call finds each dataset by its entry type and its component axis, not by its name, and reads only a dataset without qualifiers.
+It does not change bus types, the withdrawals of `data`, or `sys`.
+When it loads voltages or LCC state, or changes injections, it sets `get_converged(data)` to false and `get_iterations(data)` to 0 for all steps.
 Return `data`.
+
+# Throws
+
+  - An error for a time step that did not converge, a `"power_flow"` model from PowerFlows without a `solver_stats` table, a `base_power` that differs from `sys`, time steps that differ from those of `data`, `execution != 1` for a model without an execution axis, a NaN value that the call takes, a voltage dataset with no value for a row it seeds, LCC labels that differ from the LCCs of `data`, and a model with only some of the four LCC datasets.
+  - An error for a voltage entry, or a machine entry on a device type, that the model holds only with qualifiers, and for more than one dataset without qualifiers of an entry that the call reads.
+  - An `ArgumentError` for a machine row of a device that `sys` does not hold or marks unavailable, a NaN in a machine value that the call takes, a missing machine row where the model holds the entry, and a machine dataset that is not in per unit on the system base.
+  - An `ArgumentError` for an angle dataset with no value for the REF bus of an island, and for a PV or REF bus without a voltage setpoint that the model gives no magnitude for.
+
+An error leaves `data` unchanged, its voltage setpoints and scheduled buses included.
 """
 function load_outputs!(
     data::PowerFlowData,
@@ -1130,39 +1044,34 @@ function load_outputs!(
     # `data` as it was.
     bus_axes = BusAxisCache()
     bus_type = get_bus_type(data)
-    voltages = Tuple{Matrix{Float64}, Matrix{Float64}, BitMatrix}[]
-    _push_bus_voltage!(voltages, bus_axes, get_bus_angles(data), _seeds_angle.(bus_type),
+    # The voltage and injection arrays of `data` that the load writes, each with its values and
+    # the entries to write.
+    loaded = Tuple{Matrix{Float64}, Matrix{Float64}, BitMatrix}[]
+    _push_bus_voltage!(loaded, bus_axes, get_bus_angles(data), _seeds_angle.(bus_type),
         _island_reference_rows(data), VOLTAGE_ANGLE_ENTRIES, outputs_model, reader,
         model_name, data, sys, execution)
     # The recorded buses are marked scheduled below only when their magnitudes are written here.
     targets = Int[]
     if has_output(PowerFlowVoltageMagnitude, data)
         targets = _recorded_buses(data)
-        _push_bus_magnitude!(voltages, bus_axes, targets, outputs_model, reader, model_name,
+        _push_bus_magnitude!(loaded, bus_axes, targets, outputs_model, reader, model_name,
             data, sys, execution)
     end
     lcc_states = _read_lcc_states(outputs_model, reader, model_name, data, execution)
-    injections =
-        _read_generator_injections(listed, reader, model_name, data, sys, execution)
+    append!(loaded,
+        _read_generator_injections(listed, reader, model_name, data, sys, execution))
 
     reset_nan_voltages!(data)
-    for (dest, buffer, writes) in voltages
-        for i in eachindex(dest, buffer, writes)
-            if writes[i]
-                dest[i] = buffer[i]
-            end
-        end
+    for (dest, buffer, writes) in loaded
+        dest[writes] .= buffer[writes]
     end
     for (dest, buffer) in lcc_states
         copyto!(dest, buffer)
     end
-    for (dest, buffer, writes) in injections
-        dest[writes] .= buffer[writes]
-    end
     for bus in targets
         mark_scheduled!(data, bus)
     end
-    if !isempty(voltages) || !isempty(lcc_states) || !isempty(injections)
+    if !isempty(loaded) || !isempty(lcc_states)
         fill!(get_converged(data), false)
         fill!(get_iterations(data), 0)
     end

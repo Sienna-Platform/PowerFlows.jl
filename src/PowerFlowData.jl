@@ -113,10 +113,6 @@ the respective type of power flow evaluations.
         VSC lines at each bus. DC formulations hold these lines as fixed injections. It is zero
         for AC data, whose solve models them; an AC solve throws when it is not.
         The solve reads the sum of both arrays through [`get_bus_total_hvdc_power`](@ref).
-- `bus_converter_active_power::Matrix{Float64}`:
-        "(b, t)" matrix containing the part of `bus_active_power_injections` that comes from
-        InterconnectingConverters. It is zero when the model does not count converters as
-        injections.
 - `bus_phase_shift_injections::Vector{Float64}`:
         length-`b` vector of DC phase-shifter injections (`+b·α` at the from bus, `−b·α`
         at the to bus of each shifted arc); time-invariant, zero on α-free systems.
@@ -169,7 +165,6 @@ struct PowerFlowData{
     generic_hvdc_flows::Dict{Tuple{Int, Int}, Tuple{Float64, Float64}}
     bus_generic_hvdc_power::Matrix{Float64}
     bus_lcc_vsc_power::Matrix{Float64}
-    bus_converter_active_power::Matrix{Float64}
     # DC phase-shifter terms (time-invariant: α is a stored circuit angle, not a per-step
     # control variable). `+b·α` at the from bus / `−b·α` at the to bus of each shifted arc;
     # zero on α-free systems. See `_populate_phase_shift_terms!`.
@@ -278,7 +273,6 @@ get_bus_reactive_power_constant_impedance_withdrawals(pfd::PowerFlowData) =
 get_bus_reactive_power_bounds(pfd::PowerFlowData) = pfd.bus_reactive_power_bounds
 get_bus_generic_hvdc_power(pfd::PowerFlowData) = pfd.bus_generic_hvdc_power
 get_bus_lcc_vsc_power(pfd::PowerFlowData) = pfd.bus_lcc_vsc_power
-get_bus_converter_active_power(pfd::PowerFlowData) = pfd.bus_converter_active_power
 get_bus_phase_shift_injections(pfd::PowerFlowData) = pfd.bus_phase_shift_injections
 get_arc_phase_shift_flow_offsets(pfd::PowerFlowData) = pfd.arc_phase_shift_flow_offsets
 get_generic_hvdc_flows(pfd::PowerFlowData) = pfd.generic_hvdc_flows
@@ -539,7 +533,6 @@ function PowerFlowData(
         Dict{Tuple{Int, Int}, Tuple{Float64, Float64}}(), # generic_hvdc_flows
         zeros(n_buses, n_time_steps), # bus_generic_hvdc_power
         zeros(n_buses, n_time_steps), # bus_lcc_vsc_power
-        zeros(n_buses, n_time_steps), # bus_converter_active_power
         zeros(n_buses), # bus_phase_shift_injections
         zeros(n_arcs), # arc_phase_shift_flow_offsets
         time_step_map,
@@ -667,7 +660,6 @@ end
 
 function clear_injection_data!(pfd::PowerFlowData)
     pfd.bus_active_power_injections .= 0.0
-    pfd.bus_converter_active_power .= 0.0
     pfd.bus_reactive_power_injections .= 0.0
     pfd.bus_active_power_withdrawals .= 0.0
     pfd.bus_active_power_constant_current_withdrawals .= 0.0

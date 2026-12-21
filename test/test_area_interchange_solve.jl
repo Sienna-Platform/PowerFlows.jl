@@ -782,14 +782,6 @@ function _written_active_power(data::PowerFlowData, sys::PSY.System, name::Strin
     return values[findfirst(==(name), labels), 1]
 end
 
-# The active power that `row` must generate for the solved voltages of `data`: its injection
-# into the network by the Ybus, plus its withdrawals. It reads no area interchange result.
-function _generation_from_voltages(data::PowerFlowData, row::Int)
-    V = PF.get_bus_magnitude(data)[:, 1] .* exp.(1im .* PF.get_bus_angles(data)[:, 1])
-    S = V .* conj(data.power_network_matrix.data * V)
-    return real(S[row]) + PF.get_bus_active_power_total_withdrawals(data, row, 1)
-end
-
 @testset "an area slack machine writes its setpoint, plus ΔP_a where its area is enforced" begin
     setpoint = 0.2
     @testset "without area interchange" begin
@@ -816,7 +808,7 @@ end
         @test abs(delta_p) > 0.1
         written = _written_active_power(data, sys, "Bus6")
         @test isapprox(written, setpoint + delta_p; atol = 1e-9)
-        @test isapprox(written, _generation_from_voltages(data, row); atol = 1e-6)
+        @test isapprox(written, _generation_from_voltages(data, row, 1); atol = 1e-6)
     end
 end
 

@@ -326,25 +326,29 @@ function _add_simple_source!(
 end
 
 """
-    _add_simple_thermal_standard!(sys::System, bus::ACBus, active_power::Number=0.0, reactive_power::Number=0.0)
+    _add_simple_thermal_standard!(sys::System, bus::ACBus, active_power, reactive_power; name, p_max = 1.0, reactive_power_limits = (min = -1.0, max = 1.0))
     Simplified function to create and add a thermal standard generator to the system with the given parameters.
+    A setpoint of `nothing` is a null setpoint.
 """
 function _add_simple_thermal_standard!(
     sys::System,
     bus::ACBus,
-    active_power::Number,
-    reactive_power::Number,
+    active_power::Union{Nothing, Float64},
+    reactive_power::Union{Nothing, Float64};
+    name::String = _check_name(sys, "thermal_standard_$(get_number(bus))", ThermalStandard),
+    p_max::Float64 = 1.0,
+    reactive_power_limits = (min = -1.0, max = 1.0),
 )
     gen = ThermalStandard(;
-        name = _check_name(sys, "thermal_standard_$(get_number(bus))", ThermalStandard),
+        name = name,
         available = true,
         status = OperationalStates.ONLINE,
         bus = bus,
-        active_power_setpoint = Float64(active_power),
-        reactive_power_setpoint = Float64(reactive_power),
+        active_power_setpoint = active_power,
+        reactive_power_setpoint = reactive_power,
         rating = 1.0,
-        active_power_limits = (min = 0, max = 1),
-        reactive_power_limits = (min = -1, max = 1),
+        active_power_limits = (min = 0.0, max = p_max),
+        reactive_power_limits = reactive_power_limits,
         ramp_limits = nothing,
         operation_cost = ThermalGenerationCost(nothing),
         base_power = 100.0,
@@ -357,6 +361,120 @@ function _add_simple_thermal_standard!(
     )
     add_component!(sys, gen)
     return gen
+end
+
+"""
+    _add_simple_condenser!(sys::System, bus::ACBus, reactive_power::Float64; reactive_power_limits = (min = -0.5, max = 0.5))
+    Simplified function to create and add a synchronous condenser to the system with the given parameters.
+"""
+function _add_simple_condenser!(
+    sys::System,
+    bus::ACBus,
+    reactive_power::Float64;
+    reactive_power_limits = (min = -0.5, max = 0.5),
+)
+    condenser = SynchronousCondenser(;
+        name = _check_name(sys, "condenser_$(get_number(bus))", SynchronousCondenser),
+        available = true,
+        bus = bus,
+        reactive_power_setpoint = reactive_power,
+        rating = 1.0,
+        reactive_power_limits = reactive_power_limits,
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    add_component!(sys, condenser)
+    return condenser
+end
+
+"""
+    _add_simple_renewable_non_dispatch!(sys::System, bus::ACBus, active_power, reactive_power)
+    Simplified function to create and add a RenewableNonDispatch to the system with the given parameters.
+    A setpoint of `nothing` is a null setpoint.
+"""
+function _add_simple_renewable_non_dispatch!(
+    sys::System,
+    bus::ACBus,
+    active_power::Union{Nothing, Float64},
+    reactive_power::Union{Nothing, Float64},
+)
+    renewable = RenewableNonDispatch(;
+        name = _check_name(sys, "re_$(get_number(bus))", RenewableNonDispatch),
+        available = true,
+        bus = bus,
+        active_power_setpoint = active_power,
+        reactive_power_setpoint = reactive_power,
+        rating = 1.0,
+        prime_mover_type = PrimeMovers.WT,
+        power_factor_setpoint = 1.0,
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    add_component!(sys, renewable)
+    return renewable
+end
+
+"""Fix the reactive power of `gen` at `q`: both reactive power limits and the setpoint."""
+function _fix_reactive_power!(gen::StaticInjection, q::Float64)
+    set_reactive_power_limits!(gen, (min = q * u"SU", max = q * u"SU"))
+    set_reactive_power_setpoint!(gen, q * u"SU")
+    return gen
+end
+
+"""The message of the `ArgumentError` that `f` throws, or "" when it throws none."""
+function _argument_error_message(f::Function)
+    try
+        f()
+    catch e
+        e isa ArgumentError || rethrow()
+        return sprint(showerror, e)
+    end
+    return ""
+end
+
+"""The active power that row `row` of `data` generates at time step `t` for its solved
+voltages: its injection into the network by the Ybus, plus its withdrawals."""
+function _generation_from_voltages(data::PowerFlowData, row::Int, t::Int)
+    V = PF.get_bus_magnitude(data)[:, t] .* cis.(PF.get_bus_angles(data)[:, t])
+    Y = ComplexF64.(PNM.get_data(PF.get_power_network_matrix(data)))
+    return real(V[row] * conj((Y * V)[row])) +
+           PF.get_bus_active_power_total_withdrawals(data, row, t)
+end
+
+"""The degree-two network reduction that keeps the buses of reactive power injectors."""
+_degree_two() = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
+    reduce_reactive_power_injectors = false,
+)]
+
+"""Power flow data of `pf` on `sys` whose second time step has 10% more withdrawal."""
+function _two_step_data(pf, sys::System)
+    data = PowerFlowData(pf, sys)
+    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.1
+    PF.get_bus_reactive_power_withdrawals(data)[:, 2] .*= 1.1
+    return data
+end
+
+"""`_two_step_data`, solved."""
+function _solved_two_step_data(pf, sys::System)
+    data = _two_step_data(pf, sys)
+    solve_power_flow!(data)
+    @test all(PF.get_converged(data))
+    return data
+end
+
+"""Power flow data of `pf` on `sys` whose last time step has ten times the withdrawal, so that
+its AC solve fails and logs the failure."""
+function _divergent_step_data(pf, sys::System)
+    data = PowerFlowData(pf, sys)
+    PF.get_bus_active_power_withdrawals(data)[:, end] .*= 10.0
+    PF.get_bus_reactive_power_withdrawals(data)[:, end] .*= 10.0
+    @test_logs(
+        (:error, r"did not converge in"),
+        match_mode = :any,
+        min_level = Logging.Error,
+        solve_power_flow!(data)
+    )
+    return data
 end
 
 """

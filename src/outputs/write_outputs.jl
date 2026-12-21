@@ -200,48 +200,27 @@ end
     write_outputs(dir, data, sys, initial_timestamp, resolution)
 
 Write the solved `data` as an outputs artifact in `dir`: `outputs.json`, `outputs.h5`, and the
-bundle of `sys`. The artifact has one model `"model"` of type `"power_flow"`. It holds the bus
-voltages, the branch flows per concrete branch type, the loss and voltage stability factors when
-`data` holds them, the LCC taps and thyristor angles of AC data with LCCs, the power of every
-available machine, the per-step `PowerFlowConverged` flag, and the `solver_stats` table. It
-holds no bus injection or withdrawal rows. Each dataset is named
-`<entry type>__<component type>`, and `PowerFlowConverged` by its entry type. The branch entries
-of a `ThreeWindingTransformer` are one dataset with a `winding` axis after the transformer axis,
-one slice per circuit. A slice of an unavailable circuit is zero. Power values are on the system
-base. The model settings name the formulation and the solver, and for AC data the tolerance and
-the iteration cap.
+bundle of `sys`. The artifact has one model `"model"` of type `"power_flow"` with the bus
+voltages, the branch flows, the loss and voltage stability factors when `data` holds them, the
+LCC state of AC data, the machine rows of [`generator_output_rows`](@ref), the per-step
+`PowerFlowConverged` flag, and the `solver_stats` table. Values are written as stored: system
+base (SU), component base (CU), and radians. A time step whose AC solve failed writes the NaN
+that the solve left in the voltages, the injections and the flows, and the last LCC state. Data
+that was never solved writes the System state with `PowerFlowConverged` false. The call does
+not write to `sys`. Return `dir`.
 
-The machine entries `PowerFlowGeneratorReactivePower` (QG) and `PowerFlowGeneratorActivePower`
-(PG) hold the rows of [`generator_output_rows`](@ref), per unit on the system base, with one
-dataset per machine type. Each dataset has its own component axis,
-`<machine type>__reactive_power` or `<machine type>__active_power`, with the machine names
-sorted, as the file parser writes them. Both entries list the same machines: the solved share
-of a machine where its power is a state of the solve, and its setpoint elsewhere. A bus that a
-Q-limit check switched from PV to PQ keeps its machines in QG with the clamped Q, and the
-artifact does not record the switch. DC data writes PG only. Throw an `ArgumentError` when the
-injections of `data` are not those of the data build from `sys` at a row where they are
-setpoints, as when a caller set them after the build. The call does not write to `sys`.
-
-Without `initial_timestamp` and `resolution`, the time axis is the label axis `"time_step"`
-with the time step names of `data`. PowerAnalytics cannot read that form yet. With them, the
-time axis is a `TimeAxis`. `resolution` is a `Dates.FixedPeriod`; calendar periods (`Month`,
+Without `initial_timestamp` and `resolution`, the time axis is the label axis `"time_step"` with
+the time step names of `data`; PowerAnalytics cannot read that form yet. With them, the time
+axis is a `TimeAxis`, and `resolution` is a `Dates.FixedPeriod`: calendar periods (`Month`,
 `Year`) are not supported.
 
-The call writes values as stored: system base (SU), component base (CU), and radians. A step that
-did not converge has `PowerFlowConverged` false. A non-converged AC solve sets the bus voltages,
-the angles, the injections and the branch flows computed from them to NaN, so the step writes
-NaN in the PG and QG of every machine. The LCC state keeps its last values. Data that was never
-solved writes the System state with `PowerFlowConverged` false. `load_outputs!` refuses
-unconverged steps unless `allow_unconverged = true`, and errors on a NaN value that it takes.
-DC data has no reactive power and no voltage magnitude outputs.
+See [Power Flow Overview for Developers](@ref) for the datasets and
+[Setpoints and the Outputs Artifact](@ref) for the machine rows.
 
-A branch that a network reduction (radial, Ward, and others) removed has no row on its axis,
-because the solved data does not hold its flow. Throw an `ArgumentError` when `dir` already holds
-an artifact or the bundle directory of `sys`. Throw an error when a reduction removed an available
-circuit of a three-winding transformer and another circuit of the same transformer kept its row,
-because the missing circuit then needs a value and zero would be false. The row of a controlled
-transformer circuit comes from its solved tap ratio or phase shift, not from the PSY component.
-Return `dir`.
+Throw an `ArgumentError` when `dir` already holds an artifact or the bundle directory of `sys`,
+and when the injections of `data` differ from those of the data build from `sys` at a row where
+the machine rows hold setpoints. Throw an error when a network reduction removed an available
+circuit of a three-winding transformer and another circuit of it kept its row.
 """
 function write_outputs(dir::AbstractString, data::PowerFlowData, sys::PSY.System)
     return _write_outputs(dir, data, sys, time_axis(data))

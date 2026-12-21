@@ -1,31 +1,14 @@
 _value_or_zero(::Nothing) = 0.0
 _value_or_zero(value::Float64) = value
 
-"""
-Whether `device` has a reactive power setpoint. A null setpoint means the source gave none.
-"""
+# A null setpoint means the source gave none. The data build starts it at 0.0 where the power is
+# a state of the solve, and `_check_null_setpoints` rejects it where the power is a target.
 _has_reactive_setpoint(device::PSY.StaticInjection) =
     !isnothing(PSY.get_reactive_power_setpoint(device, u"SU"))
-
-"""
-The reactive power setpoint of `device` in `units`, or 0.0 when it is null. Q is a state of
-the solve at a PV or REF bus, so a device without a setpoint starts there at zero. At a PQ bus
-Q is a target, and the data build rejects a null setpoint (see `_check_null_setpoints`).
-"""
 _reactive_start(device::PSY.StaticInjection, units = u"SU") =
     _value_or_zero(PSY.get_reactive_power_setpoint(device, units))
-
-"""
-Whether `device` has an active power setpoint. A null setpoint means the source gave none.
-"""
 _has_active_setpoint(device::PSY.StaticInjection) =
     !isnothing(PSY.get_active_power_setpoint(device, u"SU"))
-
-"""
-The active power setpoint of `device` in `units`, or 0.0 when it is null. P is a state of the
-solve at a REF bus, so a device without a setpoint starts there at zero. At any other bus P is
-a target, and the data build rejects a null setpoint (see `_check_null_setpoints`).
-"""
 _active_start(device::PSY.StaticInjection, units = u"SU") =
     _value_or_zero(PSY.get_active_power_setpoint(device, units))
 
@@ -47,9 +30,8 @@ _converter_power_order(::PSY.InterconnectingConverter, order::Float64) = order
 function _converter_power_order(ic::PSY.InterconnectingConverter, ::Nothing)
     throw(
         ArgumentError(
-            "InterconnectingConverter $(PSY.get_name(ic)) at " *
-            "$(_bus_label(PSY.get_bus(ic))) has dc_control $(PSY.get_dc_control(ic)) and " *
-            "no `dc_power_setpoint`. The power flow does not model the DC network, so the " *
+            "$(_device_at_bus(ic)) has dc_control $(PSY.get_dc_control(ic)) and no " *
+            "`dc_power_setpoint`. The power flow does not model the DC network, so the " *
             "converter power is an input: expected a `DC_POWER` converter with a " *
             "`dc_power_setpoint`, or a power flow that models the DC network.",
         ),

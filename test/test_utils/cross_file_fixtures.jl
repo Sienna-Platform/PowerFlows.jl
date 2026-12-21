@@ -106,23 +106,6 @@ end
 # --- jacobian (test_jacobian, test_rectangular_ci_jacobian, test_mixed_cpb_power_flow,
 # test_rectangular_ci_power_flow) ---
 
-# The System stores no solved state, so a "start at the polar solution" test copies it from a polar `PowerFlowData` into a fresh one.
-function _start_at_solution!(data::PF.PowerFlowData, solved::PF.PowerFlowData)
-    data.bus_magnitude .= solved.bus_magnitude
-    data.bus_angles .= solved.bus_angles
-    data.bus_active_power_injections .= solved.bus_active_power_injections
-    data.bus_reactive_power_injections .= solved.bus_reactive_power_injections
-    for side in (:rectifier, :inverter)
-        c = getfield(data.lcc, side)
-        s = getfield(solved.lcc, side)
-        c.tap .= s.tap
-        c.thyristor_angle .= s.thyristor_angle
-        c.phi .= s.phi
-    end
-    data.lcc.i_dc .= solved.lcc.i_dc
-    return data
-end
-
 """Set the LCC firing-angle start values of `data`. The System stores no firing angles, so
 the data starts at the middle of each limit band."""
 function _set_lcc_start_angles!(
@@ -737,3 +720,34 @@ end
 
 _injection_arrays(data) =
     (PF.get_bus_active_power_injections(data), PF.get_bus_reactive_power_injections(data))
+
+# --- PowerFlowFileParser artifacts (test_outputs_load_pffp, test_outputs_roundtrip_pffp) ---
+
+# The system base that the case file declares, read as text: `mpc.baseMVA` of a Matpower case,
+# SBASE (the second field of the first line) of a PSS/E case.
+function _file_base_power(case::AbstractString)
+    if endswith(case, ".m")
+        for line in eachline(case)
+            m = match(r"^\s*mpc\.baseMVA\s*=\s*([0-9.eE+-]+)\s*;", line)
+            if !isnothing(m)
+                return parse(Float64, m.captures[1])
+            end
+        end
+        error("No baseMVA in $case")
+    end
+    return parse(Float64, strip(split(first(eachline(case)), ',')[2]))
+end
+
+# The System is built on the base of the case file, not on the base of the artifact, so that
+# the base power check of the load still guards the base that the parser writes.
+function _write_case(case::AbstractString)
+    dir = joinpath(mktempdir(), "artifact")
+    PFP.write_power_flow_case(dir, case)
+    reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
+    model = only(IS.get_models(IS.get_document(reader)))
+    sys = PSY.from_file(
+        joinpath(dir, IS.system_bundle_dirname(IS.get_source_data_uuid(model)));
+        base_power = _file_base_power(case),
+    )
+    return (dir, sys)
+end

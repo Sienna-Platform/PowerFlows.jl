@@ -96,32 +96,18 @@ _reactive_power_is_state(bus_type::PSY.ACBusTypes.Value) =
 _bus_label(name::String, number::Int) = "bus $name (number $number)"
 _bus_label(bus::PSY.ACBus) = _bus_label(PSY.get_name(bus), PSY.get_number(bus))
 
+_device_at_bus(device::PSY.StaticInjection) =
+    "$(nameof(typeof(device))) $(PSY.get_name(device)) at $(_bus_label(PSY.get_bus(device)))"
+
 function _null_setpoint_error(
     device::PSY.StaticInjection,
     bus_type::PSY.ACBusTypes.Value,
     field::String,
-    quantity::String,
+    reason::String,
 )
     return ArgumentError(
-        "$(nameof(typeof(device))) $(PSY.get_name(device)) at " *
-        "$(_bus_label(PSY.get_bus(device))), which the power flow types as $(bus_type), " *
-        "has no `$field`. $quantity is a target of the power flow at a $(bus_type) bus: " *
-        "set `$field`.",
-    )
-end
-
-function _unlisted_null_setpoint_error(
-    device::PSY.StaticInjection,
-    bus_type::PSY.ACBusTypes.Value,
-    field::String,
-    quantity::String,
-)
-    return ArgumentError(
-        "$(nameof(typeof(device))) $(PSY.get_name(device)) at " *
-        "$(_bus_label(PSY.get_bus(device))), which the power flow types as $(bus_type), " *
-        "has no `$field`. $quantity is a state of the power flow at a $(bus_type) bus, " *
-        "and a null `$field` there is allowed only for a Generator, Storage, Source or " *
-        "SynchronousCondenser: set `$field`.",
+        "$(_device_at_bus(device)), which the power flow types as $(bus_type), has no " *
+        "`$field`. $reason: set `$field`.",
     )
 end
 
@@ -158,29 +144,16 @@ function _check_null_setpoint_devices(
         bus_ix = _get_bus_ix(
             bus_lookup, reverse_bus_search_map, PSY.get_number(PSY.get_bus(device)))
         bt = bus_type[bus_ix]
-        is_state(bt) || throw(_null_setpoint_error(device, bt, field, quantity))
-        _is_listed_machine(device) ||
-            throw(_unlisted_null_setpoint_error(device, bt, field, quantity))
-    end
-    return
-end
-
-# The InterconnectingConverter power that `_get_injections!` adds to the active injections.
-function _get_converter_injections!(
-    pf::PowerFlowEvaluationModel,
-    converter_active_power::Vector{Float64},
-    bus_lookup::Dict{Int, Int},
-    reverse_bus_search_map::Dict{Int, Int},
-    removed_buses::Set{Int},
-    sys::PSY.System,
-)
-    for ic in PSY.get_available_components(PSY.InterconnectingConverter, sys)
-        bus_number = PSY.get_number(PSY.get_bus(ic))
-        if bus_number in removed_buses || !_contributes_active_power(pf, ic)
-            continue
-        end
-        bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_number)
-        converter_active_power[bus_ix] += _active_start(ic)
+        is_state(bt) || throw(
+            _null_setpoint_error(device, bt, field,
+                "$quantity is a target of the power flow at a $(bt) bus"),
+        )
+        _is_listed_machine(device) || throw(
+            _null_setpoint_error(device, bt, field,
+                "$quantity is a state of the power flow at a $(bt) bus, and a null " *
+                "`$field` there is allowed only for a Generator, Storage, Source or " *
+                "SynchronousCondenser"),
+        )
     end
     return
 end
@@ -201,14 +174,13 @@ end
 # Headroom is measured from the setpoint, so a machine without one cannot be weighted.
 function _headroom_setpoint(source::PSY.StaticInjection)
     _has_active_setpoint(source) && return _active_start(source)
-    bus = PSY.get_bus(source)
     throw(
         ArgumentError(
-            "$(nameof(typeof(source))) $(PSY.get_name(source)) at $(_bus_label(bus)), a " *
-            "$(PSY.get_bustype(bus)) bus, has no `active_power_setpoint`, which headroom " *
-            "distributed slack needs: it weights each machine at a REF, PV or SLACK bus by " *
-            "its active power limit less its `active_power_setpoint`. Set " *
-            "`active_power_setpoint`, or use slack participation factors.",
+            "$(_device_at_bus(source)), a $(PSY.get_bustype(PSY.get_bus(source))) bus, " *
+            "has no `active_power_setpoint`, which headroom distributed slack needs: it " *
+            "weights each machine at a REF, PV or SLACK bus by its active power limit less " *
+            "its `active_power_setpoint`. Set `active_power_setpoint`, or use slack " *
+            "participation factors.",
         ),
     )
 end
@@ -505,9 +477,6 @@ end
 _voltage_or_flat(vm::Float64) = vm
 _voltage_or_flat(::Nothing) = 1.0
 
-_magnitude_is_target(bus_type::PSY.ACBusTypes.Value) =
-    bus_type == PSY.ACBusTypes.PV || bus_type == PSY.ACBusTypes.REF
-
 _record_unscheduled!(
     ::Dict{Int, Vector{Tuple{DataType, String}}},
     ::Int,
@@ -521,7 +490,7 @@ function _record_unscheduled!(
     bus_type::PSY.ACBusTypes.Value,
     ::Nothing,
 )
-    if _magnitude_is_target(bus_type)
+    if _reactive_power_is_state(bus_type)
         unscheduled_buses[bus_no] = Tuple{DataType, String}[]
     end
     return
@@ -660,7 +629,7 @@ _scheduled_magnitude(::PSY.ACBusTypes.Value, vm::Float64, ::Nothing) = vm
 function _scheduled_magnitude(
     bus_type::PSY.ACBusTypes.Value, vm::Float64, vset::Float64,
 )
-    if _magnitude_is_target(bus_type)
+    if _reactive_power_is_state(bus_type)
         return vset
     end
     return vm

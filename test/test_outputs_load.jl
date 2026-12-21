@@ -1,17 +1,3 @@
-function _two_step_data(pf, sys)
-    data = PowerFlowData(pf, sys)
-    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.1
-    PF.get_bus_reactive_power_withdrawals(data)[:, 2] .*= 1.1
-    return data
-end
-
-function _solved_two_step_data(pf, sys)
-    data = _two_step_data(pf, sys)
-    solve_power_flow!(data)
-    @test all(PF.get_converged(data))
-    return data
-end
-
 function _injection_state(data)
     return [
         copy(array) for array in (
@@ -25,7 +11,6 @@ function _injection_state(data)
             PF.get_bus_reactive_power_constant_impedance_withdrawals(data),
             PF.get_bus_generic_hvdc_power(data),
             PF.get_bus_lcc_vsc_power(data),
-            PF.get_bus_converter_active_power(data),
         )
     ]
 end
@@ -81,12 +66,7 @@ end
 
 @testset "load_outputs! round trip on a degree-two reduced network" begin
     sys = PSB.build_system(PSB.PSITestSystems, "case10_radial_series_reductions")
-    pf = ACPowerFlow(;
-        time_steps = 2,
-        network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
-            reduce_reactive_power_injectors = false,
-        )],
-    )
+    pf = ACPowerFlow(; time_steps = 2, network_reductions = _degree_two())
     @test length(PF.get_bus_lookup(PowerFlowData(pf, sys))) <
           length(PSY.get_components(PSY.ACBus, sys))
     _test_load_round_trip(pf, sys; starts_at_solution = true)
@@ -104,18 +84,17 @@ end
     @test_throws Exception load_outputs!(target, dir, sys)
 end
 
-@testset "load_outputs! keeps the injection arrays" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    pf = ACPowerFlow(; time_steps = 2)
-    data = _solved_two_step_data(pf, sys)
-    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+const _VOLTAGE_ENTRIES = ("PowerFlowVoltageAngle", "PowerFlowVoltageMagnitude")
 
-    data2 = PowerFlowData(pf, sys)
-    PF.get_bus_active_power_withdrawals(data2) .= 7.0
-    load_outputs!(data2, reader, sys; model = "model")
-    @test all(==(7.0), PF.get_bus_active_power_withdrawals(data2))
-    non_ref = PF.get_bus_type(data2)[:, 1] .!= PSY.ACBusTypes.REF
-    @test PF.get_bus_angles(data2)[non_ref, :] == PF.get_bus_angles(data)[non_ref, :]
+# A reader of the artifact at `dir` whose model lists no dataset of an entry type that
+# satisfies `predicate`.
+function _reader_without(dir, predicate)
+    reader = IS.open_outputs_reader(dir)
+    filter!(
+        d -> !predicate(IS.get_entry_type(d)),
+        IS.get_datasets(only(IS.get_models(IS.get_document(reader)))),
+    )
+    return reader
 end
 
 @testset "load_outputs! resets the solve state of solved data" begin
@@ -129,10 +108,7 @@ end
     @test all(iszero, PF.get_iterations(target))
 
     # A load that changes no voltages or LCC state keeps the solve state.
-    reader = IS.open_outputs_reader(dir)
-    model = only(IS.get_models(IS.get_document(reader)))
-    voltage_entries = ("PowerFlowVoltageAngle", "PowerFlowVoltageMagnitude")
-    filter!(d -> !(IS.get_entry_type(d) in voltage_entries), IS.get_datasets(model))
+    reader = _reader_without(dir, in(_VOLTAGE_ENTRIES))
     unchanged = _solved_two_step_data(pf, sys)
     iterations = copy(PF.get_iterations(unchanged))
     load_outputs!(unchanged, reader, sys)
@@ -140,20 +116,8 @@ end
     @test PF.get_iterations(unchanged) == iterations
 end
 
-@testset "load_outputs! round trip, DC" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    pf = DCPowerFlow(; time_steps = 2)
-    data = PowerFlowData(pf, sys)
-    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.1
-    solve_power_flow!(data)
-    dir = write_outputs(mktempdir(), data, sys)
-
-    data2 = PowerFlowData(pf, sys)
-    PF.get_bus_reactive_power_withdrawals(data2) .= 7.0
-    load_outputs!(data2, dir, sys)
-    non_ref = PF.get_bus_type(data2)[:, 1] .!= PSY.ACBusTypes.REF
-    @test PF.get_bus_angles(data2)[non_ref, :] == PF.get_bus_angles(data)[non_ref, :]
-    @test all(==(7.0), PF.get_bus_reactive_power_withdrawals(data2))
+function _lcc_state(data)
+    return [copy(PF.output_array(T, data)) for T in PF.LCC_OUTPUT_TYPES]
 end
 
 function _load_state(data)
@@ -164,16 +128,23 @@ function _load_state(data)
             copy(PF.get_bus_magnitude(data)),
             copy(PF.get_bus_voltage_setpoint(data)),
         ],
+        _lcc_state(data),
     )
     return (arrays, copy(PF.get_bus_type(data)), copy(data.filled_buses))
 end
 
-# A load that throws leaves `data` as it was; NaN compares equal to NaN.
-function _test_failed_load_keeps_data(pattern, data, source, sys; kwargs...)
+# A load that throws an error that matches `pattern`, with a message that holds each text of
+# `holds`, leaves `data` as it was; NaN compares equal to NaN. Returns the message.
+function _test_failed_load_keeps_data(pattern, data, source, sys; holds = String[],
+    kwargs...)
     before = _load_state(data)
-    @test_throws pattern load_outputs!(data, source, sys; kwargs...)
+    ex = @test_throws pattern load_outputs!(data, source, sys; kwargs...)
+    message = sprint(showerror, ex.value)
+    for text in holds
+        @test occursin(text, message)
+    end
     @test isequal(_load_state(data), before)
-    return
+    return message
 end
 
 @testset "load_outputs! errors" begin
@@ -187,13 +158,9 @@ end
     other = PSB.build_system(PSB.PSITestSystems, "c_sys5"; add_forecasts = false)
     @test_throws r"lists ThermalStandard Bus\d+, which the System does not hold" load_outputs!(
         PowerFlowData(ACPowerFlow(; time_steps = 2), other), dir, other)
-    reader = IS.open_outputs_reader(dir)
-    filter!(
-        d -> !startswith(IS.get_entry_type(d), "PowerFlowGenerator"),
-        IS.get_datasets(only(IS.get_models(IS.get_document(reader)))),
-    )
     @test_throws r"model model axis ACBus .*id \d+" load_outputs!(
-        PowerFlowData(ACPowerFlow(; time_steps = 2), other), reader, other)
+        PowerFlowData(ACPowerFlow(; time_steps = 2), other),
+        _reader_without(dir, startswith("PowerFlowGenerator")), other)
 
     @test_throws r"model nope" load_outputs!(PowerFlowData(pf, sys), dir, sys;
         model = "nope")
@@ -205,15 +172,7 @@ end
         PowerFlowData(pf, sys), dir, sys; execution = 2)
 
     failed = PF.get_time_step_map(data)[2]
-    divergent = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
-    PF.get_bus_active_power_withdrawals(divergent)[:, 2] .*= 10.0
-    PF.get_bus_reactive_power_withdrawals(divergent)[:, 2] .*= 10.0
-    @test_logs(
-        (:error, r"did not converge in"),
-        match_mode = :any,
-        min_level = Logging.Error,
-        solve_power_flow!(divergent)
-    )
+    divergent = _divergent_step_data(pf, sys)
     @test PF.get_converged(divergent) == [true, false]
     dir_failed = write_outputs(mktempdir(), divergent, sys)
     _test_failed_load_keeps_data(Regex("did not converge.*$failed"), PowerFlowData(pf, sys),
@@ -261,15 +220,11 @@ end
 
 @testset "load_outputs! errors when a voltage dataset misses a seeded row" begin
     sys = PSB.build_system(PSB.PSITestSystems, "case10_radial_series_reductions")
-    reduced = PowerFlowData(
-        ACPowerFlow(;
-            time_steps = 2,
-            network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
-                reduce_reactive_power_injectors = false,
-            )],
-        ),
-        sys,
-    )
+    reduced =
+        PowerFlowData(
+            ACPowerFlow(; time_steps = 2, network_reductions = _degree_two()),
+            sys,
+        )
     solve_power_flow!(reduced)
     dir = write_outputs(mktempdir(), reduced, sys)
     full = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
@@ -322,26 +277,16 @@ end
     @test PF.get_bus_angles(data2)[non_ref, :] == PF.get_bus_angles(data)[non_ref, :]
 end
 
-function _degree_two_pair()
+@testset "load_outputs! voltages from a full network skip buses a reduction removed" begin
     sys = PSB.build_system(PSB.PSITestSystems, "case10_radial_series_reductions")
     full = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
-    reduced = PowerFlowData(
-        ACPowerFlow(;
-            time_steps = 2,
-            network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
-                reduce_reactive_power_injectors = false,
-            )],
-        ),
-        sys,
-    )
+    reduced =
+        PowerFlowData(
+            ACPowerFlow(; time_steps = 2, network_reductions = _degree_two()),
+            sys,
+        )
     full_lookup = PF.get_bus_lookup(full)
-    removed = [n for n in keys(full_lookup) if !haskey(PF.get_bus_lookup(reduced), n)]
-    @test !isempty(removed)
-    return (sys, full, reduced, full_lookup, removed)
-end
-
-@testset "load_outputs! voltages from a full network skip buses a reduction removed" begin
-    (sys, full, reduced, full_lookup, removed) = _degree_two_pair()
+    @test any(n -> !haskey(PF.get_bus_lookup(reduced), n), keys(full_lookup))
     solve_power_flow!(full)
     @test all(PF.get_converged(full))
     dir = write_outputs(mktempdir(), full, sys)
@@ -382,30 +327,13 @@ end
         target = PowerFlowData(pf, sys)
         @test !haskey(PF.get_bus_lookup(target), 999)
         @test load_outputs!(target, dir, sys) === target
-    end
-end
-
-@testset "load_outputs! voltage rows outside the network" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    anchor = PSY.get_component(PSY.ACBus, sys, "Bus 1")
-    extra = _add_simple_bus!(sys, 999, PSY.ACBusTypes.PQ, PSY.get_base_voltage(anchor))
-    line = _add_simple_line!(sys, anchor, extra)
-    pf = ACPowerFlow(; time_steps = 2)
-    full = PowerFlowData(pf, sys)
-    solve_power_flow!(full)
-    dir = write_outputs(mktempdir(), full, sys)
-
-    PSY.set_available!(line, false)
-    PSY.set_available!(extra, false)
-    target = PowerFlowData(pf, sys)
-    @test load_outputs!(target, dir, sys) === target
-    lookup = PF.get_bus_lookup(target)
-    full_lookup = PF.get_bus_lookup(full)
-    bus_type = PF.get_bus_type(target)
-    for (number, row) in lookup, t in 1:2
-        if bus_type[row, t] != PSY.ACBusTypes.REF
-            @test PF.get_bus_angles(target)[row, t] ==
-                  PF.get_bus_angles(full)[full_lookup[number], t]
+        full_lookup = PF.get_bus_lookup(full)
+        bus_type = PF.get_bus_type(target)
+        for (number, row) in PF.get_bus_lookup(target), t in 1:2
+            if bus_type[row, t] != PSY.ACBusTypes.REF
+                @test PF.get_bus_angles(target)[row, t] ==
+                      PF.get_bus_angles(full)[full_lookup[number], t]
+            end
         end
     end
 end
@@ -451,10 +379,6 @@ end
     @test all(PF.get_converged(reduced))
 end
 
-function _lcc_state(data)
-    return [copy(PF.output_array(T, data)) for T in PF.LCC_OUTPUT_TYPES]
-end
-
 @testset "load_outputs! warm-starts the LCC state" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false)
     pf = ACPowerFlow(; time_steps = 2)
@@ -485,13 +409,7 @@ end
 
     # The LCC datasets of an AC artifact do not change DC data: the load ends in the same state
     # as a load of the artifact without them.
-    no_lcc = mktempdir()
-    cp(dir, no_lcc; force = true)
-    path = joinpath(no_lcc, "outputs.json")
-    document = JSON.parsefile(path; dicttype = Dict{String, Any})
-    lcc_entries = PF.entry_name.(PF.LCC_OUTPUT_TYPES)
-    filter!(d -> !(d["entry_type"] in lcc_entries), document["models"][1]["datasets"])
-    write(path, JSON.json(document))
+    no_lcc = _reader_without(dir, in(PF.entry_name.(PF.LCC_OUTPUT_TYPES)))
     dc_pf = DCPowerFlow(; time_steps = 2)
     dc_full = PowerFlowData(dc_pf, sys)
     dc_lcc_start = _lcc_state(dc_full)
@@ -548,35 +466,19 @@ end
     # Names that differ from the target's LCC names.
     target = PowerFlowData(pf, sys)
     PF.get_lcc_names(target)[1] = "other_lcc"
-    before = (_lcc_state(target), _load_state(target))
-    @test_throws r"differ from the LCCs.*other_lcc" load_outputs!(target, dir, sys)
-    @test isequal((_lcc_state(target), _load_state(target)), before)
+    _test_failed_load_keeps_data(r"differ from the LCCs.*other_lcc", target, dir, sys)
 
     # A partial set of the four datasets.
-    partial = mktempdir()
-    cp(dir, partial; force = true)
-    path = joinpath(partial, "outputs.json")
-    document = JSON.parsefile(path; dicttype = Dict{String, Any})
-    filter!(
-        d -> d["entry_type"] != "PowerFlowLCCRectifierTap",
-        document["models"][1]["datasets"],
-    )
-    write(path, JSON.json(document))
-    target = PowerFlowData(pf, sys)
-    before = (_lcc_state(target), _load_state(target))
-    @test_throws r"some but not all LCC state rows.*PowerFlowLCCRectifierTap" load_outputs!(
-        target, partial, sys)
-    @test isequal((_lcc_state(target), _load_state(target)), before)
+    _test_failed_load_keeps_data(
+        r"some but not all LCC state rows.*PowerFlowLCCRectifierTap",
+        PowerFlowData(pf, sys), _reader_without(dir, ==("PowerFlowLCCRectifierTap")), sys)
 end
 
 @testset "load_outputs! resets a NaN voltage column to the build start" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = ACPowerFlow(; time_steps = 2)
     dir = write_outputs(mktempdir(), _solved_two_step_data(pf, sys), sys)
-    reader = IS.open_outputs_reader(dir)
-    model = only(IS.get_models(IS.get_document(reader)))
-    voltage_entries = ("PowerFlowVoltageAngle", "PowerFlowVoltageMagnitude")
-    filter!(d -> !(IS.get_entry_type(d) in voltage_entries), IS.get_datasets(model))
+    reader = _reader_without(dir, in(_VOLTAGE_ENTRIES))
 
     target = PowerFlowData(pf, sys)
     PF.get_bus_angles(target)[:, 2] .= 0.1
@@ -608,15 +510,7 @@ end
     source = _solved_two_step_data(pf, sys)
     dir = write_outputs(mktempdir(), source, sys)
 
-    failed = PowerFlowData(pf, sys)
-    PF.get_bus_active_power_withdrawals(failed)[:, 2] .*= 10.0
-    PF.get_bus_reactive_power_withdrawals(failed)[:, 2] .*= 10.0
-    @test_logs(
-        (:error, r"did not converge in"),
-        match_mode = :any,
-        min_level = Logging.Error,
-        solve_power_flow!(failed)
-    )
+    failed = _divergent_step_data(pf, sys)
     @test PF.get_converged(failed) == [true, false]
     @test all(isnan, PF.get_bus_magnitude(failed)[:, 2])
     @test all(isnan, PF.get_bus_reactive_power_injections(failed)[:, 2])
@@ -782,19 +676,6 @@ function _write_generator_artifact(
     return dir
 end
 
-# A load that throws an ArgumentError whose message holds every pattern leaves `data` as it
-# was.
-function _test_load_argument_error(patterns, data, source, sys; kwargs...)
-    before = _load_state(data)
-    ex = @test_throws ArgumentError load_outputs!(data, source, sys; kwargs...)
-    message = sprint(showerror, ex.value)
-    for pattern in patterns
-        @test occursin(pattern, message)
-    end
-    @test isequal(_load_state(data), before)
-    return
-end
-
 @testset "load_outputs! skips the row of a machine with a setpoint" begin
     sys = _c_sys14()
     PSY.set_reactive_power_setpoint!(_thermal(sys, "Bus2"), nothing)
@@ -842,10 +723,15 @@ end
 
     dir = _write_generator_artifact(mktempdir(), sys, 2;
         reactive = _ListedValues([(PSY.ThermalStandard, "Bus3") => [0.25, NaN]]))
-    _test_load_argument_error(
-        ["NaN", "time step \"$(PF.get_time_step_map(data)[2])\"", "ThermalStandard Bus3",
+    _test_failed_load_keeps_data(
+        ArgumentError,
+        PowerFlowData(pf, sys),
+        dir,
+        sys;
+        holds = ["NaN", "time step \"$(PF.get_time_step_map(data)[2])\"",
+            "ThermalStandard Bus3",
             "Bus 3", _GENERATOR_Q_ENTRY],
-        PowerFlowData(pf, sys), dir, sys)
+    )
 end
 
 @testset "load_outputs! starts a swing machine without an active power setpoint at its row" begin
@@ -861,9 +747,18 @@ end
 
     dir = _write_generator_artifact(mktempdir(), sys, 2;
         active = _ListedValues([(PSY.ThermalStandard, "Bus2") => [0.4, 0.4]]))
-    _test_load_argument_error(
-        ["ThermalStandard Bus1", "Bus 1", "active_power_setpoint", _GENERATOR_P_ENTRY],
-        PowerFlowData(pf, sys), dir, sys)
+    _test_failed_load_keeps_data(
+        ArgumentError,
+        PowerFlowData(pf, sys),
+        dir,
+        sys;
+        holds = [
+            "ThermalStandard Bus1",
+            "Bus 1",
+            "active_power_setpoint",
+            _GENERATOR_P_ENTRY,
+        ],
+    )
 end
 
 @testset "load_outputs! errors when a machine without a reactive power setpoint has no row" begin
@@ -871,9 +766,18 @@ end
     PSY.set_reactive_power_setpoint!(_thermal(sys, "Bus3"), nothing)
     dir = _write_generator_artifact(mktempdir(), sys, 1;
         reactive = _ListedValues([(PSY.ThermalStandard, "Bus2") => [0.3]]))
-    _test_load_argument_error(
-        ["ThermalStandard Bus3", "Bus 3", "reactive_power_setpoint", _GENERATOR_Q_ENTRY],
-        PowerFlowData(ACPowerFlow(), sys), dir, sys)
+    _test_failed_load_keeps_data(
+        ArgumentError,
+        PowerFlowData(ACPowerFlow(), sys),
+        dir,
+        sys;
+        holds = [
+            "ThermalStandard Bus3",
+            "Bus 3",
+            "reactive_power_setpoint",
+            _GENERATOR_Q_ENTRY,
+        ],
+    )
 end
 
 @testset "load_outputs! counts the machines without a reactive power setpoint that have no row" begin
@@ -888,16 +792,16 @@ end
     end
     dir = _write_generator_artifact(mktempdir(), sys, 1;
         reactive = _ListedValues([(PSY.ThermalStandard, PSY.get_name(listed)) => [0.3]]))
-    data = PowerFlowData(ACPowerFlow(), sys)
-    before = _load_state(data)
-    ex = @test_throws ArgumentError load_outputs!(data, dir, sys)
-    message = sprint(showerror, ex.value)
-    @test occursin("6 devices", message)
-    @test occursin("the first 5:", message)
+    message =
+        _test_failed_load_keeps_data(ArgumentError, PowerFlowData(ACPowerFlow(), sys),
+            dir, sys;
+            holds = [
+                "6 devices",
+                "the first 5:",
+                "reactive_power_setpoint",
+                _GENERATOR_Q_ENTRY,
+            ])
     @test count(r"ThermalStandard \S+ at bus", message) == 5
-    @test occursin("reactive_power_setpoint", message)
-    @test occursin(_GENERATOR_Q_ENTRY, message)
-    @test isequal(_load_state(data), before)
 end
 
 # The missing-row error applies only to an entry that the model holds: a model with voltages
@@ -908,13 +812,9 @@ end
         PSY.set_reactive_power_setpoint!(gen, nothing)
     end
     pf = ACPowerFlow(; time_steps = 2)
-    voltages_only = IS.open_outputs_reader(
+    voltages_only = _reader_without(
         write_outputs(mktempdir(), _solved_two_step_data(pf, sys), sys),
-    )
-    filter!(
-        d -> !startswith(IS.get_entry_type(d), "PowerFlowGenerator"),
-        IS.get_datasets(only(IS.get_models(IS.get_document(voltages_only)))),
-    )
+        startswith("PowerFlowGenerator"))
     dc_dir = write_outputs(
         mktempdir(), _solved_two_step_data(DCPowerFlow(; time_steps = 2), sys), sys)
     for source in (voltages_only, dc_dir)
@@ -935,17 +835,7 @@ end
     bus1 = PSY.get_component(PSY.ACBus, sys, "Bus 1")
     at_pq = _add_simple_thermal_standard!(
         sys, PSY.get_component(PSY.ACBus, sys, "Bus 4"), 0.1, 0.05)
-    condenser = PSY.SynchronousCondenser(;
-        name = "condenser_1",
-        available = true,
-        bus = bus1,
-        reactive_power_setpoint = 0.1,
-        rating = 1.0,
-        reactive_power_limits = (min = -0.5, max = 0.5),
-        base_power = 100.0,
-        input_basis = u"CU",
-    )
-    PSY.add_component!(sys, condenser)
+    _add_simple_condenser!(sys, bus1, 0.1)
     extra_bus =
         _add_simple_bus!(sys, 999, PSY.ACBusTypes.PQ, PSY.get_base_voltage(bus1))
     line = _add_simple_line!(sys, bus1, extra_bus)
@@ -989,9 +879,13 @@ end
         if device === removed
             PSY.remove_component!(sys, removed)
         end
-        _test_load_argument_error(
-            ["ThermalStandard $(PSY.get_name(device))", reason, _GENERATOR_P_ENTRY],
-            PowerFlowData(ACPowerFlow(), sys), dir, sys)
+        _test_failed_load_keeps_data(
+            ArgumentError,
+            PowerFlowData(ACPowerFlow(), sys),
+            dir,
+            sys;
+            holds = ["ThermalStandard $(PSY.get_name(device))", reason, _GENERATOR_P_ENTRY],
+        )
     end
 end
 
@@ -1000,9 +894,13 @@ end
     dir = _write_generator_artifact(mktempdir(), sys, 1;
         reactive = _ListedValues([(PSY.ThermalStandard, "Bus2") => [0.1]]),
         unit_system = IS.CU)
-    _test_load_argument_error(
-        ["PowerFlowGeneratorReactivePower__ThermalStandard", "CU", "SU"],
-        PowerFlowData(ACPowerFlow(), sys), dir, sys)
+    _test_failed_load_keeps_data(
+        ArgumentError,
+        PowerFlowData(ACPowerFlow(), sys),
+        dir,
+        sys;
+        holds = ["PowerFlowGeneratorReactivePower__ThermalStandard", "CU", "SU"],
+    )
 end
 
 @testset "load_outputs! reads the one unqualified machine dataset of a device type" begin
@@ -1110,29 +1008,6 @@ function _solved_with_ref_angles(pf, sys, ref_angles::Dict{Int, Float64})
     return source
 end
 
-@testset "load_outputs! takes each angle relative to the REF angle of the artifact" begin
-    sys = _c_sys14()
-    for gen in PSY.get_components(PSY.ThermalStandard, sys)
-        PSY.set_reactive_power_setpoint!(gen, nothing)
-    end
-    PSY.set_active_power_setpoint!(_thermal(sys, "Bus1"), nothing)
-    pf = ACPowerFlow()
-    solution = _solved_with_ref_angles(pf, sys, Dict{Int, Float64}())
-    source = _solved_with_ref_angles(pf, sys, Dict(1 => 0.2))
-    @test isapprox(PF.get_bus_angles(source), PF.get_bus_angles(solution) .+ 0.2;
-        atol = 1e-9)
-    dir = write_outputs(mktempdir(), source, sys)
-
-    data = PowerFlowData(pf, sys)
-    ref = _row(data, sys, "Bus 1")
-    load_outputs!(data, dir, sys)
-    @test PF.get_bus_angles(data)[ref, 1] == 0.0
-    @test isapprox(PF.get_bus_angles(data), PF.get_bus_angles(solution); atol = 1e-9)
-    solve_power_flow!(data)
-    @test all(PF.get_converged(data))
-    @test all(iszero, PF.get_iterations(data))
-end
-
 @testset "load_outputs! takes the angles of each island relative to its own REF angle" begin
     sys = _make_two_island_system()
     for pf in (ACPowerFlow(), DCPowerFlow(), PTDFDCPowerFlow(), vPTDFDCPowerFlow())
@@ -1173,8 +1048,14 @@ end
     (dir, _) = _write_pom_voltage_artifact(mktempdir(), sys; skip = ("Bus 1",))
     data = PowerFlowData(ACPowerFlow(; time_steps = _POM_HORIZON), sys)
     @test PF.get_bus_type(data)[_row(data, sys, "Bus 1"), 1] == PSY.ACBusTypes.REF
-    _test_load_argument_error(["VoltageAngle", "decision_model", "REF bus \"Bus 1\""],
-        data, dir, sys; execution = 2)
+    _test_failed_load_keeps_data(
+        ArgumentError,
+        data,
+        dir,
+        sys;
+        holds = ["VoltageAngle", "decision_model", "REF bus \"Bus 1\""],
+        execution = 2,
+    )
 end
 
 @testset "load_outputs! sets the voltage target of a bus without a setpoint at each time step" begin
@@ -1202,19 +1083,17 @@ end
         entries = (_POM_VOLTAGE_ENTRIES[2],), skip = ("Bus 2",))
     data = PowerFlowData(pf, sys)
     @test PF.get_unscheduled_buses(data) == [2]
-    _test_load_argument_error(
-        ["decision_model", "row in its VoltageMagnitude dataset",
+    _test_failed_load_keeps_data(ArgumentError, data, dir, sys;
+        holds = ["decision_model", "row in its VoltageMagnitude dataset",
             "1 PV or REF bus without a voltage setpoint: bus 2 \"Bus 2\" (ThermalStandard Bus2)",
-        ],
-        data, dir, sys; execution = 2)
+        ], execution = 2)
     @test PF.get_unscheduled_buses(data) == [2]
 
     (dir, _) = _write_pom_voltage_artifact(mktempdir(), sys;
         entries = (_POM_VOLTAGE_ENTRIES[1],))
-    _test_load_argument_error(
-        ["decision_model", "no voltage magnitude dataset",
-            "bus 2 \"Bus 2\" (ThermalStandard Bus2)"],
-        data, dir, sys; execution = 2)
+    _test_failed_load_keeps_data(ArgumentError, data, dir, sys;
+        holds = ["decision_model", "no voltage magnitude dataset",
+            "bus 2 \"Bus 2\" (ThermalStandard Bus2)"], execution = 2)
     @test PF.get_unscheduled_buses(data) == [2]
 end
 

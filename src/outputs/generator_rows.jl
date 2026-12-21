@@ -17,19 +17,11 @@ get_values(rows::GeneratorRows) = rows.values
 """
     initial_bus_types(data::PowerFlowData, sys::PSY.System) -> Vector{PSY.ACBusTypes.Value}
 
-The type of each bus of `data` when the solve starts, in the row order of `data`, recomputed
-from `sys` with the rules of the data build ([`_start_bus_types`](@ref)): a SLACK bus
-normalized to PV or PQ, the key bus of each island promoted to REF, a PV or REF bus without a
-source demoted to PQ under `correct_bustypes`, a PV or REF bus without a regulating device
-demoted to PQ, and the buses that a network reduction merged typed as their highest type.
-The solve overwrites `get_bus_type(data)`: a Q-limit check switches a PV bus to PQ. The islands
-are those that the data build used. Unlike the build, it does not warn about the buses demoted
-for having no regulating device. It does log the other warnings of the build's bus type rules
-again, on every call: a SLACK bus normalized to PQ, an island and its key bus made REF, a PV or
-REF bus without a source under `correct_bustypes`, and a PQ bus with a generator. Each of those
-warnings stops after `PF_MAX_LOG` (10) messages in a Julia session. [`write_outputs`](@ref)
-calls it, and so does [`load_outputs!`](@ref) when the model holds machine datasets or a failed
-solve left NaN injections, so for a parsed case they repeat those warnings of the build.
+The type of each bus row of `data` when the solve starts, recomputed from `sys` and the islands
+of the data build with the bus type rules of the build ([`_start_bus_types`](@ref)). It can
+differ from `get_bus_type(data)` after a solve, since a Q-limit check switches a PV bus to PQ.
+Each call logs the bus type warnings of the build again, except the one for the buses without
+a regulating device. See [Setpoints and the Outputs Artifact](@ref).
 """
 function initial_bus_types(data::PowerFlowData, sys::PSY.System)
     nrd = get_network_reduction_data(data)
@@ -47,51 +39,29 @@ end
 
 # The matrix of `data` that holds the islands of the Ybus that the data build used: that Ybus
 # for AC data, and the ABA matrix built from it for DC data.
-_island_matrix(data::ACPowerFlowData) = get_power_network_matrix(data)
+_island_matrix(data::PowerFlowData) = get_power_network_matrix(data)
 _island_matrix(data::Union{PTDFPowerFlowData, vPTDFPowerFlowData}) =
     get_aux_network_matrix(data)
-_island_matrix(data::ABAPowerFlowData) = get_power_network_matrix(data)
 
 """
     generator_output_rows(::Type{T}, data::PowerFlowData, sys::PSY.System) -> Dict{DataType, GeneratorRows}
     generator_output_rows(::Type{T}, data::PowerFlowData, sys::PSY.System, start::Vector{PSY.ACBusTypes.Value})
 
-For each device type, the available machines (`Generator`, `Storage`, `Source` and
-`SynchronousCondenser`) at the buses that `data` keeps, and the power of output `T` of each at
-each time step of `data`, per unit on the system base. [`PowerFlowGeneratorActivePower`](@ref)
-and [`PowerFlowGeneratorReactivePower`](@ref) list the same machines. A `SynchronousCondenser`
-has zero active power. The function does not write to `sys`.
+The rows of output `T` ([`PowerFlowGeneratorActivePower`](@ref) or
+[`PowerFlowGeneratorReactivePower`](@ref)) by device type: the power of each available
+`Generator`, `Storage`, `Source` and `SynchronousCondenser` at a bus that `data` keeps, at each
+time step of `data`, per unit on the system base. A machine holds its share of the solved power
+where that power is a state of its bus row, and its setpoint elsewhere. A time step whose solve
+failed holds NaN. The function does not write to `sys`. See
+[Setpoints and the Outputs Artifact](@ref) for the split rules.
 
-`start` holds the start type of each bus row, as [`initial_bus_types`](@ref)`(data, sys)`
-returns it; the three-argument form computes it. A caller that builds both outputs passes it,
-so the start types are computed once.
+`start` holds the start type of each bus row, as [`initial_bus_types`](@ref) returns it; the
+three-argument form computes it.
 
-Where the power of a bus row is a state of the solve at a time step, its machines share the
-solved value. Elsewhere each machine holds the setpoint it contributes to the injections.
-
-  - Q is a state at a row whose start type is PV or REF, so a bus that a Q-limit check
-    switched from PV to PQ keeps the shares of the clamped Q.
-    [`_split_reactive_power`](@ref) shares it: a machine that does not regulate keeps its
-    setpoint, and the regulating machines share the rest.
-  - P is a state at a REF row, at the slack bus of a controlled area whose schedule the solve
-    enforces at the time step, and at a row where a device has a nonzero slack participation
-    factor at the time step. [`_split_active_power`](@ref) shares it, with the participation
-    factors of the time step. At the slack bus of a controlled area, the solved P adds the
-    area's converged `ΔP_a`.
-
-At a Q state row, the machines share Q in proportion to their split P where P is also a
-state, and to their active power setpoints elsewhere. The machines at the buses that a network
-reduction merged into one row share the value of that row. Data that was not solved holds the
-start injections of the build, which the rows split by the same rules. A time step whose solve
-failed holds NaN in every row.
-
-The rows assume that the injections of `data` are those of the data build from `sys`. Throw an
-`ArgumentError`, naming the bus and the time step, where the injection of a row whose power is
-not a state differs from the power that the devices of the row add at the build, as when a
-caller set the injections after the build (`clear_injection_data!`,
-[`add_active_power!`](@ref), [`add_reactive_power!`](@ref)). DC data holds no reactive power,
-so its `PowerFlowGeneratorReactivePower` rows throw an `ArgumentError`. Throw an
-`ArgumentError` when `start` does not have one entry per bus row.
+Throw an `ArgumentError`, naming the bus and the time step, where the injection of a row whose
+power is not a state differs from the power that its devices add at the data build (injections
+set after the build). Throw an `ArgumentError` for `PowerFlowGeneratorReactivePower` rows of DC
+data, and when `start` does not have one entry per bus row.
 """
 function generator_output_rows(
     ::Type{T},
@@ -122,7 +92,7 @@ function generator_output_rows(
     listed_rows = Tuple{Int, Vector{Int}}[]
     listed = PSY.StaticInjection[]
     for (ix, devices) in enumerate(row_devices)
-        positions = _listed_positions(devices)
+        positions = findall(_is_listed_machine, devices)
         if !isempty(positions)
             push!(listed_rows, (ix, positions))
             append!(listed, devices[positions])
@@ -171,14 +141,6 @@ function generator_output_rows(
     )
 end
 
-"""The positions in `devices` of the machines that the generator outputs list: the
-`Generator`, `Storage`, `Source` and `SynchronousCondenser` devices."""
-_listed_positions(devices::Vector{PSY.StaticInjection}) =
-    findall(_is_listed_machine, devices)
-
-"""The rows of `data` that are the slack bus of a controlled area whose schedule the solve
-enforces at `time_step`: an area enrolled at the build that the relax loop did not de-enroll
-at that step."""
 function _enforced_area_slack_rows(data::PowerFlowData, time_step::Int)
     aid = get_area_interchange_data(data)
     relaxed_names = _relaxed_area_names(aid, time_step)
@@ -186,13 +148,6 @@ function _enforced_area_slack_rows(data::PowerFlowData, time_step::Int)
         area.slack_bus_ix for area in aid.pristine_areas if !(area.name in relaxed_names)
     )
 end
-
-"""The slack participation factor of `device` in `factors`, keyed by concrete type and name,
-or 0.0 when `factors` gives it none."""
-_slack_participation_factor(
-    factors::Dict{Tuple{DataType, String}, Float64},
-    device::PSY.StaticInjection,
-) = get(factors, (typeof(device), PSY.get_name(device)), 0.0)
 
 """Whether a device of a row has a nonzero slack participation factor at `time_step`."""
 function _row_participates_in_slack(
@@ -204,15 +159,15 @@ function _row_participates_in_slack(
     if isempty(gspf)
         return false
     end
-    return any(d -> !iszero(_slack_participation_factor(gspf[time_step], d)), devices)
+    factors = gspf[time_step]
+    return any(d -> !iszero(get(factors, (typeof(d), PSY.get_name(d)), 0.0)), devices)
 end
 
 """
 The power of output `T` of the devices at `positions` of a row at `time_step`. Where the
 quantity is a state of the row (P when `splits_active`, Q when `start` is PV or REF), their
-shares of the solved power; elsewhere their setpoints, after
-[`_check_built_injection`](@ref). NaN when the solve of the step failed, which leaves NaN in
-the injections.
+shares of the solved power; elsewhere their setpoints, after `_check_built_injection`. NaN
+when the solve of the step failed, which leaves NaN in the injections.
 """
 function _row_power(
     ::Type{PowerFlowGeneratorActivePower},
@@ -281,47 +236,16 @@ function _row_power(
     return reactive_power[positions]
 end
 
-"""The power of output `T` that `devices`, the devices of one row, add to the injection of
-the row at the data build (`_get_injections!`): the sum of the start values of those
-that inject that power, a converter's DC power order included."""
+# The power of output `T` that `devices`, the devices of one row, add to the injection of the row
+# at the data build, a converter's DC power order included.
 function _built_injection(
-    ::Type{PowerFlowGeneratorActivePower},
+    ::Type{T},
     pf::PowerFlowEvaluationModel,
     devices::Vector{PSY.StaticInjection},
-)
-    total = 0.0
-    for device in devices
-        if _injects_active_power(pf, device)
-            total += _active_start(device)
-        end
-    end
-    return total
+) where {T <: PowerFlowGeneratorOutputType}
+    return sum((_start(T, d) for d in devices if _injects(T, pf, d)); init = 0.0)
 end
 
-function _built_injection(
-    ::Type{PowerFlowGeneratorReactivePower},
-    pf::PowerFlowEvaluationModel,
-    devices::Vector{PSY.StaticInjection},
-)
-    total = 0.0
-    for device in devices
-        if _injects_reactive_power(pf, device)
-            total += _reactive_start(device)
-        end
-    end
-    return total
-end
-
-"""
-Throw an `ArgumentError` when `injection`, the power of output `T` in `data` at a row where
-that power is not a state at `time_step`, differs from the power that `devices`, the devices
-of the row, add at the data build ([`_built_injection`](@ref)) by more than
-`BUILT_INJECTION_TOLERANCE`. The rows of the machines there hold their setpoints in the
-`System`, so they would not sum to the injection that the solve used. That happens when a
-caller sets the injections after the build, for example with `clear_injection_data!` and
-[`add_active_power!`](@ref) or [`add_reactive_power!`](@ref). Where P is not a state, the
-solved P of the row is its injection.
-"""
 function _check_built_injection(
     ::Type{T},
     data::PowerFlowData,
@@ -346,8 +270,6 @@ function _check_built_injection(
     return
 end
 
-"""The name of the function that adds to the injection of output `T` in power flow data:
-[`add_active_power!`](@ref) or [`add_reactive_power!`](@ref)."""
 _injection_setter(::Type{PowerFlowGeneratorActivePower}) = "add_active_power!"
 _injection_setter(::Type{PowerFlowGeneratorReactivePower}) = "add_reactive_power!"
 
@@ -366,22 +288,12 @@ function _row_active_power(
         return Float64[_active_start(d) for d in devices]
     end
     gspf = get_computed_gspf(data)
-    if isempty(gspf)
-        return _split_active_power(
-            devices,
-            P_gen,
-            nothing,
-            bus,
-            DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
-        )
+    participation = nothing
+    if !isempty(gspf)
+        participation = gspf[time_step]
     end
     return _split_active_power(
-        devices,
-        P_gen,
-        gspf[time_step],
-        bus,
-        DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
-    )
+        devices, P_gen, participation, bus, DEFAULT_MAX_REDISTRIBUTION_ITERATIONS)
 end
 
 """The solved active power of each row of `data` at `time_step`: the bus injection, plus at

@@ -231,21 +231,12 @@ end
     _split_active_power(devices, P_gen, participation, bus, max_iterations) -> Vector{Float64}
 
 Split the solved active power `P_gen` of `bus` across `devices`, the available devices at the
-bus. `bus` is a REF bus in `update_system!`; [`generator_output_rows`](@ref) also splits the P of
-the slack bus of an enforced area and of a bus with a slack participation factor. Returns their
+bus, by the P rules of [Setpoints and the Outputs Artifact](@ref). `participation` maps
+`(component type, name)` to a slack participation factor, or is `nothing`. A residual beyond
+the limits goes to the devices with headroom, and several `Source`s alone share the rest as
+[`_sources_active_power`](@ref) does, so the result always sums to `P_gen`. Returns their
 active power in per unit on the system base, aligned with `devices`. Writes nothing to the
 `System`.
-
-A device with a fixed active power keeps it (a converter's DC power order, a condenser's
-zero), and a `Source` beside other devices keeps its setpoint; the other devices share the
-rest. `participation` maps `(component type, name)` to a slack participation factor. When a
-sharing device has a factor, the devices with a factor add the rest less the setpoints of the
-sharing devices to their setpoints, in proportion to their factors, and the other devices keep
-their setpoints. Otherwise, and with `participation = nothing`, the devices share the rest in
-proportion to their maximum active power within their limits, and a residual goes to the
-devices with headroom. When the only devices besides those with a fixed active power are
-several `Source`s, they share the rest as [`_sources_active_power`](@ref) does, so the result
-always sums to `P_gen`.
 """
 function _split_active_power(
     devices::Vector{<:PSY.StaticInjection},
@@ -465,23 +456,15 @@ end
     _split_reactive_power(devices, active_power, Q_gen, bus, max_iterations) -> Vector{Float64}
 
 Split the reactive power `Q_gen` of PV or REF bus `bus` across `devices`, the available devices
-at the bus. `active_power` holds their active power, aligned with `devices`, and sets their
-shares. Returns their reactive power in per unit on the system base, aligned with `devices`.
-Writes nothing to the `System`.
-
-A device that contributes no reactive power gets 0.0, as `Q_gen` excludes it. A device that
-does not regulate its bus voltage ([`_keeps_reactive_setpoint`](@ref)) and a `Source` beside
-other devices that regulate keep their setpoints, and the other devices share the rest: in
-proportion to their active power within their limits, with a residual going to the devices
-with headroom, or in proportion to their base power when the bus has no active power. In both
-shares, a device with no Q control (both Q limits zero) starts at its setpoint, and the other
-devices share the rest; when no device has Q control, the base-power share covers them all. A
-residual that they cannot take goes to the devices with headroom ([`_place_residual!`](@ref)).
-A nonzero setpoint of a device with no Q control lies outside its range, so it counts as
-headroom toward zero, and the residual can move that device. When every device that
-contributes reactive power keeps its setpoint, each keeps it as far as `Q_gen` allows, and the
-difference goes to the devices with headroom ([`_place_on_sources`](@ref)), so the result
-always sums to `Q_gen`.
+at the bus, by the Q rules of [Setpoints and the Outputs Artifact](@ref). `active_power` holds
+their active power, aligned with `devices`, and sets their shares. A device that contributes no
+reactive power gets 0.0, and a device with no Q control (both Q limits zero) starts at its
+setpoint, which a residual can move toward zero. A residual that the sharing devices cannot
+take goes to the devices with headroom ([`_place_residual!`](@ref)); when every device keeps its
+setpoint, the difference to `Q_gen` goes there too ([`_place_on_sources`](@ref)). So the result
+always sums to `Q_gen`. Returns their reactive power in per unit on the system base, aligned
+with `devices`. Writes nothing to the `System`. Throw an `ArgumentError` when `active_power`
+does not have one value per device.
 """
 function _split_reactive_power(
     devices::Vector{<:PSY.StaticInjection},

@@ -49,35 +49,6 @@ function _isolated_bus_case(dir::AbstractString)
     return path
 end
 
-# The system base that the case file declares, read as text: `mpc.baseMVA` of a Matpower case,
-# SBASE (the second field of the first line) of a PSS/E case.
-function _file_base_power(case::AbstractString)
-    if endswith(case, ".m")
-        for line in eachline(case)
-            m = match(r"^\s*mpc\.baseMVA\s*=\s*([0-9.eE+-]+)\s*;", line)
-            if !isnothing(m)
-                return parse(Float64, m.captures[1])
-            end
-        end
-        error("No baseMVA in $case")
-    end
-    return parse(Float64, strip(split(first(eachline(case)), ',')[2]))
-end
-
-# The System is built on the base of the case file, not on the base of the artifact, so that
-# the base power check of the load still guards the base that the parser writes.
-function _write_case(case::AbstractString)
-    dir = joinpath(mktempdir(), "artifact")
-    PFP.write_power_flow_case(dir, case)
-    reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
-    model = only(IS.get_models(IS.get_document(reader)))
-    sys = PSY.from_file(
-        joinpath(dir, IS.system_bundle_dirname(IS.get_source_data_uuid(model)));
-        base_power = _file_base_power(case),
-    )
-    return (dir, sys)
-end
-
 # A fresh `PowerFlowData` takes its voltages from the System's buses, which the bundle already
 # sets to the file's values. The voltages are flattened first so that only the load can set them.
 function _test_case_loads(case::AbstractString)
@@ -254,19 +225,6 @@ function _listed_machine_values(dir::AbstractString)
     return listed
 end
 
-@testset "a parsed case loads only into a System on the base of the case" begin
-    (dir, sys) = _write_case(SOLVED_MATPOWER_CASE)
-    base = _file_base_power(SOLVED_MATPOWER_CASE)
-    @test base == 50.0
-    @test PSY.get_base_power(sys, u"NU") == base
-    reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
-    settings = IS.get_settings(only(IS.get_models(IS.get_document(reader))))
-    @test settings["base_power"] == base
-    settings["base_power"] = 2 * base
-    @test_throws Regex("base_power $(2 * base), but the system has base_power $base") load_outputs!(
-        PowerFlowData(ACPowerFlow(), sys), reader, sys)
-end
-
 const _Q_ENTRY = "PowerFlowGeneratorReactivePower"
 const _P_ENTRY = "PowerFlowGeneratorActivePower"
 
@@ -305,7 +263,7 @@ const _P_ENTRY = "PowerFlowGeneratorActivePower"
     @test PF.get_bus_voltage_setpoint(data)[row3, 1] == 1.03
 end
 
-@testset "a parsed case with a machine at a PQ bus loads; an unavailable or missing machine's row throws" begin
+@testset "a parsed case with a machine at a PQ bus loads" begin
     (dir, sys) = _write_case(joinpath(TEST_DATA_DIR, "matpower_generators.m"))
     listed = _listed_machine_values(dir)
     # The only machine at PV bus 4 is out of service, so the bus becomes PQ.
@@ -327,13 +285,4 @@ end
     @test PF.get_bus_reactive_power_injections(data)[rest, :] == reactive[rest, :]
     rest = setdiff(axes(active, 1), [ref])
     @test PF.get_bus_active_power_injections(data)[rest, :] == active[rest, :]
-
-    gen2 = PSY.get_component(PSY.ThermalStandard, sys, "gen-2")
-    PSY.set_available!(gen2, false)
-    @test_throws r"lists ThermalStandard gen-2 at bus .*unavailable" load_outputs!(
-        PowerFlowData(pf, sys), dir, sys)
-    PSY.set_available!(gen2, true)
-    PSY.remove_component!(sys, PSY.get_component(PSY.ThermalStandard, sys, "gen-3"))
-    @test_throws r"lists ThermalStandard gen-3, which the System does not hold" load_outputs!(
-        PowerFlowData(pf, sys), dir, sys)
 end

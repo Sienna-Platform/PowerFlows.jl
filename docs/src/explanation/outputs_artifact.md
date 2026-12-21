@@ -11,7 +11,7 @@ Solved values live in an outputs artifact, a directory that [`write_outputs`](@r
 The file parser (PowerFlowFileParser) writes the same voltage and machine datasets for a parsed case, so a parsed case loads the same way.
 
 This page explains which values are inputs, which are solved, and how the artifact carries the solved ones.
-The docstrings of [`write_outputs`](@ref) and [`load_outputs!`](@ref) give the exact rules and errors.
+The docstrings of [`write_outputs`](@ref) and [`load_outputs!`](@ref) give their arguments and errors.
 
 ## A power is a state or a target
 
@@ -138,6 +138,8 @@ This happens when a caller changes the injections after the build, for example w
 
 A value in the `System` takes precedence over the artifact.
 A PV or REF bus with a voltage setpoint keeps it, and a machine with a setpoint keeps it.
+Only the representative bus of a row that a network reduction merged gives the voltage of that row, and the loader skips a bus that the power flow network does not include.
+The labels of the LCC datasets must be the LCC names of `data`, and a model holds all four LCC datasets or none.
 
 The loader checks each machine row by these rules, in order:
 
@@ -158,9 +160,11 @@ The data build holds every REF angle at 0.0.
 The loader takes each non-REF angle as its difference, in the artifact, to the angle of the first REF bus of its island in row order, so an artifact solved with another REF angle loads shifted.
 A REF angle that `data` already holds stays, and the other angles do not follow it.
 So the loaded angles are the solution only while the REF angles of `data` are 0.0.
+An island without a REF bus, in DC data of a `System` without one, takes the angles of the artifact as they are.
 
 Before it writes, the loader resets each time step that a failed AC solve left with NaN voltages: angle 0.0, and the voltage setpoint as magnitude.
 It also sums the injections again from the `System`, with the loaded machine values in place, at each bus where rule 5 took a value and in each time step whose injections hold NaN.
+There the sums replace any injection that a caller set after the build, from time series or by POM.
 So data whose AC solve failed solves again after a load.
 The loader does not change bus types, the withdrawals, or the `System`.
 

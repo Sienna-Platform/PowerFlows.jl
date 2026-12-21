@@ -140,9 +140,7 @@ function _run_ptdf_solve!(
     power_injections = scratch.power_injections
     @. power_injections =
         data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+=
-        get_bus_total_hvdc_power.(
-            Ref(data), axes(power_injections, 1), transpose(axes(power_injections, 2)))
+    power_injections .+= get_bus_generic_hvdc_power(data) .+ get_bus_lcc_vsc_power(data)
     power_injections .+= data.bus_phase_shift_injections
     mul!(
         data.arc_active_power_flow_from_to,
@@ -176,9 +174,7 @@ function _run_vptdf_solve!(
     power_injections = scratch.power_injections
     @. power_injections =
         data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+=
-        get_bus_total_hvdc_power.(
-            Ref(data), axes(power_injections, 1), transpose(axes(power_injections, 2)))
+    power_injections .+= get_bus_generic_hvdc_power(data) .+ get_bus_lcc_vsc_power(data)
     power_injections .+= data.bus_phase_shift_injections
     valid_ix = scratch.valid_ix
     p_inj = scratch.p_inj
@@ -216,9 +212,7 @@ function _run_aba_solve!(
     power_injections = scratch.power_injections
     @. power_injections =
         data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+=
-        get_bus_total_hvdc_power.(
-            Ref(data), axes(power_injections, 1), transpose(axes(power_injections, 2)))
+    power_injections .+= get_bus_generic_hvdc_power(data) .+ get_bus_lcc_vsc_power(data)
     power_injections .+= data.bus_phase_shift_injections
     valid_ix = scratch.valid_ix
     p_inj = scratch.p_inj
