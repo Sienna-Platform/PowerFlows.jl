@@ -31,7 +31,7 @@ PowerSystems = {url = "https://github.com/Sienna-Platform/PowerSystems.jl.git", 
 # PSCB's own [sources] pin for this is ignored once PSCB is a dependency rather than the root
 # project; the docs env needs its own pin so Pkg can resolve PSCB's unregistered parser dep.
 PowerTableDataParser = {url = "https://github.com/NLR-Sienna/PowerTableDataParser.jl.git", rev = "psy6"}
-PowerFlowFileParser = {url = "https://github.com/Sienna-Platform/PowerFlowFileParser.jl.git", rev = "psy6"}
+PowerFlowFileParser = {url = "https://github.com/Sienna-Platform/PowerFlowFileParser.jl.git", rev = "mb/voltage-conflict-keeps-ranged"}
 
 [compat]
 Documenter = "^1.0"
