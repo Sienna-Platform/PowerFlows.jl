@@ -634,14 +634,19 @@ const _POM_VOLTAGE_ENTRIES = (
 _pom_value(k, e, t, i) = k + 0.01e + 0.001t + 1e-4i
 
 # With several `subsets`, the sorted buses split into one block per subset, each on its own
-# ACBus axis, and each entry has one dataset per block.
+# ACBus axis, and each entry has one dataset per block. The artifact holds no row for the buses
+# named in `skip`.
 function _write_pom_voltage_artifact(
     dir,
     sys;
     entries = _POM_VOLTAGE_ENTRIES,
     subsets = ("",),
+    skip = (),
 )
-    names = sort!([PSY.get_name(b) for b in PSY.get_components(PSY.ACBus, sys)])
+    names = sort!([
+        PSY.get_name(b) for
+        b in PSY.get_components(PSY.ACBus, sys) if !(PSY.get_name(b) in skip)
+    ])
     (ids, _) = IS.resolve_ids_and_names(sys, PSY.ACBus, names)
     blocks = collect(
         Iterators.partition(eachindex(names), cld(length(names), length(subsets))),
@@ -707,3 +712,8 @@ function _write_pom_voltage_artifact(
     end
     return (dir, names)
 end
+
+# --- outputs round trip (test_outputs_load, test_outputs_solver_roundtrip) ---
+
+_injection_arrays(data) =
+    (PF.get_bus_active_power_injections(data), PF.get_bus_reactive_power_injections(data))

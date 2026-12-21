@@ -55,6 +55,29 @@ end
 _seeds_angle(bus_type::PSY.ACBusTypes.Value) = bus_type != PSY.ACBusTypes.REF
 _seeds_magnitude(bus_type::PSY.ACBusTypes.Value) = bus_type == PSY.ACBusTypes.PQ
 
+# The row that the loaded angle of each row is relative to, per time step: the first REF row of
+# its island in row order, which the AC solve takes as the reference of the island. 0 for a row
+# whose island has no REF row.
+function _island_reference_rows(data::PowerFlowData)
+    bus_type = get_bus_type(data)
+    bus_lookup = get_bus_lookup(data)
+    reference = zeros(Int, size(bus_type))
+    for buses in values(_island_buses(_island_matrix(data)))
+        rows = sort!([bus_lookup[bus] for bus in buses])
+        for t in axes(bus_type, 2)
+            ref_row = 0
+            for row in rows
+                if bus_type[row, t] == PSY.ACBusTypes.REF
+                    ref_row = row
+                    break
+                end
+            end
+            reference[rows, t] .= ref_row
+        end
+    end
+    return reference
+end
+
 function _outputs_model_name(reader::IS.OutputsReader, model::String)
     if !isempty(model)
         IS.get_model(reader, model)
@@ -700,11 +723,12 @@ function _read_generator_injections(
     return injections
 end
 
-# Seeded values and, per entry, the index of the label that seeded it (0: not seeded). Only the
-# representative bus of a row seeds it: a merged radial leaf does not share its voltage.
+# The values at the entries where `reads` holds and, per entry, the index of the label that gave
+# it (0: none). Only the representative bus of a row gives its value: a merged radial leaf does
+# not share its voltage.
 function _read_bus_voltage(
     bus_axes::BusAxisCache,
-    seeds::Function,
+    reads::BitMatrix,
     entry::String,
     reader::IS.OutputsReader,
     model_name::String,
@@ -714,11 +738,10 @@ function _read_bus_voltage(
 )
     (values, labels, rows, is_representative, has_row) =
         _read_bus_dataset(bus_axes, reader, model_name, entry, data, sys, execution)
-    bus_type = get_bus_type(data)
-    buffer = zeros(size(bus_type))
-    first_label = zeros(Int, size(bus_type))
+    buffer = zeros(size(reads))
+    first_label = zeros(Int, size(reads))
     for t in axes(values, 2), (i, row) in enumerate(rows)
-        if !has_row[i] || !is_representative[i] || !seeds(bus_type[row, t])
+        if !has_row[i] || !is_representative[i] || !reads[row, t]
             continue
         end
         value = values[i, t]
@@ -735,24 +758,67 @@ function _read_bus_voltage(
             )
         end
     end
+    return (buffer, first_label)
+end
+
+# Every row that the dataset seeds needs a value, and so does every REF row that the angles of
+# its island load relative to.
+function _check_read_rows(
+    first_label::Matrix{Int},
+    seeds::BitMatrix,
+    reference::Matrix{Int},
+    entry::String,
+    model_name::String,
+    data::PowerFlowData,
+    sys::PSY.System,
+)
     for t in axes(first_label, 2), row in axes(first_label, 1)
-        if seeds(bus_type[row, t]) && iszero(first_label[row, t])
+        if !iszero(first_label[row, t])
+            continue
+        elseif seeds[row, t]
             error(
                 "Dataset $entry of model $model_name has no value for bus " *
                 "\"$(bus_axis_labels(data, sys)[row])\" at time step " *
                 "\"$(get_time_step_map(data)[t])\". Every row that the dataset seeds " *
                 "needs one.",
             )
+        elseif reference[row, t] == row
+            throw(
+                ArgumentError(
+                    "Dataset $entry of model $model_name has no value for REF bus " *
+                    "\"$(bus_axis_labels(data, sys)[row])\" at time step " *
+                    "\"$(get_time_step_map(data)[t])\". The load takes the angles of the " *
+                    "island of that bus relative to its angle.",
+                ),
+            )
         end
     end
-    return (buffer, first_label)
+    return
 end
 
+# Each seeded value becomes its difference to the value of its reference row (0: none). A
+# reference row is not seeded, so its value stays as read.
+function _take_relative_to_reference!(
+    buffer::Matrix{Float64},
+    seeds::BitMatrix,
+    reference::Matrix{Int},
+)
+    for t in axes(buffer, 2), row in axes(buffer, 1)
+        ref = reference[row, t]
+        if seeds[row, t] && !iszero(ref)
+            buffer[row, t] -= buffer[ref, t]
+        end
+    end
+    return
+end
+
+# `reference` gives, per entry, the row whose value the loaded value is relative to (0: none).
 function _push_bus_voltage!(
     voltages,
     bus_axes::BusAxisCache,
     dest::Matrix{Float64},
-    seeds::Function,
+    seeds::BitMatrix,
+    reference::Matrix{Int},
     entries,
     model::IS.OutputsModel,
     reader,
@@ -765,18 +831,20 @@ function _push_bus_voltage!(
     if isnothing(i)
         return
     end
-    (buffer, first_label) =
-        _read_bus_voltage(
-            bus_axes,
-            seeds,
-            entries[i],
-            reader,
-            model_name,
-            data,
-            sys,
-            execution,
-        )
-    push!(voltages, (dest, buffer, first_label))
+    is_reference = reference .== axes(reference, 1)
+    (buffer, first_label) = _read_bus_voltage(
+        bus_axes,
+        seeds .| is_reference,
+        entries[i],
+        reader,
+        model_name,
+        data,
+        sys,
+        execution,
+    )
+    _check_read_rows(first_label, seeds, reference, entries[i], model_name, data, sys)
+    _take_relative_to_reference!(buffer, seeds, reference)
+    push!(voltages, (dest, buffer, seeds))
     return
 end
 
@@ -833,6 +901,9 @@ The call never changes the withdrawal arrays of `data`.
 Before the voltage datasets load, each time step column of `data` that holds a NaN voltage resets ([`reset_nan_voltages!`](@ref)): angle 0, and the current voltage setpoint of each bus.
 
 The voltage angles (`PowerFlowVoltageAngle`, else `VoltageAngle`) go into the non-REF rows.
+Each loaded angle is its difference, in the artifact, to the angle of the first REF row of its island in row order, which the AC solve takes as the reference of the island.
+The build holds every REF angle at 0.0, and the call does not change it, so the angles of an artifact with another REF angle load shifted by that angle.
+An island without a REF row (DC data of a `System` without a REF bus) takes the angles of the artifact as they are.
 The voltage magnitudes (`PowerFlowVoltageMagnitude`, else `VoltageMagnitude`) go into the PQ rows.
 Only the label of the representative bus of a reduced row sets its voltage.
 Voltage datasets may hold buses that the power flow network does not include (a network reduction removed them, or they are isolated or unavailable).
@@ -873,7 +944,7 @@ The other injections of `data` do not change.
 The rebuilt sums come from the `System`, not from `data`.
 So, at the rows where rule 5 took a value, and in every row of a column that a failed solve left with NaN, they replace the injections that a caller set after the build (from time series, or by POM).
 
-After the load of an artifact of the same case, an AC polar solve starts at its solution when every machine whose power is a state of the solve has no setpoint for it.
+After the load of an artifact of the same case, an AC polar solve starts at its solution when every machine whose power is a state of the solve has no setpoint for it, whatever the REF angle of the artifact.
 A machine with a setpoint starts from its setpoint, and the solve moves it.
 
 The call does not load or restore bus types.
@@ -891,6 +962,7 @@ When the call loads voltages or LCC state, or changes injections, it sets `get_c
 The loaded state has not been solved.
 
 Throw an error for a NaN value that the call takes, a voltage dataset with no value for a row it seeds, a `base_power` that differs from `sys`, a mismatch in the time steps, or `execution != 1` for a model without an execution axis.
+Throw an `ArgumentError` for an angle dataset with no value for the REF row of an island, which names its bus.
 Throw an `ArgumentError` for a machine dataset that is not in per unit on the system base, and for the cases of the rules above.
 An error leaves `data` unchanged.
 Return `data`.
@@ -937,11 +1009,14 @@ function load_outputs!(
     # Read and check everything before the first change to `data`, so that an error leaves
     # `data` as it was.
     bus_axes = BusAxisCache()
-    voltages = Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Int}}[]
-    _push_bus_voltage!(voltages, bus_axes, get_bus_angles(data), _seeds_angle,
-        VOLTAGE_ANGLE_ENTRIES, outputs_model, reader, model_name, data, sys, execution)
+    bus_type = get_bus_type(data)
+    voltages = Tuple{Matrix{Float64}, Matrix{Float64}, BitMatrix}[]
+    _push_bus_voltage!(voltages, bus_axes, get_bus_angles(data), _seeds_angle.(bus_type),
+        _island_reference_rows(data), VOLTAGE_ANGLE_ENTRIES, outputs_model, reader,
+        model_name, data, sys, execution)
     if has_output(PowerFlowVoltageMagnitude, data)
-        _push_bus_voltage!(voltages, bus_axes, get_bus_magnitude(data), _seeds_magnitude,
+        _push_bus_voltage!(voltages, bus_axes, get_bus_magnitude(data),
+            _seeds_magnitude.(bus_type), zeros(Int, size(bus_type)),
             VOLTAGE_MAGNITUDE_ENTRIES, outputs_model, reader, model_name, data, sys,
             execution)
     end
@@ -950,9 +1025,9 @@ function load_outputs!(
         _read_generator_injections(listed, reader, model_name, data, sys, execution)
 
     reset_nan_voltages!(data)
-    for (dest, buffer, first_label) in voltages
-        for i in eachindex(dest, buffer, first_label)
-            if !iszero(first_label[i])
+    for (dest, buffer, writes) in voltages
+        for i in eachindex(dest, buffer, writes)
+            if writes[i]
                 dest[i] = buffer[i]
             end
         end

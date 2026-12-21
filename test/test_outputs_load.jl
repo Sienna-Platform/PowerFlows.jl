@@ -30,11 +30,6 @@ function _injection_state(data)
     ]
 end
 
-_injection_arrays(data) = (
-    PF.get_bus_active_power_injections(data),
-    PF.get_bus_reactive_power_injections(data),
-)
-
 # `starts_at_solution`: every machine whose power is a state of the solve has no setpoint for it,
 # so the load gives it its solved power and the solve takes no iteration. Otherwise the machines
 # keep their setpoints, the load leaves the injections alone, and the solve takes one iteration
@@ -685,9 +680,14 @@ end
         rows = PF.bus_row_index(data, sys, names)
         bus_type = PF.get_bus_type(data)
         load_outputs!(data, dir, sys; execution = 2)
+        i_ref =
+            only(
+                i for (i, row) in enumerate(rows) if bus_type[row, 1] == PSY.ACBusTypes.REF
+            )
         for t in 1:_POM_HORIZON, (i, row) in enumerate(rows)
             if bus_type[row, t] != PSY.ACBusTypes.REF
-                @test PF.get_bus_angles(data)[row, t] == _pom_value(200, 2, t, i)
+                @test PF.get_bus_angles(data)[row, t] ==
+                      _pom_value(200, 2, t, i) - _pom_value(200, 2, t, i_ref)
             end
             if bus_type[row, t] == PSY.ACBusTypes.PQ
                 @test PF.get_bus_magnitude(data)[row, t] == _pom_value(300, 2, t, i)
@@ -1105,4 +1105,83 @@ end
     after = _injection_state(dc)
     after[1][ref, :] .= before[1][ref, :]
     @test after == before
+end
+
+# The REF angle of `source` is set before its solve, so the solve holds it there and the
+# artifact holds the solution shifted by it.
+function _solved_with_ref_angles(pf, sys, ref_angles::Dict{Int, Float64})
+    source = PowerFlowData(pf, sys)
+    for (bus_number, angle) in ref_angles
+        PF.get_bus_angles(source)[_row(source, bus_number), :] .= angle
+    end
+    solve_power_flow!(source)
+    @test all(PF.get_converged(source))
+    return source
+end
+
+@testset "load_outputs! takes each angle relative to the REF angle of the artifact" begin
+    sys = _c_sys14()
+    for gen in PSY.get_components(PSY.ThermalStandard, sys)
+        PSY.set_reactive_power_setpoint!(gen, nothing)
+    end
+    PSY.set_active_power_setpoint!(_thermal(sys, "Bus1"), nothing)
+    pf = ACPowerFlow()
+    solution = _solved_with_ref_angles(pf, sys, Dict{Int, Float64}())
+    source = _solved_with_ref_angles(pf, sys, Dict(1 => 0.2))
+    @test isapprox(PF.get_bus_angles(source), PF.get_bus_angles(solution) .+ 0.2;
+        atol = 1e-9)
+    dir = write_outputs(mktempdir(), source, sys)
+
+    data = PowerFlowData(pf, sys)
+    ref = _row(data, sys, "Bus 1")
+    load_outputs!(data, dir, sys)
+    @test PF.get_bus_angles(data)[ref, 1] == 0.0
+    @test isapprox(PF.get_bus_angles(data), PF.get_bus_angles(solution); atol = 1e-9)
+    solve_power_flow!(data)
+    @test all(PF.get_converged(data))
+    @test all(iszero, PF.get_iterations(data))
+end
+
+@testset "load_outputs! takes the angles of each island relative to its own REF angle" begin
+    sys = _make_two_island_system()
+    for pf in (ACPowerFlow(), DCPowerFlow(), PTDFDCPowerFlow(), vPTDFDCPowerFlow())
+        solution = _solved_with_ref_angles(pf, sys, Dict{Int, Float64}())
+        source = _solved_with_ref_angles(pf, sys, Dict(1 => 0.2, 4 => -0.3))
+        islands = (
+            [_row(source, n) for n in 1:3] => 0.2,
+            [_row(source, n) for n in 4:6] => -0.3,
+        )
+        for (rows, angle) in islands
+            @test isapprox(PF.get_bus_angles(source)[rows, :],
+                PF.get_bus_angles(solution)[rows, :] .+ angle; atol = 1e-9)
+        end
+        dir = write_outputs(mktempdir(), source, sys)
+
+        data = PowerFlowData(pf, sys)
+        load_outputs!(data, dir, sys)
+        @test PF.get_bus_angles(data)[_row(data, 1), 1] == 0.0
+        @test PF.get_bus_angles(data)[_row(data, 4), 1] == 0.0
+        @test isapprox(PF.get_bus_angles(data), PF.get_bus_angles(solution); atol = 1e-9)
+    end
+
+    # DC data of a System without a REF bus has no REF row: the angles load as the artifact
+    # holds them.
+    sys = _c_sys14()
+    pf = DCPowerFlow()
+    source = _solved_with_ref_angles(pf, sys, Dict(1 => 0.2))
+    dir = write_outputs(mktempdir(), source, sys)
+    PSY.set_bustype!(PSY.get_component(PSY.ACBus, sys, "Bus 1"), PSY.ACBusTypes.PV)
+    data = PowerFlowData(pf, sys)
+    @test !any(==(PSY.ACBusTypes.REF), PF.get_bus_type(data))
+    load_outputs!(data, dir, sys)
+    @test PF.get_bus_angles(data) == PF.get_bus_angles(source)
+end
+
+@testset "load_outputs! errors when the angle dataset has no row for a REF bus" begin
+    sys = _c_sys14()
+    (dir, _) = _write_pom_voltage_artifact(mktempdir(), sys; skip = ("Bus 1",))
+    data = PowerFlowData(ACPowerFlow(; time_steps = _POM_HORIZON), sys)
+    @test PF.get_bus_type(data)[_row(data, sys, "Bus 1"), 1] == PSY.ACBusTypes.REF
+    _test_load_argument_error(["VoltageAngle", "decision_model", "REF bus \"Bus 1\""],
+        data, dir, sys; execution = 2)
 end
