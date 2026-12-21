@@ -1312,6 +1312,7 @@ end
                         arc = Arc(; from = ref, to = bl), r = 0.01, x = 0.10,
                         tap = 1.0, rating = 1.0, base_power = 100.0,
                         control_objective = PSY.TransformerControlObjective.VOLTAGE,
+                        regulated_bus = bl,
                         controlled_voltage_limits = (min = 0.9, max = 1.1),
                         tap_ratio_limits = (min = 0.9, max = 1.1),
                         input_basis = u"CU"), input_basis = u"CU"),
