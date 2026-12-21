@@ -14,6 +14,7 @@ AC formulations ([`ACPolarPowerFlow`](@ref), [`ACRectangularPowerFlow`](@ref),
 AC solves use sparse Jacobians factorized with [KLU.jl](https://github.com/JuliaSparse/KLU.jl).
 The initial guess comes from the current bus setpoints in `sys`, optionally adjusted
 by enhanced flat start and related options on the evaluation model.
+[`load_outputs!`](@ref) replaces it with the solved state of an outputs artifact.
 
 ## Two standalone usage modes
 
@@ -52,7 +53,9 @@ keys(solve_power_flow(DCPowerFlow(), sys, FlowReporting.ARC_FLOWS))
 `solve_power_flow` builds a [`PowerFlowData`](@ref) from `sys` for each call.
 To reuse the data, or to keep the solved state, build it yourself.
 `solve_power_flow!` solves it in place and returns `true` or `false` for convergence, which is useful in scripts and validation loops.
-[`write_outputs`](@ref) saves the solved data, and [`load_outputs!`](@ref) reads its voltages, its LCC state and the power of the machines without a setpoint back as a start point.
+[`write_outputs`](@ref) saves the solved data.
+[`load_outputs!`](@ref) reads back its voltages, its LCC state, the voltage targets of the PV and REF buses without a voltage setpoint, and the power of the machines without a setpoint, as a start point.
+[Setpoints and the Outputs Artifact](@ref) explains which values are inputs and which are solved.
 
 ```@example dev_pf
 data = PowerFlows.PowerFlowData(pf, sys)
@@ -66,6 +69,27 @@ writes results into `sys`.
 
 Typical uses: checking AC feasibility after a scheduling step, or batch validation
 when you already have a `System` in memory.
+
+### What the outputs artifact holds
+
+[`write_outputs`](@ref) writes one model `"model"` of type `"power_flow"`.
+Each dataset is named `<entry type>__<component type>`, on the time axis and one component axis:
+
+  - `PowerFlowVoltageMagnitude__ACBus` and `PowerFlowVoltageAngle__ACBus`, on the `ACBus` axis, and the loss and voltage stability factors when the data holds them.
+  - The branch flows and losses, one dataset per entry and branch type, on the axis of that branch type; a `ThreeWindingTransformer` dataset adds a `winding` axis.
+  - The LCC taps and thyristor angles of AC data, on the `TwoTerminalLCCLine` axis.
+  - `PowerFlowGeneratorReactivePower__<machine type>`, on the axis `<machine type>__reactive_power`.
+  - `PowerFlowGeneratorActivePower__<machine type>`, on the axis `<machine type>__active_power`.
+
+`PowerFlowConverged` is on the time axis only, and the `solver_stats` table holds the convergence and iteration count of each step.
+The artifact holds no bus injection or withdrawal rows.
+
+The two machine entries hold power in per unit on the system base, one dataset per machine type, with the machine names sorted, as the file parser writes them.
+Both list every available `Generator`, `Storage`, `Source` and `SynchronousCondenser` at a bus that the power flow network keeps ([`generator_output_rows`](@ref)).
+The row of a machine holds its share of the solved power where that power is a state of the solve at its bus, and its setpoint elsewhere.
+A time step whose solve failed holds NaN in every machine row.
+DC data writes `PowerFlowGeneratorActivePower` only, and no voltage magnitudes or reactive flows.
+[Setpoints and the Outputs Artifact](@ref) gives the rules of the rows and of the loader.
 
 ## Capabilities relevant to developers
 

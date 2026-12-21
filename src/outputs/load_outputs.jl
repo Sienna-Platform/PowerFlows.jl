@@ -1026,6 +1026,7 @@ Before the voltage datasets load, each time step column of `data` that holds a N
 The voltage angles (`PowerFlowVoltageAngle`, else `VoltageAngle`) go into the non-REF rows.
 Each loaded angle is its difference, in the artifact, to the angle of the first REF row of its island in row order, which the AC solve takes as the reference of the island.
 The build holds every REF angle at 0.0, and the call does not change it, so the angles of an artifact with another REF angle load shifted by that angle.
+A REF angle that a caller set in `data` before the call stays, and the loaded angles do not follow it.
 DC data anchors each island on the subnetwork key of its ABA matrix: the REF bus with the lowest number, which is also the first REF row.
 With two REF buses in one island, the second keeps the angle that `data` holds, 0.0 after the build.
 An island without a REF row (DC data of a `System` without a REF bus) takes the angles of the artifact as they are.

@@ -23,7 +23,13 @@ normalized to PV or PQ, the key bus of each island promoted to REF, a PV or REF 
 source demoted to PQ under `correct_bustypes`, a PV or REF bus without a regulating device
 demoted to PQ, and the buses that a network reduction merged typed as their highest type.
 The solve overwrites `get_bus_type(data)`: a Q-limit check switches a PV bus to PQ. The islands
-are those that the data build used. Unlike the build, it does not warn about the demoted buses.
+are those that the data build used. Unlike the build, it does not warn about the buses demoted
+for having no regulating device. It does log the other warnings of the build's bus type rules
+again, on every call: a SLACK bus normalized to PQ, an island and its key bus made REF, a PV or
+REF bus without a source under `correct_bustypes`, and a PQ bus with a generator. Each of those
+warnings stops after `PF_MAX_LOG` (10) messages in a Julia session. [`write_outputs`](@ref)
+calls it, and so does [`load_outputs!`](@ref) when the model holds machine datasets or a failed
+solve left NaN injections, so for a parsed case they repeat those warnings of the build.
 """
 function initial_bus_types(data::PowerFlowData, sys::PSY.System)
     nrd = get_network_reduction_data(data)

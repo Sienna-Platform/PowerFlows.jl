@@ -229,11 +229,11 @@ time axis is a `TimeAxis`. `resolution` is a `Dates.FixedPeriod`; calendar perio
 
 The call writes values as stored: system base (SU), component base (CU), and radians. A step that
 did not converge has `PowerFlowConverged` false. A non-converged AC solve sets the bus voltages,
-the angles, the branch flows computed from them, and the PG and QG of every machine to NaN. The
-LCC state keeps its last values. Data that was never solved writes the System state with
-`PowerFlowConverged` false. `load_outputs!` refuses unconverged steps unless
-`allow_unconverged = true`, and errors on NaN values. DC data has no reactive power and no
-voltage magnitude outputs.
+the angles, the injections and the branch flows computed from them to NaN, so the step writes
+NaN in the PG and QG of every machine. The LCC state keeps its last values. Data that was never
+solved writes the System state with `PowerFlowConverged` false. `load_outputs!` refuses
+unconverged steps unless `allow_unconverged = true`, and errors on a NaN value that it takes.
+DC data has no reactive power and no voltage magnitude outputs.
 
 A branch that a network reduction (radial, Ward, and others) removed has no row on its axis,
 because the solved data does not hold its flow. Throw an `ArgumentError` when `dir` already holds

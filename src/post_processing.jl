@@ -230,9 +230,11 @@ end
 """
     _split_active_power(devices, P_gen, participation, bus, max_iterations) -> Vector{Float64}
 
-Split the active power `P_gen` of REF bus `bus` across `devices`, the available devices at the
-bus. Returns their active power in per unit on the system base, aligned with `devices`. Writes
-nothing to the `System`.
+Split the solved active power `P_gen` of `bus` across `devices`, the available devices at the
+bus. `bus` is a REF bus in `update_system!`; [`generator_output_rows`](@ref) also splits the P of
+the slack bus of an enforced area and of a bus with a slack participation factor. Returns their
+active power in per unit on the system base, aligned with `devices`. Writes nothing to the
+`System`.
 
 A device with a fixed active power keeps it (a converter's DC power order, a condenser's
 zero), and a `Source` beside other devices keeps its setpoint; the other devices share the

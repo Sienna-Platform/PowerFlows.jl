@@ -761,6 +761,58 @@ end
     @test area2_row.schedule_status == :enforced
 end
 
+# Area2 of the two-area c_sys14 holds the area slack at Bus 6, whose one machine has an active
+# power setpoint of 0.2 pu. The schedule keeps its solved output within its limits.
+function _two_area_slack_fixture()
+    sys = _make_two_area_system()
+    _set_slack!(sys, "Bus 6")
+    _set_schedule!(sys, "Area2", -0.5)
+    gen6 = PSY.get_component(PSY.ThermalStandard, sys, "Bus6")
+    PSY.set_active_power_setpoint!(gen6, 0.2 * u"SU")
+    return sys
+end
+
+function _written_active_power(data::PowerFlowData, sys::PSY.System, name::String)
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+    (values, _) =
+        IS.read_dataset(reader, "model", "PowerFlowGeneratorActivePower__ThermalStandard")
+    labels = vec(
+        IS.get_labels(IS.read_axis_data(reader, "model", "ThermalStandard__active_power")),
+    )
+    return values[findfirst(==(name), labels), 1]
+end
+
+@testset "an area slack machine writes its setpoint, plus ΔP_a where its area is enforced" begin
+    setpoint = 0.2
+    @testset "without area interchange" begin
+        sys = _two_area_slack_fixture()
+        data = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+        row = _row(data, sys, "Bus 6")
+        @test PF.initial_bus_types(data, sys)[row] == ACBusTypes.PV
+        @test solve_power_flow!(data)
+        @test PF.get_bus_type(data)[row, 1] == ACBusTypes.PV
+        @test isapprox(_written_active_power(data, sys, "Bus6"), setpoint; atol = 1e-12)
+    end
+    @testset "with an enforced area" begin
+        sys = _two_area_slack_fixture()
+        pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; net_interchange_control = true)
+        data = PowerFlowData(pf, sys)
+        row = _row(data, sys, "Bus 6")
+        @test PF.initial_bus_types(data, sys)[row] == ACBusTypes.PV
+        @test solve_power_flow!(data)
+        area2 = only(eachrow(PF.area_interchange_results_dataframe(sys, data, 1)))
+        @test area2.area == "Area2"
+        @test area2.schedule_status == :enforced
+        delta_p = area2.delta_p / PSY.get_base_power(sys)
+        @test abs(delta_p) > 0.1
+        @test isapprox(
+            _written_active_power(data, sys, "Bus6"),
+            setpoint + delta_p;
+            atol = 1e-9,
+        )
+    end
+end
+
 @testset "area interchange beyond_limits compounds ΔP_a with distributed slack" begin
     # ΔP_a and the slack bus's distributed-slack share add up at the same machine, so a ΔP_a
     # that fits on its own can still breach the limits once the share is included. The two
