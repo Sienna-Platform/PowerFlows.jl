@@ -301,10 +301,12 @@ Update the `PSSEExporter` with new `data`.
 The export then writes the solved voltage magnitude and angle of each bus at time step 1. A
 generator at a bus without a voltage setpoint takes the solved magnitude as its `VS`. A DC solve
 has no magnitudes, so after one the export writes the solved angles and keeps the voltage
-setpoints (1.0 without one).
+setpoint of every bus (1.0 without one).
 
-Throw an `ArgumentError`, before any change to the exporter, when time step 1 did not converge:
-a failed solve leaves NaN in that step.
+Throw an `ArgumentError`, before any change to the exporter, when `data` holds no converged
+solve at time step 1: data never solved, data whose solve failed (it leaves NaN in that step),
+and data after [`load_outputs!`](@ref), which resets the convergence flag. Call
+[`solve_power_flow!`](@ref) first; after a load of a solved artifact it takes no iteration.
 
 # Arguments:
   - `exporter::PSSEExporter`: the exporter to update
@@ -315,9 +317,10 @@ function update_exporter!(exporter::PSSEExporter, data::PowerFlowData)
     if !first(get_converged(data))
         throw(
             ArgumentError(
-                "update_exporter! exports time step 1 of the data, which did not converge " *
-                "(time step \"$(get_time_step_map(data)[1])\"). Export a converged " *
-                "solve, or update the exporter from the System.",
+                "update_exporter! found no converged solve at time step " *
+                "\"$(get_time_step_map(data)[1])\" of the data. Call solve_power_flow! " *
+                "first: a failed solve leaves NaN, and load_outputs! resets the " *
+                "convergence flag.",
             ),
         )
     end
@@ -366,7 +369,12 @@ function _store_solved_magnitude!(
 end
 
 # The magnitudes of DC data are a placeholder 1.0.
-_store_solved_magnitude!(::PSSEExporter, ::PowerFlowData, ::Int, ::Int) = nothing
+_store_solved_magnitude!(
+    ::PSSEExporter,
+    ::PowerFlowData{<:AbstractDCPowerFlow},
+    ::Int,
+    ::Int,
+) = nothing
 
 # VM and VA (degrees) of a bus record: the solved magnitude and angle after a solve, otherwise
 # the voltage setpoint (1.0 without one) and angle 0.

@@ -215,20 +215,20 @@ function regulating_buses(sys::System)
     return buses
 end
 
-# The scheduled from→to DC flow of a line in natural units (MW), from its setpoints.
-_hvdc_flow_input(hvdc::PSY.TwoTerminalGenericHVDCLine, ::Float64) =
-    PSY.get_active_power_setpoint(hvdc, u"NU")
+# The scheduled from→to DC flow of a line, from its setpoints.
+_hvdc_flow_input(hvdc::PSY.TwoTerminalGenericHVDCLine, units) =
+    PSY.get_active_power_setpoint(hvdc, units)
 
-# POWER mode reads the signed transfer setpoint. CURRENT and BLOCKED modes read no power
-# setpoint: they transfer the rectifier power that `_lcc_schedule` gives.
-function _hvdc_flow_input(hvdc::PSY.TwoTerminalLCCLine, sys_base::Float64)
-    if PSY.get_control_mode(hvdc) == PSY.LCCControlMode.POWER
-        return _required_setpoint(
-            PSY.get_power_transfer_setpoint(hvdc, u"NU"), hvdc, :power_transfer_setpoint,
-        )
-    end
-    (_, p_set) = _lcc_schedule(hvdc, sys_base)
-    return p_set * sys_base
+_hvdc_flow_input(hvdc::PSY.TwoTerminalLCCLine, units) =
+    _lcc_flow_input(hvdc, PSY.get_power_transfer_setpoint(hvdc, units))
+
+_lcc_flow_input(::PSY.TwoTerminalLCCLine, setpoint::Float64) = setpoint
+function _lcc_flow_input(hvdc::PSY.TwoTerminalLCCLine, ::Nothing)
+    throw(
+        ArgumentError(
+            "TwoTerminalLCCLine $(PSY.get_name(hvdc)): power_transfer_setpoint is null.",
+        ),
+    )
 end
 
 # The setpoints are AC-side injections (positive supplies the AC network), so the from→to flow
@@ -245,10 +245,10 @@ function _vsc_flow_input(hvdc::PSY.TwoTerminalVSCLine, ::Nothing, ::Nothing)
     )
 end
 
-_hvdc_flow_input(hvdc::PSY.TwoTerminalVSCLine, ::Float64) = _vsc_flow_input(
+_hvdc_flow_input(hvdc::PSY.TwoTerminalVSCLine, units) = _vsc_flow_input(
     hvdc,
-    PSY.get_dc_power_setpoint_from(hvdc, u"NU"),
-    PSY.get_dc_power_setpoint_to(hvdc, u"NU"),
+    PSY.get_dc_power_setpoint_from(hvdc, units),
+    PSY.get_dc_power_setpoint_to(hvdc, units),
 )
 
 error_if_reversed(::PSY.TwoTerminalHVDC, ::Float64) = nothing
@@ -307,7 +307,7 @@ end
 
 # returns the tuple (P_dc, P_loss, flow_reversed), first two in natural units
 function hvdc_power_loss_natural_units(hvdc::PSY.TwoTerminalHVDC, sys_base::Float64)
-    P_dc = _hvdc_flow_input(hvdc, sys_base)
+    P_dc = _hvdc_flow_input(hvdc, u"NU")
     error_if_reversed(hvdc, P_dc)
     flow_reversed = P_dc < 0
     P_dc = abs(P_dc)
@@ -324,7 +324,7 @@ end
 
 # VSC lines have separate converter losses on each end
 function hvdc_power_loss_natural_units(hvdc::PSY.TwoTerminalVSCLine, sys_base::Float64)
-    P_dc = _hvdc_flow_input(hvdc, sys_base)
+    P_dc = _hvdc_flow_input(hvdc, u"NU")
     flow_reversed = P_dc < 0
     P_dc = abs(P_dc)
     # Sum losses from both converters

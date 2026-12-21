@@ -1322,6 +1322,10 @@ end
 
 @testset "PSSE Exporter: an export after a DC solve keeps the voltage setpoints" begin
     sys = _c_sys14()
+    # A PQ bus with a setpoint keeps it too.
+    pq_bus = only(PSY.get_components(b -> PSY.get_number(b) == 4, PSY.ACBus, sys))
+    @test PSY.get_bustype(pq_bus) == ACBusTypes.PQ
+    PSY.set_voltage_setpoint!(pq_bus, 1.02)
     data = PowerFlowData(DCPowerFlow(), sys)
     solve_power_flow!(data)
     @test all(PF.get_converged(data))
@@ -1336,6 +1340,7 @@ end
         @test parse(Float64, strip(bus_fields[number][8])) ≈ vset rtol = 1e-6  # VM
         @test parse(Float64, strip(gen_fields[number][7])) ≈ vset rtol = 1e-6  # VS
     end
+    @test parse(Float64, strip(bus_fields[4][8])) ≈ 1.02 rtol = 1e-6  # VM
     for (number, fields) in bus_fields
         @test parse(Float64, strip(fields[9])) ≈
               rad2deg(data.bus_angles[_row(data, number), 1]) atol = 1e-4  # VA
@@ -1358,8 +1363,14 @@ end
     export_location = joinpath(test_psse_export_dir, "v33", "failed_solve")
     exporter = PSSEExporter(sys, :v33, export_location; write_comments = true)
     label = PF.get_time_step_map(data)[1]
-    @test_throws "time step 1 of the data, which did not converge (time step \"$label\")" update_exporter!(
-        exporter, data)
+    @test_throws "no converged solve at time step \"$label\"" update_exporter!(
+        exporter,
+        data,
+    )
+    @test_throws r"load_outputs! resets the convergence flag" update_exporter!(
+        exporter,
+        data,
+    )
     write_export(exporter, "failed"; overwrite = true)
     raw_path, _ = get_psse_export_paths(joinpath(export_location, "failed"))
     @test !occursin("NaN", read(raw_path, String))

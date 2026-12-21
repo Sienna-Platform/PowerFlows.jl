@@ -127,19 +127,21 @@ end
 @testset "a null transfer setpoint of an HVDC line is an error naming the line and field" begin
     sys, lcc = simple_lcc_system()
     set_power_transfer_setpoint!(lcc, nothing)
-    lcc_message = "TwoTerminalLCCLine $(get_name(lcc)) has no power_transfer_setpoint"
-    @test_throws lcc_message PF.hvdc_injections_natural_units(lcc, 100.0)
+    helper_message = "TwoTerminalLCCLine $(get_name(lcc)): power_transfer_setpoint is null"
+    @test_throws helper_message PF.hvdc_injections_natural_units(lcc, 100.0)
     @test_throws ArgumentError PF.hvdc_injections_natural_units(lcc, 100.0)
+    lcc_message = "TwoTerminalLCCLine $(get_name(lcc)) has no power_transfer_setpoint"
     # POWER mode schedules the line from the setpoint in both formulations.
     for pf in (ACPowerFlow(), DCPowerFlow())
         @test_throws lcc_message PowerFlowData(pf, sys)
         @test_throws ArgumentError PowerFlowData(pf, sys)
     end
     set_control_mode!(lcc, PSY.LCCControlMode.CURRENT)
+    # The fixed-injection helpers read the power setpoint in every control mode.
+    @test_throws helper_message PF.hvdc_injections_natural_units(lcc, 100.0)
     set_current_transfer_setpoint!(lcc, nothing)
-    current_message = "TwoTerminalLCCLine $(get_name(lcc)) has no current_transfer_setpoint"
-    @test_throws current_message PowerFlowData(DCPowerFlow(), sys)
-    @test_throws current_message PF.hvdc_injections_natural_units(lcc, 100.0)
+    @test_throws "TwoTerminalLCCLine $(get_name(lcc)) has no current_transfer_setpoint" PowerFlowData(
+        DCPowerFlow(), sys)
     @test_throws ArgumentError PowerFlowData(DCPowerFlow(), sys)
 
     sys = System(100.0)
@@ -154,20 +156,6 @@ end
     @test_throws "TwoTerminalVSCLine $(get_name(vsc)) has neither dc_power_setpoint_from " *
                  "nor dc_power_setpoint_to" PowerFlowData(DCPowerFlow(), sys)
     @test_throws ArgumentError PowerFlowData(DCPowerFlow(), sys)
-end
-
-@testset "an LCC line outside POWER mode does not read its power transfer setpoint" begin
-    sys, lcc = simple_lcc_system()
-    set_power_transfer_setpoint!(lcc, nothing)
-    # CURRENT mode transfers I·VSCHD at the inverter plus R·I² of the 320 Ω line:
-    # 0.05 kA · 800 kV + 320 Ω · (0.05 kA)² = 40.8 MW at the rectifier.
-    set_control_mode!(lcc, PSY.LCCControlMode.CURRENT)
-    set_current_transfer_setpoint!(lcc, 0.05)
-    (P_from, _) = PF.hvdc_injections_natural_units(lcc, 100.0)
-    @test P_from ≈ -40.8 atol = 1e-9
-    set_control_mode!(lcc, PSY.LCCControlMode.BLOCKED)
-    set_current_transfer_setpoint!(lcc, nothing)
-    @test PF.hvdc_injections_natural_units(lcc, 100.0) == (0.0, 0.0)
 end
 
 @testset "Test AC on generic HVDC" begin

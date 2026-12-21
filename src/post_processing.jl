@@ -2276,6 +2276,24 @@ function write_results(
     return results
 end
 
+function _write_pq_voltage_setpoint!(
+    bus::PSY.ACBus,
+    data::ACPowerFlowData,
+    bus_index::Int,
+    time_step::Int,
+)
+    PSY.set_voltage_setpoint!(bus, data.bus_magnitude[bus_index, time_step])
+    return
+end
+
+# The magnitudes of DC data are a placeholder 1.0.
+_write_pq_voltage_setpoint!(
+    ::PSY.ACBus,
+    ::PowerFlowData{<:AbstractDCPowerFlow},
+    ::Int,
+    ::Int,
+) = nothing
+
 """
      update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
 
@@ -2287,7 +2305,8 @@ reactive power of the devices at that bus in `sys` falls short of the solved Q b
 This function writes onto the private copy of the system that the PSS/E exporter
 holds. It is internal to the PSS/E export. Do not call it on a user system: the system is
 an input to PowerFlows. Use [`write_outputs`](@ref) to store results. This function assumes
-that `data` was initialized from `sys` and solved with no further modification.
+that `data` was initialized from `sys` and solved with no further modification. DC data
+holds no voltage magnitudes, so it leaves the voltage setpoints of the PQ buses unchanged.
 """
 function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
     nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
@@ -2339,7 +2358,7 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
             )
         elseif bus_type == PSY.ACBusTypes.PQ
             # For PQ bus, active and reactive are fixed; update voltage
-            PSY.set_voltage_setpoint!(bus, data.bus_magnitude[bus_index, time_step])
+            _write_pq_voltage_setpoint!(bus, data, bus_index, time_step)
             # if it used to be a PV bus, also set the Q value -- unless correct_bustypes
             # demoted it to PQ for having no available source, in which case there is no
             # device left to redistribute reactive power onto.
