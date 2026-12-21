@@ -83,10 +83,12 @@ the respective type of power flow evaluations.
         `(type, name)` of the available machines at it. Filled at build; a reduced node is
         keyed by its representative bus and lists the machines of all its member buses.
         Their magnitude starts at 1.0, and an AC solve throws until each is marked
-        scheduled. See [`get_unscheduled_buses`](@ref).
+        scheduled. [`load_outputs!`](@ref) writes the magnitude of the artifact into
+        `bus_magnitude` and `bus_voltage_setpoint` of each and marks it scheduled. See
+        [`get_unscheduled_buses`](@ref).
 - `filled_buses::Set{Int}`:
-        the buses of `unscheduled_buses` whose magnitude has been supplied, through
-        [`mark_scheduled!`](@ref).
+        the buses of `unscheduled_buses` whose magnitude has been supplied, by
+        [`load_outputs!`](@ref) or through [`mark_scheduled!`](@ref).
 - `bus_angles::Matrix{Float64}`:
         matrix containing the bus voltage angles.
 - `arc_active_power_flow_from_to::Matrix{Float64}`:
@@ -286,26 +288,32 @@ get_bus_type(pfd::PowerFlowData) = pfd.bus_type
 get_bus_magnitude(pfd::PowerFlowData) = pfd.bus_magnitude
 get_bus_voltage_setpoint(pfd::PowerFlowData) = pfd.bus_voltage_setpoint
 
+# The buses of `unscheduled_buses`, filled or not, in row order.
+function _recorded_buses(data::PowerFlowData)
+    bus_lookup = get_bus_lookup(data)
+    buses = collect(keys(data.unscheduled_buses))
+    sort!(buses; by = bus -> bus_lookup[bus])
+    return buses
+end
+
 """
     get_unscheduled_buses(data::PowerFlowData) -> Vector{Int}
 
 The PV and REF buses of `data` that have no voltage setpoint and whose magnitude has not been
-supplied through [`mark_scheduled!`](@ref), in row order. An AC solve throws while any remain.
+supplied, by [`load_outputs!`](@ref) or through [`mark_scheduled!`](@ref), in row order. An AC
+solve throws while any remain.
 """
 function get_unscheduled_buses(data::PowerFlowData)
-    bus_lookup = get_bus_lookup(data)
-    buses = Int[bus for bus in keys(data.unscheduled_buses) if bus ∉ data.filled_buses]
-    sort!(buses; by = bus -> bus_lookup[bus])
-    return buses
+    return filter(bus -> bus ∉ data.filled_buses, _recorded_buses(data))
 end
 
 """
     mark_scheduled!(data::PowerFlowData, bus_number::Int)
 
 Record that the magnitude of `bus_number`, a bus of `data.unscheduled_buses`, has been written
-into `bus_magnitude` and `bus_voltage_setpoint`, so that an AC solve accepts the bus. A bus can
-be marked again when a later load replaces its magnitude. A bus outside the record is an
-`ArgumentError`.
+into `bus_magnitude` and `bus_voltage_setpoint`, so that an AC solve accepts the bus.
+[`load_outputs!`](@ref) writes both and calls it for every such bus. A bus can be marked again
+when a later load replaces its magnitude. A bus outside the record is an `ArgumentError`.
 """
 function mark_scheduled!(data::PowerFlowData, bus_number::Int)
     if !haskey(data.unscheduled_buses, bus_number)
@@ -638,9 +646,9 @@ _clear_off_area_loads!(::PowerFlowData) = nothing
 Reset each time step column of `data` that holds a NaN voltage to a start value.
 An angle column resets to 0.0. A magnitude column resets to the current voltage setpoints
 (`bus_voltage_setpoint`): the voltage setpoint of a PV or REF bus as built or as last written by
-a caller, 1.0 for a bus without a setpoint (see [`get_unscheduled_buses`](@ref)) until a caller
-writes one, and the start magnitude of a PQ bus. A failed AC solve leaves NaN in the whole column
-of its time step.
+a caller, 1.0 for a bus without a setpoint (see [`get_unscheduled_buses`](@ref)) until
+[`load_outputs!`](@ref) or a caller writes one, and the start magnitude of a PQ bus. A failed
+AC solve leaves NaN in the whole column of its time step.
 """
 function reset_nan_voltages!(data::PowerFlowData)
     angles = get_bus_angles(data)

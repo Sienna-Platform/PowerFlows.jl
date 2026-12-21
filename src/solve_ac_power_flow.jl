@@ -223,6 +223,7 @@ The number of tasks solving contiguous chunks of `time_steps` concurrently is th
 
 The function throws an `ArgumentError` before it solves any time step when a PV or REF bus has
 no voltage setpoint and no magnitude was supplied for it (see [`get_unscheduled_buses`](@ref)).
+[`load_outputs!`](@ref) on an artifact of the solved case supplies it.
 
 # Description
 This function solves the AC power flow problem for each time step specified in `data`.

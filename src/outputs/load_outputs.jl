@@ -848,6 +848,129 @@ function _push_bus_voltage!(
     return
 end
 
+function _target_bus_label(
+    bus::Int,
+    name::String,
+    machines::Vector{Tuple{DataType, String}},
+)
+    if isempty(machines)
+        return "bus $bus \"$name\" (no machine)"
+    end
+    return "bus $bus \"$name\" ($(join(_machine_label.(machines), ", ")))"
+end
+
+# Every bus of `targets` needs a magnitude: `first_label` gives, per entry, the label that holds
+# it (0: none). `missing_what` says what the model lacks.
+function _check_voltage_targets(
+    targets::Vector{Int},
+    first_label::Matrix{Int},
+    missing_what::String,
+    model_name::String,
+    data::PowerFlowData,
+    sys::PSY.System,
+)
+    bus_lookup = get_bus_lookup(data)
+    absent = filter(bus -> any(iszero, view(first_label, bus_lookup[bus], :)), targets)
+    if isempty(absent)
+        return
+    end
+    labels = bus_axis_labels(data, sys)
+    n = length(absent)
+    shown = first(absent, MAX_UNSCHEDULED_BUSES_SHOWN)
+    listing = join(
+        (
+            _target_bus_label(bus, labels[bus_lookup[bus]], data.unscheduled_buses[bus])
+            for bus in shown
+        ),
+        "; ",
+    )
+    if n == 1
+        head = "1 PV or REF bus without a voltage setpoint: $listing"
+    elseif n <= MAX_UNSCHEDULED_BUSES_SHOWN
+        head = "$n PV or REF buses without a voltage setpoint: $listing"
+    else
+        head =
+            "$n PV or REF buses without a voltage setpoint, the first " *
+            "$(length(shown)): $listing"
+    end
+    throw(
+        ArgumentError(
+            "Model $model_name has no $missing_what for $head. The load takes the " *
+            "voltage target of such a bus from its magnitude in the artifact, so each " *
+            "needs one.",
+        ),
+    )
+end
+
+# The magnitudes go into the PQ rows, as start values, and into both the magnitude and the
+# voltage setpoint of the rows of `targets` (the buses without a voltage setpoint), as the
+# voltage targets of the solve.
+function _push_bus_magnitude!(
+    voltages,
+    bus_axes::BusAxisCache,
+    targets::Vector{Int},
+    model::IS.OutputsModel,
+    reader::IS.OutputsReader,
+    model_name::String,
+    data::PowerFlowData,
+    sys::PSY.System,
+    execution::Int,
+)
+    seeds = _seeds_magnitude.(get_bus_type(data))
+    target_rows = falses(size(seeds))
+    bus_lookup = get_bus_lookup(data)
+    for bus in targets
+        target_rows[bus_lookup[bus], :] .= true
+    end
+    i = findfirst(
+        entry -> _declares_entry(model, entry, PSY.ACBus),
+        VOLTAGE_MAGNITUDE_ENTRIES,
+    )
+    if isnothing(i)
+        no_label = zeros(Int, size(seeds))
+        _check_voltage_targets(targets, no_label,
+            "voltage magnitude dataset ($(join(VOLTAGE_MAGNITUDE_ENTRIES, " or ")) on ACBus)",
+            model_name, data, sys)
+        return
+    end
+    entry = VOLTAGE_MAGNITUDE_ENTRIES[i]
+    writes = seeds .| target_rows
+    (buffer, first_label) =
+        _read_bus_voltage(bus_axes, writes, entry, reader, model_name, data, sys, execution)
+    _check_voltage_targets(targets, first_label, "row in its $entry dataset", model_name,
+        data, sys)
+    _check_read_rows(first_label, seeds, zeros(Int, size(seeds)), entry, model_name, data,
+        sys)
+    push!(voltages, (get_bus_magnitude(data), buffer, writes))
+    if !isempty(targets)
+        push!(voltages, (get_bus_voltage_setpoint(data), buffer, target_rows))
+    end
+    return
+end
+
+# The warning of a load that sets the voltage targets of `buses` (row order) from the magnitudes
+# of model `model_name`: the count, then the first `MAX_UNSCHEDULED_BUSES_SHOWN` bus numbers.
+function _voltage_targets_message(buses::Vector{Int}, model_name::String)
+    n = length(buses)
+    shown = join(first(buses, MAX_UNSCHEDULED_BUSES_SHOWN), ", ")
+    source = "from the magnitudes of model $model_name"
+    if n == 1
+        head = "the voltage target of 1 PV or REF bus $source: bus $shown. It has"
+        held = "the bus at that magnitude"
+    elseif n <= MAX_UNSCHEDULED_BUSES_SHOWN
+        head = "the voltage targets of $n PV or REF buses $source: buses $shown. They have"
+        held = "each bus at its magnitude"
+    else
+        head =
+            "the voltage targets of $n PV or REF buses $source, the first " *
+            "$MAX_UNSCHEDULED_BUSES_SHOWN: buses $shown. They have"
+        held = "each bus at its magnitude"
+    end
+    return "load_outputs! sets $head no voltage setpoint (remote regulation or a machine " *
+           "at fixed reactive power). PowerFlows does not model remote regulation, so the " *
+           "solve holds $held."
+end
+
 # A power flow model that PowerFlows wrote must hold the `solver_stats` table; a missing one means
 # a damaged artifact. A power flow model from another producer (a parsed case) makes no
 # convergence claim, so a missing table is fine, but a table it holds is checked. A model of
@@ -881,7 +1004,7 @@ end
 """
     load_outputs!(data, source, sys; model = "", execution = 1, allow_unconverged = false)
 
-Load the start state of a power flow into `data` from an outputs artifact: the voltages, the LCC state, and the solved power of the machines that the `System` gives no setpoint for.
+Load the start state of a power flow into `data` from an outputs artifact: the voltages, the voltage targets of the PV and REF buses without a voltage setpoint, the LCC state, and the solved power of the machines that the `System` gives no setpoint for.
 `source` is the artifact directory or an `IS.OutputsReader`.
 `model` names the model to load.
 With the default `""`, the artifact must hold exactly one model.
@@ -910,8 +1033,16 @@ The voltage magnitudes (`PowerFlowVoltageMagnitude`, else `VoltageMagnitude`) go
 Only the label of the representative bus of a reduced row sets its voltage.
 Voltage datasets may hold buses that the power flow network does not include (a network reduction removed them, or they are isolated or unavailable).
 Such a label has no row and is skipped.
-When the model has no voltage dataset, the voltages of `data` do not change, except for the NaN reset above.
-The magnitude of a PV or REF bus stays its voltage setpoint, whatever the rows of its machines hold.
+The magnitude of a PV or REF bus with a voltage setpoint stays that setpoint, whatever the artifact holds.
+
+A PV or REF bus without a voltage setpoint ([`get_unscheduled_buses`](@ref)) takes its voltage target from the artifact on every call.
+Such a bus has no setpoint because of remote regulation, which PowerFlows does not model, or a machine at fixed reactive power.
+The call writes its magnitude at every time step into both `bus_magnitude` and `bus_voltage_setpoint`, which the rectangular and mixed solves read, and marks the bus scheduled ([`mark_scheduled!`](@ref)).
+For a reduced node, the magnitude is that of its representative bus.
+The call then logs one warning with the number of these buses and the first five bus numbers.
+A model that gives no magnitude for such a bus, in its magnitude dataset or because it has none, throws an `ArgumentError` that names the bus and its machines.
+DC data has no such bus.
+When the model has no voltage dataset and `data` has no such bus, the voltages of `data` do not change, except for the NaN reset above.
 
 An AC `data` with LCCs also takes the LCC taps and thyristor angles (`PowerFlowLCCRectifierTap`, ..., `PowerFlowLCCInverterThyristorAngle`).
 They are the start state of the solve.
@@ -966,8 +1097,9 @@ The loaded state has not been solved.
 
 Throw an error for a NaN value that the call takes or that the angles of an island load relative to, a voltage dataset with no value for a row it seeds, a `base_power` that differs from `sys`, a mismatch in the time steps, or `execution != 1` for a model without an execution axis.
 Throw an `ArgumentError` for an angle dataset with no value for the REF row of an island, which names its bus.
+Throw an `ArgumentError` for a PV or REF bus without a voltage setpoint that the model gives no magnitude for, which names the bus and its machines.
 Throw an `ArgumentError` for a machine dataset that is not in per unit on the system base, and for the cases of the rules above.
-An error leaves `data` unchanged.
+An error leaves `data` unchanged, its voltage setpoints and scheduled buses included.
 Return `data`.
 """
 function load_outputs!(
@@ -1017,11 +1149,11 @@ function load_outputs!(
     _push_bus_voltage!(voltages, bus_axes, get_bus_angles(data), _seeds_angle.(bus_type),
         _island_reference_rows(data), VOLTAGE_ANGLE_ENTRIES, outputs_model, reader,
         model_name, data, sys, execution)
+    # A DC build records no bus without a voltage setpoint, so `targets` is empty for DC data.
+    targets = _recorded_buses(data)
     if has_output(PowerFlowVoltageMagnitude, data)
-        _push_bus_voltage!(voltages, bus_axes, get_bus_magnitude(data),
-            _seeds_magnitude.(bus_type), zeros(Int, size(bus_type)),
-            VOLTAGE_MAGNITUDE_ENTRIES, outputs_model, reader, model_name, data, sys,
-            execution)
+        _push_bus_magnitude!(voltages, bus_axes, targets, outputs_model, reader, model_name,
+            data, sys, execution)
     end
     lcc_states = _read_lcc_states(outputs_model, reader, model_name, data, execution)
     injections =
@@ -1041,9 +1173,15 @@ function load_outputs!(
     for (dest, buffer, writes) in injections
         dest[writes] .= buffer[writes]
     end
+    for bus in targets
+        mark_scheduled!(data, bus)
+    end
     if !isempty(voltages) || !isempty(lcc_states) || !isempty(injections)
         fill!(get_converged(data), false)
         fill!(get_iterations(data), 0)
+    end
+    if !isempty(targets)
+        @warn _voltage_targets_message(targets, model_name)
     end
     return data
 end

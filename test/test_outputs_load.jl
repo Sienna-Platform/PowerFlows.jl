@@ -159,9 +159,13 @@ end
 function _load_state(data)
     arrays = vcat(
         _injection_state(data),
-        [copy(PF.get_bus_angles(data)), copy(PF.get_bus_magnitude(data))],
+        [
+            copy(PF.get_bus_angles(data)),
+            copy(PF.get_bus_magnitude(data)),
+            copy(PF.get_bus_voltage_setpoint(data)),
+        ],
     )
-    return (arrays, copy(PF.get_bus_type(data)))
+    return (arrays, copy(PF.get_bus_type(data)), copy(data.filled_buses))
 end
 
 # A load that throws leaves `data` as it was; NaN compares equal to NaN.
@@ -1184,6 +1188,47 @@ end
     @test PF.get_bus_type(data)[_row(data, sys, "Bus 1"), 1] == PSY.ACBusTypes.REF
     _test_load_argument_error(["VoltageAngle", "decision_model", "REF bus \"Bus 1\""],
         data, dir, sys; execution = 2)
+end
+
+@testset "load_outputs! sets the voltage target of a bus without a setpoint at each time step" begin
+    sys = _c_sys14()
+    PSY.set_voltage_setpoint!(PSY.get_bus(sys, 2), nothing)
+    (dir, names) = _write_pom_voltage_artifact(mktempdir(), sys)
+    data = PowerFlowData(ACPowerFlow(; time_steps = _POM_HORIZON), sys)
+    @test PF.get_unscheduled_buses(data) == [2]
+    warning = r"1 PV or REF bus from the magnitudes of model decision_model: bus 2\."
+    @test_logs (:warn, warning) load_outputs!(data, dir, sys; execution = 2)
+    row = _row(data, 2)
+    i = findfirst(==("Bus 2"), names)
+    for t in 1:_POM_HORIZON
+        @test PF.get_bus_magnitude(data)[row, t] == _pom_value(100, 2, t, i)
+        @test PF.get_bus_voltage_setpoint(data)[row, t] == _pom_value(100, 2, t, i)
+    end
+    @test isempty(PF.get_unscheduled_buses(data))
+end
+
+@testset "load_outputs! errors when a bus without a setpoint has no magnitude" begin
+    sys = _c_sys14()
+    pf = ACPowerFlow(; time_steps = _POM_HORIZON)
+    PSY.set_voltage_setpoint!(PSY.get_bus(sys, 2), nothing)
+    (dir, _) = _write_pom_voltage_artifact(mktempdir(), sys;
+        entries = (_POM_VOLTAGE_ENTRIES[2],), skip = ("Bus 2",))
+    data = PowerFlowData(pf, sys)
+    @test PF.get_unscheduled_buses(data) == [2]
+    _test_load_argument_error(
+        ["decision_model", "row in its VoltageMagnitude dataset",
+            "1 PV or REF bus without a voltage setpoint: bus 2 \"Bus 2\" (ThermalStandard Bus2)",
+        ],
+        data, dir, sys; execution = 2)
+    @test PF.get_unscheduled_buses(data) == [2]
+
+    (dir, _) = _write_pom_voltage_artifact(mktempdir(), sys;
+        entries = (_POM_VOLTAGE_ENTRIES[1],))
+    _test_load_argument_error(
+        ["decision_model", "no voltage magnitude dataset",
+            "bus 2 \"Bus 2\" (ThermalStandard Bus2)"],
+        data, dir, sys; execution = 2)
+    @test PF.get_unscheduled_buses(data) == [2]
 end
 
 @testset "load_outputs! errors on a NaN angle at a REF bus" begin

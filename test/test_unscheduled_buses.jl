@@ -1,5 +1,6 @@
 # A PV or REF bus without a `voltage_setpoint` starts at 1.0 and is recorded at build; an AC solve
-# throws while any recorded bus is not marked scheduled.
+# throws while any recorded bus is not marked scheduled. `load_outputs!` takes its voltage target
+# from the artifact.
 
 const NO_SETPOINT_SENTENCE =
     "no voltage setpoint (remote regulation or a machine at fixed reactive power); " *
@@ -161,6 +162,185 @@ end
     message = PF._unscheduled_buses_message([11, 12], record)
     @test occursin(NO_SETPOINT_SENTENCE, message)
     @test !occursin(NO_MACHINE_SENTENCE, message)
+end
+
+"""Solve `sys` with polar Newton-Raphson and write its artifact. Return the directory and the
+solved data."""
+function _solved_artifact(sys)
+    solved = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(solved)
+    return (write_outputs(mktempdir(), solved, sys), solved)
+end
+
+const NO_SETPOINT_REASON = "no voltage setpoint \\(remote regulation or a machine at fixed reactive power\\)"
+
+_filled_warning(head) = Regex("$head\\. (It has|They have) $NO_SETPOINT_REASON")
+
+# The rectangular and mixed residuals hold |V|² at the setpoint to this tolerance, so |V| is
+# within it of the setpoint.
+const TARGET_SOLVE_TOL = 1e-9
+
+@testset "load_outputs! sets the voltage target of a PV bus without a setpoint from the artifact" begin
+    sys = _c_sys14()
+    (dir, reference) = _solved_artifact(sys)
+    @test reference.bus_magnitude[_row(reference, 2), 1] == 1.045
+    set_voltage_setpoint!(get_bus(sys, 2), nothing)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    ix = _row(data, 2)
+    @test PF.get_unscheduled_buses(data) == [2]
+    @test_logs (:warn, _filled_warning("1 PV or REF bus .*: bus 2")) load_outputs!(
+        data, dir, sys)
+    @test data.bus_magnitude[ix, 1] == 1.045
+    @test data.bus_voltage_setpoint[ix, 1] == 1.045
+    @test isempty(PF.get_unscheduled_buses(data))
+    @test data.filled_buses == Set([2])
+    @test data.unscheduled_buses == Dict(2 => [(ThermalStandard, "Bus2")])
+    @test solve_power_flow!(data)
+    @test data.bus_magnitude[ix, 1] == 1.045
+    @test data.bus_magnitude[:, 1] ≈ reference.bus_magnitude[:, 1] atol = 1e-9
+    @test data.bus_angles[:, 1] ≈ reference.bus_angles[:, 1] atol = 1e-9
+end
+
+@testset "a rectangular or mixed solve holds the bus at the loaded magnitude" begin
+    sys = _c_sys14()
+    (dir, reference) = _solved_artifact(sys)
+    set_voltage_setpoint!(get_bus(sys, 2), nothing)
+    for pf in (ACRectangularPowerFlow(), ACMixedPowerFlow())
+        data = PowerFlowData(pf, sys)
+        ix = _row(data, 2)
+        @test_logs (:warn, _filled_warning("1 PV or REF bus .*: bus 2")) load_outputs!(
+            data, dir, sys)
+        @test data.bus_voltage_setpoint[ix, 1] == 1.045
+        @test solve_power_flow!(data; tol = TARGET_SOLVE_TOL)
+        @test abs(data.bus_magnitude[ix, 1] - 1.045) <= TARGET_SOLVE_TOL
+        @test data.bus_voltage_setpoint[ix, 1] == 1.045
+        @test data.bus_magnitude[:, 1] ≈ reference.bus_magnitude[:, 1] atol = 1e-8
+    end
+end
+
+@testset "load_outputs! fills a REF bus too and warns once with the buses in row order" begin
+    sys = _c_sys14()
+    (dir, _) = _solved_artifact(sys)
+    set_voltage_setpoint!(get_bus(sys, 1), nothing)
+    set_voltage_setpoint!(get_bus(sys, 6), nothing)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test data.bus_type[_row(data, 1), 1] == ACBusTypes.REF
+    @test PF.get_unscheduled_buses(data) == [1, 6]
+    @test_logs (:warn, _filled_warning("2 PV or REF buses .*: buses 1, 6")) load_outputs!(
+        data, dir, sys)
+    for (bus_number, vm) in (1 => 1.06, 6 => 1.07)
+        @test data.bus_magnitude[_row(data, bus_number), 1] == vm
+        @test data.bus_voltage_setpoint[_row(data, bus_number), 1] == vm
+    end
+    @test isempty(PF.get_unscheduled_buses(data))
+    @test solve_power_flow!(data)
+end
+
+@testset "a second load_outputs! replaces the voltage target" begin
+    sys = _c_sys14()
+    (dir, _) = _solved_artifact(sys)
+    set_voltage_setpoint!(get_bus(sys, 2), 1.03)
+    (dir_lower, _) = _solved_artifact(sys)
+    set_voltage_setpoint!(get_bus(sys, 2), nothing)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    ix = _row(data, 2)
+    @test_logs (:warn, _filled_warning("1 PV or REF bus .*: bus 2")) load_outputs!(
+        data, dir, sys)
+    @test data.bus_voltage_setpoint[ix, 1] == 1.045
+    @test solve_power_flow!(data)
+    @test_logs (:warn, _filled_warning("1 PV or REF bus .*: bus 2")) load_outputs!(
+        data, dir_lower, sys)
+    @test data.bus_magnitude[ix, 1] == 1.03
+    @test data.bus_voltage_setpoint[ix, 1] == 1.03
+    @test data.filled_buses == Set([2])
+    @test solve_power_flow!(data)
+    @test data.bus_magnitude[ix, 1] == 1.03
+end
+
+@testset "a reduced node takes the magnitude of its representative bus as its target" begin
+    sys = _c_sys14()
+    (dir, reference) = _solved_artifact(sys)
+    vm7 = reference.bus_magnitude[_row(reference, 7), 1]
+    @test abs(vm7 - 1.09) > 1e-3
+    set_voltage_setpoint!(get_bus(sys, 8), nothing)
+    pf = ACPowerFlow(; network_reductions = PNM.NetworkReduction[PNM.RadialReduction()])
+    data = PowerFlowData(pf, sys)
+    ix = _row(data, 7)
+    @test data.unscheduled_buses == Dict(7 => [(ThermalStandard, "Bus8")])
+    # The island scan of reduced data builds a Ybus, which logs at Info.
+    warning = _filled_warning("1 PV or REF bus .*: bus 7")
+    @test_logs (:warn, warning) min_level = Logging.Warn load_outputs!(data, dir, sys)
+    @test data.bus_magnitude[ix, 1] == vm7
+    @test data.bus_voltage_setpoint[ix, 1] == vm7
+    @test solve_power_flow!(data)
+    @test data.bus_magnitude[ix, 1] == vm7
+end
+
+@testset "a DC load fills nothing and warns nothing" begin
+    sys = _c_sys14()
+    (dir, _) = _solved_artifact(sys)
+    set_voltage_setpoint!(get_bus(sys, 2), nothing)
+    for pf in (DCPowerFlow(), PTDFDCPowerFlow(), vPTDFDCPowerFlow())
+        data = PowerFlowData(pf, sys)
+        before = (copy(data.bus_magnitude), copy(data.bus_voltage_setpoint))
+        @test_logs load_outputs!(data, dir, sys)
+        @test (data.bus_magnitude, data.bus_voltage_setpoint) == before
+        @test isempty(data.unscheduled_buses)
+        @test isempty(data.filled_buses)
+    end
+end
+
+@testset "the warning gives the count and at most five buses" begin
+    message = PF._voltage_targets_message(collect(11:17), "model")
+    @test occursin("7 PV or REF buses", message)
+    @test occursin("model model, the first 5: buses 11, 12, 13, 14, 15. They have", message)
+    @test !occursin("16", message)
+    @test occursin(Regex(NO_SETPOINT_REASON), message)
+end
+
+# PowerFlows does not model remote regulation. A generator at bus 2 that regulates bus B leaves
+# bus 2 without a setpoint, so bus 2 is held at the magnitude of the artifact, and B keeps the
+# setpoint of the System. The artifact holds another magnitude at B, as when the regulator sat
+# at a reactive limit. B is PV with its own regulating machine (bus 3) or PQ (bus 4).
+@testset "a generator that regulates a remote bus takes the target of its own bus from the artifact" begin
+    for (remote, setpoint, remote_type) in
+        ((3, 1.02, ACBusTypes.PV), (4, 1.03, ACBusTypes.PQ))
+        sys = _c_sys14()
+        (dir, reference) = _solved_artifact(sys)
+        artifact_vm = reference.bus_magnitude[_row(reference, remote), 1]
+        @test abs(artifact_vm - setpoint) > 1e-3
+        regulator = get_component(ThermalStandard, sys, "Bus2")
+        set_remote_regulated_bus!(regulator, get_bus(sys, remote))
+        set_voltage_setpoint!(get_bus(sys, 2), nothing)
+        set_voltage_setpoint!(get_bus(sys, remote), setpoint)
+
+        data = PowerFlowData(ACPowerFlow(), sys)
+        ix = _row(data, 2)
+        iy = _row(data, remote)
+        @test data.unscheduled_buses == Dict(2 => [(ThermalStandard, "Bus2")])
+        @test data.bus_type[iy, 1] == remote_type
+        @test data.bus_voltage_setpoint[iy, 1] == setpoint
+        @test_logs (:warn, _filled_warning("1 PV or REF bus .*: bus 2")) load_outputs!(
+            data, dir, sys)
+        @test data.bus_magnitude[ix, 1] == 1.045
+        @test data.bus_voltage_setpoint[ix, 1] == 1.045
+        @test isempty(PF.get_unscheduled_buses(data))
+        @test data.bus_voltage_setpoint[iy, 1] == setpoint
+        if remote_type == ACBusTypes.PV
+            @test data.bus_magnitude[iy, 1] == setpoint
+        else
+            @test data.bus_magnitude[iy, 1] == artifact_vm
+        end
+
+        @test solve_power_flow!(data)
+        @test data.bus_magnitude[ix, 1] == 1.045
+        @test data.bus_voltage_setpoint[iy, 1] == setpoint
+        if remote_type == ACBusTypes.PV
+            @test data.bus_magnitude[iy, 1] == setpoint
+        else
+            @test data.bus_magnitude[iy, 1] ≈ artifact_vm atol = 1e-9
+        end
+    end
 end
 
 @testset "mark_scheduled! names the count and at most five recorded buses" begin
