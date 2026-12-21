@@ -24,6 +24,9 @@ The type of a bus at the start of the solve decides which powers the solve finds
 
 A state is an unknown: its setpoint is only a start value, and the solve moves it.
 A target is an input: the solve holds it.
+Distributed slack and an enforced area interchange also move P, at the buses with a slack participation factor and at the slack bus of an enforced area.
+The data build and the loader still treat that P as a target, so those machines need an `active_power_setpoint`, and the loader takes no PG row for them.
+The writer treats it as a state and splits the solved P there (see below).
 [`initial_bus_types`](@ref) gives the start type of each bus, which the writer and the loader both use.
 
 ## A null setpoint
@@ -110,13 +113,13 @@ The machines of one bus share its solved power by these rules:
   - Q: a device that does not regulate keeps its setpoint, and so does a `Source` beside other regulating devices.
     The regulating devices share the rest, in proportion to their active power within their limits, or to their base power when the bus has no active power.
   - P: a converter's DC power order and a condenser's zero stay as they are, and a `Source` beside other devices keeps its setpoint.
-    Under distributed slack, the devices with a participation factor add the rest to their setpoints in proportion to their factors, and the others keep their setpoints.
+    Under distributed slack, the devices with a participation factor take the part of the rest beyond the setpoints of all the sharing devices, in proportion to their factors, on top of their own setpoints, and the others keep their setpoints.
     Otherwise the other devices share the rest in proportion to their maximum active power.
   - The machines of the buses that a network reduction merged into one row share the power of that row.
-  - A split breaks a tie by device order, sorted by type name, then name, so the rows do not depend on the order of the `System` components.
+  - A split breaks a tie by device order: by bus number for a merged row, then by type name, then by name, so the rows do not depend on the order of the `System` components.
 
 A DC solve writes PG by the same rules and writes no QG.
-A time step whose solve failed writes NaN in every machine row.
+A time step whose AC solve failed writes NaN in every machine row, since a failed AC solve leaves NaN injections.
 
 The rows assume that the injections of `data` are those of the data build from the `System`.
 Where the power of a bus is not a state, the writer compares the injection of `data` with the sum of the setpoints of the devices there.
@@ -161,8 +164,10 @@ It also sums the injections again from the `System`, with the loaded machine val
 So data whose solve failed solves again after a load.
 The loader does not change bus types, the withdrawals, or the `System`.
 
-After the load of an artifact that PowerFlows wrote for the same case, a polar AC solve starts at its solution when no machine whose power is a state has a setpoint for it, and the REF angles of `data` are 0.0.
-A machine with a setpoint starts from that setpoint, and the solve moves it.
+After the load of an artifact that PowerFlows wrote for the same case, a polar AC solve starts at its solution when the REF angles of `data` are 0.0 and no machine that takes a share of a solved power has a setpoint for that power.
+A machine that keeps its setpoint in the split, such as a unit without reactive power control or a `Source` beside other devices, writes that setpoint as its row, so it does not move the start.
+A machine that takes a share and has a setpoint starts from its setpoint, so the solve takes at least one iteration to move it.
+Under distributed slack or an enforced area, the machines that share the P of a bus other than REF always have setpoints, so the solve always moves them.
 This holds for polar solves; a rectangular or mixed solve meets the PV magnitudes to its tolerance, so a reload can take an iteration.
 
 ## Related reading

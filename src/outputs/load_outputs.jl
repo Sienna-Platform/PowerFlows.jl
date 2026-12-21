@@ -1078,9 +1078,10 @@ The other injections of `data` do not change.
 The rebuilt sums come from the `System`, not from `data`.
 So, at the rows where rule 5 took a value, and in every row of a column that a failed solve left with NaN, they replace the injections that a caller set after the build (from time series, or by POM).
 
-After the load of an artifact of the same case, an AC polar solve starts at its solution when every machine whose power is a state of the solve has no setpoint for it and the REF angles of `data` are 0.0, as the build leaves them.
+After the load of an artifact of the same case, an AC polar solve starts at its solution when the REF angles of `data` are 0.0, as the build leaves them, and no machine that takes a share of a solved power in [`write_outputs`](@ref) has a setpoint for that power.
 The REF angle of the artifact does not matter, since the angles load relative to it.
-A machine with a setpoint starts from its setpoint, and the solve moves it.
+A machine that keeps its setpoint in the split writes that setpoint as its row, so it does not move the start.
+A machine that takes a share and has a setpoint starts from its setpoint, and the solve moves it.
 
 The call does not load or restore bus types.
 A PV bus that a solve with `check_reactive_power_limits` changed to PQ stays PQ, and its machines take their Q rows by its start type.

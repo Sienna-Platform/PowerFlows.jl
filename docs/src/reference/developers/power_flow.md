@@ -14,7 +14,7 @@ AC formulations ([`ACPolarPowerFlow`](@ref), [`ACRectangularPowerFlow`](@ref),
 AC solves use sparse Jacobians factorized with [KLU.jl](https://github.com/JuliaSparse/KLU.jl).
 The initial guess comes from the current bus setpoints in `sys`, optionally adjusted
 by enhanced flat start and related options on the evaluation model.
-[`load_outputs!`](@ref) replaces it with the solved state of an outputs artifact.
+[`load_outputs!`](@ref) replaces the start values that the `System` does not fix with the solved state of an outputs artifact.
 
 ## Two standalone usage modes
 
@@ -87,7 +87,7 @@ The artifact holds no bus injection or withdrawal rows.
 The two machine entries hold power in per unit on the system base, one dataset per machine type, with the machine names sorted, as the file parser writes them.
 Both list every available `Generator`, `Storage`, `Source` and `SynchronousCondenser` at a bus that the power flow network keeps ([`generator_output_rows`](@ref)).
 The row of a machine holds its share of the solved power where that power is a state of the solve at its bus, and its setpoint elsewhere.
-A time step whose solve failed holds NaN in every machine row.
+A time step whose AC solve failed holds NaN in every machine row.
 DC data writes `PowerFlowGeneratorActivePower` only, and no voltage magnitudes or reactive flows.
 [Setpoints and the Outputs Artifact](@ref) gives the rules of the rows and of the loader.
 

@@ -638,9 +638,8 @@ end
 end
 
 @testset "PSSE Exporter FACTS: RMPCT blank, FCREG/REMOT from remote_regulated_bus (v33/v35)" begin
-    # `reactive_power_required` is a solver OUTPUT, not the PSS/E RMPCT input, and PSY models no
-    # RMPCT, so the field is written blank — the exporter must not fall back to `ext`. FCREG/REMOT
-    # come from the first-class `remote_regulated_bus` field.
+    # PSY models no RMPCT, so the field is written blank — the exporter must not fall back to
+    # `ext`. FCREG/REMOT come from the first-class `remote_regulated_bus` field.
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
     b7 = _add_simple_bus!(sys, 7, ACBusTypes.PQ, 230, 1.0)

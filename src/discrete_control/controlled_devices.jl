@@ -43,8 +43,9 @@ mutable struct ControlledBranch{A <: BranchActuator, Q <: ControlledQuantity} <:
     nz_offsets::NTuple{4, Int}       # nzval idx for Y11,Y12,Y21,Y22
     initial::Float64                 # enrollment-time actuator value (reporting)
     current::Float64
-    # Write-back address. A regulating circuit lives on a `PSY.TransformerCircuit`, and under
-    # psy6 that circuit may belong to either arity, so `name` alone (which is suffixed per
+    # Address of the circuit in a `PSY.System`, for the results rows and for the PSS/E export's
+    # private copy of the system. A regulating circuit lives on a `PSY.TransformerCircuit`, and
+    # under psy6 that circuit may belong to either arity, so `name` alone (which is suffixed per
     # circuit for a 3W) cannot resolve it. `PSY.get_circuits(parent)[circuit_index]` can, for both.
     device_name::String
     circuit_index::Int

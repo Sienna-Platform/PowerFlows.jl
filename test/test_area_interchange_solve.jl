@@ -782,6 +782,14 @@ function _written_active_power(data::PowerFlowData, sys::PSY.System, name::Strin
     return values[findfirst(==(name), labels), 1]
 end
 
+# The active power that `row` must generate for the solved voltages of `data`: its injection
+# into the network by the Ybus, plus its withdrawals. It reads no area interchange result.
+function _generation_from_voltages(data::PowerFlowData, row::Int)
+    V = PF.get_bus_magnitude(data)[:, 1] .* exp.(1im .* PF.get_bus_angles(data)[:, 1])
+    S = V .* conj(data.power_network_matrix.data * V)
+    return real(S[row]) + PF.get_bus_active_power_total_withdrawals(data, row, 1)
+end
+
 @testset "an area slack machine writes its setpoint, plus ΔP_a where its area is enforced" begin
     setpoint = 0.2
     @testset "without area interchange" begin
@@ -800,16 +808,15 @@ end
         row = _row(data, sys, "Bus 6")
         @test PF.initial_bus_types(data, sys)[row] == ACBusTypes.PV
         @test solve_power_flow!(data)
+        @test PF.get_bus_type(data)[row, 1] == ACBusTypes.PV
         area2 = only(eachrow(PF.area_interchange_results_dataframe(sys, data, 1)))
         @test area2.area == "Area2"
         @test area2.schedule_status == :enforced
         delta_p = area2.delta_p / PSY.get_base_power(sys)
         @test abs(delta_p) > 0.1
-        @test isapprox(
-            _written_active_power(data, sys, "Bus6"),
-            setpoint + delta_p;
-            atol = 1e-9,
-        )
+        written = _written_active_power(data, sys, "Bus6")
+        @test isapprox(written, setpoint + delta_p; atol = 1e-9)
+        @test isapprox(written, _generation_from_voltages(data, row); atol = 1e-6)
     end
 end
 
