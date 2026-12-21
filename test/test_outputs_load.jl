@@ -30,7 +30,16 @@ function _injection_state(data)
     ]
 end
 
-function _test_load_round_trip(pf, sys)
+_injection_arrays(data) = (
+    PF.get_bus_active_power_injections(data),
+    PF.get_bus_reactive_power_injections(data),
+)
+
+# `starts_at_solution`: every machine whose power is a state of the solve has no setpoint for it,
+# so the load gives it its solved power and the solve takes no iteration. Otherwise the machines
+# keep their setpoints, the load leaves the injections alone, and the solve takes one iteration
+# to move the power of the machines that regulate.
+function _test_load_round_trip(pf, sys; starts_at_solution::Bool)
     data = _solved_two_step_data(pf, sys)
     dir = write_outputs(mktempdir(), data, sys)
 
@@ -39,7 +48,14 @@ function _test_load_round_trip(pf, sys)
     @test load_outputs!(data2, dir, sys) === data2
     @test !any(PF.get_converged(data2))
     @test all(iszero, PF.get_iterations(data2))
-    @test _injection_state(data2) == injections
+    if starts_at_solution
+        for (loaded, expected) in zip(_injection_arrays(data2), _injection_arrays(data))
+            @test isapprox(loaded, expected; atol = 1e-9)
+        end
+        @test _injection_state(data2)[3:end] == injections[3:end]
+    else
+        @test _injection_state(data2) == injections
+    end
     bus_type = PF.get_bus_type(data2)
     for t in 1:2
         non_ref = bus_type[:, t] .!= PSY.ACBusTypes.REF
@@ -48,9 +64,16 @@ function _test_load_round_trip(pf, sys)
         @test PF.get_bus_magnitude(data2)[pq, t] == PF.get_bus_magnitude(data)[pq, t]
     end
 
+    # The load changed no row whose power is not a state, so the loaded data writes again.
+    @test isdir(write_outputs(mktempdir(), data2, sys))
+
     solve_power_flow!(data2)
     @test all(PF.get_converged(data2))
-    @test all(PF.get_iterations(data2) .<= 1)
+    if starts_at_solution
+        @test all(iszero, PF.get_iterations(data2))
+    else
+        @test all(==(1), PF.get_iterations(data2))
+    end
     @test isapprox(PF.get_bus_angles(data2), PF.get_bus_angles(data); atol = 1e-8)
     @test isapprox(PF.get_bus_magnitude(data2), PF.get_bus_magnitude(data); atol = 1e-8)
     return
@@ -58,7 +81,7 @@ end
 
 @testset "load_outputs! round trip, AC polar, 2 steps on c_sys14" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    _test_load_round_trip(ACPowerFlow(; time_steps = 2), sys)
+    _test_load_round_trip(ACPowerFlow(; time_steps = 2), sys; starts_at_solution = false)
 end
 
 @testset "load_outputs! round trip on a degree-two reduced network" begin
@@ -71,7 +94,7 @@ end
     )
     @test length(PF.get_bus_lookup(PowerFlowData(pf, sys))) <
           length(PSY.get_components(PSY.ACBus, sys))
-    _test_load_round_trip(pf, sys)
+    _test_load_round_trip(pf, sys; starts_at_solution = true)
 end
 
 @testset "load_outputs! rejects a document that breaks the power convention" begin
@@ -160,9 +183,18 @@ end
     data = _solved_two_step_data(pf, sys)
     dir = write_outputs(mktempdir(), data, sys)
 
+    # The machine rows are checked against the System first, so that the error names the
+    # machine. Without them, the component check of the bus axis fails.
     other = PSB.build_system(PSB.PSITestSystems, "c_sys5"; add_forecasts = false)
-    @test_throws r"model model axis ACBus .*id \d+" load_outputs!(
+    @test_throws r"lists ThermalStandard Bus\d+, which the System does not hold" load_outputs!(
         PowerFlowData(ACPowerFlow(; time_steps = 2), other), dir, other)
+    reader = IS.open_outputs_reader(dir)
+    filter!(
+        d -> !startswith(IS.get_entry_type(d), "PowerFlowGenerator"),
+        IS.get_datasets(only(IS.get_models(IS.get_document(reader)))),
+    )
+    @test_throws r"model model axis ACBus .*id \d+" load_outputs!(
+        PowerFlowData(ACPowerFlow(; time_steps = 2), other), reader, other)
 
     @test_throws r"model nope" load_outputs!(PowerFlowData(pf, sys), dir, sys;
         model = "nope")
@@ -437,9 +469,11 @@ end
     @test _lcc_state(target) == _lcc_state(source)
     @test PF.get_bus_angles(target) == PF.get_bus_angles(source)
     @test PF.get_bus_magnitude(target) == PF.get_bus_magnitude(source)
+    # The machines hold P and Q setpoints, so their power starts from them, and the solve takes
+    # one iteration to move it.
     solve_power_flow!(target)
     @test all(PF.get_converged(target))
-    @test all(PF.get_iterations(target) .<= 1)
+    @test all(==(1), PF.get_iterations(target))
     @test isapprox(PF.get_bus_angles(target), PF.get_bus_angles(source); atol = 1e-8)
 
     # A DC artifact holds no LCC state: the System start values stay.
@@ -599,6 +633,8 @@ end
     )
     @test PF.get_converged(failed) == [true, false]
     @test all(isnan, PF.get_bus_magnitude(failed)[:, 2])
+    @test all(isnan, PF.get_bus_reactive_power_injections(failed)[:, 2])
+    solved_step_1 = [array[:, 1] for array in _injection_arrays(failed)]
 
     load_outputs!(failed, dir, sys)
     @test !any(isnan, PF.get_bus_angles(failed))
@@ -615,6 +651,23 @@ end
     pq = bus_type .== PSY.ACBusTypes.PQ
     @test PF.get_bus_angles(failed)[non_ref, 2] == PF.get_bus_angles(source)[non_ref, 2]
     @test PF.get_bus_magnitude(failed)[pq, 2] == PF.get_bus_magnitude(source)[pq, 2]
+
+    # The failed solve left NaN in the injections of step 2; the load rebuilds them from the
+    # System, so the step solves again once its withdrawals are those of `source`.
+    built = PowerFlowData(pf, sys)
+    for (loaded, expected, solved) in
+        zip(_injection_arrays(failed), _injection_arrays(built), solved_step_1)
+        @test loaded[:, 2] == expected[:, 2]
+        @test loaded[:, 1] == solved
+    end
+    PF.get_bus_active_power_withdrawals(failed)[:, 2] .=
+        PF.get_bus_active_power_withdrawals(source)[:, 2]
+    PF.get_bus_reactive_power_withdrawals(failed)[:, 2] .=
+        PF.get_bus_reactive_power_withdrawals(source)[:, 2]
+    solve_power_flow!(failed)
+    @test all(PF.get_converged(failed))
+    @test isapprox(PF.get_bus_angles(failed), PF.get_bus_angles(source); atol = 1e-8)
+    @test isapprox(PF.get_bus_magnitude(failed), PF.get_bus_magnitude(source); atol = 1e-8)
 end
 
 @testset "load_outputs! prefers PowerFlowVoltage* over Voltage*" begin
@@ -650,4 +703,311 @@ end
         r"2 VoltageAngle datasets on ACBus without qualifiers.*Expected one",
         PowerFlowData(ACPowerFlow(; time_steps = _POM_HORIZON), sys), dir, sys;
         execution = 2)
+end
+
+const _GENERATOR_Q_ENTRY = "PowerFlowGeneratorReactivePower"
+const _GENERATOR_P_ENTRY = "PowerFlowGeneratorActivePower"
+const _ListedValues = Vector{Pair{Tuple{DataType, String}, Vector{Float64}}}
+
+_thermal(sys, name::String) = PSY.get_component(PSY.ThermalStandard, sys, name)
+
+function _generator_datasets!(datasets, values, axes, axis_data, sys, time_ax, entry, kind,
+    subset, listed::_ListedValues, unit_system)
+    for U in unique(first(first(p)) for p in listed)
+        of_type = [p for p in listed if first(first(p)) == U]
+        names = [last(first(p)) for p in of_type]
+        (ids, _) = IS.resolve_ids_and_names(sys, U, names)
+        type_name = string(nameof(U))
+        axis = IS.ComponentAxis([IS.ComponentAxisColumn(type_name)], length(names), subset)
+        push!(axes, axis)
+        axis_data[("model", IS.axis_name(axis))] = IS.AxisData(
+            reshape(Vector{Int64}(ids), 1, :),
+            reshape(copy(names), 1, :),
+        )
+        name = "$(entry)__$(type_name)"
+        push!(
+            datasets,
+            IS.dataset_descriptor(name, entry, IS.OutputAxis[time_ax, axis];
+                quantity_kind = kind, unit_system = unit_system, natural_units = ""),
+        )
+        push!(values, name => permutedims(reduce(hcat, last.(of_type))))
+    end
+    return
+end
+
+# A parser-style artifact of `sys`: one `power_flow` model from another producer that holds
+# only the machine datasets, one per entry and device type. `reactive` and `active` give each
+# listed device its values, one per time step.
+function _write_generator_artifact(
+    dir,
+    sys,
+    n_steps::Int;
+    reactive::_ListedValues = _ListedValues(),
+    active::_ListedValues = _ListedValues(),
+    unit_system = IS.SU,
+)
+    time_ax = IS.LabelAxis("time_step", string.(1:n_steps))
+    axes = IS.OutputAxis[time_ax]
+    axis_data = Dict{Tuple{String, String}, IS.AxisData}()
+    datasets = IS.OutputDataset[]
+    values = Pair{String, Matrix{Float64}}[]
+    _generator_datasets!(datasets, values, axes, axis_data, sys, time_ax,
+        _GENERATOR_Q_ENTRY, "ReactivePower", "reactive_power", reactive, unit_system)
+    _generator_datasets!(datasets, values, axes, axis_data, sys, time_ax,
+        _GENERATOR_P_ENTRY, "ActivePower", "active_power", active, unit_system)
+    uuid = string(PSY.get_system_uuid(sys))
+    bundle = IS.system_bundle_dirname(uuid)
+    model = IS.OutputsModel(;
+        name = "model",
+        model_type = "power_flow",
+        source_data_uuid = uuid,
+        supports_realized_values_post_calculation = false,
+        settings = Dict{String, Any}(
+            "base_power" => PSY.get_base_power(sys, u"NU"),
+            "network_resolution" => "nodal",
+        ),
+        axes = axes,
+        datasets = datasets,
+        tables = IS.OutputTable[],
+    )
+    doc = IS.OutputsDocument(
+        "power_flow",
+        IS.ProducerInfo("PowerFlowFileParser", "test", "julia $(VERSION)"),
+        Dict(uuid => bundle),
+        [model],
+    )
+    writer = IS.open_outputs_writer(dir, doc; axis_data = axis_data,
+        check = PowerOutputSchemas.check_power_convention)
+    try
+        for (name, array) in values
+            IS.write_values!(writer, "model", name, array)
+        end
+        PSY.to_file(sys, joinpath(dir, bundle))
+        IS.finalize!(writer; status = IS.Simulation.RunStatus.SUCCESSFULLY_FINALIZED)
+    catch
+        IS.abort!(writer)
+        rethrow()
+    end
+    return dir
+end
+
+# A load that throws an ArgumentError whose message holds every pattern leaves `data` as it
+# was.
+function _test_load_argument_error(patterns, data, source, sys; kwargs...)
+    before = _load_state(data)
+    ex = @test_throws ArgumentError load_outputs!(data, source, sys; kwargs...)
+    message = sprint(showerror, ex.value)
+    for pattern in patterns
+        @test occursin(pattern, message)
+    end
+    @test isequal(_load_state(data), before)
+    return
+end
+
+@testset "load_outputs! skips the row of a machine with a setpoint" begin
+    sys = _c_sys14()
+    PSY.set_reactive_power_setpoint!(_thermal(sys, "Bus2"), nothing)
+    fixed = _add_simple_thermal_standard!(
+        sys, PSY.get_component(PSY.ACBus, sys, "Bus 2"), 0.1, 0.07)
+    fixed_q = PSY.get_reactive_power_setpoint(fixed, u"SU")
+    bus3_q = PSY.get_reactive_power_setpoint(_thermal(sys, "Bus3"), u"SU")
+    # A NaN in a row that the load skips is not an error.
+    dir = _write_generator_artifact(mktempdir(), sys, 2;
+        reactive = _ListedValues([
+            (PSY.ThermalStandard, "Bus2") => [0.3, 0.35],
+            (PSY.ThermalStandard, PSY.get_name(fixed)) => [0.9, NaN],
+            (PSY.ThermalStandard, "Bus3") => [0.6, 0.65],
+        ]),
+        active = _ListedValues([(PSY.ThermalStandard, "Bus2") => [0.9, NaN]]))
+    data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
+    before = _injection_state(data)
+    (bus2, bus3) = (_row(data, sys, "Bus 2"), _row(data, sys, "Bus 3"))
+    @test load_outputs!(data, dir, sys) === data
+    reactive = PF.get_bus_reactive_power_injections(data)
+    @test reactive[bus3, :] == [bus3_q, bus3_q]
+    @test isapprox(reactive[bus2, :], [0.3, 0.35] .+ fixed_q; atol = 1e-12)
+    after = _injection_state(data)
+    after[2][bus2, :] .= before[2][bus2, :]
+    @test after == before
+end
+
+@testset "load_outputs! starts a machine without a reactive power setpoint at its row" begin
+    sys = _c_sys14()
+    PSY.set_reactive_power_setpoint!(_thermal(sys, "Bus3"), nothing)
+    pf = ACPowerFlow(; time_steps = 2)
+    dir = _write_generator_artifact(mktempdir(), sys, 2;
+        reactive = _ListedValues([(PSY.ThermalStandard, "Bus3") => [0.25, 0.27]]))
+    data = _solved_two_step_data(pf, sys)
+    before = _injection_state(data)
+    row = _row(data, sys, "Bus 3")
+    load_outputs!(data, dir, sys)
+    @test PF.get_bus_reactive_power_injections(data)[row, :] == [0.25, 0.27]
+    after = _injection_state(data)
+    after[2][row, :] .= before[2][row, :]
+    @test after == before
+    # The loaded injections have not been solved.
+    @test !any(PF.get_converged(data))
+    @test all(iszero, PF.get_iterations(data))
+
+    dir = _write_generator_artifact(mktempdir(), sys, 2;
+        reactive = _ListedValues([(PSY.ThermalStandard, "Bus3") => [0.25, NaN]]))
+    _test_load_argument_error(
+        ["NaN", "time step \"$(PF.get_time_step_map(data)[2])\"", "ThermalStandard Bus3",
+            "Bus 3", _GENERATOR_Q_ENTRY],
+        PowerFlowData(pf, sys), dir, sys)
+end
+
+@testset "load_outputs! starts a swing machine without an active power setpoint at its row" begin
+    sys = _c_sys14()
+    PSY.set_active_power_setpoint!(_thermal(sys, "Bus1"), nothing)
+    pf = ACPowerFlow(; time_steps = 2)
+    dir = _write_generator_artifact(mktempdir(), sys, 2;
+        active = _ListedValues([(PSY.ThermalStandard, "Bus1") => [2.5, 2.6]]))
+    data = PowerFlowData(pf, sys)
+    load_outputs!(data, dir, sys)
+    @test PF.get_bus_active_power_injections(data)[_row(data, sys, "Bus 1"), :] ==
+          [2.5, 2.6]
+
+    dir = _write_generator_artifact(mktempdir(), sys, 2;
+        active = _ListedValues([(PSY.ThermalStandard, "Bus2") => [0.4, 0.4]]))
+    _test_load_argument_error(
+        ["ThermalStandard Bus1", "Bus 1", "active_power_setpoint", _GENERATOR_P_ENTRY],
+        PowerFlowData(pf, sys), dir, sys)
+end
+
+@testset "load_outputs! errors when a machine without a reactive power setpoint has no row" begin
+    sys = _c_sys14()
+    PSY.set_reactive_power_setpoint!(_thermal(sys, "Bus3"), nothing)
+    dir = _write_generator_artifact(mktempdir(), sys, 1;
+        reactive = _ListedValues([(PSY.ThermalStandard, "Bus2") => [0.3]]))
+    _test_load_argument_error(
+        ["ThermalStandard Bus3", "Bus 3", "reactive_power_setpoint", _GENERATOR_Q_ENTRY],
+        PowerFlowData(ACPowerFlow(), sys), dir, sys)
+end
+
+@testset "load_outputs! ignores the rows of power that the solve does not take from a machine" begin
+    sys = _c_sys14()
+    bus1 = PSY.get_component(PSY.ACBus, sys, "Bus 1")
+    at_pq = _add_simple_thermal_standard!(
+        sys, PSY.get_component(PSY.ACBus, sys, "Bus 4"), 0.1, 0.05)
+    condenser = PSY.SynchronousCondenser(;
+        name = "condenser_1",
+        available = true,
+        bus = bus1,
+        reactive_power_setpoint = 0.1,
+        rating = 1.0,
+        reactive_power_limits = (min = -0.5, max = 0.5),
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    PSY.add_component!(sys, condenser)
+    extra_bus =
+        _add_simple_bus!(sys, 999, PSY.ACBusTypes.PQ, PSY.get_base_voltage(bus1))
+    line = _add_simple_line!(sys, bus1, extra_bus)
+    isolated = _add_simple_thermal_standard!(sys, extra_bus, 0.1, 0.05)
+    PSY.set_available!(line, false)
+    PSY.set_bustype!(extra_bus, PSY.ACBusTypes.ISOLATED)
+    names = [PSY.get_name(at_pq), PSY.get_name(isolated)]
+    # A machine at a PQ bus, a condenser at the REF bus (it injects no active power), and a
+    # machine at an isolated bus.
+    dir = _write_generator_artifact(mktempdir(), sys, 1;
+        reactive = _ListedValues(
+            [
+                [(PSY.ThermalStandard, n) => [0.2] for n in names];
+                (PSY.SynchronousCondenser, "condenser_1") => [0.3]
+            ],
+        ),
+        active = _ListedValues(
+            [
+                [(PSY.ThermalStandard, n) => [0.4] for n in names];
+                (PSY.SynchronousCondenser, "condenser_1") => [0.7]
+            ],
+        ))
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test !haskey(PF.get_bus_lookup(data), 999)
+    before = _injection_state(data)
+    @test load_outputs!(data, dir, sys) === data
+    @test _injection_state(data) == before
+end
+
+@testset "load_outputs! errors on the row of a machine that is unavailable or not in the System" begin
+    sys = _c_sys14()
+    bus2 = PSY.get_component(PSY.ACBus, sys, "Bus 2")
+    offline = _add_simple_thermal_standard!(sys, bus2, 0.1, 0.05)
+    PSY.set_available!(offline, false)
+    removed = _add_simple_thermal_standard!(sys, bus2, 0.1, 0.05)
+    for (device, reason) in ((offline, "unavailable"), (removed, "does not hold"))
+        dir = _write_generator_artifact(mktempdir(), sys, 1;
+            active = _ListedValues([
+                (PSY.ThermalStandard, PSY.get_name(device)) => [0.2],
+            ]))
+        if device === removed
+            PSY.remove_component!(sys, removed)
+        end
+        _test_load_argument_error(
+            ["ThermalStandard $(PSY.get_name(device))", reason, _GENERATOR_P_ENTRY],
+            PowerFlowData(ACPowerFlow(), sys), dir, sys)
+    end
+end
+
+@testset "load_outputs! errors on a machine dataset that is not on the system base" begin
+    sys = _c_sys14()
+    dir = _write_generator_artifact(mktempdir(), sys, 1;
+        reactive = _ListedValues([(PSY.ThermalStandard, "Bus2") => [0.1]]),
+        unit_system = IS.CU)
+    _test_load_argument_error(
+        ["PowerFlowGeneratorReactivePower__ThermalStandard", "CU", "SU"],
+        PowerFlowData(ACPowerFlow(), sys), dir, sys)
+end
+
+function _generator_values(dir)
+    reader = IS.open_outputs_reader(dir)
+    model = only(IS.get_models(IS.get_document(reader)))
+    return Dict(
+        IS.get_name(d) => first(IS.read_dataset(Float64, reader, "model", IS.get_name(d)))
+        for
+        d in IS.get_datasets(model) if
+        startswith(IS.get_entry_type(d), "PowerFlowGenerator")
+    )
+end
+
+@testset "load_outputs! round trip of machines without setpoints starts at the solution" begin
+    sys = _c_sys14()
+    for gen in PSY.get_components(PSY.ThermalStandard, sys)
+        PSY.set_reactive_power_setpoint!(gen, nothing)
+    end
+    PSY.set_active_power_setpoint!(_thermal(sys, "Bus1"), nothing)
+    pf = ACPowerFlow(; time_steps = 2)
+    solved = _solved_two_step_data(pf, sys)
+    dir = write_outputs(mktempdir(), solved, sys)
+
+    data = _two_step_data(pf, sys)
+    @test !isapprox(_injection_arrays(data)[2], _injection_arrays(solved)[2]; atol = 1e-6)
+    load_outputs!(data, dir, sys)
+    for (loaded, expected) in zip(_injection_arrays(data), _injection_arrays(solved))
+        @test isapprox(loaded, expected; atol = 1e-9)
+    end
+    # The loaded data writes the same machine rows again.
+    written = _generator_values(dir)
+    rewritten = _generator_values(write_outputs(mktempdir(), data, sys))
+    @test Set(keys(rewritten)) == Set(keys(written))
+    for (name, values) in written
+        @test isapprox(rewritten[name], values; atol = 1e-9)
+    end
+    solve_power_flow!(data)
+    @test all(PF.get_converged(data))
+    @test all(iszero, PF.get_iterations(data))
+    @test isapprox(PF.get_bus_angles(data), PF.get_bus_angles(solved); atol = 1e-10)
+    @test isapprox(PF.get_bus_magnitude(data), PF.get_bus_magnitude(solved); atol = 1e-10)
+
+    # DC data takes the active power of the swing machine and no reactive power.
+    dc = PowerFlowData(DCPowerFlow(; time_steps = 2), sys)
+    before = _injection_state(dc)
+    ref = _row(dc, sys, "Bus 1")
+    load_outputs!(dc, dir, sys)
+    @test isapprox(PF.get_bus_active_power_injections(dc)[ref, :],
+        PF.get_bus_active_power_injections(solved)[ref, :]; atol = 1e-9)
+    after = _injection_state(dc)
+    after[1][ref, :] .= before[1][ref, :]
+    @test after == before
 end

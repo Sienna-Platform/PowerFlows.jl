@@ -2,16 +2,6 @@ import PowerOutputSchemas
 
 const SOLVED_MATPOWER_CASE = joinpath(TEST_DATA_DIR, "matpower_solved_antiparallel.m")
 
-function _file_base_mva(path::AbstractString)
-    for line in eachline(path)
-        m = match(r"^\s*mpc\.baseMVA\s*=\s*([0-9.eE+-]+)\s*;", line)
-        if !isnothing(m)
-            return parse(Float64, m.captures[1])
-        end
-    end
-    error("No baseMVA in $path")
-end
-
 # The case file's bus rows read as text: bus number => (VM, VA in radians).
 function _file_bus_voltages(path::AbstractString)
     voltages = Dict{Int, Tuple{Float64, Float64}}()
@@ -45,10 +35,10 @@ function _write_case(case::AbstractString)
     dir = joinpath(mktempdir(), "artifact")
     PFP.write_power_flow_case(dir, case)
     reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
-    uuid = IS.get_source_data_uuid(only(IS.get_models(IS.get_document(reader))))
+    model = only(IS.get_models(IS.get_document(reader)))
     sys = PSY.from_file(
-        joinpath(dir, IS.system_bundle_dirname(uuid));
-        base_power = _file_base_mva(case),
+        joinpath(dir, IS.system_bundle_dirname(IS.get_source_data_uuid(model)));
+        base_power = Float64(IS.get_settings(model)["base_power"]),
     )
     return (dir, sys)
 end
@@ -193,4 +183,99 @@ end
     @test load_outputs!(
         PowerFlowData(pf, sys), dir, sys; allow_unconverged = true,
     ) isa PowerFlowData
+end
+
+# The values of each machine in the machine datasets of the one-step artifact at `dir`, by
+# entry and machine name.
+function _listed_machine_values(dir::AbstractString)
+    reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
+    model = only(IS.get_models(IS.get_document(reader)))
+    listed = Dict{Tuple{String, String}, Float64}()
+    for dataset in IS.get_datasets(model)
+        entry = IS.get_entry_type(dataset)
+        if startswith(entry, "PowerFlowGenerator")
+            (values, _) = IS.read_dataset(Float64, reader, "model", IS.get_name(dataset))
+            axis = last(IS.get_axis_names(dataset))
+            labels = IS.get_labels(IS.read_axis_data(reader, "model", axis))
+            for (label, value) in zip(vec(labels), vec(values))
+                listed[(entry, label)] = value
+            end
+        end
+    end
+    return listed
+end
+
+const _Q_ENTRY = "PowerFlowGeneratorReactivePower"
+const _P_ENTRY = "PowerFlowGeneratorActivePower"
+
+if pffp_writes_machine_rows()
+    @testset "a parsed case starts each machine without a setpoint at its row" begin
+        (dir, sys) = _write_case(joinpath(TEST_DATA_DIR, "14_bus.raw"))
+        listed = _listed_machine_values(dir)
+        # Bus 3 holds the voltage setpoint that a machine elsewhere would regulate it to.
+        # The row of its own machine does not change that target.
+        bus3 = only(b for b in PSY.get_components(PSY.ACBus, sys) if PSY.get_number(b) == 3)
+        @test PSY.get_voltage_setpoint(bus3) != 1.03
+        PSY.set_voltage_setpoint!(bus3, 1.03)
+        data = PowerFlowData(ACPowerFlow(), sys)
+        start = PF.initial_bus_types(data, sys)
+        load_outputs!(data, dir, sys)
+        reactive = PF.get_bus_reactive_power_injections(data)
+        active = PF.get_bus_active_power_injections(data)
+        n_swing = 0
+        for gen in PSY.get_components(PSY.ThermalStandard, sys)
+            name = PSY.get_name(gen)
+            row = _row(data, PSY.get_number(PSY.get_bus(gen)))
+            @test start[row] in (PSY.ACBusTypes.PV, PSY.ACBusTypes.REF)
+            @test !PF._has_reactive_setpoint(gen)
+            @test isapprox(reactive[row, 1], listed[(_Q_ENTRY, name)]; atol = 1e-12)
+            if PF._has_active_setpoint(gen)
+                @test active[row, 1] == PSY.get_active_power_setpoint(gen, u"SU")
+            else
+                @test start[row] == PSY.ACBusTypes.REF
+                @test isapprox(active[row, 1], listed[(_P_ENTRY, name)]; atol = 1e-12)
+                n_swing += 1
+            end
+        end
+        @test n_swing == 1
+        row3 = _row(data, 3)
+        @test PF.get_bus_type(data)[row3, 1] == PSY.ACBusTypes.PV
+        @test PF.get_bus_magnitude(data)[row3, 1] == 1.03
+        @test PF.get_bus_voltage_setpoint(data)[row3, 1] == 1.03
+    end
+
+    @testset "a parsed case with a machine at a PQ bus loads; an unavailable or missing machine's row throws" begin
+        (dir, sys) = _write_case(joinpath(TEST_DATA_DIR, "matpower_generators.m"))
+        listed = _listed_machine_values(dir)
+        # The only machine at PV bus 4 is out of service, so the bus becomes PQ.
+        pf = ACPowerFlow(; correct_bustypes = true)
+        data = PowerFlowData(pf, sys)
+        (ref, pv, pq) = (_row(data, 1), _row(data, 2), _row(data, 3))
+        @test PF.get_bus_type(data)[pq, 1] == PSY.ACBusTypes.PQ
+        @test haskey(listed, (_Q_ENTRY, "gen-3"))
+        reactive = copy(PF.get_bus_reactive_power_injections(data))
+        active = copy(PF.get_bus_active_power_injections(data))
+        load_outputs!(data, dir, sys)
+        @test PF.get_bus_reactive_power_injections(data)[ref, 1] ==
+              listed[(_Q_ENTRY, "gen-1")]
+        @test PF.get_bus_active_power_injections(data)[ref, 1] ==
+              listed[(_P_ENTRY, "gen-1")]
+        @test PF.get_bus_reactive_power_injections(data)[pv, 1] ==
+              listed[(_Q_ENTRY, "gen-2")]
+        rest = setdiff(axes(reactive, 1), [ref, pv])
+        @test PF.get_bus_reactive_power_injections(data)[rest, :] == reactive[rest, :]
+        rest = setdiff(axes(active, 1), [ref])
+        @test PF.get_bus_active_power_injections(data)[rest, :] == active[rest, :]
+
+        gen2 = PSY.get_component(PSY.ThermalStandard, sys, "gen-2")
+        PSY.set_available!(gen2, false)
+        @test_throws r"lists ThermalStandard gen-2 at bus .*unavailable" load_outputs!(
+            PowerFlowData(pf, sys), dir, sys)
+        PSY.set_available!(gen2, true)
+        PSY.remove_component!(sys, PSY.get_component(PSY.ThermalStandard, sys, "gen-3"))
+        @test_throws r"lists ThermalStandard gen-3, which the System does not hold" load_outputs!(
+            PowerFlowData(pf, sys), dir, sys)
+    end
+else
+    @info "Skipping the machine-row tests of parsed cases: the installed PowerFlowFileParser writes no machine datasets."
 end
