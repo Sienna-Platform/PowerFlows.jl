@@ -15,7 +15,7 @@ using PowerNetworkMatrices
 using InfrastructureSystems
 using CSV
 using DataFrames
-using JSON3
+import JSON
 using InteractiveUtils
 using DataStructures
 import SparseArrays

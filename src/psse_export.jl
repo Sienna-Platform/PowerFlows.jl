@@ -3476,7 +3476,7 @@ function write_export(
     if !exporter.md_valid
         @debug "Serializing PSS/E export metadata to in-memory buffer"
         take!(exporter.md_buffer)
-        JSON3.pretty(exporter.md_buffer, md)
+        JSON.json(exporter.md_buffer, md; pretty = 4)
     end
     exporter.md_valid = true
 

@@ -388,15 +388,15 @@ end
 # The `System(::AbstractString, ::Dict)` method is defined in PSCB's
 # `parsers/psse_metadata_reimport.jl`.
 function read_system_with_metadata(raw_path, metadata_path)
-    # PSCB's re-import constructor requires a concrete Dict, while JSON3 can
-    # return a JSON.Object when reading directly from a metadata file path.
-    md = Dict(JSON3.read(read(metadata_path, String), Dict))
+    # PSCB's re-import constructor requires a concrete Dict, and `JSON.parsefile` returns a
+    # `JSON.Object` unless given a `dicttype`.
+    md = JSON.parsefile(metadata_path; dicttype = Dict{String, Any})
     sys = System(raw_path, md)
     return sys
 end
 
 # Exercise automatic export-path discovery while keeping metadata conversion in the helper
-# above. PSCB's one-argument convenience method passes JSON3's JSON.Object directly to System.
+# above. PSCB's one-argument convenience method passes a `JSON.Object` directly to System.
 function read_system_with_metadata(export_subdir)
     raw_path, metadata_path = get_psse_export_paths(export_subdir)
     return read_system_with_metadata(raw_path, metadata_path)
@@ -454,8 +454,8 @@ function test_psse_export_strict_equality(
     exclude_metadata_keys = ["case_name"],
     exclude_export_settings_keys = ["original_name"],
 )
-    parsed1 = JSON3.read(read(metadata1, String), Dict)
-    parsed2 = JSON3.read(read(metadata2, String), Dict)
+    parsed1 = JSON.parsefile(metadata1; dicttype = Dict{String, Any})
+    parsed2 = JSON.parsefile(metadata2; dicttype = Dict{String, Any})
     case_name1 = parsed1["case_name"]
     case_name2 = parsed2["case_name"]
 
@@ -818,7 +818,7 @@ end
     @test isfile(raw_path)
     @test isfile(metadata_path)
 
-    md = JSON3.read(read(metadata_path, String), Dict)
+    md = JSON.parsefile(metadata_path; dicttype = Dict{String, Any})
     transformer_ckt_mapping = md["transformer_ckt_mapping"]
     branch_name_mapping = md["branch_name_mapping"]
 
@@ -903,7 +903,7 @@ end
     @test isfile(raw_path)
     @test isfile(metadata_path)
 
-    md = JSON3.read(read(metadata_path, String), Dict)
+    md = JSON.parsefile(metadata_path; dicttype = Dict{String, Any})
     branch_name_mapping = md["branch_name_mapping"]
     bus_number_mapping = md["bus_number_mapping"]
     I = bus_number_mapping["1"]
@@ -943,7 +943,7 @@ end
     @test isfile(raw_path)
     @test isfile(metadata_path)
 
-    md = JSON3.read(read(metadata_path, String), Dict)
+    md = JSON.parsefile(metadata_path; dicttype = Dict{String, Any})
     @test isempty(md["branch_name_mapping"])
 end
 

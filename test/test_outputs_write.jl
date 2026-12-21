@@ -35,7 +35,7 @@ function _test_dataset_identity(reader)
 end
 
 function _check_power_convention(dir)
-    document = JSON3.read(read(joinpath(dir, "outputs.json"), String), Dict{String, Any})
+    document = JSON.parsefile(joinpath(dir, "outputs.json"); dicttype = Dict{String, Any})
     return PowerOutputSchemas.check_power_convention(document)
 end
 
