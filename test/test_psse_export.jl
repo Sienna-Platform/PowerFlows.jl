@@ -1357,7 +1357,9 @@ end
     @test !PF.get_converged(data)[1]
     export_location = joinpath(test_psse_export_dir, "v33", "failed_solve")
     exporter = PSSEExporter(sys, :v33, export_location; write_comments = true)
-    @test_throws r"time step 1 .*did not converge" update_exporter!(exporter, data)
+    label = PF.get_time_step_map(data)[1]
+    @test_throws "time step 1 of the data, which did not converge (time step \"$label\")" update_exporter!(
+        exporter, data)
     write_export(exporter, "failed"; overwrite = true)
     raw_path, _ = get_psse_export_paths(joinpath(export_location, "failed"))
     @test !occursin("NaN", read(raw_path, String))

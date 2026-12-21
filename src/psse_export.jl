@@ -316,7 +316,7 @@ function update_exporter!(exporter::PSSEExporter, data::PowerFlowData)
         throw(
             ArgumentError(
                 "update_exporter! exports time step 1 of the data, which did not converge " *
-                "(time step \"$(first(get_time_step_map(data)))\"). Export a converged " *
+                "(time step \"$(get_time_step_map(data)[1])\"). Export a converged " *
                 "solve, or update the exporter from the System.",
             ),
         )
