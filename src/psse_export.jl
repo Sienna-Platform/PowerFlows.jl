@@ -163,6 +163,9 @@ function flatten_power_flow_evaluation_model(pfem::PowerFlowEvaluationModel)
     end
 end
 
+"""Solved voltage magnitude (per unit) and angle (radians) of one bus."""
+const SolvedBusVoltage = @NamedTuple{magnitude::Float64, angle::Float64}
+
 """
 Structure to perform an export from a Sienna System, plus optional updates from
 `PowerFlowData`, to the PSS/E format.
@@ -220,6 +223,9 @@ mutable struct PSSEExporter <: SystemPowerFlowContainer
     # keyword can override the parameters; see `write_solution_records`.
     source_model::Union{Nothing, PowerFlowEvaluationModel}
     source_parameters::Union{Nothing, SolutionParameters}
+    # The solved voltage of each bus by bus number, set by `update_exporter!` with the data of
+    # a solve. The System holds no solved voltages, so the bus records read them from here.
+    solved_voltages::Dict{Int, SolvedBusVoltage}
 
     function PSSEExporter(
         base_system::PSY.System,
@@ -254,6 +260,7 @@ mutable struct PSSEExporter <: SystemPowerFlowContainer
             Dict{String, Any}(),
             nothing,
             nothing,
+            Dict{Int, SolvedBusVoltage}(),
         )
     end
 end
@@ -291,6 +298,9 @@ end
 """
 Update the `PSSEExporter` with new `data`.
 
+The export then writes the solved voltage magnitude and angle of each bus at time step 1. A
+generator at a bus without a voltage setpoint takes the solved magnitude as its `VS`.
+
 # Arguments:
   - `exporter::PSSEExporter`: the exporter to update
   - `data::PSY.PowerFlowData`: the new data. Must correspond to the
@@ -307,8 +317,39 @@ function update_exporter!(exporter::PSSEExporter, data::PowerFlowData)
     _attach_source_model!(exporter, get_pf(data))
     # NOTE this relies on exporter.system being a deepcopy of the original system so we're not changing that one here
     update_system!(exporter.system, data)
+    _store_solved_voltages!(exporter, data)
     _sync_scheduled_net_interchange!(exporter.system, data)
     return
+end
+
+# Time step 1, as `update_system!` writes. A bus that the network reduction removed keeps no
+# entry, so its record falls back to its setpoint.
+function _store_solved_voltages!(exporter::PSSEExporter, data::PowerFlowData)
+    empty!(exporter.solved_voltages)
+    nrd = get_network_reduction_data(data)
+    removed_buses = PNM.get_removed_buses(nrd)
+    bus_lookup = get_bus_lookup(data)
+    in_power_flow(bus::PSY.ACBus) = !(PSY.get_number(bus) in removed_buses)
+    for bus in PSY.get_components(in_power_flow, PSY.ACBus, exporter.system)
+        number = PSY.get_number(bus)
+        row = bus_lookup[PNM.get_mapped_bus_number(nrd, number)]
+        exporter.solved_voltages[number] = (
+            magnitude = data.bus_magnitude[row, 1],
+            angle = data.bus_angles[row, 1],
+        )
+    end
+    return
+end
+
+# VM and VA (degrees) of a bus record: the solved voltage after a solve, otherwise the voltage
+# setpoint (1.0 without one) at angle 0.
+function _bus_record_voltage(exporter::PSSEExporter, bus::PSY.ACBus)
+    number = PSY.get_number(bus)
+    if haskey(exporter.solved_voltages, number)
+        solved = exporter.solved_voltages[number]
+        return (solved.magnitude, rad2deg(solved.angle))
+    end
+    return (_voltage_or_flat(PSY.get_voltage_setpoint(bus)), 0.0)
 end
 
 # The export is one snapshot, and `update_system!` writes time step 1. The AREA INTERCHANGE
@@ -397,6 +438,7 @@ function update_exporter!(exporter::PSSEExporter, data::PSY.System)
         ),
     )
     exporter.system = PSY.fast_deepcopy_system(data)
+    empty!(exporter.solved_voltages)
     reset_caches(exporter)
     return
 end
@@ -761,8 +803,7 @@ function write_to_buffers!(
             md["zone_mapping"][PSY.get_name(PSY.get_load_zone(bus))]
         end
         OWNER = PSSE_DEFAULT
-        VM = _voltage_or_flat(PSY.get_voltage_setpoint(bus))
-        VA = 0.0
+        (VM, VA) = _bus_record_voltage(exporter, bus)
         NVHI = PSY.get_voltage_limits(bus, u"CU").max
         NVLO = PSY.get_voltage_limits(bus, u"CU").min
         EVHI = PSSE_DEFAULT
@@ -1075,6 +1116,7 @@ end
 """Write the second record line (impedance data) for a 3-winding transformer."""
 function _write_3w_transformer_record2!(
     io::IO,
+    exporter::PSSEExporter,
     transformer::PSY.ThreeWindingTransformer,
 )
     # The pairwise fields are `nothing` for a transformer built from star-leg circuits; a
@@ -1088,9 +1130,7 @@ function _write_3w_transformer_record2!(
     R3_1 = _value_or_default(PSY.get_r_31(transformer, u"SU"), PSSE_DEFAULT)
     X3_1 = _value_or_default(PSY.get_x_31(transformer, u"SU"), PSSE_DEFAULT)
     SBAS3_1 = _value_or_default(PSY.get_base_power_31(transformer), PSSE_DEFAULT)
-    star_bus = PSY.get_star_bus(transformer)
-    VMSTAR = _voltage_or_flat(PSY.get_voltage_setpoint(star_bus))
-    ANSTAR = 0.0
+    (VMSTAR, ANSTAR) = _bus_record_voltage(exporter, PSY.get_star_bus(transformer))
 
     @fastprintdelim_unroll(io, true, R1_2, X1_2, SBASE1_2, R2_3,
         X2_3, SBAS2_3, R3_1, X3_1, SBAS3_1, VMSTAR, ANSTAR
@@ -1805,7 +1845,8 @@ function write_to_buffers!(
         # Get common fields
         gen_bus = PSY.get_bus(generator)
         VS = _psse_voltage_setpoint(
-            PSY.get_voltage_setpoint(gen_bus), 1.0,
+            PSY.get_voltage_setpoint(gen_bus),
+            first(_bus_record_voltage(exporter, gen_bus)),
         )
         MBASE = PSY.get_base_power(generator, u"NU")
         STAT = 0
@@ -2391,7 +2432,7 @@ function write_to_buffers!(
                 STAT,
             )
             # Write record 2 (impedance data for 3W)
-            _write_3w_transformer_record2!(io, transformer)
+            _write_3w_transformer_record2!(io, exporter, transformer)
             # Collect and write winding records
             winding_data = _collect_3w_winding_data(exporter, transformer)
             _write_3w_winding_records!(io, exporter, winding_data)

@@ -1203,6 +1203,62 @@ end
     @test parse(Float64, strip(fields[4])) ≈ 10.0  # QG, MVAr
 end
 
+"""The fields of the bus records and of the generator records of a v33 raw file written with
+comments, each keyed by bus number."""
+function _v33_bus_and_generator_fields(raw_path::AbstractString)
+    lines = readlines(raw_path)
+    # A v33 file opens with three header lines, then the bus records.
+    bus_end = findfirst(l -> startswith(l, "0 / End of Bus Data"), lines)
+    gen_first = findfirst(l -> occursin("Begin Generator Data", l), lines) + 1
+    gen_last = findfirst(l -> occursin("End of Generator Data", l), lines) - 1
+    fields_by_bus(records) = Dict(
+        parse(Int, strip(first(f))) => f for f in PF._split_record.(records)
+    )
+    return (fields_by_bus(lines[4:(bus_end - 1)]), fields_by_bus(lines[gen_first:gen_last]))
+end
+
+@testset "PSSE Exporter: an export after a solve writes the solved voltages" begin
+    sys = _c_sys14()
+    reference = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(reference)
+    artifact = write_outputs(mktempdir(), reference, sys)
+    # Bus 2 regulates without a setpoint, so its target comes from the artifact.
+    set_voltage_setpoint!(get_bus(sys, 2), nothing)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test_logs (:warn, r"PV or REF bus") match_mode = :any load_outputs!(
+        data,
+        artifact,
+        sys,
+    )
+    @test solve_power_flow!(data)
+
+    export_location = joinpath(test_psse_export_dir, "v33", "solved_voltages")
+    exporter = PSSEExporter(sys, :v33, export_location; write_comments = true)
+    update_exporter!(exporter, data)
+    write_export(exporter, "solved"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "solved"))
+    (bus_fields, gen_fields) = _v33_bus_and_generator_fields(raw_path)
+    @test sort!(collect(keys(bus_fields))) == collect(1:14)
+    for (number, fields) in bus_fields
+        ix = _row(data, number)
+        @test parse(Float64, strip(fields[8])) ≈ data.bus_magnitude[ix, 1] rtol = 1e-6  # VM
+        @test parse(Float64, strip(fields[9])) ≈ rad2deg(data.bus_angles[ix, 1]) atol = 1e-4  # VA
+    end
+    @test parse(Float64, strip(bus_fields[2][9])) < -1.0
+    # VS: the filled target where the bus has no setpoint, the setpoint where it has one.
+    @test parse(Float64, strip(gen_fields[2][7])) ≈ 1.045 rtol = 1e-6
+    @test parse(Float64, strip(gen_fields[3][7])) ≈ 1.01 rtol = 1e-6
+
+    # An update from a System drops the solve, so the export starts flat again.
+    update_exporter!(exporter, sys)
+    write_export(exporter, "unsolved"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "unsolved"))
+    (bus_fields, gen_fields) = _v33_bus_and_generator_fields(raw_path)
+    @test all(parse(Float64, strip(f[9])) == 0.0 for f in values(bus_fields))
+    @test parse(Float64, strip(bus_fields[2][8])) == 1.0
+    @test parse(Float64, strip(gen_fields[2][7])) == 1.0
+end
+
 @testset "PSSE Exporter: 3W transformer built from star circuits writes no `nothing` field" begin
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
