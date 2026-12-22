@@ -936,28 +936,6 @@ function initialize_LCCParameters!(
 end
 
 """
-Add the generic two-terminal HVDC lines to `bus_generic_hvdc_power`, modeling each line as a
-fixed injection/withdrawal at each terminal.
-"""
-function hvdc_fixed_injections!(
-    data::PowerFlowData,
-    hvdc_type::Type{PSY.TwoTerminalGenericHVDCLine},
-    sys::PSY.System,
-    bus_lookup::Dict{Int, Int},
-    reverse_bus_search_map::Dict{Int, Int},
-    removed_buses::Set{Int},
-)
-    return hvdc_fixed_injections!(
-        get_bus_generic_hvdc_power(data),
-        hvdc_type,
-        sys,
-        bus_lookup,
-        reverse_bus_search_map,
-        removed_buses,
-    )
-end
-
-"""
 Add every available HVDC line of `hvdc_type` into `dest`, modeling each line as a fixed
 injection/withdrawal at each terminal.
 """

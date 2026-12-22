@@ -130,6 +130,16 @@ function _shift_angles_to_stored_reference!(
     end
 end
 
+function _net_active_power_injections!(
+    power_injections::Matrix{Float64},
+    data::PowerFlowData,
+)
+    for t in axes(power_injections, 2), ix in axes(power_injections, 1)
+        power_injections[ix, t] = _net_active_power_injection(data, ix, t)
+    end
+    return
+end
+
 # Function barriers: `scratch`/`cache` come out of a `Ref{Any}`, so these typed workers
 # let Julia specialize the body on concrete types — one dynamic dispatch at the boundary.
 function _run_ptdf_solve!(
@@ -138,10 +148,7 @@ function _run_ptdf_solve!(
     scratch::DCSolveScratch,
 )
     power_injections = scratch.power_injections
-    @. power_injections =
-        data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+= get_bus_generic_hvdc_power(data) .+ get_bus_lcc_vsc_power(data)
-    power_injections .+= data.bus_phase_shift_injections
+    _net_active_power_injections!(power_injections, data)
     mul!(
         data.arc_active_power_flow_from_to,
         transpose(data.power_network_matrix.data),
@@ -172,10 +179,7 @@ function _run_vptdf_solve!(
     scratch::DCSolveScratch,
 )
     power_injections = scratch.power_injections
-    @. power_injections =
-        data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+= get_bus_generic_hvdc_power(data) .+ get_bus_lcc_vsc_power(data)
-    power_injections .+= data.bus_phase_shift_injections
+    _net_active_power_injections!(power_injections, data)
     valid_ix = scratch.valid_ix
     p_inj = scratch.p_inj
     @views p_inj .= power_injections[valid_ix, :]
@@ -210,10 +214,7 @@ function _run_aba_solve!(
     scratch::DCSolveScratch,
 )
     power_injections = scratch.power_injections
-    @. power_injections =
-        data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+= get_bus_generic_hvdc_power(data) .+ get_bus_lcc_vsc_power(data)
-    power_injections .+= data.bus_phase_shift_injections
+    _net_active_power_injections!(power_injections, data)
     valid_ix = scratch.valid_ix
     p_inj = scratch.p_inj
     @views p_inj .= power_injections[valid_ix, :]

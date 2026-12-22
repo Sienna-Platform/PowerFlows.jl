@@ -144,36 +144,25 @@ end
 _is_stored(::AbstractMatrix{Float64}) = true
 _is_stored(::Nothing) = false
 
-has_output(::Type{<:PowerFlowOutputType}, data::PowerFlowData) = true
-has_output(::Type{PowerFlowLossFactors}, data::PowerFlowData) =
+_holds_values(::Type{<:PowerFlowOutputType}, ::PowerFlowData) = true
+_holds_values(::Type{PowerFlowLossFactors}, data::PowerFlowData) =
     _is_stored(get_loss_factors(data))
-has_output(::Type{PowerFlowVoltageStabilityFactors}, data::PowerFlowData) =
+_holds_values(::Type{PowerFlowVoltageStabilityFactors}, data::PowerFlowData) =
     _is_stored(get_voltage_stability_factors(data))
-
-# The LCC taps and thyristor angles are AC solve state.
-has_output(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData{<:AbstractACPowerFlow}) =
+_holds_values(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData) =
     get_lcc_count(data) > 0
-has_output(::Type{<:PowerFlowLCCOutputType}, ::PowerFlowData{<:AbstractDCPowerFlow}) =
-    false
+
+# A DC power flow has no reactive power, a fixed voltage magnitude and no LCC solve state (taps
+# and thyristor angles).
+_needs_ac(::Type{<:PowerFlowOutputType}) = false
+_needs_ac(::Type{PowerFlowVoltageMagnitude}) = true
+_needs_ac(::Type{PowerFlowBranchReactivePowerFromTo}) = true
+_needs_ac(::Type{PowerFlowBranchReactivePowerToFrom}) = true
+_needs_ac(::Type{PowerFlowGeneratorReactivePower}) = true
+_needs_ac(::Type{<:PowerFlowLCCOutputType}) = true
+
+has_output(::Type{T}, data::PowerFlowData) where {T <: PowerFlowOutputType} =
+    _holds_values(T, data) && (considers_reactive_power(get_pf(data)) || !_needs_ac(T))
 
 axis_subset(::Type{PowerFlowGeneratorActivePower}) = "active_power"
 axis_subset(::Type{PowerFlowGeneratorReactivePower}) = "reactive_power"
-
-# A DC power flow solves no reactive power, so its machines have no reactive output.
-has_output(
-    ::Type{PowerFlowGeneratorReactivePower},
-    ::PowerFlowData{<:AbstractDCPowerFlow},
-) =
-    false
-
-_is_reactive(::Type{<:PowerFlowOutputType}) = false
-_is_reactive(::Type{PowerFlowBranchReactivePowerFromTo}) = true
-_is_reactive(::Type{PowerFlowBranchReactivePowerToFrom}) = true
-
-# A DC power flow has no reactive power and a fixed voltage magnitude.
-has_output(::Type{PowerFlowVoltageMagnitude}, ::PowerFlowData{<:AbstractDCPowerFlow}) =
-    false
-has_output(
-    ::Type{T},
-    ::PowerFlowData{<:AbstractDCPowerFlow},
-) where {T <: PowerFlowBranchOutputType} = !_is_reactive(T)

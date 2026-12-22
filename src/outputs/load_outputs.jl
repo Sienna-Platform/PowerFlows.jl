@@ -46,9 +46,6 @@ function _entry_dataset_name(model::IS.OutputsModel, entry::String, type_name::S
     return IS.get_name(only(found))
 end
 
-_seeds_angle(bus_type::PSY.ACBusTypes.Value) = bus_type != PSY.ACBusTypes.REF
-_seeds_magnitude(bus_type::PSY.ACBusTypes.Value) = bus_type == PSY.ACBusTypes.PQ
-
 # The row that the loaded angle of each row is relative to, per time step: the first REF row of
 # its island in row order, which the AC solve takes as the reference of the island. 0 for a row
 # whose island has no REF row.
@@ -109,10 +106,12 @@ end
 
 const BusAxisCache = Dict{String, Tuple{Vector{String}, Vector{Int}, Vector{Bool}}}
 
+_axis_labels(reader::IS.OutputsReader, model_name::String, axis_name::String) =
+    vec(IS.get_labels(IS.read_axis_data(reader, model_name, axis_name)))
+
 # Values of `entry` on its one `U` axis as a `n_labels × n_time_steps` matrix, and the name of
-# that axis. `axis_labels(axis_name)` gives the labels of the axis; `noun` names a label in errors.
+# that axis. `noun` names a label in errors.
 function _read_component_matrix(
-    axis_labels::Function,
     reader::IS.OutputsReader,
     model_name::String,
     entry::String,
@@ -158,7 +157,7 @@ function _read_component_matrix(
         )
     end
     axis_name = axis_names[component_dim]
-    n_labels = length(axis_labels(axis_name))
+    n_labels = length(_axis_labels(reader, model_name, axis_name))
     if n_labels != size(matrix, 1)
         error(
             "Dataset $entry of model $model_name has $(size(matrix, 1)) $noun entries, " *
@@ -182,14 +181,11 @@ function _read_bus_dataset(
 )
     (matrix, axis_name) = _read_component_matrix(
         reader, model_name, entry, PSY.ACBus, "bus", data, execution,
-    ) do name
-        (axis_labels, _, _) = get!(bus_axes, name) do
-            labels_of_axis = vec(IS.get_labels(IS.read_axis_data(reader, model_name, name)))
-            return (labels_of_axis, _bus_rows(data, sys, labels_of_axis)...)
-        end
-        return axis_labels
+    )
+    (labels, rows, is_representative) = get!(bus_axes, axis_name) do
+        labels_of_axis = _axis_labels(reader, model_name, axis_name)
+        return (labels_of_axis, _bus_rows(data, sys, labels_of_axis)...)
     end
-    (labels, rows, is_representative) = bus_axes[axis_name]
     return (matrix, labels, rows, is_representative)
 end
 
@@ -213,13 +209,10 @@ function _read_lcc_state(
     execution::Int,
 ) where {T <: PowerFlowLCCOutputType}
     entry = entry_name(T)
-    labels = String[]
-    (matrix, _) = _read_component_matrix(
+    (matrix, axis_name) = _read_component_matrix(
         reader, model_name, entry, PSY.TwoTerminalLCCLine, "LCC", data, execution,
-    ) do name
-        append!(labels, vec(IS.get_labels(IS.read_axis_data(reader, model_name, name))))
-        return labels
-    end
+    )
+    labels = _axis_labels(reader, model_name, axis_name)
     n_steps = size(matrix, 2)
     names = get_lcc_names(data)
     absent = setdiff(names, labels)
@@ -239,8 +232,9 @@ function _read_lcc_state(
     return buffer
 end
 
-# The LCC state buffers paired with their `data` arrays. Empty when `data` has no LCC state or
-# the model holds none of it. A model that holds only some of the four datasets throws.
+# The LCC state arrays of `data`, each with its values and every entry to write. Empty when
+# `data` has no LCC state or the model holds none of it. A model that holds only some of the four
+# datasets throws.
 function _read_lcc_states(
     model::IS.OutputsModel,
     reader::IS.OutputsReader,
@@ -248,25 +242,27 @@ function _read_lcc_states(
     data::PowerFlowData,
     execution::Int,
 )
+    states = Tuple{Matrix{Float64}, Matrix{Float64}, BitMatrix}[]
     if !has_output(first(LCC_OUTPUT_TYPES), data)
-        return Pair{Matrix{Float64}, Matrix{Float64}}[]
+        return states
     end
     missing_types = filter(
         T -> isempty(_entry_datasets(model, entry_name(T), "TwoTerminalLCCLine")),
         LCC_OUTPUT_TYPES,
     )
     if length(missing_types) == length(LCC_OUTPUT_TYPES)
-        return Pair{Matrix{Float64}, Matrix{Float64}}[]
+        return states
     elseif !isempty(missing_types)
         error(
             "Model $model_name declares some but not all LCC state rows. " *
             "It has no $(join(entry_name.(missing_types), ", ")) dataset on TwoTerminalLCCLine.",
         )
     end
-    return [
-        output_array(T, data) => _read_lcc_state(T, reader, model_name, data, execution)
-        for T in LCC_OUTPUT_TYPES
-    ]
+    for T in LCC_OUTPUT_TYPES
+        buffer = _read_lcc_state(T, reader, model_name, data, execution)
+        push!(states, (output_array(T, data), buffer, trues(size(buffer))))
+    end
+    return states
 end
 
 const GENERATOR_ENTRIES = map(entry_name, GENERATOR_OUTPUT_TYPES)
@@ -302,10 +298,9 @@ end
 
 function _injection_types_by_name(sys::PSY.System)
     types = Dict{String, DataType}()
-    for device in PSY.get_components(PSY.StaticInjection, sys)
-        T = typeof(device)
-        get!(types, string(nameof(T))) do
-            return T
+    for T in PSY.get_existing_device_types(sys)
+        if T <: PSY.StaticInjection
+            get!(types, string(nameof(T)), T)
         end
     end
     return types
@@ -338,7 +333,7 @@ function _component_axis_labels(
         name for name in IS.get_axis_names(dataset) if
         IS.takes_axis_data(IS.get_axis(reader, model_name, name))
     )
-    return vec(IS.get_labels(IS.read_axis_data(reader, model_name, axis_name)))
+    return _axis_labels(reader, model_name, axis_name)
 end
 
 # Rule 1 of `load_outputs!`: the device that a listed row names must be a device of the System,
@@ -434,6 +429,20 @@ _power_is_state(::Type{PowerFlowGeneratorActivePower}, bus_type::PSY.ACBusTypes.
 _power_is_state(::Type{PowerFlowGeneratorReactivePower}, bus_type::PSY.ACBusTypes.Value) =
     _reactive_power_is_state(bus_type)
 
+# Whether the generator rows of the writer split the solved power of output `T` of a row. Unlike
+# the loader (`_power_is_state`), the writer also splits the solved P of a row that the solve
+# `adjusted`: the slack row of an enforced area, or a row with a slack participation factor.
+_writer_power_is_state(
+    ::Type{PowerFlowGeneratorActivePower},
+    bus_type::PSY.ACBusTypes.Value,
+    adjusted::Bool,
+) = _active_power_is_state(bus_type) || adjusted
+_writer_power_is_state(
+    ::Type{PowerFlowGeneratorReactivePower},
+    bus_type::PSY.ACBusTypes.Value,
+    ::Bool,
+) = _reactive_power_is_state(bus_type)
+
 _has_setpoint(::Type{PowerFlowGeneratorActivePower}, device::PSY.StaticInjection) =
     _has_active_setpoint(device)
 _has_setpoint(::Type{PowerFlowGeneratorReactivePower}, device::PSY.StaticInjection) =
@@ -488,11 +497,8 @@ function _read_generator_overrides(
     overrides = [InjectionOverrides() for _ in 1:n_steps]
     changed = falses(length(start), n_steps)
     for (U, devices) in listed.by_type
-        (matrix, _) = _read_component_matrix(
-            reader, model_name, entry, U, "device", data, execution,
-        ) do name
-            return vec(IS.get_labels(IS.read_axis_data(reader, model_name, name)))
-        end
+        (matrix, _) =
+            _read_component_matrix(reader, model_name, entry, U, "device", data, execution)
         for (i, device) in enumerate(devices)
             if !_applies_listed_value(T, data, device, start, removed_buses)
                 continue
@@ -556,22 +562,20 @@ function _check_listed_null_setpoints(
             ),
         )
     end
-    shown = first(missing_rows, MAX_MISSING_MACHINE_ROWS_SHOWN)
     listing = join(
-        ("$(_device_at_bus(d)) ($(start[_device_row(data, d)]))" for d in shown),
+        (
+            "$(_device_at_bus(d)) ($(start[_device_row(data, d)]))" for
+            d in first(missing_rows, MAX_LISTED_SHOWN)
+        ),
         "; ",
     )
-    if n > length(shown)
-        separator = "; the first $(length(shown)): "
-    else
-        separator = ": "
-    end
+    head = "$n devices have no `$field`, and model $model_name lists no $entry for them"
     throw(
         ArgumentError(
-            "$n devices have no `$field`, and model $model_name lists no $entry for " *
-            "them$separator$listing. The power of each is a start value of the solve at " *
-            "the start type of its bus (in parentheses): expected a row for each in the " *
-            "$entry dataset of its device type, or a `$field`.",
+            "$(_count_and_first(n, head, head, listing; separator = "; ")). The power of " *
+            "each is a start value of the solve at the start type of its bus (in " *
+            "parentheses): expected a row for each in the $entry dataset of its device " *
+            "type, or a `$field`.",
         ),
     )
 end
@@ -799,39 +803,32 @@ function _take_relative_to_reference!(
     return
 end
 
-# `reference` gives, per entry, the row whose value the loaded value is relative to (0: none).
-function _push_bus_voltage!(
+# The angles go into the non-REF rows, each as its difference to the angle of the reference row
+# of its island (`_island_reference_rows`).
+function _push_bus_angle!(
     voltages,
     bus_axes::BusAxisCache,
-    dest::Matrix{Float64},
-    seeds::BitMatrix,
-    reference::Matrix{Int},
-    entries,
     model::IS.OutputsModel,
-    reader,
-    model_name,
-    data,
-    sys,
-    execution,
+    reader::IS.OutputsReader,
+    model_name::String,
+    data::PowerFlowData,
+    sys::PSY.System,
+    execution::Int,
 )
-    i = findfirst(entry -> _declares_entry(model, entry, PSY.ACBus), entries)
+    i = findfirst(entry -> _declares_entry(model, entry, PSY.ACBus), VOLTAGE_ANGLE_ENTRIES)
     if isnothing(i)
         return
     end
+    entry = VOLTAGE_ANGLE_ENTRIES[i]
+    seeds = .!_active_power_is_state.(get_bus_type(data))
+    reference = _island_reference_rows(data)
     is_reference = reference .== axes(reference, 1)
     (buffer, first_label) = _read_bus_voltage(
-        bus_axes,
-        seeds .| is_reference,
-        entries[i],
-        reader,
-        model_name,
-        data,
-        sys,
-        execution,
+        bus_axes, seeds .| is_reference, entry, reader, model_name, data, sys, execution,
     )
-    _check_read_rows(first_label, seeds, reference, entries[i], model_name, data, sys)
+    _check_read_rows(first_label, seeds, reference, entry, model_name, data, sys)
     _take_relative_to_reference!(buffer, seeds, reference)
-    push!(voltages, (dest, buffer, seeds))
+    push!(voltages, (get_bus_angles(data), buffer, seeds))
     return
 end
 
@@ -852,7 +849,7 @@ function _check_voltage_targets(
     end
     labels = bus_axis_labels(data, sys)
     n = length(absent)
-    shown = first(absent, MAX_UNSCHEDULED_BUSES_SHOWN)
+    shown = first(absent, MAX_LISTED_SHOWN)
     listing = join(
         (
             _unscheduled_bus_label(
@@ -888,7 +885,7 @@ function _push_bus_magnitude!(
     sys::PSY.System,
     execution::Int,
 )
-    seeds = _seeds_magnitude.(get_bus_type(data))
+    seeds = .!_reactive_power_is_state.(get_bus_type(data))
     target_rows = falses(size(seeds))
     bus_lookup = get_bus_lookup(data)
     for bus in targets
@@ -928,12 +925,12 @@ function _bus_numbers_label(buses::Vector{Int})
 end
 
 # The warning of a load that sets the voltage targets of `buses` (row order) from the magnitudes
-# of model `model_name`: the count, then the first `MAX_UNSCHEDULED_BUSES_SHOWN` bus numbers.
+# of model `model_name`: the count, then the first `MAX_LISTED_SHOWN` bus numbers.
 function _voltage_targets_message(buses::Vector{Int}, model_name::String)
     n = length(buses)
     head = _pv_ref_buses_head(
         n, "from the magnitudes of model $model_name",
-        _bus_numbers_label(first(buses, MAX_UNSCHEDULED_BUSES_SHOWN)),
+        _bus_numbers_label(first(buses, MAX_LISTED_SHOWN)),
     )
     return "load_outputs! sets the voltage targets of $head. $(_they_have(n)) no voltage " *
            "setpoint (remote regulation or a machine at fixed reactive power). PowerFlows " *
@@ -1043,13 +1040,19 @@ function load_outputs!(
     # Read and check everything before the first change to `data`, so that an error leaves
     # `data` as it was.
     bus_axes = BusAxisCache()
-    bus_type = get_bus_type(data)
-    # The voltage and injection arrays of `data` that the load writes, each with its values and
-    # the entries to write.
+    # The voltage, LCC and injection arrays of `data` that the load writes, each with its values
+    # and the entries to write.
     loaded = Tuple{Matrix{Float64}, Matrix{Float64}, BitMatrix}[]
-    _push_bus_voltage!(loaded, bus_axes, get_bus_angles(data), _seeds_angle.(bus_type),
-        _island_reference_rows(data), VOLTAGE_ANGLE_ENTRIES, outputs_model, reader,
-        model_name, data, sys, execution)
+    _push_bus_angle!(
+        loaded,
+        bus_axes,
+        outputs_model,
+        reader,
+        model_name,
+        data,
+        sys,
+        execution,
+    )
     # The recorded buses are marked scheduled below only when their magnitudes are written here.
     targets = Int[]
     if has_output(PowerFlowVoltageMagnitude, data)
@@ -1057,21 +1060,18 @@ function load_outputs!(
         _push_bus_magnitude!(loaded, bus_axes, targets, outputs_model, reader, model_name,
             data, sys, execution)
     end
-    lcc_states = _read_lcc_states(outputs_model, reader, model_name, data, execution)
+    append!(loaded, _read_lcc_states(outputs_model, reader, model_name, data, execution))
     append!(loaded,
         _read_generator_injections(listed, reader, model_name, data, sys, execution))
 
     reset_nan_voltages!(data)
     for (dest, buffer, writes) in loaded
-        dest[writes] .= buffer[writes]
-    end
-    for (dest, buffer) in lcc_states
-        copyto!(dest, buffer)
+        dest .= ifelse.(writes, buffer, dest)
     end
     for bus in targets
         mark_scheduled!(data, bus)
     end
-    if !isempty(loaded) || !isempty(lcc_states)
+    if !isempty(loaded)
         fill!(get_converged(data), false)
         fill!(get_iterations(data), 0)
     end

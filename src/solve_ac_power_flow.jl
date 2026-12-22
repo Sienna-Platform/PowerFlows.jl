@@ -137,19 +137,18 @@ end
 # VSC power in the data would count them a second time.
 function _check_no_lcc_vsc_power(data::ACPowerFlowData)
     power = get_bus_lcc_vsc_power(data)
-    for t in axes(power, 2), row in axes(power, 1)
-        value = power[row, t]
-        if !iszero(value)
-            bus = findfirst(==(row), get_bus_lookup(data))
-            error(
-                "ACPowerFlowData holds the fixed LCC/VSC power $value at bus $bus in time " *
-                "step \"$(get_time_step_map(data)[t])\". The AC solve models LCC and VSC " *
-                "lines itself, so bus_lcc_vsc_power must be zero for AC data. Generic HVDC " *
-                "power belongs in bus_generic_hvdc_power.",
-            )
-        end
+    idx = findfirst(!iszero, power)
+    if isnothing(idx)
+        return
     end
-    return
+    (row, t) = Tuple(idx)
+    bus = findfirst(==(row), get_bus_lookup(data))
+    error(
+        "ACPowerFlowData holds the fixed LCC/VSC power $(power[idx]) at bus $bus in time " *
+        "step \"$(get_time_step_map(data)[t])\". The AC solve models LCC and VSC " *
+        "lines itself, so bus_lcc_vsc_power must be zero for AC data. Generic HVDC " *
+        "power belongs in bus_generic_hvdc_power.",
+    )
 end
 
 _machine_label(machine::Tuple{DataType, String}) = "$(nameof(machine[1])) $(machine[2])"
@@ -171,15 +170,9 @@ _unscheduled_bus_label(
 ) = "bus $bus_number \"$name\" ($(_machines_label(machines)))"
 
 # "1 PV or REF bus <qualifier>: <listing>", or the count of `n` buses, with "the first ..."
-# once `listing` stops at `MAX_UNSCHEDULED_BUSES_SHOWN` buses.
-function _pv_ref_buses_head(n::Int, qualifier::String, listing::String)
-    if n == 1
-        return "1 PV or REF bus $qualifier: $listing"
-    elseif n <= MAX_UNSCHEDULED_BUSES_SHOWN
-        return "$n PV or REF buses $qualifier: $listing"
-    end
-    return "$n PV or REF buses $qualifier, the first $MAX_UNSCHEDULED_BUSES_SHOWN: $listing"
-end
+# once `listing` stops at `MAX_LISTED_SHOWN` buses.
+_pv_ref_buses_head(n::Int, qualifier::String, listing::String) = _count_and_first(
+    n, "1 PV or REF bus $qualifier", "$n PV or REF buses $qualifier", listing)
 
 function _they_have(n::Int)
     if n == 1
@@ -190,7 +183,7 @@ end
 
 """
 The message of the error for an AC solve with unscheduled buses: the count, then the first
-`MAX_UNSCHEDULED_BUSES_SHOWN` buses of `buses` with the machines that `record` lists for them.
+`MAX_LISTED_SHOWN` buses of `buses` with the machines that `record` lists for them.
 When a shown bus has no machine, the message names the three ways a bus without one is PV or
 REF.
 """
@@ -199,7 +192,7 @@ function _unscheduled_buses_message(
     record::Dict{Int, Vector{Tuple{DataType, String}}},
 )
     n = length(buses)
-    shown = first(buses, MAX_UNSCHEDULED_BUSES_SHOWN)
+    shown = first(buses, MAX_LISTED_SHOWN)
     listing = join((_unscheduled_bus_label(bus, record[bus]) for bus in shown), "; ")
     head = _pv_ref_buses_head(n, "without a voltage target", listing)
     message =
@@ -208,7 +201,7 @@ function _unscheduled_buses_message(
         "of the solved case supplies the magnitude."
     if any(bus -> isempty(record[bus]), shown)
         message *=
-            " A bus with no machine (Generator, Storage, Source or SynchronousCondenser) is " *
+            " A bus with no machine ($(_type_list(LISTED_MACHINE_TYPES))) is " *
             "the key bus of an island, made REF, a PV bus held by a switched admittance, or " *
             "a PV bus that a device of another type regulates; set its `voltage_setpoint`."
     end

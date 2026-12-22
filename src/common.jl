@@ -96,8 +96,28 @@ _reactive_power_is_state(bus_type::PSY.ACBusTypes.Value) =
 _bus_label(name::String, number::Int) = "bus $name (number $number)"
 _bus_label(bus::PSY.ACBus) = _bus_label(PSY.get_name(bus), PSY.get_number(bus))
 
+_device_label(device::PSY.Component) =
+    _machine_label((typeof(device), PSY.get_name(device)))
+
 _device_at_bus(device::PSY.StaticInjection) =
-    "$(nameof(typeof(device))) $(PSY.get_name(device)) at $(_bus_label(PSY.get_bus(device)))"
+    "$(_device_label(device)) at $(_bus_label(PSY.get_bus(device)))"
+
+# `singular: listing` for one item, `plural: listing` for up to `MAX_LISTED_SHOWN` items, and
+# `plural<separator>the first MAX_LISTED_SHOWN: listing` beyond that.
+function _count_and_first(
+    n::Int,
+    singular::String,
+    plural::String,
+    listing::String;
+    separator::String = ", ",
+)
+    if n == 1
+        return "$singular: $listing"
+    elseif n <= MAX_LISTED_SHOWN
+        return "$plural: $listing"
+    end
+    return "$plural$(separator)the first $MAX_LISTED_SHOWN: $listing"
+end
 
 function _null_setpoint_error(
     device::PSY.StaticInjection,
@@ -151,8 +171,8 @@ function _check_null_setpoint_devices(
         _is_listed_machine(device) || throw(
             _null_setpoint_error(device, bt, field,
                 "$quantity is a state of the power flow at a $(bt) bus, and a null " *
-                "`$field` there is allowed only for a Generator, Storage, Source or " *
-                "SynchronousCondenser"),
+                "`$field` there is allowed only for a $(_type_list(LISTED_MACHINE_TYPES))",
+            ),
         )
     end
     return
@@ -472,28 +492,47 @@ function _get_reactive_power_bound!(
     return
 end
 
-# A bus without a setpoint starts at 1.0. The build records a PV or REF bus among these in
-# `unscheduled_buses`, and an AC solve throws until its magnitude is supplied.
-_voltage_or_flat(vm::Float64) = vm
-_voltage_or_flat(::Nothing) = 1.0
+_has_voltage_setpoint(bus::PSY.ACBus) = !isnothing(PSY.get_voltage_setpoint(bus))
 
-_record_unscheduled!(
-    ::Dict{Int, Vector{Tuple{DataType, String}}},
-    ::Int,
-    ::PSY.ACBusTypes.Value,
-    ::Float64,
-) = nothing
+_member_buses(reduced_bus_nos::Set{Int}, bus_names::Dict{Int, String}, sys::PSY.System) =
+    PSY.ACBus[PSY.get_component(PSY.ACBus, sys, bus_names[n]) for n in reduced_bus_nos]
 
-function _record_unscheduled!(
-    unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}},
-    bus_no::Int,
-    bus_type::PSY.ACBusTypes.Value,
-    ::Nothing,
+# Whether a reduced node has a voltage setpoint: its representative `bus` or a member bus has one.
+_node_has_voltage_setpoint(
+    bus::PSY.ACBus,
+    reduced_bus_nos::Set{Int},
+    bus_names::Dict{Int, String},
+    sys::PSY.System,
+) =
+    _has_voltage_setpoint(bus) ||
+    any(_has_voltage_setpoint, _member_buses(reduced_bus_nos, bus_names, sys))
+
+# The voltage setpoint of a reduced node: that of its representative `bus`, else that of the
+# member bus that sets the node type: the highest start type in `per_bus_types` (REF before PV
+# before PQ), then the lowest number. A node without one starts at 1.0.
+function _node_voltage_setpoint(
+    bus::PSY.ACBus,
+    reduced_bus_nos::Set{Int},
+    per_bus_types::Dict{Int, PSY.ACBusTypes.Value},
+    bus_names::Dict{Int, String},
+    sys::PSY.System,
 )
-    if _reactive_power_is_state(bus_type)
-        unscheduled_buses[bus_no] = Tuple{DataType, String}[]
+    vset = PSY.get_voltage_setpoint(bus)
+    if !isnothing(vset)
+        return vset
     end
-    return
+    members = filter!(_has_voltage_setpoint, _member_buses(reduced_bus_nos, bus_names, sys))
+    if isempty(members)
+        return 1.0
+    end
+    best = argmax(
+        member -> (
+            BUS_TYPE_PRIORITIES[per_bus_types[PSY.get_number(member)]],
+            -PSY.get_number(member),
+        ),
+        members,
+    )
+    return PSY.get_voltage_setpoint(best)::Float64
 end
 
 """
@@ -502,25 +541,16 @@ representative bus and at its member buses, sorted by type name and name.
 """
 function _record_machines!(
     unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}},
-    bus_reduction_map::Dict{Int, Set{Int}},
+    reverse_bus_search_map::Dict{Int, Int},
     sys::PSY.System,
 )
     isempty(unscheduled_buses) && return
-    node_of_bus = Dict{Int, Int}()
-    for node in keys(unscheduled_buses)
-        node_of_bus[node] = node
-        for member in bus_reduction_map[node]
-            node_of_bus[member] = node
-        end
-    end
     for machine in
         PSY.get_available_components(_is_listed_machine, PSY.StaticInjection, sys)
         bus_number = PSY.get_number(PSY.get_bus(machine))
-        haskey(node_of_bus, bus_number) || continue
-        push!(
-            unscheduled_buses[node_of_bus[bus_number]],
-            (typeof(machine), PSY.get_name(machine)),
-        )
+        node = get(reverse_bus_search_map, bus_number, bus_number)
+        haskey(unscheduled_buses, node) || continue
+        push!(unscheduled_buses[node], (typeof(machine), PSY.get_name(machine)))
     end
     for machines in values(unscheduled_buses)
         sort!(machines; by = machine -> (nameof(machine[1]), machine[2]))
@@ -528,52 +558,47 @@ function _record_machines!(
     return
 end
 
-# DC power flow never reads magnitudes, so it records no unscheduled bus.
-function _set_bus_angles_and_magnitudes!(
+# DC power flow never reads magnitudes: they stay at the flat 1.0, and it records no
+# unscheduled bus.
+_set_bus_magnitudes!(
     ::AbstractDCPowerFlow,
-    bus_type::Vector{PSY.ACBusTypes.Value},
-    bus_angles::Vector{Float64},
-    bus_magnitude::Vector{Float64},
+    ::Vector{PSY.ACBusTypes.Value},
+    ::Vector{Float64},
     ::Dict{Int, Vector{Tuple{DataType, String}}},
-    bus_lookup::Dict{Int, Int},
-    bus_reduction_map::Dict{Int, Set{Int}},
-    reverse_bus_search_map::Dict{Int, Int},
+    ::Dict{Int, Int},
+    ::Dict{Int, Set{Int}},
+    ::Dict{Int, Int},
+    ::Dict{Int, PSY.ACBusTypes.Value},
     ::Dict{Int, String},
     ::PSY.System,
-)
-    for bus_no in keys(bus_reduction_map)
-        ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_no)
-        bus_angles[ix] = 0.0
-        bus_magnitude[ix] = 1.0  # DC power flow: voltage magnitude is always 1.0 p.u.
-    end
-    return
-end
+) = nothing
 
 """
-Set the start angles and magnitudes of an AC build. A PV or REF node without a voltage setpoint
-(from its representative bus or a member bus) starts at 1.0 and is added to
-`unscheduled_buses` with its machines.
+Set the start magnitudes of an AC build. A PV or REF node without a voltage setpoint (from its
+representative bus or a member bus) starts at 1.0 and is added to `unscheduled_buses` with its
+machines; an AC solve throws until its magnitude is supplied (see `mark_scheduled!`).
 """
-function _set_bus_angles_and_magnitudes!(
+function _set_bus_magnitudes!(
     ::AbstractACPowerFlow{<:ACPowerFlowSolverType},
     bus_type::Vector{PSY.ACBusTypes.Value},
-    bus_angles::Vector{Float64},
     bus_magnitude::Vector{Float64},
     unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}},
     bus_lookup::Dict{Int, Int},
     bus_reduction_map::Dict{Int, Set{Int}},
     reverse_bus_search_map::Dict{Int, Int},
-    temp_bus_map::Dict{Int, String},
+    per_bus_types::Dict{Int, PSY.ACBusTypes.Value},
+    bus_names::Dict{Int, String},
     sys::PSY.System,
 )
-    for bus_no in keys(bus_reduction_map)
+    for (bus_no, reduced_bus_nos) in bus_reduction_map
         ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_no)
-        bus_name = temp_bus_map[bus_no]
+        bus_name = bus_names[bus_no]
         bus = PSY.get_component(PSY.ACBus, sys, bus_name)
-        bus_angles[ix] = 0.0
-        vset = _node_voltage_setpoint(bus, bus_reduction_map[bus_no], temp_bus_map, sys)
-        _record_unscheduled!(unscheduled_buses, bus_no, bus_type[ix], vset)
-        bus_vm = _voltage_or_flat(vset)
+        if _reactive_power_is_state(bus_type[ix]) &&
+           !_node_has_voltage_setpoint(bus, reduced_bus_nos, bus_names, sys)
+            unscheduled_buses[bus_no] = Tuple{DataType, String}[]
+        end
+        bus_vm = _node_voltage_setpoint(bus, reduced_bus_nos, per_bus_types, bus_names, sys)
         # prevent unfeasible starting values for voltage magnitude at PQ buses (for PV and REF buses we cannot do this):
         if bus_type[ix] == PSY.ACBusTypes.PQ &&
            bus_vm < BUS_VOLTAGE_MAGNITUDE_CUTOFF_MIN
@@ -590,49 +615,10 @@ function _set_bus_angles_and_magnitudes!(
             )
             bus_vm = BUS_VOLTAGE_MAGNITUDE_CUTOFF_MAX
         end
-        bus_magnitude[ix] = _scheduled_magnitude(bus_type[ix], bus_vm, vset)
+        bus_magnitude[ix] = bus_vm
     end
-    _record_machines!(unscheduled_buses, bus_reduction_map, sys)
+    _record_machines!(unscheduled_buses, reverse_bus_search_map, sys)
     return
-end
-
-# A reduced node takes the setpoint of its representative bus. When that bus has none, it takes
-# the setpoint of the member bus that sets the node type: REF before PV, then the lowest number.
-function _node_voltage_setpoint(
-    bus::PSY.ACBus,
-    reduced_bus_nos::Set{Int},
-    temp_bus_map::Dict{Int, String},
-    sys::PSY.System,
-)
-    vset = PSY.get_voltage_setpoint(bus)
-    isnothing(vset) || return vset
-    members = [
-        PSY.get_component(PSY.ACBus, sys, temp_bus_map[bus_no]) for
-        bus_no in reduced_bus_nos
-    ]
-    filter!(member -> !isnothing(PSY.get_voltage_setpoint(member)), members)
-    isempty(members) && return nothing
-    best = argmax(
-        member -> (
-            get(BUS_TYPE_PRIORITIES, PSY.get_bustype(member), 0),
-            -PSY.get_number(member),
-        ),
-        members,
-    )
-    return PSY.get_voltage_setpoint(best)
-end
-
-# A PV or REF bus holds its `voltage_setpoint` when set; `magnitude` stays the initial guess
-# for the other buses. A PV or REF bus without a setpoint keeps the start 1.0 until its
-# magnitude is supplied (see `mark_scheduled!`).
-_scheduled_magnitude(::PSY.ACBusTypes.Value, vm::Float64, ::Nothing) = vm
-function _scheduled_magnitude(
-    bus_type::PSY.ACBusTypes.Value, vm::Float64, vset::Float64,
-)
-    if _reactive_power_is_state(bus_type)
-        return vset
-    end
-    return vm
 end
 
 # ensures that we don't error/warn for PV vs PQ bus types in DC power flow.
@@ -680,27 +666,23 @@ end
 
 """
 The warning for the PV or REF buses `demoted` that a build treats as PQ because none of their
-available devices regulates voltage: the count, then the first `MAX_DEMOTED_BUSES_SHOWN` buses.
+available devices regulates voltage: the count, then the first `MAX_LISTED_SHOWN` buses.
 """
-function _demoted_buses_message(demoted::Vector{Int}, temp_bus_map::Dict{Int, String})
+function _demoted_buses_message(demoted::Vector{Int}, bus_names::Dict{Int, String})
     n = length(demoted)
-    shown = first(sort(demoted), MAX_DEMOTED_BUSES_SHOWN)
-    listing = join((_bus_label(temp_bus_map[bus], bus) for bus in shown), "; ")
-    if n == 1
-        head =
-            "1 PV or REF bus has available devices but none that regulates voltage, so " *
-            "the power flow treats it as PQ: $listing."
-    elseif n <= MAX_DEMOTED_BUSES_SHOWN
-        head =
-            "$n PV or REF buses have available devices but none that regulates voltage, " *
-            "so the power flow treats them as PQ: $listing."
-    else
-        head =
-            "$n PV or REF buses have available devices but none that regulates voltage, " *
-            "so the power flow treats them as PQ; the first $(length(shown)): $listing."
-    end
-    return head * " A device regulates when its `reactive_power_setpoint` is null or its " *
-           "reactive power limits have max > min; a Source, Storage or SynchronousCondenser " *
+    shown = first(sort(demoted), MAX_LISTED_SHOWN)
+    listing = join((_bus_label(bus_names[bus], bus) for bus in shown), "; ")
+    head = _count_and_first(
+        n,
+        "1 PV or REF bus has available devices but none that regulates voltage, so the " *
+        "power flow treats it as PQ",
+        "$n PV or REF buses have available devices but none that regulates voltage, so " *
+        "the power flow treats them as PQ",
+        listing;
+        separator = "; ",
+    )
+    return "$head. A device regulates when its `reactive_power_setpoint` is null or its " *
+           "reactive power limits have max > min; a $(_type_list(ALWAYS_REGULATING_TYPES)) " *
            "always does."
 end
 
@@ -709,10 +691,10 @@ without a regulating device warns only for AC evaluation models; DC demotes sile
 function _warn_demoted_to_pq(
     ::AbstractACPowerFlow{<:ACPowerFlowSolverType},
     demoted::Vector{Int},
-    temp_bus_map::Dict{Int, String},
+    bus_names::Dict{Int, String},
 )
     isempty(demoted) && return
-    @warn _demoted_buses_message(demoted, temp_bus_map)
+    @warn _demoted_buses_message(demoted, bus_names)
     return
 end
 _warn_demoted_to_pq(::AbstractDCPowerFlow, ::Vector{Int}, ::Dict{Int, String}) = nothing
@@ -720,7 +702,6 @@ _warn_demoted_to_pq(::AbstractDCPowerFlow, ::Vector{Int}, ::Dict{Int, String}) =
 function _initialize_bus_data!(
     pf::PowerFlowEvaluationModel,
     bus_type::Vector{PSY.ACBusTypes.Value},
-    bus_angles::Vector{Float64},
     bus_magnitude::Vector{Float64},
     unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}},
     bus_lookup::Dict{Int, Int},
@@ -730,50 +711,46 @@ function _initialize_bus_data!(
     correct_bustypes::Bool = false;
     subnetworks::Dict{Int, Set{Int}} = PNM.find_subnetworks(sys),
 )
-    demoted = Int[]
-    bus_type .= _start_bus_types(
+    start = _start_bus_types(
         pf,
         bus_lookup,
         bus_reduction_map,
         reverse_bus_search_map,
         sys,
         correct_bustypes,
-        subnetworks;
-        demoted = demoted,
+        subnetworks,
     )
-    temp_bus_map = Dict{Int, String}(
-        PSY.get_number(bus) => PSY.get_name(bus) for
-        bus in PSY.get_components(PSY.ACBus, sys)
-    )
-    _warn_demoted_to_pq(pf, demoted, temp_bus_map)
-    # fill in the bus angles and magnitudes: for DC power flow, we only
-    # care about the angle at the reference bus(es).
-    _set_bus_angles_and_magnitudes!(
+    bus_type .= start.bus_type
+    _warn_demoted_to_pq(pf, start.demoted, start.bus_names)
+    _set_bus_magnitudes!(
         pf,
         bus_type,
-        bus_angles,
         bus_magnitude,
         unscheduled_buses,
         bus_lookup,
         bus_reduction_map,
         reverse_bus_search_map,
-        temp_bus_map,
+        start.per_bus_types,
+        start.bus_names,
         sys,
     )
     return
 end
 
 """
-The type of each bus of the power flow data when the solve starts, in the row order of
-`bus_lookup`. `_initialize_bus_data!` and [`initial_bus_types`](@ref) share it.
+The types of the buses of the power flow data when the solve starts: `bus_type`, one per row
+in the row order of `bus_lookup`, and `per_bus_types`, one per bus number before the merge of
+a network reduction. Also `demoted`, the numbers of the buses made PQ for want of a regulating
+device, and `bus_names`, the name of each bus by number. `_initialize_bus_data!` and
+[`initial_bus_types`](@ref) share it.
 
 A SLACK bus is normalized ([`_normalize_slack_bustype`](@ref)). The key bus of each island
 other than the main one becomes REF. A PV or REF bus without an available device becomes PQ
 when `correct_bustypes` is set, and is an error otherwise (a DC power flow checks only the REF
 buses). A PV or REF bus whose available devices include none that regulates voltage
-([`regulating_buses`](@ref)) becomes PQ whatever `correct_bustypes` says, and its number is
-pushed to `demoted`; the key bus of an island, the main one included, keeps its type. The buses
-that a network reduction merged into one row take the highest of their types, REF > PV > PQ.
+([`regulating_buses`](@ref)) becomes PQ whatever `correct_bustypes` says, and is `demoted`; the
+key bus of an island, the main one included, keeps its type. The buses that a network reduction
+merged into one row take the highest of their types, REF > PV > PQ.
 """
 function _start_bus_types(
     pf::PowerFlowEvaluationModel,
@@ -782,8 +759,7 @@ function _start_bus_types(
     reverse_bus_search_map::Dict{Int, Int},
     sys::PSY.System,
     correct_bustypes::Bool,
-    subnetworks::Dict{Int, Set{Int}};
-    demoted::Vector{Int} = Int[],
+    subnetworks::Dict{Int, Set{Int}},
 )
     # correct/validate the bus types. We don't care about PV vs PQ for DC power flow,
     # but due to the network reduction logic, it's simpler to handle the bus types the same
@@ -803,17 +779,16 @@ function _start_bus_types(
     )
     main_ref_bus =
         argmax(x -> (x[1] in system_ref_buses, length(x[2]), -x[1]), subnetworks)[1]
-    forced_PV = must_be_PV(sys)
-    possible_PV = can_be_PV(sys)
-    regulating = regulating_buses(sys)
-    bus_numbers = PSY.get_bus_numbers(sys)
-    temp_bus_types = Dict{Int, PSY.ACBusTypes.Value}()
-    sizehint!(temp_bus_types, length(bus_numbers))
+    pv_buses = _pv_bus_sets(sys)
+    demoted = Int[]
+    per_bus_types = Dict{Int, PSY.ACBusTypes.Value}()
+    bus_names = Dict{Int, String}()
     for bus in PSY.get_components(PSY.ACBus, sys)
         bt = PSY.get_bustype(bus)
         bus_no = PSY.get_number(bus)
         bus_name = PSY.get_name(bus)
-        bt = _normalize_slack_bustype(pf, bt, bus_no, bus_name, regulating)
+        bus_names[bus_no] = bus_name
+        bt = _normalize_slack_bustype(pf, bt, bus_no, bus_name, pv_buses.regulating)
         if bus_no in subnetwork_keys && bus_no != main_ref_bus
             bt = PSY.ACBusTypes.REF
             @warn("Island detected, containing $(summary(bus)).", maxlog = PF_MAX_LOG)
@@ -823,7 +798,7 @@ function _start_bus_types(
                     "for the power flow.", maxlog = PF_MAX_LOG
                 )
         elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
-               !(bus_no in possible_PV)
+               !(bus_no in pv_buses.possible)
             if correct_bustypes
                 _considers_bustype(pf, bt) &&
                     @warn "No available sources at bus $bus_name of " *
@@ -839,28 +814,34 @@ function _start_bus_types(
                 )
             end
         elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
-               !(bus_no in regulating) && bus_no != main_ref_bus
+               !(bus_no in pv_buses.regulating) && bus_no != main_ref_bus
             push!(demoted, bus_no)
             bt = PSY.ACBusTypes.PQ
-        elseif bt == PSY.ACBusTypes.PQ && bus_no in forced_PV && _considers_bustype(pf, bt)
+        elseif bt == PSY.ACBusTypes.PQ && bus_no in pv_buses.forced &&
+               _considers_bustype(pf, bt)
             @warn "Active generators found at bus $bus_name of bus" *
                   " type 1 (PQ), i.e. different than 2 (PV). Consider checking your data " *
                   "inputs." maxlog = PF_MAX_LOG
         end
-        temp_bus_types[bus_no] = bt
+        per_bus_types[bus_no] = bt
     end
 
     bus_type = Vector{PSY.ACBusTypes.Value}(undef, length(bus_lookup))
     for (bus_no, reduced_bus_nos) in bus_reduction_map
         # pick the "highest" bus type among the reduced buses, where REF > PV > PQ.
         corrected_bus_types =
-            [temp_bus_types[reduced_bus_no] for reduced_bus_no in reduced_bus_nos]
-        push!(corrected_bus_types, temp_bus_types[bus_no])
+            [per_bus_types[reduced_bus_no] for reduced_bus_no in reduced_bus_nos]
+        push!(corrected_bus_types, per_bus_types[bus_no])
         combined_bus_type = findmax(bt -> BUS_TYPE_PRIORITIES[bt], corrected_bus_types)[1]
         ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_no)
         bus_type[ix] = combined_bus_type
     end
-    return bus_type
+    return (
+        bus_type = bus_type,
+        demoted = demoted,
+        per_bus_types = per_bus_types,
+        bus_names = bus_names,
+    )
 end
 
 handle_zip_loads!(
@@ -956,24 +937,30 @@ The slack participation `factors` keyed by the concrete type and the name of eac
 so that a device's factor is found under `(typeof(device), PSY.get_name(device))`. A key may
 name its component with an abstract type, such as `PSY.ThermalGen`, which `PSY.get_component`
 resolves. Throws an `ArgumentError` for a key that names no component of `sys`, whatever its
-factor, and for two keys that name the same component.
+factor, and for two keys that name the same component. `resolved` caches the concrete key of
+each input key across calls.
 """
 function _concrete_participation_factors(
     sys::System,
     factors::Dict{Tuple{DataType, String}, Float64},
+    resolved::Dict{Tuple{DataType, String}, Tuple{DataType, String}} =
+    Dict{Tuple{DataType, String}, Tuple{DataType, String}}(),
 )
     concrete = Dict{Tuple{DataType, String}, Float64}()
-    for ((gen_type, gen_name), val) in factors
-        gen = PSY.get_component(gen_type, sys, gen_name)
-        if isnothing(gen)
-            throw(
-                ArgumentError(
-                    "Slack participation factor for $(nameof(gen_type)) $gen_name: the " *
-                    "system has no such component.",
-                ),
-            )
+    for (input_key, val) in factors
+        key = get!(resolved, input_key) do
+            (gen_type, gen_name) = input_key
+            gen = PSY.get_component(gen_type, sys, gen_name)
+            if isnothing(gen)
+                throw(
+                    ArgumentError(
+                        "Slack participation factor for $(nameof(gen_type)) $gen_name: the " *
+                        "system has no such component.",
+                    ),
+                )
+            end
+            return (typeof(gen), PSY.get_name(gen))
         end
-        key = (typeof(gen), PSY.get_name(gen))
         if haskey(concrete, key)
             throw(
                 ArgumentError(
@@ -1065,8 +1052,9 @@ function make_bus_slack_participation_factors!(
             ),
         )
     end
+    resolved = Dict{Tuple{DataType, String}, Tuple{DataType, String}}()
     step_factors = [
-        _concrete_participation_factors(sys, factors) for
+        _concrete_participation_factors(sys, factors, resolved) for
         factors in generator_slack_participation_factors_input
     ]
     append!(get_computed_gspf(data), step_factors)

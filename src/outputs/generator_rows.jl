@@ -34,7 +34,7 @@ function initial_bus_types(data::PowerFlowData, sys::PSY.System)
         sys,
         get_correct_bustypes(data),
         _subnetworks(pf, sys, _island_matrix(data)),
-    )
+    ).bus_type
 end
 
 # The matrix of `data` that holds the islands of the Ybus that the data build used: that Ybus
@@ -77,6 +77,14 @@ function generator_output_rows(
     sys::PSY.System,
     start::Vector{PSY.ACBusTypes.Value},
 ) where {T <: PowerFlowGeneratorOutputType}
+    if !has_output(T, data)
+        throw(
+            ArgumentError(
+                "$(entry_name(T)) rows need the reactive power of an AC power flow; a DC " *
+                "power flow holds none.",
+            ),
+        )
+    end
     n_rows = length(get_bus_lookup(data))
     if length(start) != n_rows
         throw(
@@ -98,17 +106,17 @@ function generator_output_rows(
             append!(listed, devices[positions])
         end
     end
+    built = _built_injections(T, data, sys)
     n_time_steps = length(get_time_step_map(data))
     values = Matrix{Float64}(undef, length(listed), n_time_steps)
+    P_gen = Vector{Float64}(undef, n_rows)
     for t in 1:n_time_steps
-        P_gen = _solved_bus_active_power(data, t)
-        enforced_slack_rows = _enforced_area_slack_rows(data, t)
+        enforced_slack_rows = _solved_bus_active_power!(P_gen, data, t)
         offset = 0
         for (ix, positions) in listed_rows
             devices = row_devices[ix]
-            splits_active =
-                _active_power_is_state(start[ix]) || ix in enforced_slack_rows ||
-                _row_participates_in_slack(data, devices, t)
+            adjusted =
+                ix in enforced_slack_rows || _row_participates_in_slack(data, devices, t)
             values[(offset + 1):(offset + length(positions)), t] .= _row_power(
                 T,
                 data,
@@ -116,37 +124,16 @@ function generator_output_rows(
                 positions,
                 buses[ix],
                 start[ix],
-                splits_active,
+                adjusted,
                 P_gen[ix],
                 get_bus_reactive_power_injections(data)[ix, t],
+                built[ix],
                 t,
             )
             offset += length(positions)
         end
     end
     return _generator_rows_by_type(listed, values)
-end
-
-function generator_output_rows(
-    ::Type{PowerFlowGeneratorReactivePower},
-    ::PowerFlowData{<:AbstractDCPowerFlow},
-    ::PSY.System,
-    ::Vector{PSY.ACBusTypes.Value},
-)
-    throw(
-        ArgumentError(
-            "$(entry_name(PowerFlowGeneratorReactivePower)) rows need the reactive power " *
-            "of an AC power flow; a DC power flow holds none.",
-        ),
-    )
-end
-
-function _enforced_area_slack_rows(data::PowerFlowData, time_step::Int)
-    aid = get_area_interchange_data(data)
-    relaxed_names = _relaxed_area_names(aid, time_step)
-    return Set{Int}(
-        area.slack_bus_ix for area in aid.pristine_areas if !(area.name in relaxed_names)
-    )
 end
 
 """Whether a device of a row has a nonzero slack participation factor at `time_step`."""
@@ -163,98 +150,90 @@ function _row_participates_in_slack(
     return any(d -> !iszero(get(factors, (typeof(d), PSY.get_name(d)), 0.0)), devices)
 end
 
+_row_injection(::Type{PowerFlowGeneratorActivePower}, P_gen, _) = P_gen
+_row_injection(::Type{PowerFlowGeneratorReactivePower}, _, Q_gen) = Q_gen
+
 """
 The power of output `T` of the devices at `positions` of a row at `time_step`. Where the
-quantity is a state of the row (P when `splits_active`, Q when `start` is PV or REF), their
-shares of the solved power; elsewhere their setpoints, after `_check_built_injection`. NaN
-when the solve of the step failed, which leaves NaN in the injections.
+quantity is a state of the row for the writer (`_writer_power_is_state`), their shares of the
+solved power; elsewhere their setpoints, after `_check_built_injection` against `built`, the
+injection of the row at the data build. NaN when the solve of the step failed, which leaves NaN
+in the injections.
 """
 function _row_power(
-    ::Type{PowerFlowGeneratorActivePower},
-    data::PowerFlowData,
-    devices::Vector{PSY.StaticInjection},
-    positions::Vector{Int},
-    bus::PSY.ACBus,
-    ::PSY.ACBusTypes.Value,
-    splits_active::Bool,
-    P_gen::Float64,
-    ::Float64,
-    time_step::Int,
-)
-    if isnan(P_gen)
-        return fill(NaN, length(positions))
-    end
-    if !splits_active
-        _check_built_injection(
-            PowerFlowGeneratorActivePower,
-            data,
-            devices,
-            bus,
-            P_gen,
-            time_step,
-        )
-        return Float64[_active_start(devices[i]) for i in positions]
-    end
-    active_power = _row_active_power(data, devices, bus, splits_active, P_gen, time_step)
-    return active_power[positions]
-end
-
-function _row_power(
-    ::Type{PowerFlowGeneratorReactivePower},
+    ::Type{T},
     data::PowerFlowData,
     devices::Vector{PSY.StaticInjection},
     positions::Vector{Int},
     bus::PSY.ACBus,
     start::PSY.ACBusTypes.Value,
-    splits_active::Bool,
+    adjusted::Bool,
     P_gen::Float64,
     Q_gen::Float64,
+    built::Float64,
     time_step::Int,
-)
-    if isnan(P_gen) || isnan(Q_gen)
+) where {T <: PowerFlowGeneratorOutputType}
+    injection = _row_injection(T, P_gen, Q_gen)
+    if isnan(P_gen) || isnan(injection)
         return fill(NaN, length(positions))
     end
-    if !_reactive_power_is_state(start)
-        _check_built_injection(
-            PowerFlowGeneratorReactivePower,
-            data,
-            devices,
-            bus,
-            Q_gen,
-            time_step,
-        )
-        return Float64[_reactive_start(devices[i]) for i in positions]
+    if !_writer_power_is_state(T, start, adjusted)
+        _check_built_injection(T, bus, injection, built, time_step)
+        return Float64[_start(T, devices[i]) for i in positions]
     end
+    splits_active = _writer_power_is_state(PowerFlowGeneratorActivePower, start, adjusted)
     active_power = _row_active_power(data, devices, bus, splits_active, P_gen, time_step)
-    reactive_power = _split_reactive_power(
-        devices,
-        active_power,
-        Q_gen,
-        bus,
-        DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
-    )
-    return reactive_power[positions]
+    return _split_row(T, devices, active_power, Q_gen, bus)[positions]
 end
 
-# The power of output `T` that `devices`, the devices of one row, add to the injection of the row
-# at the data build, a converter's DC power order included.
-function _built_injection(
-    ::Type{T},
-    pf::PowerFlowEvaluationModel,
+_split_row(
+    ::Type{PowerFlowGeneratorActivePower},
+    ::Vector{PSY.StaticInjection},
+    active_power::Vector{Float64},
+    ::Float64,
+    ::PSY.ACBus,
+) = active_power
+
+_split_row(
+    ::Type{PowerFlowGeneratorReactivePower},
     devices::Vector{PSY.StaticInjection},
+    active_power::Vector{Float64},
+    Q_gen::Float64,
+    bus::PSY.ACBus,
+) = _split_reactive_power(
+    devices, active_power, Q_gen, bus, DEFAULT_MAX_REDISTRIBUTION_ITERATIONS)
+
+# The injection of output `T` of each row at the data build from `sys`, a converter's DC power
+# order included.
+function _built_injections(
+    ::Type{T},
+    data::PowerFlowData,
+    sys::PSY.System,
 ) where {T <: PowerFlowGeneratorOutputType}
-    return sum((_start(T, d) for d in devices if _injects(T, pf, d)); init = 0.0)
+    bus_lookup = get_bus_lookup(data)
+    active = zeros(length(bus_lookup))
+    reactive = zeros(length(bus_lookup))
+    _get_injections!(
+        get_pf(data),
+        active,
+        reactive,
+        PSY.StaticInjection[],
+        PSY.StaticInjection[],
+        bus_lookup,
+        PNM.get_reverse_bus_search_map(get_network_reduction_data(data)),
+        _removed_buses(data, sys),
+        sys,
+    )
+    return _row_injection(T, active, reactive)
 end
 
 function _check_built_injection(
     ::Type{T},
-    data::PowerFlowData,
-    devices::Vector{PSY.StaticInjection},
     bus::PSY.ACBus,
     injection::Float64,
+    built::Float64,
     time_step::Int,
 ) where {T <: PowerFlowGeneratorOutputType}
-    built = _built_injection(T, get_pf(data), devices)
     if abs(injection - built) > BUILT_INJECTION_TOLERANCE
         throw(
             ArgumentError(
@@ -296,18 +275,27 @@ function _row_active_power(
         devices, P_gen, participation, bus, DEFAULT_MAX_REDISTRIBUTION_ITERATIONS)
 end
 
-"""The solved active power of each row of `data` at `time_step`: the bus injection, plus at
-the slack bus of a controlled area the area's converged `ΔP_a`, which the solve applies to
-the bus balance and not to the injection (see [`_area_beyond_limits`](@ref))."""
-function _solved_bus_active_power(data::PowerFlowData, time_step::Int)
-    P_gen = get_bus_active_power_injections(data)[:, time_step]
+"""Write into `P_gen` the solved active power of each row of `data` at `time_step`: the bus
+injection, plus at the slack bus of a controlled area the area's converged `ΔP_a`, which the
+solve applies to the bus balance and not to the injection (see [`_area_beyond_limits`](@ref)).
+Return the slack rows of the areas that stay enforced at the step."""
+function _solved_bus_active_power!(
+    P_gen::Vector{Float64},
+    data::PowerFlowData,
+    time_step::Int,
+)
+    P_gen .= view(get_bus_active_power_injections(data), :, time_step)
     aid = get_area_interchange_data(data)
     relaxed_names = _relaxed_area_names(aid, time_step)
+    enforced_slack_rows = Set{Int}()
     for area in aid.pristine_areas
         P_gen[area.slack_bus_ix] +=
             _solved_area_delta_p(aid, area, relaxed_names, time_step)
+        if !(area.name in relaxed_names)
+            push!(enforced_slack_rows, area.slack_bus_ix)
+        end
     end
-    return P_gen
+    return enforced_slack_rows
 end
 
 """Per row of `data`, the available devices whose power its bus injections hold: those at
@@ -337,7 +325,7 @@ function _generator_rows_by_type(
     end
     rows = Dict{DataType, GeneratorRows}()
     for (U, positions) in positions_by_type
-        names = PSY.get_name.(devices[positions])
+        names = String[PSY.get_name(devices[i]) for i in positions]
         order = sortperm(names)
         rows[U] = GeneratorRows(names[order], values[positions[order], :])
     end

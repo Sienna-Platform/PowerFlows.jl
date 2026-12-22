@@ -73,61 +73,73 @@ function _check_circuit_without_row(
     return
 end
 
-function _aligned_branch_array(
-    ::Type{T},
+# The position in `names` of each row of the circuit group `key` (empty without the group), after
+# `_check_circuit_without_row` for each name without a row.
+function _circuit_rows(
     sys::PSY.System,
     groups,
     key::Tuple{DataType, Int},
     names::Vector{String},
-    n_time_steps::Int,
-) where {T <: PowerFlowBranchOutputType}
-    aligned = zeros(length(names), n_time_steps)
-    covered = falses(length(names))
-    row_of = Dict(name => i for (i, name) in enumerate(names))
+)
+    rows = Int[]
     if haskey(groups, key)
-        rows = groups[key]
-        source = output_array(T, rows)
-        for (i, name) in enumerate(get_names(rows))
-            aligned[row_of[name], :] .= @view source[i, :]
-            covered[row_of[name]] = true
-        end
+        row_of = Dict(name => i for (i, name) in enumerate(names))
+        rows = Int[row_of[name] for name in get_names(groups[key])]
     end
+    covered = falses(length(names))
+    covered[rows] .= true
     for (i, name) in enumerate(names)
         if !covered[i]
             _check_circuit_without_row(sys, first(key), name, last(key))
         end
     end
-    return aligned
+    return rows
+end
+
+function _fill_circuit!(
+    dest::AbstractMatrix{Float64},
+    ::Type{T},
+    groups,
+    key::Tuple{DataType, Int},
+    rows::Vector{Int},
+) where {T <: PowerFlowBranchOutputType}
+    if haskey(groups, key)
+        source = output_array(T, groups[key])
+        for (i, row) in enumerate(rows)
+            dest[row, :] .= @view source[i, :]
+        end
+    end
+    return dest
 end
 
 # One slice per circuit along the first dimension, matching the `winding` axis, for a
-# three-winding transformer.
+# three-winding transformer. `circuit_rows` holds the `_circuit_rows` of each circuit.
 function _branch_array(
     ::Type{T},
-    sys::PSY.System,
     groups,
     ::Type{U},
-    names::Vector{String},
+    circuit_rows::Vector{Vector{Int}},
+    n_names::Int,
     n_time_steps::Int,
 ) where {T <: PowerFlowBranchOutputType, U <: PSY.ThreeWindingTransformer}
     circuits = _branch_circuits(U)
-    array = zeros(length(circuits), length(names), n_time_steps)
+    array = zeros(length(circuits), n_names, n_time_steps)
     for circuit in circuits
-        array[circuit, :, :] .=
-            _aligned_branch_array(T, sys, groups, (U, circuit), names, n_time_steps)
+        _fill_circuit!(
+            view(array, circuit, :, :), T, groups, (U, circuit), circuit_rows[circuit])
     end
     return array
 end
 
 _branch_array(
     ::Type{T},
-    sys::PSY.System,
     groups,
     ::Type{U},
-    names::Vector{String},
+    circuit_rows::Vector{Vector{Int}},
+    n_names::Int,
     n_time_steps::Int,
-) where {T <: PowerFlowBranchOutputType, U <: PSY.ACTransmission} =
-    _aligned_branch_array(T, sys, groups, (U, 1), names, n_time_steps)
+) where {T <: PowerFlowBranchOutputType, U <: PSY.ACTransmission} = _fill_circuit!(
+    zeros(n_names, n_time_steps), T, groups, (U, 1), only(circuit_rows))
 
 _solver_name(::AbstractACPowerFlow{S}) where {S} = string(nameof(S))
 _solver_name(pf::AbstractDCPowerFlow) = string(nameof(typeof(pf)))
@@ -273,9 +285,13 @@ function _write_outputs(
         end
     end
 
-    groups = branch_output_rows(data)
+    branch_groups = branch_output_rows(data)
     n_time_steps = length(get_time_step_map(data))
-    for (U, names) in _branch_axis_names(groups)
+    for (U, names) in _branch_axis_names(branch_groups)
+        circuit_rows = Vector{Int}[
+            _circuit_rows(sys, branch_groups, (U, circuit), names) for
+            circuit in _branch_circuits(U)
+        ]
         (axis, axis_datum) = _component_axis(sys, U, names)
         add_component_axis!(axis, axis_datum)
         winding_axes = _winding_axes(U)
@@ -290,7 +306,8 @@ function _write_outputs(
                     T,
                     _dataset_name(T, string(nameof(U))),
                     IS.OutputAxis[time_ax, axis, winding_axes...],
-                    _branch_array(T, sys, groups, U, names, n_time_steps),
+                    _branch_array(
+                        T, branch_groups, U, circuit_rows, length(names), n_time_steps),
                 )
             end
         end
@@ -313,9 +330,9 @@ function _write_outputs(
     start = initial_bus_types(data, sys)
     for T in GENERATOR_OUTPUT_TYPES
         if has_output(T, data)
-            groups = generator_output_rows(T, data, sys, start)
-            for U in sort!(collect(keys(groups)); by = nameof)
-                rows = groups[U]
+            generator_groups = generator_output_rows(T, data, sys, start)
+            for U in sort!(collect(keys(generator_groups)); by = nameof)
+                rows = generator_groups[U]
                 (axis, axis_datum) =
                     _component_axis(sys, U, get_names(rows), axis_subset(T))
                 add_component_axis!(axis, axis_datum)

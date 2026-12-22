@@ -5,18 +5,18 @@ representative bus.
 function bus_axis_labels(data::PowerFlowData, sys::PSY.System)
     bus_lookup = get_bus_lookup(data)
     labels = Vector{String}(undef, length(bus_lookup))
-    filled = falses(length(labels))
     for bus in PSY.get_components(PSY.ACBus, sys)
         row = get(bus_lookup, PSY.get_number(bus), 0)
         if !iszero(row)
             labels[row] = PSY.get_name(bus)
-            filled[row] = true
         end
     end
-    if !all(filled)
-        row = findfirst(!, filled)
-        number = findfirst(==(row), bus_lookup)
-        error("Row $row of the power flow data (bus $number) has no ACBus in the system.")
+    missing_row = findfirst(i -> !isassigned(labels, i), eachindex(labels))
+    if !isnothing(missing_row)
+        number = findfirst(==(missing_row), bus_lookup)
+        error(
+            "Row $missing_row of the power flow data (bus $number) has no ACBus in the system.",
+        )
     end
     return labels
 end
@@ -98,25 +98,29 @@ output_array(::Type{PowerFlowBranchReactivePowerFromTo}, rows::BranchFlowRows) =
 output_array(::Type{PowerFlowBranchReactivePowerToFrom}, rows::BranchFlowRows) =
     rows.Q_to_from
 
-_arc_active_power_losses(losses::Matrix{Float64}, ::PowerFlowData, time_step::Int) =
-    losses[:, time_step]
+_arc_active_power_losses(losses::Matrix{Float64}, time_step::Int) =
+    view(losses, :, time_step)
 
-# AC data stores no arc losses; the AC traversal recomputes them from voltages.
-function _arc_active_power_losses(::Nothing, data::PowerFlowData, time_step::Int)
-    return get_arc_active_power_flow_from_to(data)[:, time_step] .+
-           get_arc_active_power_flow_to_from(data)[:, time_step]
-end
+# AC data stores no arc losses, and the AC traversal recomputes them from the voltages.
+_arc_active_power_losses(::Nothing, ::Int) = Float64[]
 
-function _recomputed_branch_flow_entries(data::PowerFlowData, time_step::Int)
-    return _all_branch_flow_entries(
+# `_foreach_branch_flow_entry` over the flows that `data` stores at `time_step`.
+function _foreach_recomputed_branch_flow_entry(
+    f::F,
+    data::PowerFlowData,
+    time_step::Int,
+) where {F <: Function}
+    @views _foreach_branch_flow_entry(
+        f,
         data,
         get_arc_active_power_flow_from_to(data)[:, time_step],
         get_arc_reactive_power_flow_from_to(data)[:, time_step],
         get_arc_active_power_flow_to_from(data)[:, time_step],
         get_arc_reactive_power_flow_to_from(data)[:, time_step],
-        _arc_active_power_losses(get_arc_active_power_losses(data), data, time_step),
+        _arc_active_power_losses(get_arc_active_power_losses(data), time_step),
         time_step,
     )
+    return
 end
 
 # Reduction equivalents (e.g. Ward) have no PSY branch. Their arcs either stand alone or
@@ -157,12 +161,14 @@ tap ratio or phase shift. Throw an error if an arc has no PSY branch.
 function branch_output_rows(data::PowerFlowData)
     _check_branch_arcs(data)
     n_time_steps = length(get_time_step_map(data))
-    first_entries = _recomputed_branch_flow_entries(data, 1)
+    entries = BranchFlowEntry[]
+    collect_entry! = (entry, _) -> push!(entries, entry)
+    _foreach_recomputed_branch_flow_entry(collect_entry!, data, 1)
     names = OrderedDict{Tuple{DataType, Int}, Vector{String}}()
-    entry_keys = Vector{Tuple{DataType, Int}}(undef, length(first_entries))
-    entry_rows = Vector{Int}(undef, length(first_entries))
-    for (k, (entry, _)) in enumerate(first_entries)
-        (key, name) = _branch_output_key(entry.segment)
+    entry_keys = Vector{Tuple{DataType, Int}}(undef, length(entries))
+    entry_rows = Vector{Int}(undef, length(entries))
+    for (k, entry) in enumerate(entries)
+        (key, name) = _branch_output_key(entry.segment)::_BranchOutputKey
         group_names = get!(Vector{String}, names, key)
         push!(group_names, name)
         entry_keys[k] = key
@@ -175,20 +181,22 @@ function branch_output_rows(data::PowerFlowData)
     slots = Tuple{BranchFlowRows, Int}[
         (groups[key], row) for (key, row) in zip(entry_keys, entry_rows)
     ]
-    _write_branch_step!(slots, first_entries, 1)
+    _write_branch_step!(slots, entries, 1)
     for t in 2:n_time_steps
-        _write_branch_step!(slots, _recomputed_branch_flow_entries(data, t), t)
+        empty!(entries)
+        _foreach_recomputed_branch_flow_entry(collect_entry!, data, t)
+        _write_branch_step!(slots, entries, t)
     end
     return groups
 end
 
 function _write_branch_step!(
     slots::Vector{Tuple{BranchFlowRows, Int}},
-    entries,
+    entries::Vector{BranchFlowEntry},
     time_step::Int,
 )
     IS.@assert_op length(entries) == length(slots)
-    for ((group, i), (entry, _)) in zip(slots, entries)
+    for ((group, i), entry) in zip(slots, entries)
         group.P_from_to[i, time_step] = entry.P_from_to
         group.P_to_from[i, time_step] = entry.P_to_from
         group.P_losses[i, time_step] = entry.P_losses

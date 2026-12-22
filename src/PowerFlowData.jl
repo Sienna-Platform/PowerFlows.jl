@@ -323,14 +323,8 @@ function _not_recorded_message(
 )
     recorded = sort!(collect(keys(record)))
     n = length(recorded)
-    shown = first(recorded, MAX_UNSCHEDULED_BUSES_SHOWN)
-    if n == 1
-        listing = "1 bus: $shown"
-    elseif n <= MAX_UNSCHEDULED_BUSES_SHOWN
-        listing = "$n buses: $shown"
-    else
-        listing = "$n buses, the first $(length(shown)): $shown"
-    end
+    listing = _count_and_first(
+        n, "1 bus", "$n buses", string(first(recorded, MAX_LISTED_SHOWN)))
     return "mark_scheduled!: bus $bus_number is not a PV or REF bus without a voltage " *
            "setpoint in this PowerFlowData, so it has no magnitude to supply. The record " *
            "holds $listing. A reduced node is recorded under its representative bus."
@@ -573,10 +567,21 @@ function PowerFlowData(
 end
 
 """Total HVDC net power injection at a bus that the solve reads: the generic two-terminal HVDC
-power plus the fixed LCC and VSC power. The second term is zero for AC data."""
+power plus the fixed LCC and VSC power. AC data holds no fixed LCC or VSC power
+(`_check_no_lcc_vsc_power`), so its total is the generic HVDC power."""
 @inline function get_bus_total_hvdc_power(pfd::PowerFlowData, ix::Int, time_step::Int)
     return pfd.bus_generic_hvdc_power[ix, time_step] + pfd.bus_lcc_vsc_power[ix, time_step]
 end
+
+@inline get_bus_total_hvdc_power(pfd::ACPowerFlowData, ix::Int, time_step::Int) =
+    pfd.bus_generic_hvdc_power[ix, time_step]
+
+# The net active power injection of a bus row: injections less withdrawals, plus the HVDC power
+# and the phase-shifter injection.
+@inline _net_active_power_injection(pfd::PowerFlowData, ix::Int, time_step::Int) =
+    pfd.bus_active_power_injections[ix, time_step] -
+    pfd.bus_active_power_withdrawals[ix, time_step] +
+    get_bus_total_hvdc_power(pfd, ix, time_step) + pfd.bus_phase_shift_injections[ix]
 
 """Total active power withdrawn at a bus, including the ZIP terms: the constant-power
 withdrawal plus the constant-current and constant-impedance withdrawals evaluated at the

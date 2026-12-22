@@ -393,16 +393,6 @@ _symmetric_limits(rating::Float64) = (min = -rating, max = rating)
 _clamped_vsc_setpoint(setpoint::Float64, ::NamedTuple) = setpoint
 _clamped_vsc_setpoint(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, limits.max)
 
-_required_setpoint(value::Float64, ::Any, ::Symbol) = value
-function _required_setpoint(::Nothing, device, field::Symbol)
-    throw(
-        ArgumentError(
-            "$(nameof(typeof(device))) $(PSY.get_name(device)) has no $(field) for its " *
-            "control mode.",
-        ),
-    )
-end
-
 # `dc_set` of `_push_converter!`: the DC voltage target (per unit) when the mode holds V_dc, else
 # the DC power order (system per unit).
 function _vsc_dc_set_from(line::PSY.TwoTerminalVSCLine)

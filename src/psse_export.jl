@@ -381,7 +381,7 @@ _store_solved_magnitude!(
 function _bus_record_voltage(exporter::PSSEExporter, bus::PSY.ACBus)
     number = PSY.get_number(bus)
     magnitude = get(exporter.solved_magnitudes, number) do
-        _voltage_or_flat(PSY.get_voltage_setpoint(bus))
+        something(PSY.get_voltage_setpoint(bus), 1.0)
     end
     return (magnitude, rad2deg(get(exporter.solved_angles, number, 0.0)))
 end

@@ -31,14 +31,12 @@ function initialize_power_flow_data!(
     n_buses = length(bus_lookup)
     removed_buses = _removed_buses(data, sys)
 
-    # bus types, angles, magnitudes
+    # bus types and magnitudes; every angle starts at 0.0
     bus_type = Vector{PSY.ACBusTypes.Value}(undef, n_buses)
-    bus_angles = zeros(Float64, n_buses)
     bus_magnitude = ones(Float64, n_buses)
     _initialize_bus_data!(
         pf,
         bus_type,
-        bus_angles,
         bus_magnitude,
         data.unscheduled_buses,
         bus_lookup,
@@ -50,7 +48,7 @@ function initialize_power_flow_data!(
     )
     # initialize for all time steps, or just the first?
     data.bus_type[:, :] .= bus_type
-    data.bus_angles[:, :] .= bus_angles
+    data.bus_angles .= 0.0
     data.bus_magnitude[:, :] .= bus_magnitude
     data.bus_voltage_setpoint[:, :] .= bus_magnitude
 
@@ -193,7 +191,7 @@ function initialize_power_flow_data!(
     )
     # generic HVDC lines: accumulate net power into bus_generic_hvdc_power.
     hvdc_fixed_injections!(
-        data,
+        get_bus_generic_hvdc_power(data),
         PSY.TwoTerminalGenericHVDCLine,
         sys,
         bus_lookup,

@@ -122,6 +122,32 @@ end
     )
 end
 
+@testset "a reduced node takes the setpoint of the member bus that sets its start type" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.SLACK, 230, 1.05)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 0.98)
+    b5 = _add_simple_bus!(sys, 5, ACBusTypes.PQ, 230)
+    set_voltage_setpoint!(b2, nothing)
+    set_voltage_setpoint!(b5, nothing)
+    for (from, to) in ((b1, b2), (b2, b5), (b5, b1), (b2, b3), (b2, b4))
+        _add_simple_line!(sys, from, to, 1e-3, 1e-2)
+    end
+    _add_simple_thermal_standard!(sys, b1, 0.5, 0.0)
+    _add_simple_thermal_standard!(sys, b3, 0.2, 0.0)
+    _add_simple_load!(sys, b4, 0.3, 0.1)
+    _add_simple_load!(sys, b5, 0.3, 0.1)
+    pf = ACPowerFlow(; network_reductions = PNM.NetworkReduction[PNM.RadialReduction()])
+    data = PowerFlowData(pf, sys)
+    @test PNM.get_bus_reduction_map(PF.get_network_reduction_data(data))[2] == Set([3, 4])
+    ix = _row(data, 2)
+    # The regulating SLACK bus 3 starts as PV, so it outranks the PQ bus 4.
+    @test data.bus_type[ix, 1] == ACBusTypes.PV
+    @test data.bus_magnitude[ix, 1] == 1.05
+    @test data.bus_voltage_setpoint[ix, 1] == 1.05
+end
+
 @testset "a DC build of a system with an unscheduled bus solves" begin
     sys = _sys14_without_setpoint(2)
     for pf in (DCPowerFlow(), PTDFDCPowerFlow(), vPTDFDCPowerFlow())

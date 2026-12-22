@@ -50,7 +50,7 @@ function _only_fixed_active_power_error(
     P_gen::Float64,
 )
     devices = join(
-        ["$(nameof(typeof(d))) $(PSY.get_name(d)) ($(_active_start(d)))" for d in fixed],
+        ["$(_device_label(d)) ($(_active_start(d)))" for d in fixed],
         ", ",
     )
     return ArgumentError(
@@ -130,24 +130,17 @@ end
 _keeps_setpoint(::PSY.StaticInjection, n_devices::Int) = false
 _keeps_setpoint(::PSY.Source, n_devices::Int) = n_devices > 1
 
-"""
-    _keeps_reactive_setpoint(device::PSY.StaticInjection) -> Bool
-
-Whether `device`, which contributes reactive power, keeps its reactive power setpoint in the
-Q split: it does not regulate the voltage of its bus ([`_regulates_voltage`](@ref)), so its
-reactive power is the setpoint it holds. The active power split has no such rule.
-"""
-_keeps_reactive_setpoint(device::PSY.StaticInjection) = !_regulates_voltage(device)
-
 _keeps_active_power(device::PSY.StaticInjection, n_devices::Int) =
     _holds_fixed_active_power(device) || _keeps_setpoint(device, n_devices)
 
+# A device that does not regulate the voltage of its bus (`_regulates_voltage`) keeps its
+# reactive power setpoint in the Q split.
 _keeps_reactive_power(device::PSY.StaticInjection, n_devices::Int) =
     !contributes_reactive_power(device) || _keeps_setpoint(device, n_devices) ||
-    _keeps_reactive_setpoint(device)
+    !_regulates_voltage(device)
 
 _regulates_reactive_power(device::PSY.StaticInjection) =
-    contributes_reactive_power(device) && !_keeps_reactive_setpoint(device)
+    contributes_reactive_power(device) && _regulates_voltage(device)
 
 """
     _keeps_null_reactive_setpoint(device::PSY.StaticInjection) -> Bool
@@ -335,10 +328,7 @@ function _share_by_participation(
     sum_bus_factors = sum(last, factors)
     if iszero(sum_bus_factors)
         participants = join(
-            [
-                "$(nameof(typeof(devices[i]))) $(PSY.get_name(devices[i]))" for
-                (i, _) in factors
-            ],
+            [_device_label(devices[i]) for (i, _) in factors],
             ", ",
         )
         error(
@@ -679,6 +669,18 @@ function _share_reactive_power(
     return _in_device_order(q, order)
 end
 
+# Whether `sources`, the devices that share a bus power, are all `Source`s that keep their
+# setpoints, so that the split has no device to give a difference to.
+_only_setpoint_sources(sources::Vector{<:PSY.StaticInjection}) =
+    !isempty(sources) && all(d -> _keeps_setpoint(d, length(sources)), sources)
+
+_setpoints_listing(
+    sources::Vector{<:PSY.StaticInjection},
+    quantity::String,
+    start::F,
+) where {F <: Function} =
+    join(["$(_device_label(d)) ($quantity = $(start(d)))" for d in sources], ", ")
+
 """Throw when the devices at REF bus `bus` without a fixed active power are several `Source`s
 whose active power setpoints do not sum to the part of `P_gen` left for them within 0.001. The
 redistribution keeps the setpoint of each such `Source`, so it has no device to give the
@@ -692,10 +694,7 @@ function _check_sources_supply_active_power(
 )
     others, P_rest = _split_fixed_active_power(devices, P_gen, bus)
     sources = devices[others]
-    n_sources = length(sources)
-    if isempty(sources) || !all(d -> _keeps_setpoint(d, n_sources), sources)
-        return
-    end
+    _only_setpoint_sources(sources) || return
     P_sources = sum(_active_start, sources)
     if isapprox(P_sources, P_rest; atol = 0.001)
         @warn(
@@ -705,13 +704,7 @@ function _check_sources_supply_active_power(
         )
         return
     end
-    listed = join(
-        [
-            "$(nameof(typeof(d))) $(PSY.get_name(d)) (P = $(_active_start(d)))" for
-            d in sources
-        ],
-        ", ",
-    )
+    listed = _setpoints_listing(sources, "P", _active_start)
     error(
         "Sources do not match P requirements for REF bus $(PSY.get_name(bus)): $listed " *
         "sum to P = $P_sources, but the solved bus needs P = $P_rest from them. Every " *
@@ -731,12 +724,8 @@ function _check_sources_supply_reactive_power(
     bus_type::PSY.ACBusTypes.Value,
 )
     sources = filter(_regulates_reactive_power, devices)
-    n_sources = length(sources)
-    if isempty(sources) || !all(d -> _keeps_setpoint(d, n_sources), sources)
-        return
-    end
-    fixed =
-        filter(d -> contributes_reactive_power(d) && _keeps_reactive_setpoint(d), devices)
+    _only_setpoint_sources(sources) || return
+    fixed = filter(d -> contributes_reactive_power(d) && !_regulates_voltage(d), devices)
     Q_fixed = sum(_reactive_start, fixed; init = 0.0)
     Q_sources = sum(_reactive_start, sources)
     if isapprox(Q_sources, Q_gen - Q_fixed; atol = 0.001)
@@ -747,13 +736,7 @@ function _check_sources_supply_reactive_power(
         )
         return
     end
-    listed = join(
-        [
-            "$(nameof(typeof(d))) $(PSY.get_name(d)) (Q = $(_reactive_start(d)))" for
-            d in sources
-        ],
-        ", ",
-    )
+    listed = _setpoints_listing(sources, "Q", _reactive_start)
     error(
         "Sources do not match Q requirements for $bus_type bus $(PSY.get_name(bus)): " *
         "$listed sum to Q = $Q_sources, but the solved Q of the bus is $Q_gen and the " *
@@ -772,16 +755,16 @@ function _set_reactive_power_split!(
 )
     n_regulating = count(_regulates_reactive_power, devices)
     for (device, q) in zip(devices, reactive_power)
-        writes =
-            contributes_reactive_power(device) &&
-            !_keeps_null_reactive_setpoint(device) &&
-            (!_keeps_reactive_power(device, n_regulating) || q != _reactive_start(device))
-        if writes
+        if _writes_reactive_split(device, n_regulating, q)
             set_reactive_power_input!(device, q)
         end
     end
     return
 end
+
+_writes_reactive_split(device::PSY.StaticInjection, n_regulating::Int, q::Float64) =
+    contributes_reactive_power(device) && !_keeps_null_reactive_setpoint(device) &&
+    (!_keeps_reactive_power(device, n_regulating) || q != _reactive_start(device))
 
 """Write the split of the solved P and Q of REF bus `bus` (see [`_split_active_power`](@ref)
 and [`_split_reactive_power`](@ref)) onto its devices in `sys`. A device that keeps its active
@@ -1090,29 +1073,29 @@ end
 const _BranchOutputKey = Tuple{Tuple{DataType, Int}, String}
 
 _branch_output_key(segment::PSY.ACTransmission) =
-    ((typeof(segment), 1), PSY.get_name(segment))
+    ((_transformer_type(segment), 1), PSY.get_name(segment))
 
-function _branch_output_key(segment::PNM.ThreeWindingTransformerCircuit)
-    transformer = PNM.get_transformer(segment)
-    return (
-        (typeof(transformer), PNM.get_winding_number(segment)),
-        PSY.get_name(transformer),
-    )
-end
+_branch_output_key(segment::PNM.ThreeWindingTransformerCircuit) = (
+    (_transformer_type(segment), PNM.get_winding_number(segment)),
+    PSY.get_name(PNM.get_transformer(segment)),
+)
 
 _branch_output_key(d::ControlledBranch) =
     ((get_transformer_type(d), get_circuit_index(d)), get_transformer_name(d))
 
 const _SolvedBranchTerms = Dict{_BranchOutputKey, NTuple{3, ComplexF64}}
 
+# Read-only: data without controlled branch circuits shares it.
+const NO_SOLVED_BRANCH_TERMS = _SolvedBranchTerms()
+
 """The Y-bus entries `(Y11, Y12, Y21)` of each controlled branch circuit at its solved setting
 of `time_step`, keyed by `_branch_output_key`. The PSY component keeps its own tap and angle, so
 the flow of a controlled circuit is computed from these entries. `Y22` does not depend on the
 setting."""
-_solved_branch_terms(::PowerFlowData, ::Int) = _SolvedBranchTerms()
+_solved_branch_terms(::PowerFlowData, ::Int) = NO_SOLVED_BRANCH_TERMS
 _solved_branch_terms(data::ACPowerFlowData, time_step::Int) =
     _solved_branch_terms(get_controlled_devices(data), time_step)
-_solved_branch_terms(::Nothing, ::Int) = _SolvedBranchTerms()
+_solved_branch_terms(::Nothing, ::Int) = NO_SOLVED_BRANCH_TERMS
 
 function _solved_branch_terms(set::ControlledDeviceSet, time_step::Int)
     terms = _SolvedBranchTerms()
@@ -1131,6 +1114,9 @@ function _solved_ybus_entries(
     solved::_SolvedBranchTerms,
 )
     y = PNM.ybus_branch_entries(segment, nrd)
+    if isempty(solved)
+        return y
+    end
     key = _branch_output_key(segment)
     if haskey(solved, key)
         (y11, y12, y21) = solved[key]
@@ -1823,7 +1809,7 @@ function _post_process_flows(
         length(keys(PNM.get_reverse_parallel_branch_map(nrd))) +
         length(keys(PNM.get_reverse_series_branch_map(nrd)))
     result = BranchFlowResults(n_branches)
-    for (flow_entry, ix_arc) in _all_branch_flow_entries(
+    _foreach_branch_flow_entry(
         data,
         arc_P_from_to,
         arc_Q_from_to,
@@ -1831,7 +1817,7 @@ function _post_process_flows(
         arc_Q_to_from,
         arc_P_losses,
         time_step,
-    )
+    ) do flow_entry, ix_arc
         push!(result, flow_entry)
         result.angle_diff[result.count] = arc_angle_diff[ix_arc]
     end
@@ -1839,27 +1825,21 @@ function _post_process_flows(
     return result
 end
 
-"""Per-branch flow entries for every arc in the direct, parallel and series branch maps, each
-paired with the row of its arc in `get_arc_lookup(data)`."""
-function _all_branch_flow_entries(
+"""Call `f(entry, ix_arc)` with the flow entry of each branch of every arc in the direct,
+parallel and series branch maps, and the row of its arc in `get_arc_lookup(data)`."""
+function _foreach_branch_flow_entry(
+    f::F,
     data::PowerFlowData,
-    arc_P_from_to::Vector{Float64},
-    arc_Q_from_to::Vector{Float64},
-    arc_P_to_from::Vector{Float64},
-    arc_Q_to_from::Vector{Float64},
-    arc_P_losses::Vector{Float64},
+    arc_P_from_to::AbstractVector{Float64},
+    arc_Q_from_to::AbstractVector{Float64},
+    arc_P_to_from::AbstractVector{Float64},
+    arc_Q_to_from::AbstractVector{Float64},
+    arc_P_losses::AbstractVector{Float64},
     time_step::Int,
-)
+) where {F <: Function}
     nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
     arc_lookup = get_arc_lookup(data)
     solved = _solved_branch_terms(data, time_step)
-    out = Tuple{BranchFlowEntry, Int}[]
-    sizehint!(
-        out,
-        length(PNM.get_reverse_direct_branch_map(nrd)) +
-        length(PNM.get_reverse_parallel_branch_map(nrd)) +
-        length(PNM.get_reverse_series_branch_map(nrd)),
-    )
     # PERF: type instability.
     # if unrolled, inner call could be resolved at compile time in many cases.
     for map in [
@@ -1882,11 +1862,11 @@ function _all_branch_flow_entries(
                 arc_P_losses,
                 time_step,
             )
-                push!(out, (flow_entry, ix_arc))
+                f(flow_entry, ix_arc)
             end
         end
     end
-    return out
+    return
 end
 
 """Non-AC: distribute pre-computed arc-level flows to individual branches.
@@ -1898,11 +1878,11 @@ function _branch_flow_entries(
     arc::Tuple{Int, Int},
     ::_SolvedBranchTerms,
     arc_lookup::Dict{Tuple{Int, Int}, Int},
-    arc_P_from_to::Vector{Float64},
-    arc_Q_from_to::Vector{Float64},
-    arc_P_to_from::Vector{Float64},
-    arc_Q_to_from::Vector{Float64},
-    arc_P_losses::Vector{Float64},
+    arc_P_from_to::AbstractVector{Float64},
+    arc_Q_from_to::AbstractVector{Float64},
+    arc_P_to_from::AbstractVector{Float64},
+    arc_Q_to_from::AbstractVector{Float64},
+    arc_P_losses::AbstractVector{Float64},
     ::Int,
 )
     ix_arc = arc_lookup[arc]
@@ -1928,11 +1908,11 @@ function _branch_flow_entries(
     arc::Tuple{Int, Int},
     solved::_SolvedBranchTerms,
     ::Dict{Tuple{Int, Int}, Int},
-    ::Vector{Float64},
-    ::Vector{Float64},
-    ::Vector{Float64},
-    ::Vector{Float64},
-    ::Vector{Float64},
+    ::AbstractVector{Float64},
+    ::AbstractVector{Float64},
+    ::AbstractVector{Float64},
+    ::AbstractVector{Float64},
+    ::AbstractVector{Float64},
     time_step::Int,
 )
     return _compute_segment_flows(entry, data, arc, time_step, solved)
