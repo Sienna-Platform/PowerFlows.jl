@@ -34,8 +34,8 @@ const InjectionOverrides = Dict{Tuple{DataType, String}, Float64}
 
 const NO_OVERRIDES = InjectionOverrides()
 
-# The value that `source` adds to its bus: its override, else its start value. A source with
-# neither is collected in `null_setpoints`.
+# The value that `source` adds to its bus: its override, else its start value. A source with a
+# null setpoint and no override adds 0.0 and is collected in `null_setpoints`.
 function _injection_value(
     source::PSY.StaticInjection,
     overrides::InjectionOverrides,
@@ -49,12 +49,15 @@ function _injection_value(
             return overrides[key]
         end
     end
-    has_setpoint(source) || push!(null_setpoints, source)
+    if !has_setpoint(source)
+        push!(null_setpoints, source)
+        return 0.0
+    end
     return start(source)
 end
 
 # A device with a null setpoint and no override contributes zero here and is collected, so
-# that `_check_null_setpoints` can test it against the bus types of the build. A device in
+# that the caller can test it against the bus types of the build. A device in
 # `active_overrides` or `reactive_overrides` contributes that value instead of its setpoint.
 function _get_injections!(
     pf::PowerFlowEvaluationModel,
@@ -119,23 +122,28 @@ function _count_and_first(
     return "$plural$(separator)the first $MAX_LISTED_SHOWN: $listing"
 end
 
-function _null_setpoint_error(
+_null_setpoint_message(
     device::PSY.StaticInjection,
     bus_type::PSY.ACBusTypes.Value,
     field::String,
     reason::String,
-)
-    return ArgumentError(
-        "$(_device_at_bus(device)), which the power flow types as $(bus_type), has no " *
-        "`$field`. $reason: set `$field`.",
-    )
-end
+) =
+    "$(_device_at_bus(device)), which the power flow types as $(bus_type), has no " *
+    "`$field`. $reason: set `$field`."
+
+_null_setpoint_message(
+    ic::PSY.InterconnectingConverter,
+    ::PSY.ACBusTypes.Value,
+    ::String,
+    ::String,
+) = _null_converter_order_message(ic)
 
 """
 Apply the null setpoint rule to the devices that `_get_injections!` collected, with the bus
 types of the build. A null setpoint starts at zero where the solve treats the value as a state
 (P at a REF bus, Q at a PV or REF bus) and the device is a machine that the outputs artifact
-lists. Elsewhere a null setpoint is an error.
+lists. Elsewhere a null setpoint is an error. The data build does not apply the rule to P: it
+records those devices with [`_record_null_active_inputs!`](@ref).
 """
 function _check_null_setpoints(
     null_active_setpoints::Vector{PSY.StaticInjection},
@@ -144,15 +152,68 @@ function _check_null_setpoints(
     bus_lookup::Dict{Int, Int},
     reverse_bus_search_map::Dict{Int, Int},
 )
-    _check_null_setpoint_devices(null_active_setpoints, _active_power_is_state,
-        "active_power_setpoint", "P", bus_type, bus_lookup, reverse_bus_search_map)
-    _check_null_setpoint_devices(null_reactive_setpoints, _reactive_power_is_state,
-        "reactive_power_setpoint", "Q", bus_type, bus_lookup, reverse_bus_search_map)
+    for device in null_active_setpoints
+        _throw_null_setpoint(
+            _null_active_problem(
+                device, bus_type, bus_lookup, reverse_bus_search_map),
+        )
+    end
+    _check_null_reactive_setpoints(
+        null_reactive_setpoints, bus_type, bus_lookup, reverse_bus_search_map)
     return
 end
 
-function _check_null_setpoint_devices(
+function _check_null_reactive_setpoints(
     devices::Vector{PSY.StaticInjection},
+    bus_type::Vector{PSY.ACBusTypes.Value},
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+)
+    for device in devices
+        _throw_null_setpoint(
+            _null_setpoint_problem(device, _reactive_power_is_state,
+                "reactive_power_setpoint", "Q", bus_type, bus_lookup,
+                reverse_bus_search_map))
+    end
+    return
+end
+
+_throw_null_setpoint(::Nothing) = nothing
+_throw_null_setpoint(problem::String) = throw(ArgumentError(problem))
+
+"""
+Record in `null_active_inputs` each device of `null_active_setpoints` whose active power the
+solve needs as an input, with the message of its error. A caller can supply the power after the
+build with [`add_active_power!`](@ref), so only the solve can tell that it is missing.
+"""
+function _record_null_active_inputs!(
+    null_active_inputs::Dict{Tuple{DataType, String}, String},
+    null_active_setpoints::Vector{PSY.StaticInjection},
+    bus_type::Vector{PSY.ACBusTypes.Value},
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+)
+    for device in null_active_setpoints
+        problem =
+            _null_active_problem(device, bus_type, bus_lookup, reverse_bus_search_map)
+        if !isnothing(problem)
+            null_active_inputs[(typeof(device), PSY.get_name(device))] = problem
+        end
+    end
+    return
+end
+
+_null_active_problem(
+    device::PSY.StaticInjection,
+    bus_type::Vector{PSY.ACBusTypes.Value},
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+) = _null_setpoint_problem(device, _active_power_is_state, "active_power_setpoint", "P",
+    bus_type, bus_lookup, reverse_bus_search_map)
+
+# The error message for the null setpoint of `device`, or `nothing` where the rule allows it.
+function _null_setpoint_problem(
+    device::PSY.StaticInjection,
     is_state::F,
     field::String,
     quantity::String,
@@ -160,22 +221,18 @@ function _check_null_setpoint_devices(
     bus_lookup::Dict{Int, Int},
     reverse_bus_search_map::Dict{Int, Int},
 ) where {F <: Function}
-    for device in devices
-        bus_ix = _get_bus_ix(
-            bus_lookup, reverse_bus_search_map, PSY.get_number(PSY.get_bus(device)))
-        bt = bus_type[bus_ix]
-        is_state(bt) || throw(
-            _null_setpoint_error(device, bt, field,
-                "$quantity is a target of the power flow at a $(bt) bus"),
-        )
-        _is_listed_machine(device) || throw(
-            _null_setpoint_error(device, bt, field,
-                "$quantity is a state of the power flow at a $(bt) bus, and a null " *
-                "`$field` there is allowed only for a $(_type_list(LISTED_MACHINE_TYPES))",
-            ),
-        )
+    bus_ix = _get_bus_ix(
+        bus_lookup, reverse_bus_search_map, PSY.get_number(PSY.get_bus(device)))
+    bt = bus_type[bus_ix]
+    if !is_state(bt)
+        return _null_setpoint_message(device, bt, field,
+            "$quantity is a target of the power flow at a $(bt) bus")
+    elseif !_is_listed_machine(device)
+        return _null_setpoint_message(device, bt, field,
+            "$quantity is a state of the power flow at a $(bt) bus, and a null " *
+            "`$field` there is allowed only for a $(_type_list(LISTED_MACHINE_TYPES))")
     end
-    return
+    return nothing
 end
 
 function _has_finite_headroom(::PSY.Source, range_k::Float64)

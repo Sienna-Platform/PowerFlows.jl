@@ -199,5 +199,5 @@ Its P is an input unless the solve enforces its area at the time step or gives i
 As an input, its `PowerFlowGeneratorActivePower` row in [`write_outputs`](@ref) is its setpoint.
 When the solve enforces the area, the machines at the slack bus share the solved P of the bus plus the converged ``\Delta P_a``.
 A lone machine without distributed slack then writes its setpoint plus ``\Delta P_a``.
-A null `active_power_setpoint` at a SLACK bus is an error at data build, as at any bus other than REF.
+A null `active_power_setpoint` at a SLACK bus is an error at the solve unless a caller supplies the power, as at any bus other than REF.
 See [Setpoints and the Outputs Artifact](@ref) for the other rows.

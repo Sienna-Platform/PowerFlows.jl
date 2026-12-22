@@ -89,6 +89,14 @@ the respective type of power flow evaluations.
 - `filled_buses::Set{Int}`:
         the buses of `unscheduled_buses` whose magnitude has been supplied, by
         [`load_outputs!`](@ref) or through [`mark_scheduled!`](@ref).
+- `null_active_inputs::Dict{Tuple{DataType, String}, String}`:
+        the `(type, name)` of each device whose active power the solve needs as an input and
+        whose setpoint is null, with the message of its error. Filled at build. A solve throws
+        until [`add_active_power!`](@ref) supplies the power of each. See
+        [`get_missing_active_power_inputs`](@ref).
+- `supplied_active_inputs::Set{Tuple{DataType, String}}`:
+        the devices of `null_active_inputs` whose power has been supplied since the build or the
+        last [`clear_injection_data!`](@ref).
 - `bus_angles::Matrix{Float64}`:
         matrix containing the bus voltage angles.
 - `arc_active_power_flow_from_to::Matrix{Float64}`:
@@ -156,6 +164,8 @@ struct PowerFlowData{
     bus_voltage_setpoint::Matrix{Float64}
     unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}}
     filled_buses::Set{Int}
+    null_active_inputs::Dict{Tuple{DataType, String}, String}
+    supplied_active_inputs::Set{Tuple{DataType, String}}
     bus_angles::Matrix{Float64}
     arc_active_power_flow_from_to::Matrix{Float64}
     arc_reactive_power_flow_from_to::Matrix{Float64}
@@ -328,6 +338,47 @@ function _not_recorded_message(
     return "mark_scheduled!: bus $bus_number is not a PV or REF bus without a voltage " *
            "setpoint in this PowerFlowData, so it has no magnitude to supply. The record " *
            "holds $listing. A reduced node is recorded under its representative bus."
+end
+
+"""
+    get_missing_active_power_inputs(data::PowerFlowData) -> Vector{Tuple{DataType, String}}
+
+The `(type, name)` of each device whose active power the solve needs as an input, whose setpoint
+is null, and whose power [`add_active_power!`](@ref) has not supplied since the build or the last
+[`clear_injection_data!`](@ref), sorted by type and name. A solve throws while any remain.
+"""
+function get_missing_active_power_inputs(data::PowerFlowData)
+    devices = [
+        device for device in keys(data.null_active_inputs) if
+        device ∉ data.supplied_active_inputs
+    ]
+    sort!(devices; by = _machine_label)
+    return devices
+end
+
+function _mark_active_power_supplied!(data::PowerFlowData, device::PSY.StaticInjection)
+    isempty(data.null_active_inputs) && return
+    key = (typeof(device), PSY.get_name(device))
+    if haskey(data.null_active_inputs, key)
+        push!(data.supplied_active_inputs, key)
+    end
+    return
+end
+
+# A missing input would solve as 0.0 and move its power to the reference bus.
+function _check_active_power_inputs(data::PowerFlowData)
+    devices = get_missing_active_power_inputs(data)
+    isempty(devices) && return
+    n = length(devices)
+    listing = join(
+        (data.null_active_inputs[d] for d in first(devices, MAX_LISTED_SHOWN)), " ")
+    throw(
+        ArgumentError(
+            _count_and_first(n, "1 device has no active power",
+                "$n devices have no active power", listing) *
+            " A caller can also supply the power with `add_active_power!`.",
+        ),
+    )
 end
 
 get_bus_angles(pfd::PowerFlowData) = pfd.bus_angles
@@ -518,6 +569,8 @@ function PowerFlowData(
         ones(n_buses, n_time_steps), # bus_voltage_setpoint
         Dict{Int, Vector{Tuple{DataType, String}}}(), # unscheduled_buses
         Set{Int}(), # filled_buses
+        Dict{Tuple{DataType, String}, String}(), # null_active_inputs
+        Set{Tuple{DataType, String}}(), # supplied_active_inputs
         zeros(n_buses, n_time_steps), # bus_angles
         zeros(n_arcs, n_time_steps), # arc_active_power_flow_from_to
         zeros(n_arcs, n_time_steps), # arc_reactive_power_flow_from_to
@@ -672,6 +725,7 @@ function clear_injection_data!(pfd::PowerFlowData)
     pfd.bus_reactive_power_withdrawals .= 0.0
     pfd.bus_reactive_power_constant_current_withdrawals .= 0.0
     pfd.bus_reactive_power_constant_impedance_withdrawals .= 0.0
+    empty!(pfd.supplied_active_inputs)
     reset_nan_voltages!(pfd)
     _clear_off_area_loads!(pfd)
     _reset_facts_state!(get_controlled_devices(pfd))

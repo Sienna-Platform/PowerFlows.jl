@@ -68,8 +68,14 @@ function initialize_power_flow_data!(
         removed_buses,
         sys,
     )
-    _check_null_setpoints(
+    _record_null_active_inputs!(
+        data.null_active_inputs,
         null_active_setpoints,
+        bus_type,
+        bus_lookup,
+        reverse_bus_search_map,
+    )
+    _check_null_reactive_setpoints(
         null_reactive_setpoints,
         bus_type,
         bus_lookup,

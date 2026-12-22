@@ -237,6 +237,8 @@ The number of tasks solving contiguous chunks of `time_steps` concurrently is th
 The function throws an `ArgumentError` before it solves any time step when a PV or REF bus has
 no voltage setpoint and no magnitude was supplied for it (see [`get_unscheduled_buses`](@ref)).
 [`load_outputs!`](@ref) on an artifact of the solved case supplies it.
+It throws the same way when a device has no active power (see
+[`get_missing_active_power_inputs`](@ref)).
 
 # Description
 This function solves the AC power flow problem for each time step specified in `data`.
@@ -275,6 +277,7 @@ function solve_power_flow!(
         )
     end
     _check_scheduled_buses(data)
+    _check_active_power_inputs(data)
     merged_kwargs = merge(get_solver_kwargs(pf), NamedTuple(kwargs))
     merged_kwargs.maxIterations < 1 && error(
         "maxIterations must be >= 1, got $(merged_kwargs.maxIterations) for $(typeof(pf)).",

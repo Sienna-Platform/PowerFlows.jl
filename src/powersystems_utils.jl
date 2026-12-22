@@ -1,5 +1,6 @@
 # A null setpoint means the source gave none. The data build starts it at 0.0 where the power is
-# a state of the solve, and `_check_null_setpoints` rejects it where the power is a target.
+# a state of the solve. Where it is a target, a null Q is an error at the build, and a null P is
+# recorded in `null_active_inputs`: the solve throws unless a caller supplies the power.
 _has_reactive_setpoint(device::PSY.StaticInjection) =
     !isnothing(PSY.get_reactive_power_setpoint(device, u"SU"))
 _reactive_start(device::PSY.StaticInjection, units = u"SU") =
@@ -36,16 +37,14 @@ _active_start(ic::PSY.InterconnectingConverter, units = u"SU") =
     _converter_power_order(ic, PSY.get_dc_power_setpoint(ic, units))
 
 _converter_power_order(::PSY.InterconnectingConverter, order::Float64) = order
-function _converter_power_order(ic::PSY.InterconnectingConverter, ::Nothing)
-    throw(
-        ArgumentError(
-            "$(_device_at_bus(ic)) has dc_control $(PSY.get_dc_control(ic)) and no " *
-            "`dc_power_setpoint`. The power flow does not model the DC network, so the " *
-            "converter power is an input: expected a `DC_POWER` converter with a " *
-            "`dc_power_setpoint`, or a power flow that models the DC network.",
-        ),
-    )
-end
+_converter_power_order(ic::PSY.InterconnectingConverter, ::Nothing) =
+    throw(ArgumentError(_null_converter_order_message(ic)))
+
+_null_converter_order_message(ic::PSY.InterconnectingConverter) =
+    "$(_device_at_bus(ic)) has dc_control $(PSY.get_dc_control(ic)) and no " *
+    "`dc_power_setpoint`. The power flow does not model the DC network, so the " *
+    "converter power is an input: expected a `DC_POWER` converter with a " *
+    "`dc_power_setpoint`, or a power flow that models the DC network."
 
 # A null setpoint at a state row starts at 0.0, and the outputs artifact supplies its solved
 # value. The artifact lists only the `LISTED_MACHINE_TYPES`.

@@ -370,6 +370,7 @@ function solve_power_flow!(
     data::PTDFPowerFlowData;
     linear_solver::Union{Nothing, AbstractString} = nothing,
 )
+    _check_active_power_inputs(data)
     _distribute_dc_slack!(data)
     backend = resolve_linear_solver_backend(linear_solver)
     _dc_solve!(
@@ -406,6 +407,7 @@ function solve_power_flow!(
     data::vPTDFPowerFlowData;
     linear_solver::Union{Nothing, AbstractString} = nothing,
 )
+    _check_active_power_inputs(data)
     _distribute_dc_slack!(data)
     backend = resolve_linear_solver_backend(_vptdf_linear_solver(data, linear_solver))
     _dc_solve!(
@@ -449,6 +451,7 @@ function solve_power_flow!(
     data::ABAPowerFlowData;
     linear_solver::Union{Nothing, AbstractString} = nothing,
 )
+    _check_active_power_inputs(data)
     _distribute_dc_slack!(data)
     backend = resolve_linear_solver_backend(linear_solver)
     _dc_solve!(

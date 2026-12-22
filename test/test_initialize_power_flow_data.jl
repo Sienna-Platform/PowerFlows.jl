@@ -1,5 +1,6 @@
 # A null setpoint starts at 0.0 where the solve treats the quantity as a state (P at a REF bus,
-# Q at a PV or REF bus) and is an error where the quantity is a target. A PV or REF bus whose
+# Q at a PV or REF bus). Where the quantity is a target, a null Q is an error at the build, and a
+# null P is an error at the solve unless a caller supplied the power. A PV or REF bus whose
 # devices all hold a fixed reactive power is PQ.
 
 function _test_message_contains(message::String, parts)
@@ -123,11 +124,13 @@ end
     @test data.bus_active_power_injections[_row(data, 4), 1] ≈ 0.1
 end
 
-@testset "a null P at a PV bus is an error naming the device, the bus and the field" begin
+@testset "a null P at a PV bus is a solve error naming the device, the bus and the field" begin
     sys = _c_sys14()
     set_active_power_setpoint!(get_component(ThermalStandard, sys, "Bus6"), nothing)
-    for pf in (ACPowerFlow(), DCPowerFlow())
-        message = _argument_error_message(() -> PowerFlowData(pf, sys))
+    for pf in (ACPowerFlow(), DCPowerFlow(), PTDFDCPowerFlow(), vPTDFDCPowerFlow())
+        data = PowerFlowData(pf, sys)
+        @test data.bus_active_power_injections[_row(data, 6), 1] === 0.0
+        message = _argument_error_message(() -> solve_power_flow!(data))
         _test_message_contains(
             message,
             ("ThermalStandard", "Bus6", "(number 6)", "PV", "active_power_setpoint"),
@@ -182,7 +185,8 @@ end
     set_reactive_power_setpoint!(unit, 0.0 * u"SU")
     set_bus!(unit, get_bus(sys, 1))
     set_active_power_setpoint!(unit, nothing)
-    message = _argument_error_message(() -> PowerFlowData(DCPowerFlow(), sys))
+    data = PowerFlowData(DCPowerFlow(), sys)
+    message = _argument_error_message(() -> solve_power_flow!(data))
     _test_message_contains(
         message,
         (
@@ -292,27 +296,107 @@ end
     @test q_set_to((min = -0.5, max = 0.5)) === 0.0
 end
 
-@testset "a converter without a DC power order is an error when the DC network is not modeled" begin
+@testset "a converter without a DC power order is a solve error when the DC network is not modeled" begin
     sys = _build_mtdc_system()
     ic1 = get_component(InterconnectingConverter, sys, "ic1")
     bus_number = get_number(get_bus(ic1))
     pf_no_dc = ACPowerFlow(;
         solution_parameters = SolutionParameters(; model_dc_network = false),
     )
-    for pf in (pf_no_dc, DCPowerFlow())
-        message = _argument_error_message(() -> PowerFlowData(pf, sys))
+    for pf in (pf_no_dc, DCPowerFlow(), PTDFDCPowerFlow(), vPTDFDCPowerFlow())
+        data = PowerFlowData(pf, sys)
+        message = _argument_error_message(() -> solve_power_flow!(data))
         _test_message_contains(
             message,
             (
                 "InterconnectingConverter",
                 "ic1",
                 "(number $bus_number)",
+                "DC_VOLTAGE",
                 "dc_power_setpoint",
+                "add_active_power!",
             ),
         )
+        @test !occursin("ic2", message)
     end
     data = PowerFlowData(ACPowerFlow(), sys)
     @test PF.n_vsc_converters(PF.get_dc_network(data)) == 3
+    @test isempty(PF.get_missing_active_power_inputs(data))
+    @test solve_power_flow!(data)
+end
+
+# The power that a caller supplies for `ic1`, which has no order, gives the solution of the same
+# System with that power as the order of `ic1`.
+@testset "a supplied converter power solves like the same DC power order" begin
+    order = -0.45
+    no_dc = SolutionParameters(; model_dc_network = false)
+    for pf in (
+        ACPowerFlow(; solution_parameters = no_dc),
+        DCPowerFlow(),
+        PTDFDCPowerFlow(),
+        vPTDFDCPowerFlow(),
+    )
+        expected = PowerFlowData(pf, _set_ic1_power_order!(_build_mtdc_system(), order))
+        solve_power_flow!(expected)
+
+        sys = _build_mtdc_system()
+        ic1 = get_component(InterconnectingConverter, sys, "ic1")
+        data = PowerFlowData(pf, sys)
+        PF.add_active_power!(data, ic1, [order])
+        solve_power_flow!(data)
+        @test all(data.converged)
+        @test data.bus_angles ≈ expected.bus_angles
+        @test data.arc_active_power_flow_from_to ≈ expected.arc_active_power_flow_from_to
+        @test data.bus_active_power_injections ≈ expected.bus_active_power_injections
+        @test isnothing(get_dc_power_setpoint(ic1, u"SU"))
+    end
+end
+
+@testset "a supplied power of a null-P machine solves like the same setpoint" begin
+    for pf in (ACPowerFlow(), DCPowerFlow())
+        expected_sys = _c_sys14()
+        set_active_power_setpoint!(
+            get_component(ThermalStandard, expected_sys, "Bus6"), 0.2 * u"SU")
+        expected = PowerFlowData(pf, expected_sys)
+        solve_power_flow!(expected)
+
+        sys = _c_sys14()
+        gen = get_component(ThermalStandard, sys, "Bus6")
+        set_active_power_setpoint!(gen, nothing)
+        data = PowerFlowData(pf, sys)
+        PF.add_active_power!(data, gen, [0.2])
+        solve_power_flow!(data)
+        @test all(data.converged)
+        @test data.bus_angles ≈ expected.bus_angles
+    end
+end
+
+@testset "clear_injection_data! makes a supplied active power missing again" begin
+    sys = _build_mtdc_system()
+    ic1 = get_component(InterconnectingConverter, sys, "ic1")
+    ic2 = get_component(InterconnectingConverter, sys, "ic2")
+    data = PowerFlowData(DCPowerFlow(; time_steps = 2), sys)
+    missing_ic1 = [(InterconnectingConverter, "ic1")]
+    @test PF.get_missing_active_power_inputs(data) == missing_ic1
+    PF.add_active_power!(data, ic2, [0.3, 0.3])
+    @test PF.get_missing_active_power_inputs(data) == missing_ic1
+    @test_throws DimensionMismatch PF.add_active_power!(data, ic1, [0.1])
+    @test PF.get_missing_active_power_inputs(data) == missing_ic1
+    PF.add_active_power!(data, ic1, [0.1, 0.2])
+    @test isempty(PF.get_missing_active_power_inputs(data))
+    PF.clear_injection_data!(data)
+    @test PF.get_missing_active_power_inputs(data) == missing_ic1
+    @test_throws ArgumentError solve_power_flow!(data)
+end
+
+@testset "the solve error names every device without an active power" begin
+    sys = _c_sys14()
+    for name in ("Bus3", "Bus6")
+        set_active_power_setpoint!(get_component(ThermalStandard, sys, name), nothing)
+    end
+    data = PowerFlowData(DCPowerFlow(), sys)
+    message = _argument_error_message(() -> solve_power_flow!(data))
+    _test_message_contains(message, ("2 devices", "Bus3", "Bus6"))
 end
 
 """The messages of the warnings that `f` logs, and the value of `f`."""

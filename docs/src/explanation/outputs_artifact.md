@@ -36,10 +36,13 @@ A null setpoint is never replaced by a default.
 
   - Where the power is a state, a null setpoint starts at 0.0, and the solve finds the value.
     [`load_outputs!`](@ref) replaces that start with the machine's row in an artifact.
-  - Where the power is a target, a null setpoint is an error at data build.
+  - Where Q is a target, a null setpoint is an error at data build.
     The `ArgumentError` names the device, its bus, the bus type and the field.
+  - Where P is a target, a null setpoint is an error at the solve, unless a caller supplied the power with [`add_active_power!`](@ref) after the build.
+    [`get_missing_active_power_inputs`](@ref) lists the devices that still need a power.
+    An `InterconnectingConverter` outside `DC_POWER` mode is such a device when the power flow does not model the DC network.
   - Where the power is a state, a null setpoint is allowed only for the machine types that the artifact lists: `Generator`, `Storage`, `Source` and `SynchronousCondenser`.
-    Another device type with a null setpoint there is an error at data build.
+    Another device type with a null setpoint there is an error, as at a target.
 
 So in a parsed case a null `reactive_power_setpoint` marks a machine that holds a voltage, and a null `active_power_setpoint` marks a swing machine at the REF bus.
 
