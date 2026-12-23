@@ -95,27 +95,27 @@ end
         @test PF._kappa_rows(set, 1) == [1]
     end
 
-    for name in ("psse_14_tap_correction_test_system",)
-        @testset "$name: devices on grid, in band or named in the warning" begin
-            sys = deepcopy(PSB.build_system(PSB.PSSEParsingTestSystems, name))
-            data = PF.PowerFlowData(_tier_pf(), sys)
-            tl = Test.TestLogger(; min_level = Logging.Warn)
-            @test Logging.with_logger(tl) do
-                solve_power_flow!(data)
-            end
-            warned = join((string(r.message) for r in tl.logs), "\n")
-            set = data.inner_control
-            cd = data.controlled_devices
-            for k in PF._discrete_rows(set, data, 1)
-                d = PF._row_device(cd, set.offsets, k)
-                @test _tier_on_grid(d)
-                y = PF._row_y(data, set, k, d.current, 1)
-                row = set.rows[k]
-                in_band =
-                    row.y_lo - PF.DISCRETE_TIER_BAND_TOL <= y <=
-                    row.y_hi + PF.DISCRETE_TIER_BAND_TOL
-                @test in_band || occursin(d.name, warned)
-            end
+    @testset "PSS/E 14 taps: devices on grid, in band or named in the warning" begin
+        sys = _psse14_controlled_tap_system()
+        data = PF.PowerFlowData(_tier_pf(), sys)
+        tl = Test.TestLogger(; min_level = Logging.Warn)
+        @test Logging.with_logger(tl) do
+            solve_power_flow!(data)
+        end
+        warned = join((string(r.message) for r in tl.logs), "\n")
+        set = data.inner_control
+        cd = data.controlled_devices
+        @test length(cd.voltage_taps) == 1
+        @test !isempty(PF._discrete_rows(set, data, 1))
+        for k in PF._discrete_rows(set, data, 1)
+            d = PF._row_device(cd, set.offsets, k)
+            @test _tier_on_grid(d)
+            y = PF._row_y(data, set, k, d.current, 1)
+            row = set.rows[k]
+            in_band =
+                row.y_lo - PF.DISCRETE_TIER_BAND_TOL <= y <=
+                row.y_hi + PF.DISCRETE_TIER_BAND_TOL
+            @test in_band || occursin(d.name, warned)
         end
     end
 
@@ -224,11 +224,7 @@ end
 
     @testset "a second solve does not depend on the first" begin
         function _scaled_data()
-            sys = deepcopy(
-                PSB.build_system(
-                    PSB.PSSEParsingTestSystems, "psse_14_tap_correction_test_system"),
-            )
-            return PF.PowerFlowData(_tier_pf(), sys)
+            return PF.PowerFlowData(_tier_pf(), _psse14_controlled_tap_system())
         end
         function _scale_loads!(data)
             data.bus_active_power_withdrawals[:, 1] .*= 1.1
@@ -248,6 +244,7 @@ end
             solve_power_flow!(data2)
         end
         s1, s2 = data.inner_control, data2.inner_control
+        @test any(s1.pinned[:, 1])
         @test s1.pinned[:, 1] == s2.pinned[:, 1]
         for k in findall(s1.pinned[:, 1])
             @test s1.pin_level[k, 1] == s2.pin_level[k, 1]

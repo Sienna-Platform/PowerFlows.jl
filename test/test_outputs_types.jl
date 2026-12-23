@@ -1,5 +1,3 @@
-import PowerOutputSchemas
-
 function _concrete_subtypes(T::Type)
     if isconcretetype(T)
         return [T]
@@ -27,6 +25,11 @@ end
     end
 end
 
+@testset "the writer covers every generator output type" begin
+    @test Set(PF.GENERATOR_OUTPUT_TYPES) ==
+          Set(_concrete_subtypes(PF.PowerFlowGeneratorOutputType))
+end
+
 @testset "has_output follows the stored field" begin
     sys = build_system(PSITestSystems, "c_sys5"; add_forecasts = false)
     data = PowerFlowData(ACPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
@@ -40,6 +43,7 @@ end
     @test PF.has_output(PF.PowerFlowLossFactors, data_lf)
     @test_throws ErrorException PF.output_array(PF.PowerFlowVoltageStabilityFactors, data)
     @test PF.output_array(PF.PowerFlowLossFactors, data_lf) isa Matrix{Float64}
-    @test PF.output_array(PF.PowerFlowHVDCNetPower, data) ===
-          PF.get_bus_generic_hvdc_power(data)
+    for pf in (PTDFDCPowerFlow(), vPTDFDCPowerFlow())
+        @test !PF.has_output(PF.PowerFlowGeneratorReactivePower, PowerFlowData(pf, sys))
+    end
 end

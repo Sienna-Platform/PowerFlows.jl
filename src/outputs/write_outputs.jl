@@ -8,15 +8,6 @@ const SOLVER_STATS_TABLE = "solver_stats"
 const BUS_OUTPUT_TYPES = (
     PowerFlowVoltageMagnitude,
     PowerFlowVoltageAngle,
-    PowerFlowActivePowerInjection,
-    PowerFlowReactivePowerInjection,
-    PowerFlowActivePowerWithdrawal,
-    PowerFlowReactivePowerWithdrawal,
-    PowerFlowActivePowerConstantCurrentWithdrawal,
-    PowerFlowReactivePowerConstantCurrentWithdrawal,
-    PowerFlowActivePowerConstantImpedanceWithdrawal,
-    PowerFlowReactivePowerConstantImpedanceWithdrawal,
-    PowerFlowHVDCNetPower,
     PowerFlowLossFactors,
     PowerFlowVoltageStabilityFactors,
 )
@@ -34,6 +25,11 @@ const LCC_OUTPUT_TYPES = (
     PowerFlowLCCInverterTap,
     PowerFlowLCCRectifierThyristorAngle,
     PowerFlowLCCInverterThyristorAngle,
+)
+
+const GENERATOR_OUTPUT_TYPES = (
+    PowerFlowGeneratorReactivePower,
+    PowerFlowGeneratorActivePower,
 )
 
 _branch_circuits(::Type{<:PSY.ThreeWindingTransformer}) = 1:3
@@ -77,71 +73,73 @@ function _check_circuit_without_row(
     return
 end
 
-function _aligned_branch_array(
-    ::Type{T},
+# The position in `names` of each row of the circuit group `key` (empty without the group), after
+# `_check_circuit_without_row` for each name without a row.
+function _circuit_rows(
     sys::PSY.System,
     groups,
     key::Tuple{DataType, Int},
     names::Vector{String},
-    n_time_steps::Int,
-) where {T <: PowerFlowBranchOutputType}
-    aligned = zeros(length(names), n_time_steps)
-    covered = falses(length(names))
-    row_of = Dict(name => i for (i, name) in enumerate(names))
+)
+    rows = Int[]
     if haskey(groups, key)
-        rows = groups[key]
-        source = output_array(T, rows)
-        for (i, name) in enumerate(get_names(rows))
-            aligned[row_of[name], :] .= @view source[i, :]
-            covered[row_of[name]] = true
-        end
+        row_of = Dict(name => i for (i, name) in enumerate(names))
+        rows = Int[row_of[name] for name in get_names(groups[key])]
     end
+    covered = falses(length(names))
+    covered[rows] .= true
     for (i, name) in enumerate(names)
         if !covered[i]
             _check_circuit_without_row(sys, first(key), name, last(key))
         end
     end
-    return aligned
+    return rows
+end
+
+function _fill_circuit!(
+    dest::AbstractMatrix{Float64},
+    ::Type{T},
+    groups,
+    key::Tuple{DataType, Int},
+    rows::Vector{Int},
+) where {T <: PowerFlowBranchOutputType}
+    if haskey(groups, key)
+        source = output_array(T, groups[key])
+        for t in axes(dest, 2), (i, row) in enumerate(rows)
+            dest[row, t] = source[i, t]
+        end
+    end
+    return dest
 end
 
 # One slice per circuit along the first dimension, matching the `winding` axis, for a
-# three-winding transformer.
+# three-winding transformer. `circuit_rows` holds the `_circuit_rows` of each circuit.
 function _branch_array(
     ::Type{T},
-    sys::PSY.System,
     groups,
     ::Type{U},
-    names::Vector{String},
+    circuit_rows::Vector{Vector{Int}},
+    n_names::Int,
     n_time_steps::Int,
 ) where {T <: PowerFlowBranchOutputType, U <: PSY.ThreeWindingTransformer}
     circuits = _branch_circuits(U)
-    array = zeros(length(circuits), length(names), n_time_steps)
+    array = zeros(length(circuits), n_names, n_time_steps)
     for circuit in circuits
-        array[circuit, :, :] .=
-            _aligned_branch_array(T, sys, groups, (U, circuit), names, n_time_steps)
+        _fill_circuit!(
+            view(array, circuit, :, :), T, groups, (U, circuit), circuit_rows[circuit])
     end
     return array
 end
 
 _branch_array(
     ::Type{T},
-    sys::PSY.System,
     groups,
     ::Type{U},
-    names::Vector{String},
+    circuit_rows::Vector{Vector{Int}},
+    n_names::Int,
     n_time_steps::Int,
-) where {T <: PowerFlowBranchOutputType, U <: PSY.ACTransmission} =
-    _aligned_branch_array(T, sys, groups, (U, 1), names, n_time_steps)
-
-_written_bus_array(::Type{T}, data::PowerFlowData, ::PSY.System) where {T} =
-    output_array(T, data)
-# The artifact row `PowerFlowActivePowerInjection` excludes InterconnectingConverter power. The
-# data row holds it only when the model counts converters as injections.
-_written_bus_array(
-    T::Type{PowerFlowActivePowerInjection},
-    data::PowerFlowData,
-    sys::PSY.System,
-) = output_array(T, data) .- get_bus_converter_active_power(data)
+) where {T <: PowerFlowBranchOutputType, U <: PSY.ACTransmission} = _fill_circuit!(
+    zeros(n_names, n_time_steps), T, groups, (U, 1), only(circuit_rows))
 
 _solver_name(::AbstractACPowerFlow{S}) where {S} = string(nameof(S))
 _solver_name(pf::AbstractDCPowerFlow) = string(nameof(typeof(pf)))
@@ -178,11 +176,17 @@ function _output_descriptor(
     )
 end
 
-function _component_axis(sys::PSY.System, ::Type{U}, labels::Vector{String}) where {U}
+function _component_axis(
+    sys::PSY.System,
+    ::Type{U},
+    labels::Vector{String},
+    subset::String = "",
+) where {U}
     (ids, _) = IS.resolve_ids_and_names(sys, U, labels)
     axis = IS.ComponentAxis(
         [IS.ComponentAxisColumn(string(nameof(U)))],
         length(labels),
+        subset,
     )
     axis_data = IS.AxisData(
         reshape(Vector{Int64}(ids), 1, :),
@@ -208,42 +212,27 @@ end
     write_outputs(dir, data, sys, initial_timestamp, resolution)
 
 Write the solved `data` as an outputs artifact in `dir`: `outputs.json`, `outputs.h5`, and the
-bundle of `sys`. The artifact has one model `"model"` of type `"power_flow"`. It holds the bus
-voltages, the bus input rows, the branch flows per concrete branch type, the loss and voltage
-stability factors when `data` holds them, the LCC taps and thyristor angles of AC data with
-LCCs, the per-step `PowerFlowConverged` flag, and the
-`solver_stats` table. Each dataset is named `<entry type>__<component type>`, and
-`PowerFlowConverged` by its entry type. The branch entries of a `ThreeWindingTransformer` are one
-dataset with a `winding` axis after the transformer axis, one slice per circuit. A slice of an
-unavailable circuit is zero. Power values are on the system base. `PowerFlowHVDCNetPower` is
-`bus_generic_hvdc_power`: the generic two-terminal HVDC power only, without the LCC and VSC power.
-`PowerFlowActivePowerInjection` excludes the InterconnectingConverter power. The model settings name
-the formulation and the solver, and for AC data the tolerance and the iteration cap.
+bundle of `sys`. The artifact has one model `"model"` of type `"power_flow"` with the bus
+voltages, the branch flows, the loss and voltage stability factors when `data` holds them, the
+LCC state of AC data, the machine rows of [`generator_output_rows`](@ref), the per-step
+`PowerFlowConverged` flag, and the `solver_stats` table. Values are written as stored: system
+base (SU), component base (CU), and radians. A time step whose AC solve failed writes the NaN
+that the solve left in the voltages, the injections and the flows, and the last LCC state. Data
+that was never solved writes the System state with `PowerFlowConverged` false. The call does
+not write to `sys`. Return `dir`.
 
-Without `initial_timestamp` and `resolution`, the time axis is the label axis `"time_step"`
-with the time step names of `data`. PowerAnalytics cannot read that form yet. With them, the
-time axis is a `TimeAxis`. `resolution` is a `Dates.FixedPeriod`; calendar periods (`Month`,
+Without `initial_timestamp` and `resolution`, the time axis is the label axis `"time_step"` with
+the time step names of `data`; PowerAnalytics cannot read that form yet. With them, the time
+axis is a `TimeAxis`, and `resolution` is a `Dates.FixedPeriod`: calendar periods (`Month`,
 `Year`) are not supported.
 
-The call writes values as stored: system base (SU), component base (CU), and radians. A step that
-did not converge has `PowerFlowConverged` false. A non-converged AC solve sets only the bus
-voltages, the angles, the active and reactive power injections, and the branch flows computed from
-them to NaN. The withdrawals, the ZIP rows, and the HVDC and LCC state keep their last values. Data
-that was never solved writes the System state with `PowerFlowConverged` false. `load_outputs!`
-refuses unconverged steps unless `allow_unconverged = true`, and errors on NaN values. A reader of
-this artifact for injections needs the nine bus input rows. DC data has no reactive power and no
-voltage magnitude outputs.
+See [Power Flow Overview for Developers](@ref) for the datasets and
+[Setpoints and the Outputs Artifact](@ref) for the machine rows.
 
-AC `write_results` adds the fixed-admittance power into `bus_*_power_withdrawals` with `+=`. Do not
-call `write_outputs` on data that AC `write_results` already used.
-
-A branch that a network reduction (radial, Ward, and others) removed has no row on its axis,
-because the solved data does not hold its flow. Throw an `ArgumentError` when `dir` already holds
-an artifact or the bundle directory of `sys`. Throw an error when a reduction removed an available
-circuit of a three-winding transformer and another circuit of the same transformer kept its row,
-because the missing circuit then needs a value and zero would be false. Throw an error when a
-controlled device in a parallel or series group has a solved setting that differs from its PSY
-value. AC rows of direct branches hold the solved arc flows. Return `dir`.
+Throw an `ArgumentError` when `dir` already holds an artifact or the bundle directory of `sys`,
+and when the injections of `data` differ from those of the data build from `sys` at a row where
+the machine rows hold setpoints. Throw an error when a network reduction removed an available
+circuit of a three-winding transformer and another circuit of it kept its row.
 """
 function write_outputs(dir::AbstractString, data::PowerFlowData, sys::PSY.System)
     return _write_outputs(dir, data, sys, time_axis(data))
@@ -291,15 +280,18 @@ function _write_outputs(
                 T,
                 _dataset_name(T, string(nameof(PSY.ACBus))),
                 IS.OutputAxis[time_ax, bus_axis],
-                _written_bus_array(T, data, sys),
+                output_array(T, data),
             )
         end
     end
 
-    _check_controls_in_groups(data, sys)
-    groups = branch_output_rows(data)
+    branch_groups = branch_output_rows(data)
     n_time_steps = length(get_time_step_map(data))
-    for (U, names) in _branch_axis_names(groups)
+    for (U, names) in _branch_axis_names(branch_groups)
+        circuit_rows = Vector{Int}[
+            _circuit_rows(sys, branch_groups, (U, circuit), names) for
+            circuit in _branch_circuits(U)
+        ]
         (axis, axis_datum) = _component_axis(sys, U, names)
         add_component_axis!(axis, axis_datum)
         winding_axes = _winding_axes(U)
@@ -314,7 +306,8 @@ function _write_outputs(
                     T,
                     _dataset_name(T, string(nameof(U))),
                     IS.OutputAxis[time_ax, axis, winding_axes...],
-                    _branch_array(T, sys, groups, U, names, n_time_steps),
+                    _branch_array(
+                        T, branch_groups, U, circuit_rows, length(names), n_time_steps),
                 )
             end
         end
@@ -331,6 +324,25 @@ function _write_outputs(
                 IS.OutputAxis[time_ax, lcc_axis],
                 output_array(T, data),
             )
+        end
+    end
+
+    start = initial_bus_types(data)
+    for T in GENERATOR_OUTPUT_TYPES
+        if has_output(T, data)
+            generator_groups = generator_output_rows(T, data, sys, start)
+            for U in sort!(collect(keys(generator_groups)); by = nameof)
+                rows = generator_groups[U]
+                (axis, axis_datum) =
+                    _component_axis(sys, U, get_names(rows), axis_subset(T))
+                add_component_axis!(axis, axis_datum)
+                add_dataset!(
+                    T,
+                    _dataset_name(T, string(nameof(U))),
+                    IS.OutputAxis[time_ax, axis],
+                    get_values(rows),
+                )
+            end
         end
     end
 

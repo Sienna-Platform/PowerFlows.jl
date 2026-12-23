@@ -131,7 +131,8 @@ length of `net_injection` is not the number of time steps of `data`. The functio
 when the network reduction removed the bus of the component. It throws an error when the bus is
 neither in the power flow nor removed. Otherwise it adds `net_injection[t]` to
 `bus_active_power_injections`. It adds to the array. Call `clear_injection_data!` before the
-first call.
+first call. The power replaces a null setpoint of `component`, without which a solve throws (see
+[`get_missing_active_power_inputs`](@ref)).
 
 A `PSY.ElectricLoad` needs the three-array method. The one-array method throws an error for it.
 A `PSY.InterconnectingConverter` has its own method. A `PSY.SynchronousCondenser` loses power.
@@ -146,6 +147,7 @@ function add_active_power!(
     _with_bus_ix(data, component) do bus_ix
         @views get_bus_active_power_injections(data)[bus_ix, :] .+= net_injection
     end
+    _record_supplied_active_power!(data, component, net_injection)
     return
 end
 
@@ -217,7 +219,8 @@ takes its power from the DC network, so the function writes nothing for it.
 
 Without a DC network, or when the DC network does not hold `ic`, the function adds `p[t]` to
 `bus_active_power_injections`. It does this only when the System build also counts the converter
-as an injection. The function also adds `p[t]` to `bus_converter_active_power`.
+as an injection. A converter outside `DC_POWER` mode has no `dc_power_setpoint`, so a solve
+throws until this function supplies its power (see [`get_missing_active_power_inputs`](@ref)).
 """
 function add_active_power!(
     data::PowerFlowData,
@@ -232,9 +235,9 @@ function add_active_power!(
             _set_converter_p_set!(dcn, only(findall(==(name), dcn.converter_name)), p)
         elseif _contributes_active_power(get_pf(data), ic)
             @views get_bus_active_power_injections(data)[bus_ix, :] .+= p
-            @views get_bus_converter_active_power(data)[bus_ix, :] .+= p
         end
     end
+    _record_supplied_active_power!(data, ic, p)
     return
 end
 

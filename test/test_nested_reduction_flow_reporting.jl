@@ -109,10 +109,6 @@ function _nested_reduction_system(shape::Symbol)
     return sys
 end
 
-_degree_two() = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
-    reduce_reactive_power_injectors = false,
-)]
-
 function _nested_reduction_data(sys)
     return PNM.get_network_reduction_data(
         PNM.Ybus(sys; network_reductions = _degree_two()),

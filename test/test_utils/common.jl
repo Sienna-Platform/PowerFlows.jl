@@ -60,20 +60,17 @@ function modify_rts_system!(sys::System)
         PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
         bus_injectors,
     )
-
-    # For PQ bus, active and reactive are fixed; update voltage
-    pq_bus = get_bus(sys, 117)  # "Aston"
-    @assert get_bustype(pq_bus) == ACBusTypes.PQ
-    set_voltage_setpoint!(pq_bus, 0.84783)
 end
 
-"""Active power input of a device in system base: the load value for loads, else the setpoint."""
+"""Active power input of a device in system base: the load value for loads, else the start
+value (the setpoint, or 0.0 when it is null)."""
 _input_active_power(load::PSY.ElectricLoad) = PSY.get_active_power(load, u"SU")
-_input_active_power(d::PSY.StaticInjection) = PF.get_active_power_input(d, u"SU")
+_input_active_power(d::PSY.StaticInjection) = PF._active_start(d)
 
-"""Reactive power input of a device in system base: the load value for loads, else the setpoint."""
+"""Reactive power input of a device in system base: the load value for loads, else the start
+value (the setpoint, or 0.0 when it is null)."""
 _input_reactive_power(load::PSY.ElectricLoad) = PSY.get_reactive_power(load, u"SU")
-_input_reactive_power(d::PSY.StaticInjection) = PF.get_reactive_power_input(d, u"SU")
+_input_reactive_power(d::PSY.StaticInjection) = PF._reactive_start(d)
 
 "Make the same changes to the PowerFlowData that modify_rts_system! makes to the System"
 function modify_rts_power_flow!(data::PowerFlowData)
@@ -84,10 +81,6 @@ function modify_rts_power_flow!(data::PowerFlowData)
 
     # For PV bus, active and voltage are fixed; update reactive
     data.bus_reactive_power_injections[bus_lookup[202]] = 0.37267
-
-    # For PQ bus, active and reactive are fixed; update voltage
-    data.bus_magnitude[bus_lookup[117]] = 0.84783
-    data.bus_voltage_setpoint[bus_lookup[117]] = 0.84783
 end
 
 function _system_generation_power(
@@ -193,6 +186,51 @@ function _check_name(sys::System, name::String, component_type::DataType)
     return name
 end
 
+"""A copy of the c_sys14 test system, which a test may change."""
+_c_sys14() =
+    deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
+
+# The published IEEE 14-bus solution: bus number => (|V| in pu, angle in degrees).
+const IEEE14_PUBLISHED_VOLTAGES = Dict(
+    1 => (1.060, 0.0),
+    2 => (1.045, -4.98),
+    3 => (1.010, -12.72),
+    4 => (1.019, -10.33),
+    5 => (1.020, -8.78),
+    6 => (1.070, -14.22),
+    7 => (1.062, -13.37),
+    8 => (1.090, -13.36),
+    9 => (1.056, -14.94),
+    10 => (1.051, -15.10),
+    11 => (1.057, -14.79),
+    12 => (1.055, -15.07),
+    13 => (1.050, -15.16),
+    14 => (1.036, -16.04),
+)
+
+"""
+Start `data`, built from c_sys14, at the published IEEE 14-bus solution in every time step:
+every bus angle and the magnitude of every PQ bus. The PV and REF magnitudes are the voltage
+setpoints of the build, which equal the published ones.
+"""
+function _start_at_published_ieee14!(data::PowerFlowData)
+    lookup = PF.get_bus_lookup(data)
+    bus_type = PF.get_bus_type(data)
+    for (bus, (magnitude, angle)) in IEEE14_PUBLISHED_VOLTAGES
+        row = lookup[bus]
+        PF.get_bus_angles(data)[row, :] .= deg2rad(angle)
+        if bus_type[row, 1] == ACBusTypes.PQ
+            PF.get_bus_magnitude(data)[row, :] .= magnitude
+        end
+    end
+    return data
+end
+
+"""The row of `data` that holds bus number `bus_number`, or the bus named `bus_name` in `sys`."""
+_row(data::PowerFlowData, bus_number::Int) = PF.get_bus_lookup(data)[bus_number]
+_row(data::PowerFlowData, sys::System, bus_name::String) =
+    _row(data, get_number(get_component(ACBus, sys, bus_name)))
+
 """An `ACBus` that no system holds, for a regulated bus that the network does not contain."""
 function _make_detached_bus(number::Int)
     return ACBus(; input_basis = u"CU",
@@ -279,25 +317,29 @@ function _add_simple_source!(
 end
 
 """
-    _add_simple_thermal_standard!(sys::System, bus::ACBus, active_power::Number=0.0, reactive_power::Number=0.0)
+    _add_simple_thermal_standard!(sys::System, bus::ACBus, active_power, reactive_power; name, p_max = 1.0, reactive_power_limits = (min = -1.0, max = 1.0))
     Simplified function to create and add a thermal standard generator to the system with the given parameters.
+    A setpoint of `nothing` is a null setpoint.
 """
 function _add_simple_thermal_standard!(
     sys::System,
     bus::ACBus,
-    active_power::Number,
-    reactive_power::Number,
+    active_power::Union{Nothing, Float64},
+    reactive_power::Union{Nothing, Float64};
+    name::String = _check_name(sys, "thermal_standard_$(get_number(bus))", ThermalStandard),
+    p_max::Float64 = 1.0,
+    reactive_power_limits = (min = -1.0, max = 1.0),
 )
     gen = ThermalStandard(;
-        name = _check_name(sys, "thermal_standard_$(get_number(bus))", ThermalStandard),
+        name = name,
         available = true,
         status = OperationalStates.ONLINE,
         bus = bus,
-        active_power_setpoint = Float64(active_power),
-        reactive_power_setpoint = Float64(reactive_power),
+        active_power_setpoint = active_power,
+        reactive_power_setpoint = reactive_power,
         rating = 1.0,
-        active_power_limits = (min = 0, max = 1),
-        reactive_power_limits = (min = -1, max = 1),
+        active_power_limits = (min = 0.0, max = p_max),
+        reactive_power_limits = reactive_power_limits,
         ramp_limits = nothing,
         operation_cost = ThermalGenerationCost(nothing),
         base_power = 100.0,
@@ -310,6 +352,120 @@ function _add_simple_thermal_standard!(
     )
     add_component!(sys, gen)
     return gen
+end
+
+"""
+    _add_simple_condenser!(sys::System, bus::ACBus, reactive_power::Float64; reactive_power_limits = (min = -0.5, max = 0.5))
+    Simplified function to create and add a synchronous condenser to the system with the given parameters.
+"""
+function _add_simple_condenser!(
+    sys::System,
+    bus::ACBus,
+    reactive_power::Float64;
+    reactive_power_limits = (min = -0.5, max = 0.5),
+)
+    condenser = SynchronousCondenser(;
+        name = _check_name(sys, "condenser_$(get_number(bus))", SynchronousCondenser),
+        available = true,
+        bus = bus,
+        reactive_power_setpoint = reactive_power,
+        rating = 1.0,
+        reactive_power_limits = reactive_power_limits,
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    add_component!(sys, condenser)
+    return condenser
+end
+
+"""
+    _add_simple_renewable_non_dispatch!(sys::System, bus::ACBus, active_power, reactive_power)
+    Simplified function to create and add a RenewableNonDispatch to the system with the given parameters.
+    A setpoint of `nothing` is a null setpoint.
+"""
+function _add_simple_renewable_non_dispatch!(
+    sys::System,
+    bus::ACBus,
+    active_power::Union{Nothing, Float64},
+    reactive_power::Union{Nothing, Float64},
+)
+    renewable = RenewableNonDispatch(;
+        name = _check_name(sys, "re_$(get_number(bus))", RenewableNonDispatch),
+        available = true,
+        bus = bus,
+        active_power_setpoint = active_power,
+        reactive_power_setpoint = reactive_power,
+        rating = 1.0,
+        prime_mover_type = PrimeMovers.WT,
+        power_factor_setpoint = 1.0,
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    add_component!(sys, renewable)
+    return renewable
+end
+
+"""Fix the reactive power of `gen` at `q`: both reactive power limits and the setpoint."""
+function _fix_reactive_power!(gen::StaticInjection, q::Float64)
+    set_reactive_power_limits!(gen, (min = q * u"SU", max = q * u"SU"))
+    set_reactive_power_setpoint!(gen, q * u"SU")
+    return gen
+end
+
+"""The message of the `ArgumentError` that `f` throws, or "" when it throws none."""
+function _argument_error_message(f::Function)
+    try
+        f()
+    catch e
+        e isa ArgumentError || rethrow()
+        return sprint(showerror, e)
+    end
+    return ""
+end
+
+"""The active power that row `row` of `data` generates at time step `t` for its solved
+voltages: its injection into the network by the Ybus, plus its withdrawals."""
+function _generation_from_voltages(data::PowerFlowData, row::Int, t::Int)
+    V = PF.get_bus_magnitude(data)[:, t] .* cis.(PF.get_bus_angles(data)[:, t])
+    Y = ComplexF64.(PNM.get_data(PF.get_power_network_matrix(data)))
+    return real(V[row] * conj((Y * V)[row])) +
+           PF.get_bus_active_power_total_withdrawals(data, row, t)
+end
+
+"""The degree-two network reduction that keeps the buses of reactive power injectors."""
+_degree_two() = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
+    reduce_reactive_power_injectors = false,
+)]
+
+"""Power flow data of `pf` on `sys` whose second time step has 10% more withdrawal."""
+function _two_step_data(pf, sys::System)
+    data = PowerFlowData(pf, sys)
+    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.1
+    PF.get_bus_reactive_power_withdrawals(data)[:, 2] .*= 1.1
+    return data
+end
+
+"""`_two_step_data`, solved."""
+function _solved_two_step_data(pf, sys::System)
+    data = _two_step_data(pf, sys)
+    solve_power_flow!(data)
+    @test all(PF.get_converged(data))
+    return data
+end
+
+"""Power flow data of `pf` on `sys` whose last time step has ten times the withdrawal, so that
+its AC solve fails and logs the failure."""
+function _divergent_step_data(pf, sys::System)
+    data = PowerFlowData(pf, sys)
+    PF.get_bus_active_power_withdrawals(data)[:, end] .*= 10.0
+    PF.get_bus_reactive_power_withdrawals(data)[:, end] .*= 10.0
+    @test_logs(
+        (:error, r"did not converge in"),
+        match_mode = :any,
+        min_level = Logging.Error,
+        solve_power_flow!(data)
+    )
+    return data
 end
 
 """
@@ -565,6 +721,7 @@ function _make_tap_shunt_system()
             rating = 1.0,
             base_power = 100.0,
             control_objective = PSY.TransformerControlObjective.VOLTAGE,
+            regulated_bus = b2,
             tap_ratio_limits = (min = 0.9, max = 1.1),
             controlled_voltage_limits = (min = 1.0, max = 1.0), input_basis = u"CU",
         ), input_basis = u"CU",
@@ -641,6 +798,7 @@ function _make_solvable_tap_shunt_system()
             rating = 1.0,
             base_power = 100.0,
             control_objective = PSY.TransformerControlObjective.VOLTAGE,
+            regulated_bus = b2,
             tap_ratio_limits = (min = 0.9, max = 1.1),
             controlled_voltage_limits = (min = 1.0, max = 1.0), input_basis = u"CU",
         ), input_basis = u"CU",
@@ -1221,6 +1379,20 @@ function _add_switched_shunt!(
     return sa
 end
 
+"""The PSS/E 14-bus case with voltage control on winding 2 of its three-winding transformer. The
+case file sets `COD = 1` on that winding but names no controlled bus, so the parser disables the
+control; here the winding regulates its star bus."""
+function _psse14_controlled_tap_system()
+    sys = deepcopy(
+        PSB.build_system(PSB.PSSEParsingTestSystems, "psse_14_tap_correction_test_system"),
+    )
+    transformer = only(PSY.get_components(PSY.ThreeWindingTransformer, sys))
+    circuit = PSY.get_circuits(transformer)[2]
+    PSY.set_regulated_bus!(circuit, PSY.get_star_bus(transformer))
+    PSY.set_control_objective!(circuit, PSY.TransformerControlObjective.VOLTAGE)
+    return sys
+end
+
 """Build a 4-bus system for the snap failure path. REF(1) feeds a Q-limited PV bus (2) that
 feeds a PQ bus with heavy Q load and the culprit shunt (levels `[0, 3]`). REF(1) also feeds a PQ
 bus with the innocent shunt (ten 0.05 steps). Snapping the culprit to level 0 makes the solve
@@ -1448,6 +1620,7 @@ function _add_control_tap!(sys, from_bus, to_bus; name = "tap_ctrl")
             rating = 1.0,
             base_power = 100.0,
             control_objective = PSY.TransformerControlObjective.VOLTAGE,
+            regulated_bus = to_bus,
             tap_ratio_limits = (min = 0.9, max = 1.1),
             controlled_voltage_limits = (min = 1.0, max = 1.0), input_basis = u"CU",
         ), input_basis = u"CU",
@@ -1624,6 +1797,16 @@ function _build_mtdc_system()
         )
         PSY.add_component!(sys, dcl)
     end
+    return sys
+end
+
+"""Put `ic1` of `_build_mtdc_system`, its DC-voltage converter, under a DC power order of
+`order` (system base). A power flow that does not model the DC network takes the power of every
+converter as an input."""
+function _set_ic1_power_order!(sys::PSY.System, order::Float64)
+    ic1 = PSY.get_component(PSY.InterconnectingConverter, sys, "ic1")
+    PSY.set_dc_control!(ic1, PSY.VSCDCControlModes.DC_POWER)
+    PSY.set_dc_power_setpoint!(ic1, order * u"SU")
     return sys
 end
 
