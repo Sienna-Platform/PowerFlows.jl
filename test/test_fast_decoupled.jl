@@ -106,12 +106,13 @@ end
 
 # Extract the exact codebase Jacobian (at flat start) and the matching fast-decoupled
 # sub-blocks. Returns (Jv, pvpq, pq, Vm) where Jv is evaluated at x0 (flat).
+# The Jacobian at the data's own flat point: the start stage (DC angles) is not run.
 function _flat_exact_jacobian(data, time_step)
-    pf = ACPowerFlow()
-    residual, J, x0 =
-        PF.initialize_power_flow_variables(pf, data, time_step;
-            validate_voltage_magnitudes = false)
-    # initialize_power_flow_variables already evaluates J at x0 (flat start here).
+    residual = PF.ACPowerFlowResidual(data, time_step)
+    x0 = PF.calculate_x0(data, time_step)
+    residual(data, x0, time_step)
+    J = PF.ACPowerFlowJacobian(data, residual, time_step)
+    J(data, time_step)
     ref, pv, pq = PF.bus_type_idx(data, time_step)
     pvpq = sort(vcat(pv, pq))
     return J.Jv, pvpq, sort(pq), view(data.bus_magnitude, :, time_step)
@@ -141,7 +142,7 @@ end
 
 @testset "FastDecoupled B′/B″ vs exact Jacobian (flat, lossless)" begin
     sys = _lossless_flat_system()
-    pf = ACPowerFlow()
+    pf = ACPowerFlow(; dc_warm_start = false)
     data = PowerFlowData(pf, sys)
     time_step = 1
 
@@ -1870,20 +1871,24 @@ end
 @testset "FastDecoupled flat start on ACTIVSg10k keeps |V| in band" begin
     sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_ACTIVSg10k_sys")
     pf = ACPolarPowerFlow{PF.FastDecoupledXB}(;
-        correct_bustypes = true, enhanced_flat_start = false)
+        correct_bustypes = true, dc_warm_start = false)
     data = PowerFlowData(pf, sys)
     data.bus_magnitude[data.bus_type[:, 1] .== PSY.ACBusTypes.PQ, 1] .= 1.0
     data.bus_angles .= 0.0
     @test solve_power_flow!(data)
     @test minimum(data.bus_magnitude[:, 1]) >= PF.DEFAULT_FD_VM_ABORT
-    # The fixed-Jacobian stage stalls, and its NR handoff reaches a low-voltage root.
-    pf = ACPolarPowerFlow{PF.FastDecoupledFixed}(; correct_bustypes = true,
-        solution_parameters = SolutionParameters(;
-            handoff_solver = NewtonRaphsonACPowerFlow,
-        ))
-    data = PowerFlowData(pf, sys)
-    data.bus_magnitude[data.bus_type[:, 1] .== PSY.ACBusTypes.PQ, 1] .= 1.0
-    data.bus_angles .= 0.0
-    ok = @test_logs (:warn, r"handoff converged") match_mode = :any solve_power_flow!(data)
-    @test !ok
+    # From flat angles, the fixed-Jacobian stage stalled and its NR handoff reached a low-voltage
+    # root. A cold start now always takes the DC angles, with or without the stored factor, and
+    # puts the solve on the operable root.
+    sp = SolutionParameters(; handoff_solver = NewtonRaphsonACPowerFlow)
+    for dc_warm_start in (true, false)
+        pf = ACPolarPowerFlow{PF.FastDecoupledFixed}(;
+            correct_bustypes = true, dc_warm_start = dc_warm_start,
+            solution_parameters = sp)
+        data = PowerFlowData(pf, sys)
+        data.bus_magnitude[data.bus_type[:, 1] .== PSY.ACBusTypes.PQ, 1] .= 1.0
+        data.bus_angles .= 0.0
+        @test solve_power_flow!(data)
+        @test minimum(data.bus_magnitude[:, 1]) > 0.9
+    end
 end

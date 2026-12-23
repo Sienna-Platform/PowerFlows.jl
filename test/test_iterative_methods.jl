@@ -158,7 +158,7 @@ end
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
     bad_x0!(sys)
     iwamoto_pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        enhanced_flat_start = false,
+        dc_warm_start = false,
         solution_parameters = SolutionParameters(; iwamoto = true))
     @test_logs (:debug, r".*NewtonRaphsonACPowerFlow solver converged"
     ) match_mode = :any min_level = Logging.Debug PF.solve_power_flow(iwamoto_pf, sys)
@@ -183,8 +183,28 @@ end
     end
 end
 
+# Decouple the first PQ bus in the Y-bus: its off-diagonal entries become 1e-30 (nonzero, so the
+# bus stays in its island) and its self-admittance loses its real part. The P row of that bus then
+# has no derivative to working precision, so the Newton Jacobian is singular from any start. A
+# start with a zero |V| is rejected before Newton runs.
+function _decouple_pq_bus!(data)
+    ix = findfirst(==(PSY.ACBusTypes.PQ), PF.get_bus_type(data)[:, 1])
+    Y = PNM.get_data(PF.get_power_network_matrix(data))
+    rows = SparseArrays.rowvals(Y)
+    vals = SparseArrays.nonzeros(Y)
+    for j in axes(Y, 2), k in SparseArrays.nzrange(Y, j)
+        if j == ix && rows[k] == ix
+            vals[k] = complex(0.0, imag(vals[k]))
+        elseif j == ix || rows[k] == ix
+            vals[k] = 1e-30 * vals[k] / abs(vals[k])
+        end
+    end
+    return ix
+end
+
 @testset "Singular Jacobian triggers backend-agnostic fallback" begin
-    # Zeroing voltage magnitudes makes the Newton Jacobian singular. KLU signals this
+    # A start with |V| = 0 at the PQ buses makes the Newton Jacobian singular: the P and Q rows
+    # of those buses are zero and their mismatch is not. KLU signals this
     # by throwing SingularException; AppleAccelerate and MKLPardiso instead return a
     # finite garbage solution. The backend-agnostic residual guard in `_set_Δx_nr!`
     # must route every backend through the regularized fallback, which emits the
@@ -196,15 +216,17 @@ end
     end
     for linear_solver in backends
         pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-            enhanced_flat_start = false,
+            dc_warm_start = false,
             solution_parameters = SolutionParameters(; maxIterations = 3, linear_solver),
         )
         data = PowerFlowData(pf, sys)
-        data.bus_magnitude .= 0.0
+        # An explicit `x0` skips the start stage, which rejects a zero |V|.
+        x0 = PF.calculate_x0(data, 1)
+        x0[PF._pq_validate_indices(PF.get_bus_type(data)[:, 1])] .= 0.0
         @test_logs(
             (:warn, r"Jacobian is singular"),
             match_mode = :any,
-            solve_power_flow!(data),
+            solve_power_flow!(data; x0 = x0),
         )
     end
 end
@@ -213,14 +235,14 @@ end
     # `_repivots` is false on the default AppleAccelerate backend, so force KLU.
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        enhanced_flat_start = false,
+        dc_warm_start = false,
         solution_parameters = SolutionParameters(;
             maxIterations = 3,
             linear_solver = "KLU",
         ),
     )
     data = PowerFlowData(pf, sys)
-    data.bus_magnitude .= 0.0
+    _decouple_pq_bus!(data)
     logs, _ = Test.collect_test_logs(; min_level = Logging.Debug) do
         solve_power_flow!(data)
     end
@@ -232,19 +254,19 @@ end
 end
 
 @testset "Iwamoto early termination on stagnation" begin
-    # Sabotage voltage magnitudes so that every Newton step worsens the residual,
-    # triggering consecutive reverts and the early-termination break.
+    # A singular Jacobian leaves a mismatch no Newton step reduces, which triggers
+    # consecutive reverts and the early-termination break.
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
     iwamoto_pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        enhanced_flat_start = false,
+        dc_warm_start = false,
         solution_parameters = SolutionParameters(;
             iwamoto = true,
             maxIterations = 20,
         ))
     data = PowerFlowData(iwamoto_pf, sys)
-    # Set all voltage magnitudes to zero so the Jacobian is singular
-    # and every proposed step increases the residual.
-    data.bus_magnitude .= 0.0
+    # A PQ bus decoupled in the Y-bus makes the Jacobian singular, so no step closes its
+    # mismatch.
+    _decouple_pq_bus!(data)
     # Solver should fail to converge, and terminate early (not exhaust maxIterations).
     @test_logs(
         (:error, r"did not converge in 1 of 1"),
@@ -256,10 +278,10 @@ end
 @testset "terminal non-convergence is logged once, naming every failed time step" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        enhanced_flat_start = false, time_steps = 2,
+        dc_warm_start = false, time_steps = 2,
         solution_parameters = SolutionParameters(; maxIterations = 2))
     data = PowerFlowData(pf, sys)
-    data.bus_magnitude .= 0.0
+    _decouple_pq_bus!(data)
     @test_logs(
         (:error, r"did not converge in 2 of 2 time step\(s\): \[1, 2\]"),
         match_mode = :any,
@@ -339,12 +361,10 @@ end
 
 @testset "dc fallback" begin
     dc_pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        robust_power_flow = true,
-        enhanced_flat_start = false,
+        dc_warm_start = true,
     )
     no_dc_pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        robust_power_flow = false,
-        enhanced_flat_start = false,
+        dc_warm_start = false,
     )
     # test that _dc_power_flow_fallback! solves correctly.
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
@@ -361,13 +381,13 @@ end
     # check behavior of improved_x0 via creating bogus awful starting point.
     sys3 = deepcopy(sys)
     bad_x0!(sys3)
-    data3 = PowerFlowData(no_dc_pf, sys3)
+    data3 = PowerFlowData(dc_pf, sys3)
     x0 = PF.calculate_x0(data3, 1)
     residual = PF.ACPowerFlowResidual(data3, 1)
     residual(data3, x0, 1)
     residualSize = norm(residual.Rv, 1)
     newx0 = deepcopy(x0)
-    PF.dc_power_flow_start!(newx0, data, 1, residual)
+    PF._dc_warm_start!(newx0, dc_pf, data3, residual, 1, nothing)
     residual(data3, newx0, 1)
     newResidualSize = norm(residual.Rv, 1)
     @test x0 !== newx0
@@ -378,7 +398,7 @@ end
     # _initialize_bus_data! corrects the voltages to be "reasonable," between 0.8 and 1.2
     sys4 = deepcopy(sys)
     bad_x0!(sys4)
-    improvement_regex = r".*DC power flow fallback yields smaller residual.*"
+    improvement_regex = r".*DC power flow angles.*"
     @test_logs (:info, improvement_regex) match_mode = :any min_level = Logging.Debug PF.solve_power_flow(
         dc_pf,
         sys4,
@@ -388,14 +408,15 @@ end
     logs, _ = Test.collect_test_logs(; min_level = Logging.Debug) do
         PF.solve_power_flow(no_dc_pf, sys5)
     end
-    @test !any(r -> occursin("DC power flow fallback yields", r.message), logs)
+    # A cold start takes the DC angles without the stored factor too.
+    @test any(r -> occursin("DC power flow angles: cold start", r.message), logs)
 end
 
 @testset "large residual warning" begin
     # a system where bus numbers aren't 1, 2,...is there a smaller one with this property?
     sys = PSB.build_system(PSB.PSISystems, "RTS_GMLC_DA_sys")
     for i in [1, 35, 52, 57, 43, 66, 49, 68, 71, 25, 69, 58, 3, 73]
-        pf = ACPowerFlow(; enhanced_flat_start = false, correct_bustypes = true)
+        pf = ACPowerFlow(; dc_warm_start = false, correct_bustypes = true)
         data = PowerFlowData(pf, sys)
         # First, write solution to data. Then set magnitude of a random-ish bus to a huge number
         # and try to solve again: the "large residual warning" should be about that bus.

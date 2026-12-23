@@ -96,10 +96,10 @@ end
     )
 end
 
-# MCPB NR and polar NR, both with `enhanced_flat_start = true`, start from the
-# solved operating point of the case file, which its outputs artifact holds, and
-# agree within MIXED_PARITY_ATOL_2K on Vm/θ. That start is below the
-# LARGE_RESIDUAL gate, so the enhanced flat start does not run. One solve per
+# MCPB NR and polar NR, both with `dc_warm_start = true`, start from the solved
+# operating point of the case file, which its outputs artifact holds, and agree
+# within MIXED_PARITY_ATOL_2K on Vm/θ. That start is not flat and is below the
+# LARGE_RESIDUAL gate, so the DC warm start does not run. One solve per
 # formulation (no loop) — the suite already builds 2k elsewhere.
 @testset "Mixed CPB Power Flow: 2k flat-start parity (ACTIVSg2000)" begin
     (sys_p, outputs) =
@@ -107,11 +107,11 @@ end
     sys_h = PSB.build_system(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
     pf_p = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
         correct_bustypes = true,
-        enhanced_flat_start = true,
+        dc_warm_start = true,
     )
     pf_h = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(;
         correct_bustypes = true,
-        enhanced_flat_start = true,
+        dc_warm_start = true,
         solution_parameters = _mixed_pf_settings(),
     )
     res_p = _solve_power_flow_from(pf_p, sys_p, outputs)

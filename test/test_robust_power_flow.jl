@@ -85,7 +85,7 @@ end
     @test isapprox(data_nr.bus_magnitude, data_hom.bus_magnitude; atol = 1e-6)
 end
 
-@testset "flat-start stages: DC start on a flat start, GA only on a cold start" begin
+@testset "flat-start stages: DC warm start on a cold start, GA before the DC angles" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14")
     count_logs(logs, pattern) = count(l -> occursin(pattern, string(l.message)), logs)
     function solve_logged!(data, pf)
@@ -98,43 +98,49 @@ end
         data.bus_angles .= 0.0
         return data
     end
-    dc_taken = "DC power flow fallback yields smaller residual"
+    dc_taken = "DC power flow angles"
     ga_ran = "Generalized-admittance flat start:"
 
     # The flat start's residual is below the LARGE_RESIDUAL gate, so only flatness triggers DC.
-    pf_robust = ACPowerFlow(; robust_power_flow = true)
-    data = flat_data(pf_robust)
+    pf_default = ACPowerFlow()
+    data = flat_data(pf_default)
     residual = PF.ACPowerFlowResidual(data, 1)
     residual(data, PF.calculate_x0(data, 1), 1)
     @test PF._is_flat_start(residual, data, 1)
     @test !PF._large_residual(residual)
-    logs, ok = solve_logged!(data, pf_robust)
+    logs, ok = solve_logged!(data, pf_default)
     @test ok
     @test count_logs(logs, dc_taken) == 1
     residual(data, PF.calculate_x0(data, 1), 1)
     @test !PF._is_flat_start(residual, data, 1)
     # Zeroed angles with the REF kept at a case-file angle are flat too.
-    data_ref = flat_data(pf_robust)
+    data_ref = flat_data(pf_default)
     ref = findfirst(==(PSY.ACBusTypes.REF), data_ref.bus_type[:, 1])
     data_ref.bus_angles[ref, 1] = 0.3
     residual_ref = PF.ACPowerFlowResidual(data_ref, 1)
     residual_ref(data_ref, PF.calculate_x0(data_ref, 1), 1)
     @test PF._is_flat_start(residual_ref, data_ref, 1)
 
-    pf_default = ACPowerFlow()
-    data_default = flat_data(pf_default)
-    logs, ok = solve_logged!(data_default, pf_default)
-    @test ok
-    @test count_logs(logs, dc_taken) == 0
-    @test isapprox(data.bus_magnitude, data_default.bus_magnitude; atol = 1e-8)
-    @test isapprox(data.bus_angles, data_default.bus_angles; atol = 1e-8)
-
-    # GA is the rescue for a start the DC stage did not improve.
-    pf_both = ACPowerFlow(; robust_power_flow = true, ga_flat_start = true)
-    logs, ok = solve_logged!(flat_data(pf_both), pf_both)
+    # Without the stored factor, a cold start still takes the DC angles: it factors the ABA for
+    # that solve.
+    pf_off = ACPowerFlow(; dc_warm_start = false)
+    data_off = flat_data(pf_off)
+    @test isnothing(PF.get_aux_network_matrix(data_off))
+    logs, ok = solve_logged!(data_off, pf_off)
     @test ok
     @test count_logs(logs, dc_taken) == 1
-    @test count_logs(logs, ga_ran) == 0
+    @test isapprox(data.bus_magnitude, data_off.bus_magnitude; atol = 1e-8)
+    @test isapprox(data.bus_angles, data_off.bus_angles; atol = 1e-8)
+
+    # `ga_flat_start` implies the DC warm start. GA runs first; a GA start at `handoff_tol`
+    # skips the DC angles.
+    pf_ga_only = ACPowerFlow(; dc_warm_start = false, ga_flat_start = true)
+    @test PF.get_dc_warm_start(pf_ga_only)
+    logs, ok = solve_logged!(flat_data(pf_ga_only), pf_ga_only)
+    @test ok
+    @test count_logs(logs, ga_ran) == 1
+    # A GA start that improved the cold start is not replaced by the DC angles.
+    @test count_logs(logs, "DC power flow angles: cold start") == 0
 
     # `converged` is read as of entry, so a first multi-period solve starts every step flat.
     pf_ga = ACPowerFlow(; ga_flat_start = true, time_steps = 3)
@@ -159,4 +165,86 @@ end
     logs, ok = solve_logged!(data_ts, pf_ga)
     @test ok
     @test count_logs(logs, ga_ran) == 0
+end
+
+@testset "a start with a non-finite or zero |V| throws" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    for F in (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow),
+        vm in (NaN, 0.0)
+
+        data = PowerFlowData(F{NewtonRaphsonACPowerFlow}(), sys)
+        data.bus_magnitude[2, 1] = vm
+        @test_throws ArgumentError solve_power_flow!(data)
+    end
+end
+
+# REF bus 1 and PQ bus 2: with one non-REF bus, every start of this system looks flat.
+function _two_bus_warm_start_system()
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1)
+    _add_simple_load!(sys, b2, 40.0, 10.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1)
+    return sys
+end
+
+@testset "a start that meets the tolerance is not replaced ($(nameof(F)))" for F in (
+    ACPolarPowerFlow, ACRectangularPowerFlow, ACMixedPowerFlow,
+)
+    data = PowerFlowData(F{NewtonRaphsonACPowerFlow}(), _two_bus_warm_start_system())
+    @test solve_power_flow!(data)
+    vm, va = copy(data.bus_magnitude), copy(data.bus_angles)
+    data.converged .= false
+    @test solve_power_flow!(data)
+    @test data.iterations == [0]
+    @test isapprox(data.bus_magnitude, vm; atol = 1e-12)
+    @test isapprox(data.bus_angles, va; atol = 1e-12)
+end
+
+@testset "a point that is not flat keeps its start when the residual gets worse" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow()
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    # A large residual at one bus, from a start that is the solution elsewhere.
+    row = PF.get_bus_lookup(data)[14]
+    data.converged .= false
+    data.bus_active_power_withdrawals[row, 1] += 400.0
+    residual = PF.ACPowerFlowResidual(data, 1)
+    x0 = PF.calculate_x0(data, 1)
+    residual(data, x0, 1)
+    @test PF._large_residual(residual)
+    @test !PF._is_flat_start(residual, data, 1)
+    before = sum(abs, residual.Rv)
+    PF._dc_warm_start!(x0, pf, data, residual, 1, nothing)
+    residual(data, x0, 1)
+    @test sum(abs, residual.Rv) <= before
+end
+
+@testset "a loose handoff_tol does not skip the DC angles without GA" begin
+    pf = ACPowerFlow(; solution_parameters = SolutionParameters(; handoff_tol = 1.0e3))
+    data = PowerFlowData(
+        pf, PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
+    @test_logs (:info, r"DC power flow angles: cold start") match_mode = :any min_level =
+        Logging.Info solve_power_flow!(data)
+end
+
+@testset "a start with an invalid voltage magnitude is an error" begin
+    for vm in (NaN, Inf, 0.0, -1.0)
+        data = PowerFlowData(ACPowerFlow(), _two_bus_warm_start_system())
+        data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] = vm
+        @test_throws r"no usable start: bus 2" solve_power_flow!(data)
+    end
+end
+
+@testset "a network with only REF buses solves for the power of each bus" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.02)
+    _add_simple_source!(sys, b1)
+    _add_simple_load!(sys, b1, 40.0, 10.0)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(data)
+    @test isapprox(data.bus_active_power_injections[1, 1], 0.4; atol = 1e-9)
+    @test isapprox(data.bus_reactive_power_injections[1, 1], 0.1; atol = 1e-9)
 end

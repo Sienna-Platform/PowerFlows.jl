@@ -2636,3 +2636,18 @@ end
     PF._restore_pristine_area_set!(data, nothing)
     @test only(a for a in aid.areas if a.name == "Area2").pdes == [0.06, 0.07]
 end
+
+@testset "area interchange relax restarts each solve from the start of the step" begin
+    sys = _weak_tie_three_area_fixture()
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; net_interchange_control = true)
+    data = PowerFlowData(pf, sys)
+    start = PF._solve_start(data, 1)
+    data.bus_magnitude[:, 1] .= -89.8
+    data.bus_angles[:, 1] .= 1.0e3
+    data.bus_active_power_injections[:, 1] .= 7.0
+    data.bus_reactive_power_injections[:, 1] .= 7.0
+    PF._restore_solve_start!(data, start, 1)
+    @test all(isequal.(PF._solve_start(data, 1), start))
+    @test with_logger(() -> solve_power_flow!(data), NullLogger())
+    @test only(data.area_interchange.relaxed[1]).name == "Area3"
+end

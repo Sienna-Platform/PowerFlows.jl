@@ -838,6 +838,7 @@ function _ac_power_flow_with_area_relax!(
     try
         aid = data.area_interchange
         relaxed_this_step = RelaxedAreaRecord[]
+        start = _solve_start(data, time_step)
         converged = false
         while true
             converged = _ac_power_flow(data, pf, time_step; kwargs...)
@@ -855,6 +856,8 @@ function _ac_power_flow_with_area_relax!(
             end
             push!(relaxed_this_step, RelaxedAreaRecord(area.name, area.pdes[time_step]))
             _deenroll_area!(data, worst_ix)
+            # A failed solve leaves its last iterate, which is no start for the next one.
+            _restore_solve_start!(data, start, time_step)
         end
         if !converged
             _report_area_interchange_failure(data, time_step)
@@ -887,6 +890,26 @@ function _ac_power_flow_with_area_relax!(
     finally
         _restore_pristine_area_set!(data, full_memo)
     end
+end
+
+# The columns that a solve overwrites and the next solve of the step reads as its start.
+_start_columns(data::ACPowerFlowData, time_step::Int) = (
+    view(data.bus_magnitude, :, time_step),
+    view(data.bus_angles, :, time_step),
+    view(data.bus_active_power_injections, :, time_step),
+    view(data.bus_reactive_power_injections, :, time_step),
+)
+
+_solve_start(data::ACPowerFlowData, time_step::Int) =
+    map(collect, _start_columns(data, time_step))
+
+function _restore_solve_start!(
+    data::ACPowerFlowData,
+    start::NTuple{4, Vector{Float64}},
+    time_step::Int,
+)
+    map(copyto!, _start_columns(data, time_step), start)
+    return
 end
 
 function _check_q_limit_bounds!(

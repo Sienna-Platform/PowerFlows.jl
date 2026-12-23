@@ -47,7 +47,7 @@ end
         check_reactive_power_limits = true,
         control_discrete_devices = true,
         net_interchange_control = true,
-        enhanced_flat_start = true,
+        dc_warm_start = true,
     )
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; solution_parameters = params)
     v = PF.solution_record_values(pf, PF.get_solution_parameters(pf), 100.0)
@@ -218,7 +218,7 @@ end
     v = PF.read_solution_records(path)
     @test v.flatst == 0  # the raw record field is still parsed
     params = read_solution_parameters(path)
-    @test params.enhanced_flat_start == SolutionParameters().enhanced_flat_start
+    @test params.dc_warm_start == SolutionParameters().dc_warm_start
 end
 
 @testset "Discrete control under fast-decoupled solving is dropped, not passed through" begin
@@ -262,4 +262,12 @@ end
         PF.SolutionRecordValues(; areain = 1),
         100.0,
     ).tie_definition === PF.LinesOnly()
+end
+
+@testset "FLATST is 1 when ga_flat_start implies the DC warm start" begin
+    for (ga, flatst) in ((true, 1), (false, 0))
+        pf = ACPowerFlow(; dc_warm_start = false, ga_flat_start = ga)
+        values = PF.solution_record_values(pf, PF.get_solution_parameters(pf), 100.0)
+        @test values.flatst == flatst
+    end
 end

@@ -225,11 +225,14 @@ const _FAILING_HEAD_SYS =
         isnothing(c) && continue
         @test !PNM.KLUWrapper.has_lean_plan(c.linSolveCache)
     end
-    # The tasks ran on plain KLU, so they equal a serial solve on plain KLU bitwise.
+    # The tasks ran on plain KLU, so they equal a serial solve on plain KLU to rounding: a
+    # worker reuses its residual and factorization across its own steps only.
     serial = _failing_first_step(_FAILING_HEAD_SYS, 1)
     @test !_without_lean(() -> with_logger(() -> solve_power_flow!(serial), NullLogger()))
-    @test isequal(data.bus_magnitude[:, 2:8], serial.bus_magnitude[:, 2:8])
-    @test isequal(data.bus_angles[:, 2:8], serial.bus_angles[:, 2:8])
+    @test isapprox(
+        data.bus_magnitude[:, 2:8], serial.bus_magnitude[:, 2:8]; rtol = 0, atol = 1e-12)
+    @test isapprox(
+        data.bus_angles[:, 2:8], serial.bus_angles[:, 2:8]; rtol = 0, atol = 1e-12)
 end
 
 @testset "the next call runs the head again" begin
