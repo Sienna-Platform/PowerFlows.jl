@@ -31,11 +31,9 @@ TimeSeries = "9e3dc215-6440-5c97-bce1-76c03772f85e"
 PowerFlows = {path = ".."}
 PowerOutputSchemas = {url = "https://github.com/Sienna-Platform/PowerAnalytics.jl.git", rev = "psy6", subdir = "PowerOutputSchemas.jl"}
 InfrastructureSystems = {url = "https://github.com/Sienna-Platform/InfrastructureSystems.jl.git", rev = "IS4"}
-# Temporary: remove once PowerSystemsTestData is released with the case25 data fix and
-# PowerSystemCaseBuilder psy6 carries the new artifact.
-PowerSystemCaseBuilder = {url = "https://github.com/Sienna-Platform/PowerSystemCaseBuilder.jl.git", rev = "mb/temp-case25-test-data"}
+PowerSystemCaseBuilder = {url = "https://github.com/Sienna-Platform/PowerSystemCaseBuilder.jl.git", rev = "psy6"}
 PowerSystems = {url = "https://github.com/Sienna-Platform/PowerSystems.jl.git", rev = "psy6"}
-PowerFlowFileParser = {url = "https://github.com/Sienna-Platform/PowerFlowFileParser.jl.git", rev = "mb/voltage-conflict-keeps-ranged"}
+PowerFlowFileParser = {url = "https://github.com/Sienna-Platform/PowerFlowFileParser.jl.git", rev = "psy6"}
 # Pinned to the branch rather than the registry: registry PNM v0.24 requires PowerSystems
 # 5.11, which this line (5.10.0) does not satisfy.
 PowerNetworkMatrices = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "psy6", subdir = "PowerNetworkMatrices.jl"}
