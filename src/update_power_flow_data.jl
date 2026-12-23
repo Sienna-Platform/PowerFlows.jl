@@ -139,7 +139,8 @@ length of `net_injection` is not the number of time steps of `data`. The functio
 when the network reduction removed the bus of the component. It throws an error when the bus is
 neither in the power flow nor removed. Otherwise it adds `net_injection[t]` to
 `bus_active_power_injections`. It adds to the array. Call `clear_injection_data!` before the
-first call.
+first call. The power replaces a null setpoint of `component`, without which a solve throws (see
+[`get_missing_active_power_inputs`](@ref)).
 
 A `PSY.ElectricLoad` needs the three-array method. The one-array method throws an error for it.
 A `PSY.InterconnectingConverter` has its own method. A `PSY.SynchronousCondenser` loses power.
@@ -154,6 +155,7 @@ function add_active_power!(
     _with_bus_ix(data, component) do bus_ix
         @views get_bus_active_power_injections(data)[bus_ix, :] .+= net_injection
     end
+    _record_supplied_active_power!(data, component, net_injection)
     return
 end
 
@@ -225,7 +227,8 @@ takes its power from the DC network, so the function writes nothing for it.
 
 Without a DC network, or when the DC network does not hold `ic`, the function adds `p[t]` to
 `bus_active_power_injections`. It does this only when the System build also counts the converter
-as an injection. The function also adds `p[t]` to `bus_converter_active_power`.
+as an injection. A converter outside `DC_POWER` mode has no `dc_power_setpoint`, so a solve
+throws until this function supplies its power (see [`get_missing_active_power_inputs`](@ref)).
 """
 function add_active_power!(
     data::PowerFlowData,
@@ -240,9 +243,9 @@ function add_active_power!(
             _set_converter_p_set!(dcn, only(findall(==(name), dcn.converter_name)), p)
         elseif _contributes_active_power(get_pf(data), ic)
             @views get_bus_active_power_injections(data)[bus_ix, :] .+= p
-            @views get_bus_converter_active_power(data)[bus_ix, :] .+= p
         end
     end
+    _record_supplied_active_power!(data, ic, p)
     return
 end
 
@@ -567,6 +570,16 @@ function _check_not_facts_regulated(set::ControlledDeviceSet, bus::PSY.ACBus, bu
     return
 end
 
+# A bus that had no voltage setpoint at the build has its target now.
+function _mark_supplied_target!(data::PowerFlowData, bus::PSY.ACBus)
+    nrd = get_network_reduction_data(data)
+    number = PNM.get_mapped_bus_number(nrd, PSY.get_number(bus))
+    if haskey(data.unscheduled_buses, number)
+        mark_scheduled!(data, number)
+    end
+    return
+end
+
 """
     set_bus_voltage_setpoint!(data::PowerFlowData, bus::PSY.ACBus, vset::AbstractVector{Float64})
     set_bus_voltage_setpoint!(data::PowerFlowData, component::PSY.StaticInjection, vset::AbstractVector{Float64})
@@ -578,7 +591,8 @@ The function throws `DimensionMismatch` when the length of `vset` is not the num
 of `data`. The bus rule of [`add_active_power!`](@ref) applies. The function writes
 `bus_voltage_setpoint`. At each time step where the bus is `PV` or `REF`, it also writes
 `bus_magnitude`. A `PV` bus that the Q-limit check holds as `PQ` returns to `PV` at the new
-setpoint on the next solve. On DC data the function validates the arguments and writes nothing.
+setpoint on the next solve. For a bus without a voltage setpoint in the `System`, `vset` is the
+voltage target that an AC solve needs ([`get_unscheduled_buses`](@ref)). On DC data the function validates the arguments and writes nothing.
 """
 function set_bus_voltage_setpoint!(
     data::PowerFlowData{<:AbstractACPowerFlow},
@@ -594,6 +608,7 @@ function set_bus_voltage_setpoint!(
                 data.bus_magnitude[bus_ix, t] = vset[t]
             end
         end
+        _mark_supplied_target!(data, bus)
     end
     return
 end

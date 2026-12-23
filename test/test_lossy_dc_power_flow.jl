@@ -167,75 +167,18 @@ end
     _compare_arc_flows_to_psse_csv(data, sys, psse_csv_path; atol = 1e-6, rtol = 2e-6)
 end
 
-# Buses 1 and 2 carry injections. Bus 3 is bare, so `DegreeTwoReduction` merges L13 and L23
-# into one chain. L23 is stored 2 -> 3, so it runs against the chain direction.
+# Buses 1 and 2 carry injections. Bus 3 is bare, so `DegreeTwoReduction` merges lines 1-3 and
+# 2-3 into one chain. Line 2-3 is stored 2 -> 3, so it runs against the chain direction.
 function _reversed_segment_chain_system()
     sys = PSY.System(100.0)
-    buses = Dict{Int, PSY.ACBus}()
-    for (number, bustype) in
-        ((1, PSY.ACBusTypes.REF), (2, PSY.ACBusTypes.PQ), (3, PSY.ACBusTypes.PQ))
-        b = PSY.ACBus(; input_basis = u"CU",
-            number = number,
-            name = "b$number",
-            available = true,
-            bustype = bustype,
-            voltage_setpoint = 1.0,
-            voltage_limits = (min = 0.9, max = 1.1),
-            base_voltage = 230.0,
-        )
-        PSY.add_component!(sys, b)
-        buses[number] = b
-    end
-    for (name, from, to, r, x) in (("L13", 1, 3, 0.02, 0.10), ("L23", 2, 3, 0.03, 0.12))
-        arc = PSY.Arc(; from = buses[from], to = buses[to])
-        PSY.add_component!(sys, arc)
-        PSY.add_component!(
-            sys,
-            PSY.Line(;
-                name = name,
-                available = true,
-                arc = arc,
-                r = r,
-                x = x,
-                b = (from = 0.0, to = 0.0),
-                rating = 4.0,
-                angle_limits = (min = -pi, max = pi), input_basis = u"CU",
-            ),
-        )
-    end
-    PSY.add_component!(
-        sys,
-        PSY.PowerLoad(;
-            name = "load2",
-            available = true,
-            bus = buses[2],
-            active_power = 1.0,
-            reactive_power = 0.2,
-            base_power = 100.0,
-            max_active_power = 1.0,
-            max_reactive_power = 0.2, input_basis = u"CU",
-        ),
-    )
-    PSY.add_component!(
-        sys,
-        PSY.ThermalStandard(;
-            name = "gen1",
-            available = true,
-            status = PSY.OperationalStates.ONLINE,
-            bus = buses[1],
-            active_power_setpoint = 1.05,
-            reactive_power_setpoint = 0.25,
-            rating = 5.0,
-            active_power_limits = (min = 0.0, max = 5.0),
-            reactive_power_limits = (min = -5.0, max = 5.0),
-            ramp_limits = nothing,
-            operation_cost = PSY.ThermalGenerationCost(nothing),
-            base_power = 100.0,
-            time_limits = nothing,
-            prime_mover_type = PSY.PrimeMovers.OT,
-            fuel = PSY.ThermalFuels.OTHER, input_basis = u"CU",
-        ),
-    )
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0)
+    _add_simple_line!(sys, b1, b3, 0.02, 0.10)
+    _add_simple_line!(sys, b2, b3, 0.03, 0.12)
+    _add_simple_load!(sys, b2, 100.0, 20.0)
+    _add_simple_thermal_standard!(sys, b1, 1.05, 0.25;
+        p_max = 5.0, reactive_power_limits = (min = -5.0, max = 5.0))
     return sys
 end
 

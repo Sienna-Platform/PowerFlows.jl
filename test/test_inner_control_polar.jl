@@ -440,7 +440,8 @@ end
             bus4 = _add_simple_bus!(sys, 4, PSY.ACBusTypes.PQ, 230)
             PSY.set_area!(bus4, area1)
             _add_simple_load!(sys, bus4, 0.05, 0.02)
-            _add_simple_line!(sys, PSY.get_bus(sys, 1), bus4, 1e-3, 1e-3)
+            # dVm/db is about x = 0.01, above the authority floor of the engine (0.001).
+            _add_simple_line!(sys, PSY.get_bus(sys, 1), bus4, 1e-3, 1e-2)
             sa = _add_switched_shunt!(sys, 4; deadband = 0.0)
             PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
             pf = PF.ACPolarPowerFlow{PF.NewtonRaphsonACPowerFlow}(;
@@ -624,9 +625,7 @@ function _zero_width_voltage_bands!(sys)
 end
 
 function _psse14_tap_system()
-    sys = deepcopy(
-        PSB.build_system(PSB.PSSEParsingTestSystems, "psse_14_tap_correction_test_system"),
-    )
+    sys = _psse14_controlled_tap_system()
     return _zero_width_voltage_bands!(sys)
 end
 
@@ -990,9 +989,7 @@ end
         for (make_sys, solver) in (
             (_make_primary_controlled_tap_system, PF.NewtonRaphsonACPowerFlow),
             (
-                () -> PSB.build_system(
-                    PSB.PSSEParsingTestSystems, "psse_14_tap_correction_test_system",
-                ),
+                () -> _psse14_controlled_tap_system(),
                 PF.TrustRegionACPowerFlow,
             ),
         )

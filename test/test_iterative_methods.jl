@@ -202,8 +202,17 @@ function _decouple_pq_bus!(data)
     return ix
 end
 
+# A start with |V| = 0 at the PQ buses: the P and Q rows of those buses are exactly zero and their
+# mismatch is not, so the Newton Jacobian is singular on every platform and backend. An explicit
+# `x0` skips the start stage, which rejects a zero |V|.
+function _zero_pq_voltage_start(data)
+    x0 = PF.calculate_x0(data, 1)
+    x0[PF._pq_validate_indices(PF.get_bus_type(data)[:, 1])] .= 0.0
+    return x0
+end
+
 @testset "Singular Jacobian triggers backend-agnostic fallback" begin
-    # A PQ bus decoupled in the Y-bus makes the Newton Jacobian singular. KLU signals this
+    # KLU signals a singular Jacobian
     # by throwing SingularException; AppleAccelerate and MKLPardiso instead return a
     # finite garbage solution. The backend-agnostic residual guard in `_set_Δx_nr!`
     # must route every backend through the regularized fallback, which emits the
@@ -219,11 +228,11 @@ end
             solution_parameters = SolutionParameters(; maxIterations = 3, linear_solver),
         )
         data = PowerFlowData(pf, sys)
-        _decouple_pq_bus!(data)
+        x0 = _zero_pq_voltage_start(data)
         @test_logs(
             (:warn, r"Jacobian is singular"),
             match_mode = :any,
-            solve_power_flow!(data),
+            solve_power_flow!(data; x0 = x0),
         )
     end
 end
@@ -239,9 +248,9 @@ end
         ),
     )
     data = PowerFlowData(pf, sys)
-    _decouple_pq_bus!(data)
+    x0 = _zero_pq_voltage_start(data)
     logs, _ = Test.collect_test_logs(; min_level = Logging.Debug) do
-        solve_power_flow!(data)
+        solve_power_flow!(data; x0 = x0)
     end
     @test any(l -> occursin("stale KLU pivot order", string(l.message)), logs)
     @test any(
@@ -464,7 +473,8 @@ end
 # step must still hand the caller a J and residual at its `x` (accepted, damped, reverted, or
 # rejected), or the next Newton step solves with a stale Jacobian.
 function _step_state(pf, sys)
-    data = PowerFlowData(pf, sys)
+    # Perturbed from the flat start, no Iwamoto step is a full fused step.
+    data = _start_at_published_ieee14!(PowerFlowData(pf, sys))
     residual = PF.ACPowerFlowResidual(data, 1)
     J = PF.ACPowerFlowJacobian(data, residual, 1)
     x0 = PF.calculate_x0(data, 1)
@@ -632,26 +642,20 @@ end
 end
 
 @testset "NewtonRaphsonACPowerFlow stops on divergence" begin
-    # Weak lines and heavy loads: the residual passes NR_DIVERGENCE_FACTOR times its
-    # initial norm before maxIterations.
-    sys = deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"))
-    for line in PSY.get_components(PSY.Line, sys)
-        PSY.set_x!(line, 0.039 * PSY.get_x(line, u"SU") * u"SU")
-    end
-    for load in PSY.get_components(PSY.PowerLoad, sys)
-        PSY.set_active_power!(
-            load, 0.326 * PSY.get_active_power(load, u"SU") * u"SU")
-        PSY.set_reactive_power!(
-            load, 0.326 * PSY.get_reactive_power(load, u"SU") * u"SU")
-    end
+    # From a start with |V| close to zero at the PQ buses, the first Newton step is so large that
+    # the residual passes NR_DIVERGENCE_FACTOR times its initial norm before maxIterations.
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14")
     max_iter = 50
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
         solution_parameters = SolutionParameters(; maxIterations = max_iter))
+    data = PowerFlowData(pf, sys)
+    x0 = PF.calculate_x0(data, 1)
+    x0[PF._pq_validate_indices(PF.get_bus_type(data)[:, 1])] .= 1e-6
     logger = Test.TestLogger(; min_level = Logging.Debug)
-    result = Logging.with_logger(logger) do
-        PF.solve_power_flow(pf, sys)
+    converged = Logging.with_logger(logger) do
+        solve_power_flow!(data; x0 = x0)
     end
-    @test ismissing(result)
+    @test !converged
     iters = [
         parse(Int, m.captures[1]) for m in (
             match(r"failed to converge after (\d+) iterations", string(r.message))
