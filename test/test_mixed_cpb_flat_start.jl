@@ -4,29 +4,27 @@
 const MIXED_FS_PARITY_ATOL = 1e-7
 _mixed_fs_settings() = SolutionParameters(; validate_voltage_magnitudes = false)
 
-# Perturb the stored bus voltages of `sys` far from a flat 1∠0 start. Only the
-# *initial guess* changes: PQ |V|/θ and PV θ are not physical unknowns'
-# set-points, so the converged solution is identical to the unperturbed system.
-# This drives the base flat-start residual well past the LARGE_RESIDUAL gate so
-# the enhanced flat start path is exercised, mirroring the polar/rect approach.
-function _mixed_perturb!(sys::PSY.System; vm = 0.7, apq = -0.7, apv = 0.6)
-    for b in PSY.get_components(PSY.ACBus, sys)
-        bt = PSY.get_bustype(b)
-        if bt == PSY.ACBusTypes.PQ
-            PSY.set_magnitude!(b, vm * u"CU")
-            PSY.set_angle!(b, apq)
-        elseif bt == PSY.ACBusTypes.PV
-            PSY.set_angle!(b, apv)
+# Perturb the start voltages of `data` far from a flat 1∠0 start. Only the *initial guess*
+# changes: PQ |V|/θ and PV θ are not physical unknowns' set-points, so the converged solution
+# is identical to the unperturbed system. This drives the base flat-start residual well past
+# the LARGE_RESIDUAL gate so the enhanced flat start path is exercised, mirroring the
+# polar/rect approach. The System holds no start voltages, so the perturbation goes into the
+# data after the build.
+function _mixed_perturb!(data::PowerFlowData; vm = 0.7, apq = -0.7, apv = 0.6)
+    bus_type = PF.get_bus_type(data)
+    for row in axes(bus_type, 1)
+        if bus_type[row, 1] == PSY.ACBusTypes.PQ
+            PF.get_bus_magnitude(data)[row, :] .= vm
+            PF.get_bus_angles(data)[row, :] .= apq
+        elseif bus_type[row, 1] == PSY.ACBusTypes.PV
+            PF.get_bus_angles(data)[row, :] .= apv
         end
     end
-    return sys
+    return data
 end
 
 @testset "Mixed CPB flat start: hard fixture converges and matches polar" begin
-    sys_h = _mixed_perturb!(PSB.build_system(PSB.PSITestSystems, "c_sys5"))
-    # Deterministic reference: polar on the *unperturbed* system (same physical
-    # solution; only the hard fixture's initial guess differs).
-    sys_ref = PSB.build_system(PSB.PSITestSystems, "c_sys5")
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
 
     pf_h = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(;
         enhanced_flat_start = true,
@@ -34,9 +32,12 @@ end
     )
     pf_ref = ACPowerFlow{NewtonRaphsonACPowerFlow}()
 
-    res_h = solve_power_flow(pf_h, sys_h)
-    res_ref = solve_power_flow(pf_ref, sys_ref)
-    @test res_h !== missing
+    data_h = _mixed_perturb!(PowerFlowData(pf_h, sys))
+    @test solve_power_flow!(data_h)
+    res_h = write_results(pf_h, sys, data_h, 1, PF.FlowReporting.ARC_FLOWS)
+    # Deterministic reference: polar from the *unperturbed* start (same physical
+    # solution; only the hard fixture's initial guess differs).
+    res_ref = solve_power_flow(pf_ref, sys)
     @test res_ref !== missing
 
     bus_h = res_h["bus_results"]
@@ -45,15 +46,17 @@ end
     @test all(isfinite, bus_h.θ)
     @test maximum(abs.(bus_ref.Vm .- bus_h.Vm)) < MIXED_FS_PARITY_ATOL
     @test maximum(abs.(bus_ref.θ .- bus_h.θ)) < MIXED_FS_PARITY_ATOL
-    @test maximum(abs.(bus_ref.P_gen .- bus_h.P_gen)) < MIXED_FS_PARITY_ATOL
-    @test maximum(abs.(bus_ref.Q_gen .- bus_h.Q_gen)) < MIXED_FS_PARITY_ATOL
+    # P_gen/Q_gen are in MW/MVAr: two solves converged to tol (pu) differ by up to tol·base.
+    atol_mw = MIXED_FS_PARITY_ATOL * PSY.get_base_power(sys)
+    @test maximum(abs.(bus_ref.P_gen .- bus_h.P_gen)) < atol_mw
+    @test maximum(abs.(bus_ref.Q_gen .- bus_h.Q_gen)) < atol_mw
 end
 
 @testset "Mixed CPB flat start: modified-flat-start construction" begin
-    sys = _mixed_perturb!(PSB.build_system(PSB.PSITestSystems, "c_sys5"))
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
     pf = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(;
         enhanced_flat_start = true, solution_parameters = _mixed_fs_settings())
-    data = PowerFlowData(pf, sys)
+    data = _mixed_perturb!(PowerFlowData(pf, sys))
     residual = PF.ACMixedCPBResidual(data, 1)
 
     x0 = Vector{Float64}(undef, length(residual.Rv))

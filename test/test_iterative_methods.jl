@@ -62,9 +62,14 @@ end
     ) match_mode = :any min_level = Logging.Debug PF.solve_power_flow(tr_pf, sys)
 end
 
+# The System stores no bus angles, so a bad start is a PQ voltage at the upper cut-off, which
+# the flat start clamps to 1.2 p.u.
 function bad_x0!(sys::PSY.System)
     for comp in get_components(PSY.PowerLoad, sys)
-        set_angle!(PSY.get_bus(comp), 1.0)
+        bus = PSY.get_bus(comp)
+        if PSY.get_bustype(bus) == PSY.ACBusTypes.PQ
+            set_voltage_setpoint!(bus, 1.2)
+        end
     end
 end
 
@@ -440,7 +445,8 @@ end
 # step must still hand the caller a J and residual at its `x` (accepted, damped, reverted, or
 # rejected), or the next Newton step solves with a stale Jacobian.
 function _step_state(pf, sys)
-    data = PowerFlowData(pf, sys)
+    # Perturbed from the flat start, no Iwamoto step is a full fused step.
+    data = _start_at_published_ieee14!(PowerFlowData(pf, sys))
     residual = PF.ACPowerFlowResidual(data, 1)
     J = PF.ACPowerFlowJacobian(data, residual, 1)
     x0 = PF.calculate_x0(data, 1)
@@ -525,8 +531,12 @@ end
         @test isapprox(lm.bus_magnitude, nr.bus_magnitude; atol = 1e-8)
         @test isapprox(lm.bus_angles, nr.bus_angles; atol = 1e-8)
     end
-    @test solve_and_store_power_flow!(ACPolarPowerFlow(; correct_bustypes = true),
-        PSB.build_system(PSB.PSSEParsingTestSystems, name))
+    @test solve_power_flow!(
+        PowerFlowData(
+            ACPolarPowerFlow(; correct_bustypes = true),
+            PSB.build_system(PSB.PSSEParsingTestSystems, name),
+        ),
+    )
 end
 
 function _chord_solve(pf, sys, chord::Bool)

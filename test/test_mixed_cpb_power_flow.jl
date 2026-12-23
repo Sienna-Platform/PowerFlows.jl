@@ -96,13 +96,14 @@ end
     )
 end
 
-# 2k flat-start sanity: ACTIVSg2000 is large enough that an enhanced flat start
-# is a meaningfully different (and harder) initial condition than the System
-# setpoints. Asserts the MCPB NR solver converges from `enhanced_flat_start =
-# true` and matches polar NR within MIXED_PARITY_ATOL_2K on Vm/θ. One solve
-# per formulation (no loop) — the suite already builds 2k elsewhere.
+# MCPB NR and polar NR, both with `enhanced_flat_start = true`, start from the
+# solved operating point of the case file, which its outputs artifact holds, and
+# agree within MIXED_PARITY_ATOL_2K on Vm/θ. That start is below the
+# LARGE_RESIDUAL gate, so the enhanced flat start does not run. One solve per
+# formulation (no loop) — the suite already builds 2k elsewhere.
 @testset "Mixed CPB Power Flow: 2k flat-start parity (ACTIVSg2000)" begin
-    sys_p = PSB.build_system(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
+    (sys_p, outputs) =
+        PSB.build_system_with_outputs(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
     sys_h = PSB.build_system(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
     pf_p = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
         correct_bustypes = true,
@@ -113,8 +114,8 @@ end
         enhanced_flat_start = true,
         solution_parameters = _mixed_pf_settings(),
     )
-    res_p = solve_power_flow(pf_p, sys_p)
-    res_h = solve_power_flow(pf_h, sys_h)
+    res_p = _solve_power_flow_from(pf_p, sys_p, outputs)
+    res_h = _solve_power_flow_from(pf_h, sys_h, outputs)
     @test res_p !== missing
     @test res_h !== missing
     bus_p = res_p["bus_results"]
@@ -167,9 +168,8 @@ end
         @test vm1 ≈ 1.06 atol = 1e-6
         @test va1 ≈ 0.0 atol = 1e-6
         @test vm2 ≈ 1.05 atol = 1e-6
-        @test va2 ≈ 0.05 atol = 1e-6
-        # The fixture is asymmetric (swing 2 leads by 0.05 rad, driving circulating
-        # flow), so assert net P > load rather than a per-swing split.
+        @test va2 ≈ 0.0 atol = 1e-6
+        # Assert net P > load rather than a per-swing split.
         p1 = bus_res[bus_res.bus_number .== 1, :P_gen][1]
         p2 = bus_res[bus_res.bus_number .== 2, :P_gen][1]
         @test p1 + p2 > 40.0

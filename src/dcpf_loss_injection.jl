@@ -47,8 +47,9 @@ the branch losses are computed using complex voltages:
 Losses are withdrawn at the sending-end bus (determined by power flow direction).
 This is a single-pass, non-iterative computation.
 
-When the system is flat-start (V=1, θ=0 everywhere), all losses are zero and
-the method degenerates to standard lossless DCLF.
+The system stores no bus angles, so θ=0 everywhere and V is the bus `voltage_setpoint`
+(1.0 when unset). Losses are zero for unit taps and no phase shift, and the method then
+degenerates to standard lossless DCLF.
 """
 function _populate_loss_injections!(data::ABAPowerFlowData, sys::PSY.System)
     if data.loss_factors !== nothing
@@ -60,12 +61,11 @@ function _populate_loss_injections!(data::ABAPowerFlowData, sys::PSY.System)
     arc_ax = get_arc_axis(data)
     bus_lookup = get_bus_lookup(data)
 
-    # Build bus_number → complex voltage map from the system's current AC state.
+    # Build bus_number → complex voltage map from the bus voltage setpoints at angle 0.
     bus_voltage = Dict{Int, ComplexF64}()
     for bus in PSY.get_components(PSY.ACBus, sys)
-        V = PSY.get_magnitude(bus, u"CU")
-        θ = PSY.get_angle(bus)
-        bus_voltage[PSY.get_number(bus)] = V * exp(1im * θ)
+        bus_voltage[PSY.get_number(bus)] =
+            something(PSY.get_voltage_setpoint(bus), 1.0) + 0.0im
     end
 
     rs, xs, taps, shifts = _get_arc_branch_params(data)

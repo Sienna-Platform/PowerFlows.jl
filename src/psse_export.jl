@@ -220,6 +220,11 @@ mutable struct PSSEExporter <: SystemPowerFlowContainer
     # keyword can override the parameters; see `write_solution_records`.
     source_model::Union{Nothing, PowerFlowEvaluationModel}
     source_parameters::Union{Nothing, SolutionParameters}
+    # The solved angle (radians) and magnitude (per unit) of each bus by bus number, set by
+    # `update_exporter!` with the data of a solve. The System holds no solved voltages, so the
+    # bus records read them from here. DC data has no magnitudes and fills only the angles.
+    solved_angles::Dict{Int, Float64}
+    solved_magnitudes::Dict{Int, Float64}
 
     function PSSEExporter(
         base_system::PSY.System,
@@ -254,6 +259,8 @@ mutable struct PSSEExporter <: SystemPowerFlowContainer
             Dict{String, Any}(),
             nothing,
             nothing,
+            Dict{Int, Float64}(),
+            Dict{Int, Float64}(),
         )
     end
 end
@@ -291,12 +298,32 @@ end
 """
 Update the `PSSEExporter` with new `data`.
 
+The export then writes the solved voltage magnitude and angle of each bus at time step 1. A
+generator at a bus without a voltage setpoint takes the solved magnitude as its `VS`. A DC solve
+has no magnitudes, so after one the export writes the solved angles and keeps the voltage
+setpoint of every bus (1.0 without one).
+
+Throw an `ArgumentError`, before any change to the exporter, when `data` holds no converged
+solve at time step 1: data never solved, data whose solve failed (it leaves NaN in that step),
+and data after [`load_outputs!`](@ref), which resets the convergence flag. Call
+[`solve_power_flow!`](@ref) first; after a load of a solved artifact it takes no iteration.
+
 # Arguments:
   - `exporter::PSSEExporter`: the exporter to update
   - `data::PSY.PowerFlowData`: the new data. Must correspond to the
     [`PowerSystems.System`](@extref) with which the exporter was constructed.
 """
 function update_exporter!(exporter::PSSEExporter, data::PowerFlowData)
+    if !first(get_converged(data))
+        throw(
+            ArgumentError(
+                "update_exporter! found no converged solve at time step " *
+                "\"$(get_time_step_map(data)[1])\" of the data. Call solve_power_flow! " *
+                "first: a failed solve leaves NaN, and load_outputs! resets the " *
+                "convergence flag.",
+            ),
+        )
+    end
     if !isnothing(get_controlled_devices(data))
         # exporter.system is a deepcopy: applying the solved device settings here keeps
         # the exported case self-consistent without touching the user's system.
@@ -307,8 +334,56 @@ function update_exporter!(exporter::PSSEExporter, data::PowerFlowData)
     _attach_source_model!(exporter, get_pf(data))
     # NOTE this relies on exporter.system being a deepcopy of the original system so we're not changing that one here
     update_system!(exporter.system, data)
+    _store_solved_voltages!(exporter, data)
     _sync_scheduled_net_interchange!(exporter.system, data)
     return
+end
+
+# Time step 1, as `update_system!` writes. `update_system!` rejects every network reduction, so
+# the only bus without an entry is an ISOLATED one, which PNM records as removed; its record
+# falls back to its setpoint.
+function _store_solved_voltages!(exporter::PSSEExporter, data::PowerFlowData)
+    empty!(exporter.solved_angles)
+    empty!(exporter.solved_magnitudes)
+    nrd = get_network_reduction_data(data)
+    removed_buses = PNM.get_removed_buses(nrd)
+    bus_lookup = get_bus_lookup(data)
+    in_power_flow(bus::PSY.ACBus) = !(PSY.get_number(bus) in removed_buses)
+    for bus in PSY.get_components(in_power_flow, PSY.ACBus, exporter.system)
+        number = PSY.get_number(bus)
+        row = bus_lookup[PNM.get_mapped_bus_number(nrd, number)]
+        exporter.solved_angles[number] = data.bus_angles[row, 1]
+        _store_solved_magnitude!(exporter, data, number, row)
+    end
+    return
+end
+
+function _store_solved_magnitude!(
+    exporter::PSSEExporter,
+    data::ACPowerFlowData,
+    number::Int,
+    row::Int,
+)
+    exporter.solved_magnitudes[number] = data.bus_magnitude[row, 1]
+    return
+end
+
+# The magnitudes of DC data are a placeholder 1.0.
+_store_solved_magnitude!(
+    ::PSSEExporter,
+    ::PowerFlowData{<:AbstractDCPowerFlow},
+    ::Int,
+    ::Int,
+) = nothing
+
+# VM and VA (degrees) of a bus record: the solved magnitude and angle after a solve, otherwise
+# the voltage setpoint (1.0 without one) and angle 0.
+function _bus_record_voltage(exporter::PSSEExporter, bus::PSY.ACBus)
+    number = PSY.get_number(bus)
+    magnitude = get(exporter.solved_magnitudes, number) do
+        something(PSY.get_voltage_setpoint(bus), 1.0)
+    end
+    return (magnitude, rad2deg(get(exporter.solved_angles, number, 0.0)))
 end
 
 # The export is one snapshot, and `update_system!` writes time step 1. The AREA INTERCHANGE
@@ -319,7 +394,7 @@ function _sync_scheduled_net_interchange!(sys::PSY.System, data::ACPowerFlowData
     for area in data.area_interchange.pristine_areas
         PSY.set_scheduled_net_interchange!(
             PSY.get_component(PSY.Area, sys, area.name),
-            area.pdes[1] * PSY.SU,
+            area.pdes[1] * u"SU",
         )
     end
     return
@@ -389,6 +464,10 @@ Update the `PSSEExporter` with new `data`.
   [`PowerSystems.System`](@extref) as the one with which the exporter was
     constructed, just with different values — this is the user's responsibility, we do not
     exhaustively verify it.
+
+The update drops the solved voltages that an earlier [`update_exporter!`](@ref) with
+`PowerFlowData` stored, so the bus records go back to the voltage setpoints (1.0 without one)
+and angle 0.
 """
 function update_exporter!(exporter::PSSEExporter, data::PSY.System)
     _validate_same_system(exporter, data) || throw(
@@ -397,6 +476,8 @@ function update_exporter!(exporter::PSSEExporter, data::PSY.System)
         ),
     )
     exporter.system = PSY.fast_deepcopy_system(data)
+    empty!(exporter.solved_angles)
+    empty!(exporter.solved_magnitudes)
     reset_caches(exporter)
     return
 end
@@ -761,8 +842,7 @@ function write_to_buffers!(
             md["zone_mapping"][PSY.get_name(PSY.get_load_zone(bus))]
         end
         OWNER = PSSE_DEFAULT
-        VM = PSY.get_magnitude(bus, u"CU")
-        VA = rad2deg(PSY.get_angle(bus))
+        (VM, VA) = _bus_record_voltage(exporter, bus)
         NVHI = PSY.get_voltage_limits(bus, u"CU").max
         NVLO = PSY.get_voltage_limits(bus, u"CU").min
         EVHI = PSSE_DEFAULT
@@ -1075,6 +1155,7 @@ end
 """Write the second record line (impedance data) for a 3-winding transformer."""
 function _write_3w_transformer_record2!(
     io::IO,
+    exporter::PSSEExporter,
     transformer::PSY.ThreeWindingTransformer,
 )
     # The pairwise fields are `nothing` for a transformer built from star-leg circuits; a
@@ -1088,9 +1169,7 @@ function _write_3w_transformer_record2!(
     R3_1 = _value_or_default(PSY.get_r_31(transformer, u"SU"), PSSE_DEFAULT)
     X3_1 = _value_or_default(PSY.get_x_31(transformer, u"SU"), PSSE_DEFAULT)
     SBAS3_1 = _value_or_default(PSY.get_base_power_31(transformer), PSSE_DEFAULT)
-    star_bus = PSY.get_star_bus(transformer)
-    VMSTAR = PSY.get_magnitude(star_bus, u"CU")
-    ANSTAR = rad2deg(PSY.get_angle(star_bus))
+    (VMSTAR, ANSTAR) = _bus_record_voltage(exporter, PSY.get_star_bus(transformer))
 
     @fastprintdelim_unroll(io, true, R1_2, X1_2, SBASE1_2, R2_3,
         X2_3, SBAS2_3, R3_1, X3_1, SBAS3_1, VMSTAR, ANSTAR
@@ -1255,7 +1334,7 @@ _psse_load_scale(::PSY.HydroPumpTurbine) = 0
 
 # The pump of a pump turbine is a constant power load. The turbine side is a generator record.
 _psse_get_load_data(exporter::PSSEExporter, pt::PSY.HydroPumpTurbine) = (
-    PSY.get_active_power_pump(pt, u"NU"),
+    PSY.get_active_power_pump_setpoint(pt, u"NU"),
     0.0,
     PSSE_DEFAULT,
     PSSE_DEFAULT,
@@ -1564,8 +1643,8 @@ function _make_gens_from_hvdc(
         available = PSY.get_available(hvdc_line) ? 1 : 0,
         status = PSY.OperationalStates.ONLINE,
         bus = bus,
-        active_power = active_power,
-        reactive_power = 0.0,
+        active_power_setpoint = active_power,
+        reactive_power_setpoint = 0.0,
         rating = rating,
         active_power_limits = active_power_limits,
         reactive_power_limits = reactive_power_limits,
@@ -1626,7 +1705,7 @@ function _update_gens_from_hvdc!(
             PSY.set_status!(gen, PSY.OperationalStates.OFFLINE)
         end
         gen.bus = bus
-        gen.active_power = PSY.get_active_power_flow(hvdc_line, u"SU")
+        gen.active_power_setpoint = PSY.get_active_power_setpoint(hvdc_line, u"SU")
         gen.rating = _hvdc_end_rating(hvdc_line, suffix)
         gen.active_power_limits = _hvdc_end_limits(hvdc_line, suffix)
         gen.reactive_power_limits = if suffix == "FR"
@@ -1680,7 +1759,7 @@ function _build_generator_list(exporter::PSSEExporter, md::OrderedDict{String, A
 
             gen_fr = _make_gens_from_hvdc(
                 hvdc_line, "FR", from_bus,
-                PSY.get_active_power_flow(hvdc_line, u"SU"),
+                PSY.get_active_power_setpoint(hvdc_line, u"SU"),
                 _hvdc_end_rating(hvdc_line, "FR"),
                 _hvdc_end_limits(hvdc_line, "FR"),
                 PSY.get_reactive_power_limits_from(hvdc_line, u"SU"),
@@ -1688,7 +1767,7 @@ function _build_generator_list(exporter::PSSEExporter, md::OrderedDict{String, A
             )
             gen_to = _make_gens_from_hvdc(
                 hvdc_line, "TO", to_bus,
-                PSY.get_active_power_flow(hvdc_line, u"SU"),
+                PSY.get_active_power_setpoint(hvdc_line, u"SU"),
                 _hvdc_end_rating(hvdc_line, "TO"),
                 _hvdc_end_limits(hvdc_line, "TO"),
                 PSY.get_reactive_power_limits_to(hvdc_line, u"SU"),
@@ -1805,7 +1884,8 @@ function write_to_buffers!(
         # Get common fields
         gen_bus = PSY.get_bus(generator)
         VS = _psse_voltage_setpoint(
-            PSY.get_voltage_setpoint(gen_bus), PSY.get_magnitude(gen_bus, u"CU"),
+            PSY.get_voltage_setpoint(gen_bus),
+            first(_bus_record_voltage(exporter, gen_bus)),
         )
         MBASE = PSY.get_base_power(generator, u"NU")
         STAT = 0
@@ -2391,7 +2471,7 @@ function write_to_buffers!(
                 STAT,
             )
             # Write record 2 (impedance data for 3W)
-            _write_3w_transformer_record2!(io, transformer)
+            _write_3w_transformer_record2!(io, exporter, transformer)
             # Collect and write winding records
             winding_data = _collect_3w_winding_data(exporter, transformer)
             _write_3w_winding_records!(io, exporter, winding_data)
@@ -2413,9 +2493,15 @@ BLOCKED."""
 function _psse_lcc_setvl(dcline::PSY.TwoTerminalLCCLine)
     mode = PSY.get_control_mode(dcline)
     if mode == PSY.LCCControlMode.POWER
-        return PSY.get_power_transfer_setpoint(dcline, u"NU")
+        return _required_setpoint(
+            PSY.get_power_transfer_setpoint(dcline, u"NU"), dcline, :power_transfer_setpoint,
+        )
     elseif mode == PSY.LCCControlMode.CURRENT
-        return 1000.0 * PSY.get_current_transfer_setpoint(dcline)
+        current = _required_setpoint(
+            PSY.get_current_transfer_setpoint(dcline), dcline,
+            :current_transfer_setpoint,
+        )
+        return 1000.0 * current
     end
     return 0.0
 end
@@ -2606,7 +2692,8 @@ end
 # scheduled active-power demand (NOT the droop reference voltage, which the record cannot hold).
 # The DC setpoint convention is positive == supplies the AC network at that bus: from
 # withdraws (negative), to supplies (positive). A DC-voltage setpoint is per unit of
-# `rated_dc_voltage` and scales back to kV; a DC-power setpoint reads in MW.
+# `rated_dc_voltage` and scales back to kV; a DC-power setpoint reads in MW. A terminal exported
+# as MW control without a `dc_power_setpoint` is an error: the System holds no MW order for it.
 # `rated_dc_voltage == 0` (unspecified) writes the DC-voltage setpoint through unchanged.
 function _vsc_export_dcset(
     vscline::PSY.TwoTerminalVSCLine,
@@ -2615,13 +2702,8 @@ function _vsc_export_dcset(
 )
     if side == :from
         dc_control = PSY.get_dc_control_from(vscline)
-        flow_sign = -1.0
     else
         dc_control = PSY.get_dc_control_to(vscline)
-        flow_sign = 1.0
-    end
-    if dc_control == PSY.VSCDCControlModes.DC_VOLTAGE_DROOP
-        return flow_sign * PSY.get_active_power_flow(vscline, u"SU") * base_power
     end
     if dc_control == PSY.VSCDCControlModes.DC_VOLTAGE
         dc_setpoint = _vsc_dc_voltage_setpoint(vscline, side)
@@ -2630,9 +2712,13 @@ function _vsc_export_dcset(
         return dc_setpoint * vdc_base
     end
     if side == :from
-        return PSY.get_dc_power_setpoint_from(vscline, u"NU")
+        return _required_setpoint(
+            PSY.get_dc_power_setpoint_from(vscline, u"NU"), vscline, :dc_power_setpoint_from,
+        )
     end
-    return PSY.get_dc_power_setpoint_to(vscline, u"NU")
+    return _required_setpoint(
+        PSY.get_dc_power_setpoint_to(vscline, u"NU"), vscline, :dc_power_setpoint_to,
+    )
 end
 
 function _vsc_dc_voltage_setpoint(vscline::PSY.TwoTerminalVSCLine, side::Symbol)
@@ -3119,7 +3205,7 @@ function write_to_buffers!(
         (md["facts_name_mapping"] = serialize_component_ids(facts_name_mapping))
 end
 
-# Total switched-shunt susceptance for BINIT: `solved_admittance` when the case was read in
+# Total switched-shunt susceptance for BINIT: `admittance_setting` when the case was read in
 # as solved, else the currently engaged blocks.
 _switched_shunt_binit(solved, engaged::Vector{Int}, y_increase::Vector{Complex{Float64}}) =
     imag(_switched_admittance(solved, engaged, y_increase))
@@ -3255,7 +3341,7 @@ function write_to_buffers!(
         RMIDNT = _psse_quote_string("")
         BINIT =
             _switched_shunt_binit(
-                PSY.get_solved_admittance(shunt),
+                PSY.get_admittance_setting(shunt),
                 PSY.get_number_engaged(shunt),
                 PSY.get_Y_increase(shunt),
             ) * base_power
@@ -3398,7 +3484,7 @@ function write_export(
     if !exporter.md_valid
         @debug "Serializing PSS/E export metadata to in-memory buffer"
         take!(exporter.md_buffer)
-        JSON3.pretty(exporter.md_buffer, md)
+        JSON.json(exporter.md_buffer, md; pretty = 4)
     end
     exporter.md_valid = true
 

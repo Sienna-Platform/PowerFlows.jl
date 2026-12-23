@@ -1,3 +1,10 @@
+# The PSY getter of the value that `_active_start` / `_reactive_start` read.
+_active_power_getter(::Type) = PSY.get_active_power_setpoint
+_active_power_getter(::Type{<:PSY.ElectricLoad}) = PSY.get_active_power
+_active_power_getter(::Type{PSY.InterconnectingConverter}) = PSY.get_dc_power_setpoint
+_reactive_power_getter(::Type) = PSY.get_reactive_power_setpoint
+_reactive_power_getter(::Type{<:PSY.ElectricLoad}) = PSY.get_reactive_power
+
 @testset "contributes active/reactive power" begin
     device_types = Type[PSY.StaticInjection]
     while !isempty(device_types)
@@ -14,12 +21,13 @@
                 elseif T == PSY.SynchronousCondenser
                     @test hasmethod(PSY.get_active_power_losses, Tuple{T})
                 else
-                    @test hasmethod(PSY.get_active_power, Tuple{T, IS.AbstractUnitSystem})
+                    @test hasmethod(
+                        _active_power_getter(T),
+                        Tuple{T, IS.AbstractUnitSystem},
+                    )
                 end
             end
-            # for FACTS, reactive_power_required is the equivalent of get_reactive_power,
-            # but it depends on control mode, and PSY isn't updated for those modes yet.
-            if PF.contributes_reactive_power(instance) && T != PSY.FACTSControlDevice
+            if PF.contributes_reactive_power(instance)
                 @test hasmethod(PF.reactive_power_contribution_type, Tuple{T})
                 if T == PSY.StandardLoad
                     @test hasmethod(
@@ -27,7 +35,10 @@
                         Tuple{T, IS.AbstractUnitSystem},
                     )
                 else
-                    @test hasmethod(PSY.get_reactive_power, Tuple{T, IS.AbstractUnitSystem})
+                    @test hasmethod(
+                        _reactive_power_getter(T),
+                        Tuple{T, IS.AbstractUnitSystem},
+                    )
                 end
             end
         end

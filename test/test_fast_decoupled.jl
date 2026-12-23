@@ -86,10 +86,10 @@ end
 # from `ACPowerFlowJacobian.Jv`), never against the B-matrix code itself (no tautology).
 function _lossless_flat_system()
     sys = PSY.System(100.0)
-    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
-    b4 = _add_simple_bus!(sys, 4, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0)
+    b4 = _add_simple_bus!(sys, 4, PSY.ACBusTypes.PQ, 230.0, 1.0)
     # Source / generation so the REF and PV buses are sane; loads on PQ.
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_thermal_standard!(sys, b2, 0.2, 0.0)
@@ -204,7 +204,7 @@ end
         );
         runchecks = false,
     )
-    pf = ACPowerFlow(; skip_redistribution = true, correct_bustypes = true)
+    pf = ACPowerFlow(; correct_bustypes = true)
     data = PowerFlowData(pf, system)
     Yb = ComplexF64.(Matrix(data.power_network_matrix.data))
     Yrec = Matrix(PF._restamp_ybus(PF._arc_params(data)))
@@ -218,9 +218,9 @@ end
 # ~1e6 susceptance into the restamp off-diagonal and B′/B″.
 function _resistive_near_zero_x_system()
     sys = PSY.System(100.0)
-    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
     _add_simple_load!(sys, b3, 15.0, 6.0)
@@ -264,9 +264,9 @@ end
 # every branch term is accounted for exactly.
 function _tapped_magnetizing_shunt_system()
     sys = PSY.System(100.0)
-    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
     _add_simple_load!(sys, b3, 15.0, 6.0)
@@ -340,9 +340,9 @@ end
 # `minimum_retained_impedance` before FD reads it.
 function _zero_impedance_transformer_system()
     sys = PSY.System(100.0)
-    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
     _add_simple_load!(sys, b3, 15.0, 6.0)
@@ -376,8 +376,7 @@ end
     )
         sys = _zero_impedance_transformer_system()
         pf_kwargs = (;
-            network_reductions = reductions, skip_redistribution = true,
-            correct_bustypes = true,
+            network_reductions = reductions, correct_bustypes = true,
         )
         nr = ACPowerFlow(; pf_kwargs...)
         data_nr = PowerFlowData(nr, sys)
@@ -404,9 +403,9 @@ end
 # merges it into a chain over that non-representable group.
 function _pst_line_parallel_degree_two_system()
     sys = PSY.System(100.0)
-    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230.0, 1.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b3, 10.0, 3.0)
     _add_simple_line!(sys, b1, b2, 0.01, 0.10, 0.0)
@@ -436,8 +435,7 @@ end
             reduce_reactive_power_injectors = false,
         )]
     pf_kwargs = (;
-        network_reductions = reductions, skip_redistribution = true,
-        correct_bustypes = true,
+        network_reductions = reductions, correct_bustypes = true,
     )
     nr = ACPowerFlow(; pf_kwargs...)
     data_nr = PowerFlowData(nr, sys)
@@ -558,9 +556,9 @@ end
 # stress: at 1.0 the system is comfortably solvable; large scales push it to FD failure.
 function _stressed_high_rx_system(; load_scale = 1.0)
     sys = PSY.System(100.0)
-    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230.0, 1.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 80.0 * load_scale, 40.0 * load_scale)
     _add_simple_load!(sys, b3, 60.0 * load_scale, 30.0 * load_scale)
@@ -689,9 +687,9 @@ end
 # If this FAILS it is a real phase-shifter bug — DO NOT patch it here; report it.
 function _phase_shifter_system()
     sys = PSY.System(100.0)
-    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
     _add_simple_load!(sys, b3, 15.0, 6.0)
@@ -991,6 +989,7 @@ end
                 handoff_solver = NewtonRaphsonACPowerFlow),
         )
         data = PowerFlowData(pf, sys)
+        @test isempty(PF.get_unscheduled_buses(data))
         result, fd_iters, _ = _fd_loop(
             Val(:decoupled), pf, data, 1;
             tol = 1e-9,
@@ -1098,11 +1097,10 @@ end
 
     # Sanity: the limit actually binds (PV→PQ switch really happens) — Bus8 reactive output
     # lands at (or below) its upper reactive limit in the NR reference solve.
-    solved_nr = deepcopy(_build_sys14_qlim())
-    @test solve_and_store_power_flow!(pf_nr, solved_nr)
-    @test get_reactive_power(get_component(ThermalStandard, solved_nr, "Bus8"), u"SU") <=
-          get_reactive_power_limits(
-        get_component(ThermalStandard, solved_nr, "Bus8"), u"SU").max + 1e-6
+    bus8 = get_component(ThermalStandard, sys_nr, "Bus8")
+    q_max8 = get_reactive_power_limits(bus8, u"SU").max
+    ix8 = PF.get_bus_lookup(data_nr)[get_number(get_bus(bus8))]
+    @test PF.get_bus_reactive_power_injections(data_nr)[ix8, 1] <= q_max8 + 1e-6
 
     for variant in (:decoupled, :fixed_jacobian)
         @testset "$variant" begin
@@ -1122,13 +1120,7 @@ end
                 atol = TIGHT_TOLERANCE, rtol = 0)
             @test isapprox(x_fd, x_nr; atol = TIGHT_TOLERANCE, rtol = 0)
 
-            # Reactive limit at Bus8 is respected in the FD store-back too.
-            solved_fd = deepcopy(_build_sys14_qlim())
-            @test solve_and_store_power_flow!(pf_fd, solved_fd)
-            @test get_reactive_power(
-                get_component(ThermalStandard, solved_fd, "Bus8"), u"SU") <=
-                  get_reactive_power_limits(
-                get_component(ThermalStandard, solved_fd, "Bus8"), u"SU").max + 1e-6
+            @test PF.get_bus_reactive_power_injections(data_fd)[ix8, 1] <= q_max8 + 1e-6
         end
     end
 end
@@ -1778,7 +1770,7 @@ end
 @testset "FastDecoupled degenerate islands (empty B′/B″)" begin
     @testset "lone REF bus (empty pvpq and pq)" begin
         sys = PSY.System(100.0)
-        b = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.05, 0.0)
+        b = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.05)
         _add_simple_source!(sys, b, 0.5, 0.1)
         _add_simple_source!(sys, b, -0.5, -0.1)
         pf = ACPowerFlow{PF.FastDecoupledACPowerFlow}(; correct_bustypes = true)
@@ -1786,8 +1778,8 @@ end
     end
     @testset "all-PV/REF, no PQ buses (empty pq, nonempty pvpq)" begin
         sys = PSY.System(100.0)
-        b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0, 0.0)
-        b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0, 0.0)
+        b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0)
+        b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PV, 230.0, 1.0)
         _add_simple_source!(sys, b1, 0.0, 0.0)
         _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
         _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)

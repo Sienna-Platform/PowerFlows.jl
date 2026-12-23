@@ -52,6 +52,8 @@
     @testset "Default maxIterations converges on 14-bus" begin
         sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
         data = PowerFlowData(ACPowerFlow{GradientDescentACPowerFlow}(), sys)
+        # From the flat start gradient descent needs more than the default iteration limit.
+        _start_at_published_ieee14!(data)
         @test solve_power_flow!(data)
         @test PF.DEFAULT_NR_MAX_ITER < data.iterations[1] < PF.DEFAULT_GD_MAX_ITER
     end

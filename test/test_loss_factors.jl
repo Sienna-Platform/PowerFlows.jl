@@ -91,7 +91,7 @@ function _summation_dc_loss_factors(sys, data)
     ptdf = data.power_network_matrix
     n_buses = length(get_components(PSY.ACBus, sys))
     injections = data.bus_active_power_injections .- data.bus_active_power_withdrawals
-    injections .+= data.bus_hvdc_net_power
+    injections .+= PF.get_bus_generic_hvdc_power(data) .+ PF.get_bus_lcc_vsc_power(data)
     loss_p = zeros(n_buses)
     for i in 1:n_buses
         loss_p[i] = sum(

@@ -203,37 +203,46 @@ end
 _regulated_voltage_target(device, bus::PSY.ACBus) =
     _bus_voltage_target(device, bus, PSY.get_voltage_setpoint(bus))
 
-# Voltage control regulates the to bus, or `regulated_bus`. The orientation field carries the
-# regulation side, so the bus number needs no sign. PSS/E measures a flow at the winding-1 (from)
-# bus, and `regulated_bus` does not apply.
-_regulated_bus_number(::Nothing, to_bus::Int) = to_bus
-_regulated_bus_number(bus::PSY.ACBus, ::Int) = PSY.get_number(bus)
+# Voltage control regulates `regulated_bus`. The orientation field carries the regulation side,
+# so the bus number needs no sign. PSS/E measures a flow at the winding-1 (from) bus, and
+# `regulated_bus` does not apply.
+_regulated_bus_number(bus::PSY.ACBus, ::String) = PSY.get_number(bus)
+function _regulated_bus_number(::Nothing, transformer::String)
+    throw(
+        ArgumentError(
+            "$transformer is voltage-controlled but has no regulated_bus. " *
+            "Set regulated_bus on the circuit.",
+        ),
+    )
+end
 function _controlled_bus(
-    ::BusVoltage, circuit::PSY.TransformerCircuit, from_bus::Int, to_bus::Int,
+    ::BusVoltage, circuit::PSY.TransformerCircuit, ::Int, transformer::String,
 )
-    return _regulated_bus_number(PSY.get_regulated_bus(circuit), to_bus)
+    return _regulated_bus_number(PSY.get_regulated_bus(circuit), transformer)
 end
 _controlled_bus(
     ::Union{ReactivePowerFlow, ActivePowerFlow},
-    ::PSY.TransformerCircuit, from_bus::Int, to_bus::Int,
+    ::PSY.TransformerCircuit, from_bus::Int, ::String,
 ) = from_bus
 
 """Control metadata for one regulating `PSY.TransformerCircuit`, of either arity.
 The actuator band is `tap_ratio_limits` (on the same basis as `PSY.get_tap`) or
 `phase_angle_limits` (radians). The target band is the VMI/VMA band of the regulated quantity.
 The device is held anywhere inside the target band and regulates toward its midpoint on an
-excursion — the same posture as a switched shunt's VSWLO/VSWHI."""
+excursion — the same posture as a switched shunt's VSWLO/VSWHI. `transformer` names the
+owning transformer and circuit in the error for a voltage-controlled circuit without
+`regulated_bus`."""
 function _circuit_metadata(
     ::Type{ControlledBranch{A, Q}},
     circuit::PSY.TransformerCircuit,
     label::String,
     from_bus::Int,
-    to_bus::Int,
+    transformer::String,
 ) where {A, Q}
     lims = _actuator_limits(A(), circuit, label)
     band = _target_band(Q(), circuit, label)
     return (
-        cbus = _controlled_bus(Q(), circuit, from_bus, to_bus),
+        cbus = _controlled_bus(Q(), circuit, from_bus, transformer),
         pmin = lims.min,
         pmax = lims.max,
         ntp = PSY.get_number_of_tap_positions(circuit),
@@ -261,7 +270,7 @@ _actuator_state(::TapRatio, adm) = (value = adm.tap, fixed = adm.shift)
 _actuator_state(::PhaseAngle, adm) = (value = adm.shift, fixed = adm.tap)
 
 # Susceptance model of a switched shunt. `SwitchedAdmittance` has no fixed base admittance:
-# total is `number_engaged .* Y_increase`, unless `solved_admittance` is set, in which case
+# total is `number_engaged .* Y_increase`, unless `admittance_setting` is set, in which case
 # that value is the effective admittance directly (PSS/E BINIT, a case read in as solved).
 _solved_flag(::Nothing) = false
 _solved_flag(::Float64) = true
@@ -297,7 +306,8 @@ sizes the returned set's per-ts shunt/FACTS state store (see `ControlledDeviceSe
 
 Per-device data problems (unresolvable buses, degenerate ranges, unsupported control
 modes) de-enroll the device with a `@warn` — the device stays at its current setting
-(a warn-and-lock posture) — and never abort construction."""
+(a warn-and-lock posture) — and do not abort construction. A device that lacks a field its
+control law requires (a band, or the `regulated_bus` of a voltage-controlled circuit) throws."""
 function build_controlled_device_set(
     sys,
     bus_lookup::Dict{Int, Int},
@@ -359,7 +369,7 @@ function build_controlled_device_set(
             PSY.get_voltage_limits(sa), "SwitchedAdmittance $name", :voltage_limits)
         vset = (lims.min + lims.max) / 2.0
         _validate_vset("ControlledSwitchedShunt", name, vset) || continue
-        solved = PSY.get_solved_admittance(sa)
+        solved = PSY.get_admittance_setting(sa)
         steps = PSY.get_number_of_steps(sa)
         y_increase = PSY.get_Y_increase(sa)
         dB = imag.(y_increase)
@@ -400,6 +410,10 @@ function build_controlled_device_set(
     return set
 end
 
+_transformer_type(branch::PSY.ACTransmission) = typeof(branch)
+_transformer_type(winding::PNM.ThreeWindingTransformerCircuit) =
+    typeof(PNM.get_transformer(winding))
+
 # Enroll one regulating circuit into its device group. Any data problem de-enrolls the circuit
 # with a `@warn`; it stays at its current setting.
 function _enroll_circuit!(
@@ -417,7 +431,8 @@ function _enroll_circuit!(
     arc = PSY.get_arc(circuit)
     fb = PSY.get_number(PSY.get_from(arc))
     tb = PSY.get_number(PSY.get_to(arc))
-    md = _circuit_metadata(T, circuit, "$label $name", fb, tb)
+    transformer = "$(nameof(_transformer_type(branch))) \"$device_name\" (circuit $circuit_index)"
+    md = _circuit_metadata(T, circuit, "$label $name", fb, transformer)
     fix = _resolve_bus_ix(bus_lookup, reverse_bus_search_map, fb)
     tix = _resolve_bus_ix(bus_lookup, reverse_bus_search_map, tb)
     cix = _resolve_bus_ix(bus_lookup, reverse_bus_search_map, md.cbus)
@@ -473,6 +488,7 @@ function _enroll_circuit!(
             start.value,   # current
             device_name,
             circuit_index,
+            _transformer_type(branch),
         ),
     )
     return

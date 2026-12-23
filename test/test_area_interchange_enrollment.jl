@@ -206,8 +206,6 @@ end
     closed_sw = PSY.DiscreteControlledACBranch(;
         name = "sw_closed",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = arc,
         r = 0.001,
         x = 0.01,
@@ -218,8 +216,6 @@ end
     open_sw = PSY.DiscreteControlledACBranch(;
         name = "sw_open",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = arc,
         r = 0.001,
         x = 0.01,
@@ -240,8 +236,6 @@ end
     sw = PSY.DiscreteControlledACBranch(;
         name = "sw_open_boundary",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = arc,
         r = 0.001,
         x = 0.01,
@@ -340,7 +334,7 @@ end
     data = PowerFlowData(pf, sys)
     ix = PF.get_bus_lookup(data)[2]
     @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
-    # A real PQ-demotion fixture needs an InterconnectingConverter/HybridSystem bus (see
+    # A real PQ-demotion fixture needs an InterconnectingConverter bus (see
     # test_area_interchange_types.jl's "(c)"); poke post-construction state directly instead
     # -- exactly the precondition the guard checks (pre-solve, before any Q-limit flip).
     data.bus_type[ix, 1] = PSY.ACBusTypes.PQ

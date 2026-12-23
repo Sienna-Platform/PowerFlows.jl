@@ -470,7 +470,6 @@ with the specified solver type.
     mismatch exceeds it, there is no converged earlier time step, and the start is flat or its
     residual is large. With `robust_power_flow`, it runs only when the DC start was not taken.
     Recommended for large systems solved from a flat start. Default is `false`.
-- `skip_redistribution::Bool`: Whether to skip slack redistribution. Default is `false`.
 - `network_reductions::Vector{PNM.NetworkReduction}`: Network reductions to apply.
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge
@@ -517,7 +516,6 @@ struct ACPolarPowerFlow{ACSolver <: ACPowerFlowSolverType} <: AbstractACPowerFlo
     }
     robust_power_flow::Bool
     ga_flat_start::Bool
-    skip_redistribution::Bool
     distribute_slack_proportional_to_headroom::Bool
     network_reductions::Vector{PNM.NetworkReduction}
     irreducible_components::IS.ComponentSelector
@@ -574,7 +572,6 @@ function ACPolarPowerFlow{ACSolver}(;
     enhanced_flat_start::Union{Nothing, Bool} = nothing,
     robust_power_flow::Bool = false,
     ga_flat_start::Bool = false,
-    skip_redistribution::Bool = false,
     distribute_slack_proportional_to_headroom::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
     irreducible_components::IS.ComponentSelector = PSY.make_selector(),
@@ -632,7 +629,6 @@ function ACPolarPowerFlow{ACSolver}(;
         generator_slack_participation_factors,
         robust_power_flow,
         ga_flat_start,
-        skip_redistribution,
         distribute_slack_proportional_to_headroom,
         network_reductions,
         irreducible_components,
@@ -734,7 +730,6 @@ polar state layout and have no rectangular equivalent.
 - `generator_slack_participation_factors`: Same semantics as
     [`ACPolarPowerFlow`](@ref). Default `nothing`.
 - `enhanced_flat_start::Bool`: Default `true`.
-- `skip_redistribution::Bool`: Default `false`.
 - `distribute_slack_proportional_to_headroom::Bool`: Default `false`.
 - `network_reductions::Vector{PNM.NetworkReduction}`: Default empty.
 - `irreducible_components::IS.ComponentSelector`: Components whose buses the radial, degree-two
@@ -765,7 +760,6 @@ struct ACRectangularPowerFlow{ACSolver <: ACPowerFlowSolverType} <:
         Vector{Dict{Tuple{DataType, String}, Float64}},
     }
     log_solver_diagnostics::Bool
-    skip_redistribution::Bool
     distribute_slack_proportional_to_headroom::Bool
     network_reductions::Vector{PNM.NetworkReduction}
     irreducible_components::IS.ComponentSelector
@@ -785,7 +779,6 @@ function ACRectangularPowerFlow{ACSolver}(;
     } = nothing,
     enhanced_flat_start::Union{Nothing, Bool} = nothing,
     log_solver_diagnostics::Bool = false,
-    skip_redistribution::Bool = false,
     distribute_slack_proportional_to_headroom::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
     irreducible_components::IS.ComponentSelector = PSY.make_selector(),
@@ -845,7 +838,6 @@ function ACRectangularPowerFlow{ACSolver}(;
         exporter,
         generator_slack_participation_factors,
         log_solver_diagnostics,
-        skip_redistribution,
         distribute_slack_proportional_to_headroom,
         network_reductions,
         irreducible_components,
@@ -888,7 +880,6 @@ polar state layout and have no mixed current-power equivalent.
 - `generator_slack_participation_factors`: Same semantics as
     [`ACPolarPowerFlow`](@ref). Default `nothing`.
 - `enhanced_flat_start::Bool`: Default `true`.
-- `skip_redistribution::Bool`: Default `false`.
 - `distribute_slack_proportional_to_headroom::Bool`: Default `false`.
 - `network_reductions::Vector{PNM.NetworkReduction}`: Default empty.
 - `irreducible_components::IS.ComponentSelector`: Components whose buses the radial, degree-two
@@ -919,7 +910,6 @@ struct ACMixedPowerFlow{ACSolver <: ACPowerFlowSolverType} <:
         Vector{Dict{Tuple{DataType, String}, Float64}},
     }
     log_solver_diagnostics::Bool
-    skip_redistribution::Bool
     distribute_slack_proportional_to_headroom::Bool
     network_reductions::Vector{PNM.NetworkReduction}
     irreducible_components::IS.ComponentSelector
@@ -939,7 +929,6 @@ function ACMixedPowerFlow{ACSolver}(;
     } = nothing,
     enhanced_flat_start::Union{Nothing, Bool} = nothing,
     log_solver_diagnostics::Bool = false,
-    skip_redistribution::Bool = false,
     distribute_slack_proportional_to_headroom::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
     irreducible_components::IS.ComponentSelector = PSY.make_selector(),
@@ -995,7 +984,6 @@ function ACMixedPowerFlow{ACSolver}(;
         exporter,
         generator_slack_participation_factors,
         log_solver_diagnostics,
-        skip_redistribution,
         distribute_slack_proportional_to_headroom,
         network_reductions,
         irreducible_components,
@@ -1073,7 +1061,6 @@ or section 4 of the [MATPOWER docs](https://matpower.org/docs/MATPOWER-manual-4.
     Default is `nothing`.
 - `distribute_slack_proportional_to_headroom::Bool`: Whether to distribute the slack proportional to
     generator headroom. Default is `false`.
-- `skip_redistribution::Bool`: Whether to skip slack redistribution. Default is `false`.
 """
 struct DCPowerFlow <: AbstractDCPowerFlow
     exporter::Union{Nothing, PowerFlowEvaluationModel}
@@ -1083,7 +1070,6 @@ struct DCPowerFlow <: AbstractDCPowerFlow
         Vector{Dict{Tuple{DataType, String}, Float64}},
     }
     distribute_slack_proportional_to_headroom::Bool
-    skip_redistribution::Bool
     network_reductions::Vector{PNM.NetworkReduction}
     irreducible_components::IS.ComponentSelector
     time_steps::Int
@@ -1100,7 +1086,6 @@ function DCPowerFlow(;
         Vector{Dict{Tuple{DataType, String}, Float64}},
     } = nothing,
     distribute_slack_proportional_to_headroom::Bool = false,
-    skip_redistribution::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
     irreducible_components::IS.ComponentSelector = PSY.make_selector(),
     time_steps::Int = 1,
@@ -1117,7 +1102,6 @@ function DCPowerFlow(;
         exporter,
         generator_slack_participation_factors,
         distribute_slack_proportional_to_headroom,
-        skip_redistribution,
         network_reductions,
         irreducible_components,
         time_steps,
@@ -1166,7 +1150,6 @@ for details.
     Default is `nothing`.
 - `distribute_slack_proportional_to_headroom::Bool`: Whether to distribute the slack proportional to
     generator headroom. Default is `false`.
-- `skip_redistribution::Bool`: Whether to skip slack redistribution. Default is `false`.
 """
 struct PTDFDCPowerFlow <: AbstractDCPowerFlow
     exporter::Union{Nothing, PowerFlowEvaluationModel}
@@ -1177,7 +1160,6 @@ struct PTDFDCPowerFlow <: AbstractDCPowerFlow
         Vector{Dict{Tuple{DataType, String}, Float64}},
     }
     distribute_slack_proportional_to_headroom::Bool
-    skip_redistribution::Bool
     network_reductions::Vector{PNM.NetworkReduction}
     irreducible_components::IS.ComponentSelector
     time_steps::Int
@@ -1194,7 +1176,6 @@ function PTDFDCPowerFlow(;
         Vector{Dict{Tuple{DataType, String}, Float64}},
     } = nothing,
     distribute_slack_proportional_to_headroom::Bool = false,
-    skip_redistribution::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
     irreducible_components::IS.ComponentSelector = PSY.make_selector(),
     time_steps::Int = 1,
@@ -1211,7 +1192,6 @@ function PTDFDCPowerFlow(;
         calculate_loss_factors,
         generator_slack_participation_factors,
         distribute_slack_proportional_to_headroom,
-        skip_redistribution,
         network_reductions,
         irreducible_components,
         time_steps,
@@ -1257,7 +1237,6 @@ where creating and storing the full PTDF matrix would be infeasible or slow. See
     Default is `nothing`.
 - `distribute_slack_proportional_to_headroom::Bool`: Whether to distribute the slack proportional to
     generator headroom. Default is `false`.
-- `skip_redistribution::Bool`: Whether to skip slack redistribution. Default is `false`.
 - `n_threads::Int`: Number of workers a caller that parallelizes over this model (e.g. a
     contingency analysis) may use. PowerFlows' own vPTDF solve does not read it. Must be
     `>= 1`. Default is `1`.
@@ -1276,7 +1255,6 @@ struct vPTDFDCPowerFlow <: AbstractDCPowerFlow
         Vector{Dict{Tuple{DataType, String}, Float64}},
     }
     distribute_slack_proportional_to_headroom::Bool
-    skip_redistribution::Bool
     network_reductions::Vector{PNM.NetworkReduction}
     irreducible_components::IS.ComponentSelector
     time_steps::Int
@@ -1295,7 +1273,6 @@ function vPTDFDCPowerFlow(;
         Vector{Dict{Tuple{DataType, String}, Float64}},
     } = nothing,
     distribute_slack_proportional_to_headroom::Bool = false,
-    skip_redistribution::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
     irreducible_components::IS.ComponentSelector = PSY.make_selector(),
     time_steps::Int = 1,
@@ -1324,7 +1301,6 @@ function vPTDFDCPowerFlow(;
         calculate_loss_factors,
         generator_slack_participation_factors,
         distribute_slack_proportional_to_headroom,
-        skip_redistribution,
         network_reductions,
         irreducible_components,
         time_steps,

@@ -50,7 +50,7 @@ function modify_rts_system!(sys::System)
         bus_injectors,
     )
 
-    # For PV bus, active and voltage are fixed; update reactive and angle
+    # For PV bus, active and voltage are fixed; update reactive
     pv_bus = get_bus(sys, 202)  # "Bacon"
     @assert get_bustype(pv_bus) == ACBusTypes.PV
     PF._reactive_power_redistribution_pv(
@@ -60,14 +60,17 @@ function modify_rts_system!(sys::System)
         PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
         bus_injectors,
     )
-    set_angle!(pv_bus, -0.13778)
-
-    # For PQ bus, active and reactive are fixed; update voltage and angle
-    pq_bus = get_bus(sys, 117)  # "Aston"
-    @assert get_bustype(pq_bus) == ACBusTypes.PQ
-    set_magnitude!(pq_bus, 0.84783 * u"CU")
-    set_angle!(pq_bus, 0.14956)
 end
+
+"""Active power input of a device in system base: the load value for loads, else the start
+value (the setpoint, or 0.0 when it is null)."""
+_input_active_power(load::PSY.ElectricLoad) = PSY.get_active_power(load, u"SU")
+_input_active_power(d::PSY.StaticInjection) = PF._active_start(d)
+
+"""Reactive power input of a device in system base: the load value for loads, else the start
+value (the setpoint, or 0.0 when it is null)."""
+_input_reactive_power(load::PSY.ElectricLoad) = PSY.get_reactive_power(load, u"SU")
+_input_reactive_power(d::PSY.StaticInjection) = PF._reactive_start(d)
 
 "Make the same changes to the PowerFlowData that modify_rts_system! makes to the System"
 function modify_rts_power_flow!(data::PowerFlowData)
@@ -76,14 +79,8 @@ function modify_rts_power_flow!(data::PowerFlowData)
     data.bus_active_power_injections[bus_lookup[113]] = 2.4375
     data.bus_reactive_power_injections[bus_lookup[113]] = 0.1875
 
-    # For PV bus, active and voltage are fixed; update reactive and angle
+    # For PV bus, active and voltage are fixed; update reactive
     data.bus_reactive_power_injections[bus_lookup[202]] = 0.37267
-    data.bus_angles[bus_lookup[202]] = -0.13778
-
-    # For PQ bus, active and reactive are fixed; update voltage and angle
-    data.bus_magnitude[bus_lookup[117]] = 0.84783
-    data.bus_voltage_setpoint[bus_lookup[117]] = 0.84783
-    data.bus_angles[bus_lookup[117]] = 0.14956
 end
 
 function _system_generation_power(
@@ -94,7 +91,8 @@ function _system_generation_power(
     generators = collect(get_components(Union{Generator, Source}, sys))
     gen_power = zeros(Float64, length(generators))
     bus_power .= [
-        isempty(g) ? 0 : sum([get_active_power(gg, u"NU") for gg in g]) for g in [
+        isempty(g) ? 0 : sum([get_active_power_setpoint(gg, u"NU") for gg in g]) for
+        g in [
             get_components(
                 x -> get_number(get_bus(x)) == i,
                 Union{Generator, Source},
@@ -103,18 +101,8 @@ function _system_generation_power(
             for i in bus_numbers
         ]
     ]
-    gen_power .= get_active_power.(generators, (u"NU",))
+    gen_power .= get_active_power_setpoint.(generators, (u"NU",))
     return bus_power, gen_power
-end
-
-function _reset_gen_power!(
-    sys::System,
-    original_gen_power::Vector{Float64},
-)
-    for (g, og) in
-        zip(get_components(Union{Generator, Source}, sys), original_gen_power)
-        set_active_power!(g, og * u"MW")
-    end
 end
 
 function _check_distributed_slack_consistency(
@@ -165,17 +153,6 @@ function _check_ds_pf(
         original_bus_power,
     )
 
-    solve_and_store_power_flow!(pf, sys)
-    p_solve, _ = _system_generation_power(sys, bus_numbers)
-
-    @test isapprox(p_solve, res["bus_results"][:, :P_gen]; atol = 1e-6, rtol = 0)
-
-    _reset_gen_power!(sys, original_gen_power)
-    # to make sure the reset function is working properly:
-    p_bus_reset, p_gen_reset = _system_generation_power(sys, bus_numbers)
-    @test original_bus_power == p_bus_reset
-    @test original_gen_power == p_gen_reset
-
     @test data.bus_slack_participation_factors[:, 1] == bus_slack_participation_factors
     solve_power_flow!(data)
     # now check the slack power distribution logic
@@ -209,6 +186,51 @@ function _check_name(sys::System, name::String, component_type::DataType)
     return name
 end
 
+"""A copy of the c_sys14 test system, which a test may change."""
+_c_sys14() =
+    deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
+
+# The published IEEE 14-bus solution: bus number => (|V| in pu, angle in degrees).
+const IEEE14_PUBLISHED_VOLTAGES = Dict(
+    1 => (1.060, 0.0),
+    2 => (1.045, -4.98),
+    3 => (1.010, -12.72),
+    4 => (1.019, -10.33),
+    5 => (1.020, -8.78),
+    6 => (1.070, -14.22),
+    7 => (1.062, -13.37),
+    8 => (1.090, -13.36),
+    9 => (1.056, -14.94),
+    10 => (1.051, -15.10),
+    11 => (1.057, -14.79),
+    12 => (1.055, -15.07),
+    13 => (1.050, -15.16),
+    14 => (1.036, -16.04),
+)
+
+"""
+Start `data`, built from c_sys14, at the published IEEE 14-bus solution in every time step:
+every bus angle and the magnitude of every PQ bus. The PV and REF magnitudes are the voltage
+setpoints of the build, which equal the published ones.
+"""
+function _start_at_published_ieee14!(data::PowerFlowData)
+    lookup = PF.get_bus_lookup(data)
+    bus_type = PF.get_bus_type(data)
+    for (bus, (magnitude, angle)) in IEEE14_PUBLISHED_VOLTAGES
+        row = lookup[bus]
+        PF.get_bus_angles(data)[row, :] .= deg2rad(angle)
+        if bus_type[row, 1] == ACBusTypes.PQ
+            PF.get_bus_magnitude(data)[row, :] .= magnitude
+        end
+    end
+    return data
+end
+
+"""The row of `data` that holds bus number `bus_number`, or the bus named `bus_name` in `sys`."""
+_row(data::PowerFlowData, bus_number::Int) = PF.get_bus_lookup(data)[bus_number]
+_row(data::PowerFlowData, sys::System, bus_name::String) =
+    _row(data, get_number(get_component(ACBus, sys, bus_name)))
+
 """An `ACBus` that no system holds, for a regulated bus that the network does not contain."""
 function _make_detached_bus(number::Int)
     return ACBus(; input_basis = u"CU",
@@ -216,15 +238,14 @@ function _make_detached_bus(number::Int)
         name = "detached_bus_$number",
         available = true,
         bustype = ACBusTypes.PQ,
-        angle = 0.0,
-        magnitude = 1.0,
+        voltage_setpoint = 1.0,
         voltage_limits = (min = 0.0, max = 2.0),
         base_voltage = 230.0,
     )
 end
 
 """
-    _add_simple_bus!(sys::System, number::Int, bus_type::ACBusTypes.Value, base_voltage::Number, voltage_magnitude::Float64=1.0, voltage_angle::Float64=0.0)
+    _add_simple_bus!(sys::System, number::Int, bus_type::ACBusTypes.Value, base_voltage::Number, voltage_magnitude::Float64=1.0)
     Simplified function to create and add a bus to the system with the given parameters.
 """
 function _add_simple_bus!(
@@ -233,15 +254,13 @@ function _add_simple_bus!(
     bus_type::ACBusTypes.Value,
     base_voltage::Number,
     voltage_magnitude::Float64 = 1.0,
-    voltage_angle::Float64 = 0.0,
 )
     bus = ACBus(; input_basis = u"CU",
         number = number,
         name = _check_name(sys, "bus_$number", ACBus),
         available = true,
         bustype = bus_type,
-        angle = voltage_angle,
-        magnitude = voltage_magnitude,
+        voltage_setpoint = voltage_magnitude,
         voltage_limits = (min = 0.0, max = 2.0),
         base_voltage = Float64(base_voltage),
     )
@@ -288,8 +307,8 @@ function _add_simple_source!(
         name = _check_name(sys, "source_$(get_number(bus))", Source),
         available = true,
         bus = bus,
-        active_power = Float64(active_power),
-        reactive_power = Float64(reactive_power),
+        active_power_setpoint = Float64(active_power),
+        reactive_power_setpoint = Float64(reactive_power),
         R_th = 1e-5,
         X_th = 1e-5, input_basis = u"CU",
     )
@@ -298,25 +317,29 @@ function _add_simple_source!(
 end
 
 """
-    _add_simple_thermal_standard!(sys::System, bus::ACBus, active_power::Number=0.0, reactive_power::Number=0.0)
+    _add_simple_thermal_standard!(sys::System, bus::ACBus, active_power, reactive_power; name, p_max = 1.0, reactive_power_limits = (min = -1.0, max = 1.0))
     Simplified function to create and add a thermal standard generator to the system with the given parameters.
+    A setpoint of `nothing` is a null setpoint.
 """
 function _add_simple_thermal_standard!(
     sys::System,
     bus::ACBus,
-    active_power::Number,
-    reactive_power::Number,
+    active_power::Union{Nothing, Float64},
+    reactive_power::Union{Nothing, Float64};
+    name::String = _check_name(sys, "thermal_standard_$(get_number(bus))", ThermalStandard),
+    p_max::Float64 = 1.0,
+    reactive_power_limits = (min = -1.0, max = 1.0),
 )
     gen = ThermalStandard(;
-        name = _check_name(sys, "thermal_standard_$(get_number(bus))", ThermalStandard),
+        name = name,
         available = true,
         status = OperationalStates.ONLINE,
         bus = bus,
-        active_power = Float64(active_power),
-        reactive_power = Float64(reactive_power),
+        active_power_setpoint = active_power,
+        reactive_power_setpoint = reactive_power,
         rating = 1.0,
-        active_power_limits = (min = 0, max = 1),
-        reactive_power_limits = (min = -1, max = 1),
+        active_power_limits = (min = 0.0, max = p_max),
+        reactive_power_limits = reactive_power_limits,
         ramp_limits = nothing,
         operation_cost = ThermalGenerationCost(nothing),
         base_power = 100.0,
@@ -329,6 +352,120 @@ function _add_simple_thermal_standard!(
     )
     add_component!(sys, gen)
     return gen
+end
+
+"""
+    _add_simple_condenser!(sys::System, bus::ACBus, reactive_power::Float64; reactive_power_limits = (min = -0.5, max = 0.5))
+    Simplified function to create and add a synchronous condenser to the system with the given parameters.
+"""
+function _add_simple_condenser!(
+    sys::System,
+    bus::ACBus,
+    reactive_power::Float64;
+    reactive_power_limits = (min = -0.5, max = 0.5),
+)
+    condenser = SynchronousCondenser(;
+        name = _check_name(sys, "condenser_$(get_number(bus))", SynchronousCondenser),
+        available = true,
+        bus = bus,
+        reactive_power_setpoint = reactive_power,
+        rating = 1.0,
+        reactive_power_limits = reactive_power_limits,
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    add_component!(sys, condenser)
+    return condenser
+end
+
+"""
+    _add_simple_renewable_non_dispatch!(sys::System, bus::ACBus, active_power, reactive_power)
+    Simplified function to create and add a RenewableNonDispatch to the system with the given parameters.
+    A setpoint of `nothing` is a null setpoint.
+"""
+function _add_simple_renewable_non_dispatch!(
+    sys::System,
+    bus::ACBus,
+    active_power::Union{Nothing, Float64},
+    reactive_power::Union{Nothing, Float64},
+)
+    renewable = RenewableNonDispatch(;
+        name = _check_name(sys, "re_$(get_number(bus))", RenewableNonDispatch),
+        available = true,
+        bus = bus,
+        active_power_setpoint = active_power,
+        reactive_power_setpoint = reactive_power,
+        rating = 1.0,
+        prime_mover_type = PrimeMovers.WT,
+        power_factor_setpoint = 1.0,
+        base_power = 100.0,
+        input_basis = u"CU",
+    )
+    add_component!(sys, renewable)
+    return renewable
+end
+
+"""Fix the reactive power of `gen` at `q`: both reactive power limits and the setpoint."""
+function _fix_reactive_power!(gen::StaticInjection, q::Float64)
+    set_reactive_power_limits!(gen, (min = q * u"SU", max = q * u"SU"))
+    set_reactive_power_setpoint!(gen, q * u"SU")
+    return gen
+end
+
+"""The message of the `ArgumentError` that `f` throws, or "" when it throws none."""
+function _argument_error_message(f::Function)
+    try
+        f()
+    catch e
+        e isa ArgumentError || rethrow()
+        return sprint(showerror, e)
+    end
+    return ""
+end
+
+"""The active power that row `row` of `data` generates at time step `t` for its solved
+voltages: its injection into the network by the Ybus, plus its withdrawals."""
+function _generation_from_voltages(data::PowerFlowData, row::Int, t::Int)
+    V = PF.get_bus_magnitude(data)[:, t] .* cis.(PF.get_bus_angles(data)[:, t])
+    Y = ComplexF64.(PNM.get_data(PF.get_power_network_matrix(data)))
+    return real(V[row] * conj((Y * V)[row])) +
+           PF.get_bus_active_power_total_withdrawals(data, row, t)
+end
+
+"""The degree-two network reduction that keeps the buses of reactive power injectors."""
+_degree_two() = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
+    reduce_reactive_power_injectors = false,
+)]
+
+"""Power flow data of `pf` on `sys` whose second time step has 10% more withdrawal."""
+function _two_step_data(pf, sys::System)
+    data = PowerFlowData(pf, sys)
+    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.1
+    PF.get_bus_reactive_power_withdrawals(data)[:, 2] .*= 1.1
+    return data
+end
+
+"""`_two_step_data`, solved."""
+function _solved_two_step_data(pf, sys::System)
+    data = _two_step_data(pf, sys)
+    solve_power_flow!(data)
+    @test all(PF.get_converged(data))
+    return data
+end
+
+"""Power flow data of `pf` on `sys` whose last time step has ten times the withdrawal, so that
+its AC solve fails and logs the failure."""
+function _divergent_step_data(pf, sys::System)
+    data = PowerFlowData(pf, sys)
+    PF.get_bus_active_power_withdrawals(data)[:, end] .*= 10.0
+    PF.get_bus_reactive_power_withdrawals(data)[:, end] .*= 10.0
+    @test_logs(
+        (:error, r"did not converge in"),
+        match_mode = :any,
+        min_level = Logging.Error,
+        solve_power_flow!(data)
+    )
+    return data
 end
 
 """
@@ -346,8 +483,6 @@ function _add_simple_line!(
     line = Line(;
         name = _check_name(sys, "line_$(get_number(bus1))_$(get_number(bus2))", Line),
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = Arc(; from = bus1, to = bus2),
         r = r,
         x = x,
@@ -454,14 +589,12 @@ function _add_simple_vsc!(
         ),
         available = true,
         arc = Arc(bus1, bus2),
-        active_power_flow = active_power_flow,
         rating = 1.0,
         g = 0.0,
-        dc_current = 0.0,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_from = PSY.VSCDCControlModes.DC_POWER,
         ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
-        dc_power_setpoint_from = 0.0,
+        dc_power_setpoint_from = -active_power_flow,
         power_factor_setpoint_from = 1.0,
         converter_loss_from = LossCurve(LinearCurve(loss_coefficient), NaturalUnit()),
         max_dc_current_from = 1.0,
@@ -469,7 +602,7 @@ function _add_simple_vsc!(
         reactive_power_limits_from = (min = -1.0, max = 1.0),
         power_factor_weighting_fraction_from = 0.0,
         voltage_limits_from = (min = 0.9, max = 1.1),
-        reactive_power_to = 0.0,
+        reactive_power_setpoint_to = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         dc_power_setpoint_to = 0.0,
@@ -499,7 +632,6 @@ function _add_simple_lcc!(
         name = "LCC",
         available = true,
         arc = Arc(bus1, bus2),
-        active_power_flow = 0.0,
         r = r * 800.0^2 / base_mva,
         control_mode = PSY.LCCControlMode.POWER,
         power_transfer_setpoint = 0.5,  # 50 MW
@@ -522,13 +654,11 @@ function _add_simple_lcc!(
         rectifier_tap_setting = 1.0,
         rectifier_tap_limits = (min = 0.5, max = 1.5),
         rectifier_tap_step = 0.05,
-        rectifier_delay_angle = 0.01,
         rectifier_capacitor_reactance = 0.0,
         inverter_transformer_ratio = 1.0,
         inverter_tap_setting = 1.0,
         inverter_tap_limits = (min = 0.5, max = 1.5),
         inverter_tap_step = 0.05,
-        inverter_extinction_angle = deg2rad(17),
         inverter_capacitor_reactance = 0.0,
         rating = 1.0,
         reactive_power_limits_from = (min = 0.0, max = 0.0),
@@ -571,9 +701,9 @@ end
 `SwitchedAdmittance` for testing `build_controlled_device_set`."""
 function _make_tap_shunt_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 0.1, 0.05)
     _add_simple_load!(sys, b3, 0.1, 0.05)
@@ -591,6 +721,7 @@ function _make_tap_shunt_system()
             rating = 1.0,
             base_power = 100.0,
             control_objective = PSY.TransformerControlObjective.VOLTAGE,
+            regulated_bus = b2,
             tap_ratio_limits = (min = 0.9, max = 1.1),
             controlled_voltage_limits = (min = 1.0, max = 1.0), input_basis = u"CU",
         ), input_basis = u"CU",
@@ -626,9 +757,9 @@ vset deadband before snapping.  Integration tests on this fixture assert both
 convergence AND tight voltage proximity (within one discrete tap spacing)."""
 function _make_solvable_tap_shunt_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     # Significant load so the base case converges with a non-trivial solution.
     load2 = PowerLoad(;
@@ -667,6 +798,7 @@ function _make_solvable_tap_shunt_system()
             rating = 1.0,
             base_power = 100.0,
             control_objective = PSY.TransformerControlObjective.VOLTAGE,
+            regulated_bus = b2,
             tap_ratio_limits = (min = 0.9, max = 1.1),
             controlled_voltage_limits = (min = 1.0, max = 1.0), input_basis = u"CU",
         ), input_basis = u"CU",
@@ -699,9 +831,9 @@ function _make_flow_tap_system(;
     circuit_base_power = 100.0,
 )
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_mp_load!(sys, b2, 0.5, 0.25)
     _add_mp_load!(sys, b3, 0.05, 0.025)
@@ -742,9 +874,9 @@ function _make_phase_shifter_system(;
     circuit_base_power = 100.0,
 )
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_mp_load!(sys, b2, 0.6, 0.1)
     _add_mp_load!(sys, b3, 0.2, 0.05)
@@ -783,8 +915,8 @@ function _make_svc_system(;
     reactive_load::Float64 = 0.4,
 )
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_line!(sys, b1, b2, 0.01, 0.10, 0.0)
     load2 = PowerLoad(;
@@ -804,7 +936,7 @@ function _make_svc_system(;
         available = true,
         bus = b2,
         control_mode = control_mode,
-        reactive_power_required = 100.0, input_basis = u"CU",
+        input_basis = u"CU",
     )
     # `max_shunt_current` is stored in device base; the constructor kwarg takes a raw CU
     # value, so set it through the units-aware setter to honor the caller's MVA input.
@@ -859,8 +991,8 @@ PQ bus, for multiperiod discrete-control tests. The base-case load pulls bus 2 b
 `shunt_Y` sets the shunt's FIXED susceptance (nonzero = a constant-Z "b0" baseline)."""
 function _make_multiperiod_shunt_system(; shunt_Y = 0.0 + 0.0im)
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_line!(sys, b1, b2, 0.01, 0.10, 0.0)
     _add_mp_load!(sys, b2, 0.2, 0.3)
@@ -945,9 +1077,9 @@ CONTINUOUS_VOLTAGE `SwitchedAdmittance` regulating the PQ bus. Exercises
 multiperiod solve."""
 function _make_multiperiod_qlimit_shunt_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     gen = _add_simple_thermal_standard!(sys, b2, 0.1, 0.0)
     set_reactive_power_limits!(gen, (min = -0.02 * u"SU", max = 0.02 * u"SU"))
@@ -978,8 +1110,8 @@ pulls bus 2 below `voltage_setpoint = 1.0` and `_set_multiperiod_facts_loads!` t
 scales it per time step so the SVC settles at a DIFFERENT susceptance at each step."""
 function _make_multiperiod_facts_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_line!(sys, b1, b2, 0.01, 0.10, 0.0)
     _add_mp_load!(sys, b2, 0.2, 0.3)
@@ -990,7 +1122,7 @@ function _make_multiperiod_facts_system()
         bus = b2,
         control_mode = PSY.FACTSOperationModes.NML,
         shunt_control_type = PSY.FACTSShuntControlType.SVC,
-        reactive_power_required = 100.0, input_basis = u"CU",
+        input_basis = u"CU",
     )
     # `max_shunt_current` is stored in device base; the constructor kwarg takes a raw CU
     # value, so set it through the units-aware setter to honor the MVA input.
@@ -1012,8 +1144,8 @@ the tap has full authority over bus 2; the explicit control fields (`tap_limits`
 scaling drives the required tap to a DIFFERENT discrete position at each time step."""
 function _make_multiperiod_tap_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_mp_load!(sys, b2, 0.5, 0.25)
     tap_arc = Arc(; from = b1, to = b2)
@@ -1060,11 +1192,11 @@ end
 not the parser's zeroed-status BINIT marker) at a weak PQ bus, tuned so the controlled solve
 snaps the shunt to a NONZERO, non-saturated block count (`block_n = [3]` of 4 available steps)
 while landing inside the [vswlo, vswhi] deadband — exercising the PRIMARY (realizable) branch
-of `write_device_settings!`, not the never-snapped or unrealizable fallback."""
+of `PowerFlows.write_device_settings!`, not the never-snapped or unrealizable fallback."""
 function _make_shunt_snap_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_line!(sys, b1, b2, 0.01, 0.10, 0.0)
     load2 = PowerLoad(;
@@ -1098,9 +1230,9 @@ bus `voltage_setpoint`) — no `ext` scrape — to exercise the post-#1684 build
 remotely regulates b3."""
 function _make_field_controlled_tap_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_line!(sys, b2, b3, 1e-2, 1e-2, 0.0)
     tx = TwoWindingTransformer(;
@@ -1153,7 +1285,7 @@ function _add_facts_shunt!(
         available = true,
         bus = b,
         control_mode = PSY.FACTSOperationModes.NML,
-        reactive_power_required = 100.0, input_basis = u"CU",
+        input_basis = u"CU",
     )
     # `max_shunt_current` is stored in device base; the constructor kwarg takes a raw CU
     # value, so set it through the units-aware setter to honor the caller's MVA input.
@@ -1204,10 +1336,10 @@ Bus 2 is both the FROM bus of the tap and the controlled bus (set via `regulated
 The tap has real authority over bus 2 voltage through the impedance seen by bus 2."""
 function _make_primary_controlled_tap_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 0.3, 0.15)
     _add_simple_load!(sys, b3, 0.1, 0.05)
@@ -1239,9 +1371,9 @@ end
 
 function simple_lcc_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1)
     _add_simple_load!(sys, b2, 10, 5)
     _add_simple_load!(sys, b3, 60, 20)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
@@ -1391,6 +1523,7 @@ function _add_control_tap!(sys, from_bus, to_bus; name = "tap_ctrl")
             rating = 1.0,
             base_power = 100.0,
             control_objective = PSY.TransformerControlObjective.VOLTAGE,
+            regulated_bus = to_bus,
             tap_ratio_limits = (min = 0.9, max = 1.1),
             controlled_voltage_limits = (min = 1.0, max = 1.0), input_basis = u"CU",
         ), input_basis = u"CU",
@@ -1433,7 +1566,6 @@ function _build_vsc_pq_system(;
     vdc = 1.05,
     q_set_from = 0.05,
     name = "vsc_i1",
-    active_power_flow = p_set,
     set_system_base = false,
     ac_voltage_setpoint_from = nothing,
     ac_voltage_setpoint_to = nothing,
@@ -1458,7 +1590,6 @@ function _build_vsc_pq_system(;
         name = name,
         available = true,
         arc = arc,
-        active_power_flow = active_power_flow,
         rating = 2.0,
         g = g,
         # from: DC-voltage control (slack), reactive setpoint
@@ -1467,13 +1598,13 @@ function _build_vsc_pq_system(;
         power_factor_setpoint_from = 1.0,
         dc_voltage_setpoint_from = vdc,
         rated_dc_voltage = rated_dc_voltage,
-        reactive_power_from = q_set_from,
+        reactive_power_setpoint_from = q_set_from,
         # to: power control (P, Q)
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         power_factor_setpoint_to = 1.0,
         dc_power_setpoint_to = p_set,
-        reactive_power_to = q_set,
+        reactive_power_setpoint_to = q_set,
         vsc_kwargs..., input_basis = u"CU",
     )
     PSY.add_component!(sys, vsc)
@@ -1481,15 +1612,22 @@ function _build_vsc_pq_system(;
 end
 
 # 3-terminal MTDC on c_sys14: DCBus nodes + InterconnectingConverter (AC↔DC) + TModelHVDCLine DC
-# branches. ic1 = DC-voltage slack (1.05), ic2/ic3 = power orders; all ICs start with
-# `active_power = 0.0`.
+# branches. ic1 = DC-voltage slack (1.05), ic2/ic3 = power orders.
 # The setpoint keyword an `InterconnectingConverter`'s DC control mode holds: the DC power order
-# for `DC_POWER`, else the DC voltage target, stored in kV, from a per-unit `setpoint`.
-function _ic_dc_setpoint_kwargs(dc_control, setpoint::Float64, dc_bus::PSY.DCBus)
+# for `DC_POWER`. A DC-voltage converter takes its target from its DC bus `voltage_setpoint`.
+function _ic_dc_setpoint_kwargs(dc_control, setpoint::Float64)
     if dc_control == PSY.VSCDCControlModes.DC_POWER
         return (dc_power_setpoint = setpoint,)
     end
-    return (dc_voltage_setpoint = setpoint * PSY.get_base_voltage(dc_bus),)
+    return NamedTuple()
+end
+
+# The DC bus voltage target in per unit: the setpoint of a DC-voltage converter, else 1.0.
+function _ic_dc_bus_voltage(dc_control, setpoint::Float64)
+    if dc_control == PSY.VSCDCControlModes.DC_VOLTAGE
+        return setpoint
+    end
+    return 1.0
 end
 
 function _build_mtdc_system()
@@ -1505,41 +1643,43 @@ function _build_mtdc_system()
         by = PSY.get_number,
     )
     ac = pq[1:3]
+    configs = (
+        (dc_control = PSY.VSCDCControlModes.DC_VOLTAGE, dc_setpoint = 1.05),
+        (dc_control = PSY.VSCDCControlModes.DC_POWER, dc_setpoint = 0.30),
+        (dc_control = PSY.VSCDCControlModes.DC_POWER, dc_setpoint = 0.20),
+    )
     dcbuses = PSY.DCBus[]
     for k in 1:3
         dcb = PSY.DCBus(; input_basis = u"CU",
             number = 100 + k,
             name = "dc$k",
             available = true,
-            magnitude = 1.0,
+            voltage_setpoint = _ic_dc_bus_voltage(
+                configs[k].dc_control,
+                configs[k].dc_setpoint,
+            ),
             voltage_limits = (min = 0.8, max = 1.2),
             base_voltage = 230.0,
         )
         PSY.add_component!(sys, dcb)
         push!(dcbuses, dcb)
     end
-    configs = (
-        (dc_control = PSY.VSCDCControlModes.DC_VOLTAGE, dc_setpoint = 1.05),
-        (dc_control = PSY.VSCDCControlModes.DC_POWER, dc_setpoint = 0.30),
-        (dc_control = PSY.VSCDCControlModes.DC_POWER, dc_setpoint = 0.20),
-    )
     for k in 1:3
         ic = PSY.InterconnectingConverter(;
             name = "ic$k",
             available = true,
             bus = ac[k],
             dc_bus = dcbuses[k],
-            active_power = 0.0,
             rating = 3.0,
             active_power_limits = (min = -3.0, max = 3.0),
             base_power = 100.0,
             dc_control = configs[k].dc_control,
             ac_control = PSY.VSCACControlModes.AC_REACTIVE_POWER,
             power_factor_setpoint = 1.0,
+            reactive_power_setpoint = 0.0,
             _ic_dc_setpoint_kwargs(
                 configs[k].dc_control,
                 configs[k].dc_setpoint,
-                dcbuses[k],
             )..., input_basis = u"CU",
         )
         PSY.add_component!(sys, ic)
@@ -1551,7 +1691,6 @@ function _build_mtdc_system()
         dcl = PSY.TModelHVDCLine(;
             name = "dcline$(a)$(c)",
             available = true,
-            active_power_flow = 0.0,
             arc = arc,
             base_current = 100.0,
             r = 0.01 * 230.0^2 / 100.0, # 0.01 pu on the 230 kV DC base and 100 MVA
@@ -1561,6 +1700,16 @@ function _build_mtdc_system()
         )
         PSY.add_component!(sys, dcl)
     end
+    return sys
+end
+
+"""Put `ic1` of `_build_mtdc_system`, its DC-voltage converter, under a DC power order of
+`order` (system base). A power flow that does not model the DC network takes the power of every
+converter as an input."""
+function _set_ic1_power_order!(sys::PSY.System, order::Float64)
+    ic1 = PSY.get_component(PSY.InterconnectingConverter, sys, "ic1")
+    PSY.set_dc_control!(ic1, PSY.VSCDCControlModes.DC_POWER)
+    PSY.set_dc_power_setpoint!(ic1, order * u"SU")
     return sys
 end
 
@@ -1709,8 +1858,6 @@ function _comprehensive_area_dc_fixture(; lcc_metered_end::String = "from")
     sw = PSY.DiscreteControlledACBranch(;
         name = "series_facts_tie",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = arc57,
         r = 0.01,
         x = 0.05,
@@ -1731,8 +1878,6 @@ function _comprehensive_area_dc_fixture(; lcc_metered_end::String = "from")
     lcc = _add_simple_lcc!(sys, b10, b11, 0.05, 0.05, 0.08)
     PSY.set_rectifier_delay_angle_limits!(lcc, (min = deg2rad(15.0), max = π / 2))
     PSY.set_inverter_extinction_angle_limits!(lcc, (min = deg2rad(20.0), max = π / 2))
-    PSY.set_rectifier_delay_angle!(lcc, deg2rad(15.0))
-    PSY.set_inverter_extinction_angle!(lcc, deg2rad(20.0))
     if lcc_metered_end == "to"
         PSY.get_ext(lcc)["metered_end"] = "to"
     end
@@ -1743,7 +1888,6 @@ function _comprehensive_area_dc_fixture(; lcc_metered_end::String = "from")
         name = "VSC_area_tie",
         available = true,
         arc = Arc(; from = b12, to = b13),
-        active_power_flow = 0.2,
         rating = 2.0,
         g = 1 / 32.0,
         dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
@@ -1751,12 +1895,12 @@ function _comprehensive_area_dc_fixture(; lcc_metered_end::String = "from")
         power_factor_setpoint_from = 1.0,
         dc_voltage_setpoint_from = 1.05,
         rated_dc_voltage = 400.0,
-        reactive_power_from = 0.02,
+        reactive_power_setpoint_from = 0.02,
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         power_factor_setpoint_to = 1.0,
         dc_power_setpoint_to = 0.2,
-        reactive_power_to = 0.05, input_basis = u"CU",
+        reactive_power_setpoint_to = 0.05, input_basis = u"CU",
     )
     PSY.add_component!(sys, vsc)
 

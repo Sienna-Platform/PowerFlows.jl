@@ -388,15 +388,15 @@ end
 # The `System(::AbstractString, ::Dict)` method is defined in PSCB's
 # `parsers/psse_metadata_reimport.jl`.
 function read_system_with_metadata(raw_path, metadata_path)
-    # PSCB's re-import constructor requires a concrete Dict, while JSON3 can
-    # return a JSON.Object when reading directly from a metadata file path.
-    md = Dict(JSON3.read(read(metadata_path, String), Dict))
+    # PSCB's re-import constructor requires a concrete Dict, and `JSON.parsefile` returns a
+    # `JSON.Object` unless given a `dicttype`.
+    md = JSON.parsefile(metadata_path; dicttype = Dict{String, Any})
     sys = System(raw_path, md)
     return sys
 end
 
 # Exercise automatic export-path discovery while keeping metadata conversion in the helper
-# above. PSCB's one-argument convenience method passes JSON3's JSON.Object directly to System.
+# above. PSCB's one-argument convenience method passes a `JSON.Object` directly to System.
 function read_system_with_metadata(export_subdir)
     raw_path, metadata_path = get_psse_export_paths(export_subdir)
     return read_system_with_metadata(raw_path, metadata_path)
@@ -454,8 +454,8 @@ function test_psse_export_strict_equality(
     exclude_metadata_keys = ["case_name"],
     exclude_export_settings_keys = ["original_name"],
 )
-    parsed1 = JSON3.read(read(metadata1, String), Dict)
-    parsed2 = JSON3.read(read(metadata2, String), Dict)
+    parsed1 = JSON.parsefile(metadata1; dicttype = Dict{String, Any})
+    parsed2 = JSON.parsefile(metadata2; dicttype = Dict{String, Any})
     case_name1 = parsed1["case_name"]
     case_name2 = parsed2["case_name"]
 
@@ -604,10 +604,11 @@ end
     PSY.add_component!(
         sys,
         PSY.TwoTerminalVSCLine(;
+            reactive_power_setpoint_from = 0.0,
+            reactive_power_setpoint_to = 0.0,
             name = "vsc_no_ext",
             available = true,
             arc = arc,
-            active_power_flow = 0.2,
             rating = 1.5,
             g = 40.0,
             ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
@@ -637,12 +638,11 @@ end
 end
 
 @testset "PSSE Exporter FACTS: RMPCT blank, FCREG/REMOT from remote_regulated_bus (v33/v35)" begin
-    # `reactive_power_required` is a solver OUTPUT, not the PSS/E RMPCT input, and PSY models no
-    # RMPCT, so the field is written blank — the exporter must not fall back to `ext`. FCREG/REMOT
-    # come from the first-class `remote_regulated_bus` field.
+    # PSY models no RMPCT, so the field is written blank — the exporter must not fall back to
+    # `ext`. FCREG/REMOT come from the first-class `remote_regulated_bus` field.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b7 = _add_simple_bus!(sys, 7, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b7 = _add_simple_bus!(sys, 7, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_line!(sys, b1, b7, 0.01, 0.10, 0.0)
     PSY.set_voltage_setpoint!(b7, 1.0)
@@ -652,7 +652,6 @@ end
         bus = b1,
         control_mode = PSY.FACTSOperationModes.NML,
         remote_regulated_bus = b7,
-        reactive_power_required = 42.0,  # solved output; must NOT be written as RMPCT
         ext = Dict{String, Any}("RMPCT" => 55.0), input_basis = u"CU",  # stale ext; the exporter must ignore it
     )
     # `max_shunt_current` is stored in device base; the constructor kwarg takes a raw CU
@@ -687,8 +686,8 @@ end
     # MODSW/SWREM must survive export + reimport so parsed switched shunts keep
     # regulating instead of silently defaulting to FIXED (control_mode = 0).
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b7 = _add_simple_bus!(sys, 7, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b7 = _add_simple_bus!(sys, 7, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_line!(sys, b1, b7, 0.01, 0.10, 0.0)
     shunt = PSY.SwitchedAdmittance(;
@@ -717,7 +716,7 @@ end
 
 @testset "PSSE Exporter: v35 switched shunt Si is a 0/1 block status" begin
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
     shunt = PSY.SwitchedAdmittance(;
         name = "shunt_1",
         available = true,
@@ -741,8 +740,8 @@ end
     # `control_limits` in radians for those objectives. The exporter must write degrees, and
     # the raw file must NOT contain the stored radian values.
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     arc = Arc(; from = b1, to = b2)
     tx = TwoWindingTransformer(;
@@ -819,7 +818,7 @@ end
     @test isfile(raw_path)
     @test isfile(metadata_path)
 
-    md = JSON3.read(read(metadata_path, String), Dict)
+    md = JSON.parsefile(metadata_path; dicttype = Dict{String, Any})
     transformer_ckt_mapping = md["transformer_ckt_mapping"]
     branch_name_mapping = md["branch_name_mapping"]
 
@@ -878,18 +877,18 @@ end
     sys = System(100.0)
     b1 = ACBus(; input_basis = u"CU", number = 1, name = "b1", available = true,
         bustype = ACBusTypes.REF,
-        angle = 0.0, magnitude = 1.0, voltage_limits = (min = 0.0, max = 2.0),
+        voltage_setpoint = 1.0, voltage_limits = (min = 0.0, max = 2.0),
         base_voltage = 138.0,
     )
     b2 = ACBus(; input_basis = u"CU", number = 2, name = "b2", available = true,
         bustype = ACBusTypes.PV,
-        angle = 0.0, magnitude = 1.0, voltage_limits = (min = 0.0, max = 2.0),
+        voltage_setpoint = 1.0, voltage_limits = (min = 0.0, max = 2.0),
         base_voltage = 138.0,
     )
     add_component!(sys, b1)
     add_component!(sys, b2)
-    line = Line(; name = "L", available = true, active_power_flow = 0.0,
-        reactive_power_flow = 0.0, arc = Arc(; from = b1, to = b2), r = 0.01, x = 0.1,
+    line = Line(; name = "L", available = true,
+        arc = Arc(; from = b1, to = b2), r = 0.01, x = 0.1,
         b = (from = 0.0, to = 0.0), rating = 1.0,
         angle_limits = (min = -pi / 2, max = pi / 2), input_basis = u"CU")
     add_component!(sys, line)
@@ -904,7 +903,7 @@ end
     @test isfile(raw_path)
     @test isfile(metadata_path)
 
-    md = JSON3.read(read(metadata_path, String), Dict)
+    md = JSON.parsefile(metadata_path; dicttype = Dict{String, Any})
     branch_name_mapping = md["branch_name_mapping"]
     bus_number_mapping = md["bus_number_mapping"]
     I = bus_number_mapping["1"]
@@ -928,7 +927,7 @@ end
     sys = System(100.0)
     b1 = ACBus(; input_basis = u"CU", number = 1, name = "b1", available = true,
         bustype = ACBusTypes.REF,
-        angle = 0.0, magnitude = 1.0, voltage_limits = (min = 0.0, max = 2.0),
+        voltage_setpoint = 1.0, voltage_limits = (min = 0.0, max = 2.0),
         base_voltage = 138.0,
     )
     add_component!(sys, b1)
@@ -944,7 +943,7 @@ end
     @test isfile(raw_path)
     @test isfile(metadata_path)
 
-    md = JSON3.read(read(metadata_path, String), Dict)
+    md = JSON.parsefile(metadata_path; dicttype = Dict{String, Any})
     @test isempty(md["branch_name_mapping"])
 end
 
@@ -1180,6 +1179,197 @@ end
           PSY.get_power_transfer_setpoint(lcc, u"CU")
 end
 
+@testset "PSSE Exporter: a null HVDC transfer setpoint is an error naming the line and field" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 0.1, 0.05)
+    lcc = _add_simple_lcc!(sys, b1, b2, 0.01, 0.01, 0.01)
+    set_power_transfer_setpoint!(lcc, nothing)
+    export_location = joinpath(test_psse_export_dir, "v35", "null_transfer")
+    exporter = PSSEExporter(sys, :v35, export_location; overwrite = true)
+    @test_throws "TwoTerminalLCCLine $(get_name(lcc)) has no power_transfer_setpoint" write_export(
+        exporter, "lcc"; overwrite = true)
+    @test_throws ArgumentError write_export(exporter, "lcc"; overwrite = true)
+
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 0.1, 0.05)
+    vsc = _add_simple_vsc!(sys, b1, b2)
+    PSY.set_dc_control_from!(vsc, PSY.VSCDCControlModes.DC_VOLTAGE)
+    PSY.set_rated_dc_voltage!(vsc, 300.0)
+    PSY.set_dc_voltage_setpoint_from!(vsc, 1.0)
+    for dc_control in
+        (PSY.VSCDCControlModes.DC_POWER, PSY.VSCDCControlModes.DC_VOLTAGE_DROOP)
+        PSY.set_dc_control_to!(vsc, dc_control)
+        PSY.set_dc_power_setpoint_to!(vsc, nothing)
+        exporter = PSSEExporter(sys, :v35, export_location; overwrite = true)
+        @test_throws "TwoTerminalVSCLine $(get_name(vsc)) has no dc_power_setpoint_to" write_export(
+            exporter, "vsc"; overwrite = true)
+    end
+end
+
+@testset "PSSE Exporter: a null setpoint exports as 0.0 without a prior update_exporter!" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    _add_simple_load!(sys, b2, 10.0, 2.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+    gen = _add_simple_thermal_standard!(sys, b1, 0.0, 0.1)
+    set_active_power_limits!(gen, (min = 0.2 * u"SU", max = 1.0 * u"SU"))
+    set_active_power_setpoint!(gen, nothing)
+
+    export_location = joinpath(test_psse_export_dir, "v35", "null_setpoint")
+    exporter = PSSEExporter(
+        sys, :v35, export_location; overwrite = true, write_comments = true)
+    write_export(exporter, "null_setpoint"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "null_setpoint"))
+    lines = readlines(raw_path)
+    first_ix = findfirst(l -> occursin("Begin Generator Data", l), lines) + 1
+    last_ix = findfirst(l -> occursin("End of Generator Data", l), lines) - 1
+    records = filter(l -> !startswith(l, "@!"), lines[first_ix:last_ix])
+    fields = PF._split_record(only(records))
+    @test parse(Float64, strip(fields[3])) == 0.0  # PG, MW
+    @test parse(Float64, strip(fields[4])) ≈ 10.0  # QG, MVAr
+end
+
+"""The fields of the bus records and of the generator records of a v33 raw file written with
+comments, each keyed by bus number."""
+function _v33_bus_and_generator_fields(raw_path::AbstractString)
+    lines = readlines(raw_path)
+    # A v33 file opens with three header lines, then the bus records.
+    bus_end = findfirst(l -> startswith(l, "0 / End of Bus Data"), lines)
+    gen_first = findfirst(l -> occursin("Begin Generator Data", l), lines) + 1
+    gen_last = findfirst(l -> occursin("End of Generator Data", l), lines) - 1
+    fields_by_bus(records) = Dict(
+        parse(Int, strip(first(f))) => f for f in PF._split_record.(records)
+    )
+    return (fields_by_bus(lines[4:(bus_end - 1)]), fields_by_bus(lines[gen_first:gen_last]))
+end
+
+@testset "PSSE Exporter: an export after a solve writes the solved voltages" begin
+    sys = _c_sys14()
+    reference = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(reference)
+    artifact = write_outputs(mktempdir(), reference, sys)
+    # Bus 2 regulates without a setpoint, so its target comes from the artifact.
+    set_voltage_setpoint!(get_bus(sys, 2), nothing)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test_logs (:warn, r"PV or REF bus") match_mode = :any load_outputs!(
+        data,
+        artifact,
+        sys,
+    )
+    @test solve_power_flow!(data)
+
+    export_location = joinpath(test_psse_export_dir, "v33", "solved_voltages")
+    exporter = PSSEExporter(sys, :v33, export_location; write_comments = true)
+    update_exporter!(exporter, data)
+    write_export(exporter, "solved"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "solved"))
+    (bus_fields, gen_fields) = _v33_bus_and_generator_fields(raw_path)
+    @test sort!(collect(keys(bus_fields))) == collect(1:14)
+    for (number, fields) in bus_fields
+        ix = _row(data, number)
+        @test parse(Float64, strip(fields[8])) ≈ data.bus_magnitude[ix, 1] rtol = 1e-6  # VM
+        @test parse(Float64, strip(fields[9])) ≈ rad2deg(data.bus_angles[ix, 1]) atol = 1e-4  # VA
+    end
+    @test parse(Float64, strip(bus_fields[2][9])) < -1.0
+    # VS: the filled target where the bus has no setpoint, the setpoint where it has one.
+    @test parse(Float64, strip(gen_fields[2][7])) ≈ 1.045 rtol = 1e-6
+    @test parse(Float64, strip(gen_fields[3][7])) ≈ 1.01 rtol = 1e-6
+
+    # An update from a System drops the solve, so the export starts flat again.
+    update_exporter!(exporter, sys)
+    write_export(exporter, "unsolved"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "unsolved"))
+    (bus_fields, gen_fields) = _v33_bus_and_generator_fields(raw_path)
+    @test all(parse(Float64, strip(f[9])) == 0.0 for f in values(bus_fields))
+    @test parse(Float64, strip(bus_fields[2][8])) == 1.0
+    @test parse(Float64, strip(gen_fields[2][7])) == 1.0
+end
+
+@testset "PSSE Exporter: an export after a solve writes the solved star-bus voltage" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 138.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 0.1, 0.05)
+    _add_simple_load!(sys, b3, 0.05, 0.02)
+    xfmr = _add_simple_transformer_3w!(sys, b1, b2, b3, 90; available_tertiary = true)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(data)
+
+    export_location = joinpath(test_psse_export_dir, "v33", "solved_star_bus")
+    exporter = PSSEExporter(sys, :v33, export_location; write_comments = true)
+    update_exporter!(exporter, data)
+    write_export(exporter, "star"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "star"))
+    lines = readlines(raw_path)
+    first_record = findfirst(l -> occursin("Begin Transformer Data", l), lines) + 1
+    # Line 2 of the three-winding record holds VMSTAR and ANSTAR as its fields 10 and 11.
+    record2 = PF._split_record(lines[first_record + 1])
+    star_row = _row(data, PSY.get_number(PSY.get_star_bus(xfmr)))
+    @test parse(Float64, strip(record2[10])) ≈ data.bus_magnitude[star_row, 1] rtol = 1e-6
+    @test parse(Float64, strip(record2[11])) ≈ rad2deg(data.bus_angles[star_row, 1]) atol =
+        1e-4
+    @test data.bus_magnitude[star_row, 1] != 1.0
+end
+
+@testset "PSSE Exporter: an export after a DC solve keeps the voltage setpoints" begin
+    sys = _c_sys14()
+    # A PQ bus with a setpoint keeps it too.
+    pq_bus = only(PSY.get_components(b -> PSY.get_number(b) == 4, PSY.ACBus, sys))
+    @test PSY.get_bustype(pq_bus) == ACBusTypes.PQ
+    PSY.set_voltage_setpoint!(pq_bus, 1.02)
+    data = PowerFlowData(DCPowerFlow(), sys)
+    solve_power_flow!(data)
+    @test all(PF.get_converged(data))
+    export_location = joinpath(test_psse_export_dir, "v33", "dc_solved_voltages")
+    exporter = PSSEExporter(sys, :v33, export_location; write_comments = true)
+    update_exporter!(exporter, data)
+    write_export(exporter, "dc"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "dc"))
+    (bus_fields, gen_fields) = _v33_bus_and_generator_fields(raw_path)
+    # The DC magnitude is a placeholder 1.0, so a PV or REF record keeps its setpoint.
+    for (number, vset) in (1 => 1.06, 2 => 1.045, 3 => 1.01, 6 => 1.07, 8 => 1.09)
+        @test parse(Float64, strip(bus_fields[number][8])) ≈ vset rtol = 1e-6  # VM
+        @test parse(Float64, strip(gen_fields[number][7])) ≈ vset rtol = 1e-6  # VS
+    end
+    @test parse(Float64, strip(bus_fields[4][8])) ≈ 1.02 rtol = 1e-6  # VM
+    for (number, fields) in bus_fields
+        @test parse(Float64, strip(fields[9])) ≈
+              rad2deg(data.bus_angles[_row(data, number), 1]) atol = 1e-4  # VA
+    end
+    @test parse(Float64, strip(bus_fields[2][9])) < -1.0
+end
+
+@testset "PSSE Exporter: an update from a failed AC solve throws and writes no NaN" begin
+    sys = _c_sys14()
+    data = _divergent_step_data(ACPowerFlow(), sys)
+    @test !PF.get_converged(data)[1]
+    export_location = joinpath(test_psse_export_dir, "v33", "failed_solve")
+    exporter = PSSEExporter(sys, :v33, export_location; write_comments = true)
+    label = PF.get_time_step_map(data)[1]
+    @test_throws "no converged solve at time step \"$label\"" update_exporter!(
+        exporter,
+        data,
+    )
+    @test_throws r"load_outputs! resets the convergence flag" update_exporter!(
+        exporter,
+        data,
+    )
+    write_export(exporter, "failed"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "failed"))
+    @test !occursin("NaN", read(raw_path, String))
+    (bus_fields, _) = _v33_bus_and_generator_fields(raw_path)
+    @test all(parse(Float64, strip(f[9])) == 0.0 for f in values(bus_fields))
+end
+
 @testset "PSSE Exporter: 3W transformer built from star circuits writes no `nothing` field" begin
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
@@ -1200,16 +1390,19 @@ end
 end
 
 @testset "PSSE Exporter: generic HVDC synthetic generators follow PF's own injection sign" begin
+    # Both line ends sit on PQ buses: a machine at a REF bus re-parses without an active
+    # power setpoint, since its PG is a solved value.
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
     b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 0.0, 0.0)
     hvdc = TwoTerminalGenericHVDCLine(;
-        name = "hvdc_1_2",
+        name = "hvdc_2_3",
         available = true,
-        active_power_flow = 30.0,
-        arc = Arc(b1, b2),
+        active_power_setpoint = 30.0,
+        arc = Arc(b2, b3),
         rating = 100.0,
         reactive_power_limits_from = (min = 0.0, max = 0.0),
         reactive_power_limits_to = (min = 0.0, max = 0.0),
@@ -1242,8 +1435,8 @@ end
                 sys2,
             ),
         )
-    @test PSY.get_active_power(gen_from, u"SU") ≈ P_from
-    @test PSY.get_active_power(gen_to, u"SU") ≈ P_to
+    @test PSY.get_active_power_setpoint(gen_from, u"SU") ≈ P_from
+    @test PSY.get_active_power_setpoint(gen_to, u"SU") ≈ P_to
 end
 
 function _generic_hvdc_ofl_system(operational_flow_limit, active_power_flow)
@@ -1255,7 +1448,7 @@ function _generic_hvdc_ofl_system(operational_flow_limit, active_power_flow)
     hvdc = TwoTerminalGenericHVDCLine(;
         name = "hvdc_1_2",
         available = true,
-        active_power_flow = active_power_flow,
+        active_power_setpoint = active_power_flow,
         arc = Arc(b1, b2),
         rating = 1.0,
         reactive_power_limits_from = (min = 0.0, max = 0.0),
@@ -1367,6 +1560,7 @@ end
     PSY.set_rated_dc_voltage!(vsc, 300.0)
     PSY.set_dc_voltage_setpoint_from!(vsc, 1.0)
     PSY.set_dc_control_to!(vsc, PSY.VSCDCControlModes.DC_VOLTAGE_DROOP)
+    PSY.set_dc_power_setpoint_to!(vsc, 0.2 * u"SU")
 
     export_location = joinpath(test_psse_export_dir, "v35", "vsc_droop_dcset")
     exporter = PSSEExporter(sys, :v35, export_location; overwrite = true)
@@ -1391,8 +1585,6 @@ function _single_switch_system(branch_type, rating, rating_b, rating_c)
     sw = DiscreteControlledACBranch(;
         name = "sw_1_2",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = arc,
         r = 0.001,
         x = 0.01,
@@ -1500,4 +1692,91 @@ end
     PSY.add_component!(sys, bad_area)
     bad_exporter = PSSEExporter(sys, :v33, export_location; overwrite = true)
     @test_throws r"Area \"---\"" write_export(bad_exporter, "bad_area"; overwrite = true)
+end
+
+@testset "update_exporter! keeps the voltage target of a PV bus that a Q limit made PQ" begin
+    sys = _c_sys14()
+    set_reactive_power_limits!(
+        get_component(ThermalStandard, sys, "Bus8"),
+        (min = -0.01 * u"SU", max = 0.02 * u"SU"))
+    data = PowerFlowData(ACPowerFlow(; check_reactive_power_limits = true), sys)
+    @test solve_power_flow!(data)
+    ix = PF.get_bus_lookup(data)[8]
+    @test data.bus_type[ix, 1] == ACBusTypes.PQ
+    @test !isapprox(data.bus_magnitude[ix, 1], 1.09; atol = 1e-2)
+    exporter = PSSEExporter(sys, :v33, mktempdir())
+    update_exporter!(exporter, data)
+    @test get_voltage_setpoint(get_bus(exporter.system, 8)) == 1.09
+    @test exporter.solved_magnitudes[8] == data.bus_magnitude[ix, 1]
+end
+
+@testset "update_exporter! writes the active power that distributed slack moved" begin
+    sys = _c_sys14()
+    factors = Dict((ThermalStandard, "Bus1") => 0.5, (ThermalStandard, "Bus2") => 0.5)
+    for pf in (
+        ACPowerFlow(; generator_slack_participation_factors = factors),
+        DCPowerFlow(; generator_slack_participation_factors = factors),
+    )
+        data = PowerFlowData(pf, sys)
+        solve_power_flow!(data)
+        rows = PF.generator_output_rows(PF.PowerFlowGeneratorActivePower, data, sys)
+        rows = rows[ThermalStandard]
+        exporter = PSSEExporter(sys, :v33, mktempdir())
+        update_exporter!(exporter, data)
+        exported = [
+            get_active_power_setpoint(
+                get_component(ThermalStandard, exporter.system, name), u"SU") for
+            name in PF.get_names(rows)
+        ]
+        @test exported ≈ PF.get_values(rows)[:, 1]
+        bus2 = findfirst(==("Bus2"), PF.get_names(rows))
+        @test !isapprox(exported[bus2], 0.4; atol = 1e-3)
+    end
+end
+
+@testset "update_exporter! with DC data keeps the reactive power setpoints" begin
+    sys = _c_sys14()
+    gen = get_component(ThermalStandard, sys, "Bus2")
+    set_reactive_power_setpoint!(gen, 0.3 * u"SU")
+    data = PowerFlowData(DCPowerFlow(), sys)
+    solve_power_flow!(data)
+    exporter = PSSEExporter(sys, :v33, mktempdir())
+    update_exporter!(exporter, data)
+    exported = get_component(ThermalStandard, exporter.system, "Bus2")
+    @test get_reactive_power_setpoint(exported, u"SU") == 0.3
+end
+
+@testset "update_exporter! writes the power that a caller supplied for a null P" begin
+    for pf in (ACPowerFlow(), DCPowerFlow())
+        sys = _c_sys14()
+        gen = get_component(ThermalStandard, sys, "Bus6")
+        set_active_power_setpoint!(gen, nothing)
+        data = PowerFlowData(pf, sys)
+        PF.add_active_power!(data, gen, [0.2])
+        solve_power_flow!(data)
+        exporter = PSSEExporter(sys, :v33, mktempdir())
+        update_exporter!(exporter, data)
+        exported = get_component(ThermalStandard, exporter.system, "Bus6")
+        @test get_active_power_setpoint(exported, u"SU") == 0.2
+        @test isnothing(get_active_power_setpoint(gen, u"SU"))
+    end
+end
+
+@testset "update_exporter! writes the solved P and the schedule of an enforced area" begin
+    sys = _make_two_area_system()
+    _set_slack!(sys, "Bus 6")
+    _set_schedule!(sys, "Area2", -0.2)
+    data = PowerFlowData(ACPolarPowerFlow(; net_interchange_control = true), sys)
+    @test solve_power_flow!(data)
+    @test !isempty(data.area_interchange.pristine_areas)
+    exporter = PSSEExporter(sys, :v33, mktempdir())
+    update_exporter!(exporter, data)
+    area = get_component(Area, exporter.system, "Area2")
+    @test isapprox(PSY.get_scheduled_net_interchange(area, u"SU"), -0.2; atol = 1e-12)
+    groups = PF.generator_output_rows(PF.PowerFlowGeneratorActivePower, data, sys)
+    for (T, rows) in groups, (i, name) in enumerate(PF.get_names(rows))
+        machine = get_component(T, exporter.system, name)
+        @test isapprox(
+            PF._active_start(machine), PF.get_values(rows)[i, 1]; atol = 1e-8)
+    end
 end

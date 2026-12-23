@@ -805,9 +805,8 @@ function initialize_LCCParameters!(
     return
 end
 
-# The DC formulations hold an LCC at the schedule the AC model solves to, not its stored
-# `active_power_flow` (an output, 0 in most data). Losses are the DC-line R·i_dc² only, as in AC;
-# neither model uses the LCC `loss` curve.
+# The DC formulations hold an LCC at the schedule the AC model solves to. Losses are the
+# DC-line R·i_dc² only, as in AC; neither model uses the LCC `loss` curve.
 function _lcc_scheduled_flows(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
     (at_rectifier, p_set) = _lcc_schedule(lcc, base_power)
     r = _lcc_dc_resistance(lcc, base_power)
@@ -821,12 +820,15 @@ end
 function _lcc_schedule(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
     mode = PSY.get_control_mode(lcc)
     if mode == PSY.LCCControlMode.POWER
-        setpoint = PSY.get_power_transfer_setpoint(lcc, u"SU")
+        setpoint = _required_setpoint(
+            PSY.get_power_transfer_setpoint(lcc, u"SU"), lcc, :power_transfer_setpoint,
+        )
         return (setpoint >= 0.0, abs(setpoint))
     elseif mode == PSY.LCCControlMode.CURRENT
-        i_dc =
-            abs(PSY.get_current_transfer_setpoint(lcc)) *
-            PSY.get_scheduled_dc_voltage(lcc) / base_power
+        current = _required_setpoint(
+            PSY.get_current_transfer_setpoint(lcc), lcc, :current_transfer_setpoint,
+        )
+        i_dc = abs(current) * PSY.get_scheduled_dc_voltage(lcc) / base_power
         return (true, i_dc + _lcc_dc_resistance(lcc, base_power) * i_dc^2)
     end
     return (true, 0.0)
@@ -905,8 +907,6 @@ function initialize_LCCParameters!(
     data.lcc.inverter.tap_setpoint .= PSY.get_inverter_tap_setting.(lccs)
     lcc_dc_line_resistance .= _lcc_dc_resistance.(lccs, base_power)
     lcc_i_dc .= _lcc_i_dc_from_p_set.(lcc_dc_line_resistance, lcc_p_set)
-    lcc_rectifier_delay_angle .= PSY.get_rectifier_delay_angle.(lccs)
-    lcc_inverter_extinction_angle .= PSY.get_inverter_extinction_angle.(lccs)
     lcc_rectifier_bus .= [
         _get_bus_ix(bus_lookup, reverse_bus_search_map, x) for
         x in PSY.get_number.(PSY.get_from.(lcc_arcs))
@@ -927,15 +927,20 @@ function initialize_LCCParameters!(
         [x.min for x in PSY.get_rectifier_delay_angle_limits.(lccs)]
     lcc_inverter_min_gamma .=
         [x.min for x in PSY.get_inverter_extinction_angle_limits.(lccs)]
+    # The System stores no firing angles; start at the middle of each limit band.
+    lcc_rectifier_delay_angle .=
+        [(x.min + x.max) / 2 for x in PSY.get_rectifier_delay_angle_limits.(lccs)]
+    lcc_inverter_extinction_angle .=
+        [(x.min + x.max) / 2 for x in PSY.get_inverter_extinction_angle_limits.(lccs)]
     return
 end
 
 """
-Adjust the power injections/withdrawal vectors to account for all HVDC lines of a given type,
-modeling those HVDC lines as a simple fixed injection/withdrawal at each terminal.
+Add every available HVDC line of `hvdc_type` into `dest`, modeling each line as a fixed
+injection/withdrawal at each terminal.
 """
 function hvdc_fixed_injections!(
-    data::PowerFlowData,
+    dest::Matrix{Float64},
     hvdc_type::Type{<:PSY.TwoTerminalHVDC},
     sys::PSY.System,
     bus_lookup::Dict{Int, Int},
@@ -951,8 +956,8 @@ function hvdc_fixed_injections!(
         (P_net_from, P_net_to) = get_hvdc_injections(hvdc, sys)
         from_bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, from_number)
         to_bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, to_number)
-        data.bus_hvdc_net_power[from_bus_ix, :] .+= P_net_from
-        data.bus_hvdc_net_power[to_bus_ix, :] .+= P_net_to
+        dest[from_bus_ix, :] .+= P_net_from
+        dest[to_bus_ix, :] .+= P_net_to
     end
     return
 end
@@ -965,6 +970,10 @@ lcc_vsc_fixed_injections!(
     ::Set{Int},
 ) = nothing
 
+"""
+Add the fixed LCC and two-terminal VSC bus injections of DC `data` to `bus_lcc_vsc_power`. AC
+data models LCC and VSC in the solve, so its method adds nothing.
+"""
 function lcc_vsc_fixed_injections!(
     data::Union{PTDFPowerFlowData, vPTDFPowerFlowData, ABAPowerFlowData},
     sys::PSY.System,
@@ -980,15 +989,15 @@ function lcc_vsc_fixed_injections!(
               "networks are not modeled in DC power flow, and each converter's active_power is " *
               "applied as a fixed bus injection. Use an AC power flow for joint AC-DC results."
     end
+    dest = get_bus_lcc_vsc_power(data)
     lcc = data.lcc
     for i in eachindex(lcc.bus_indices)
         (from_ix, to_ix) = lcc.bus_indices[i]
-        @views data.bus_hvdc_net_power[from_ix, :] .-=
-            lcc.arc_active_power_flow_from_to[i, :]
-        @views data.bus_hvdc_net_power[to_ix, :] .-= lcc.arc_active_power_flow_to_from[i, :]
+        @views dest[from_ix, :] .-= lcc.arc_active_power_flow_from_to[i, :]
+        @views dest[to_ix, :] .-= lcc.arc_active_power_flow_to_from[i, :]
     end
     hvdc_fixed_injections!(
-        data,
+        dest,
         PSY.TwoTerminalVSCLine,
         sys,
         bus_lookup,

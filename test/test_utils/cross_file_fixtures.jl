@@ -16,8 +16,12 @@ function _find_tie(ties::Vector{PF.AreaTie}, fix::Int, tix::Int)
     )
 end
 
-_set_slack!(sys, bus_name) =
-    PSY.set_bustype!(PSY.get_component(PSY.ACBus, sys, bus_name), PSY.ACBusTypes.SLACK)
+function _set_slack!(sys, bus_name)
+    bus = PSY.get_component(PSY.ACBus, sys, bus_name)
+    PSY.set_bustype!(bus, PSY.ACBusTypes.SLACK)
+    PSY.set_voltage_setpoint!(bus, 1.0)
+    return
+end
 
 function _set_schedule!(sys, area_name::String, value::Float64)
     PSY.set_scheduled_net_interchange!(
@@ -39,8 +43,8 @@ function _three_area_transfer_fixture(; slack_area3::Bool = true)
         available = true,
         status = PSY.OperationalStates.ONLINE,
         bus = bus9,
-        active_power = 0.1,
-        reactive_power = 0.0,
+        active_power_setpoint = 0.1,
+        reactive_power_setpoint = 0.0,
         rating = 1.0,
         active_power_limits = (min = 0.0, max = 1.0),
         reactive_power_limits = (min = -1.0, max = 1.0),
@@ -102,6 +106,18 @@ end
 # --- jacobian (test_jacobian, test_rectangular_ci_jacobian, test_mixed_cpb_power_flow,
 # test_rectangular_ci_power_flow) ---
 
+"""Set the LCC firing-angle start values of `data`. The System stores no firing angles, so
+the data starts at the middle of each limit band."""
+function _set_lcc_start_angles!(
+    data::PF.PowerFlowData;
+    rectifier::Float64,
+    inverter::Float64,
+)
+    data.lcc.rectifier.thyristor_angle .= rectifier
+    data.lcc.inverter.thyristor_angle .= inverter
+    return
+end
+
 function verify_jacobian(
     sys::PSY.System;
     pf::PF.ACPowerFlow = PF.ACPowerFlow{NewtonRaphsonACPowerFlow}(;
@@ -110,8 +126,10 @@ function verify_jacobian(
     label::String = "",
     perturbation::Float64 = 0.02,
     seed::Int = 42,
+    configure! = identity,
 )
     data = PF.PowerFlowData(pf, sys)
+    configure!(data)
     time_step = 1
     residual = PF.ACPowerFlowResidual(data, time_step)
     J = PF.ACPowerFlowJacobian(data, residual, time_step)
@@ -135,9 +153,9 @@ end
 # second swing has a nonzero fixed angle so the check exercises real off-diagonal ∂P/∂θ terms.
 function _two_swing_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.06, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.REF, 230, 1.05, 0.05)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.06)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.REF, 230, 1.05)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_source!(sys, b2, 0.0, 0.0)
     _add_simple_load!(sys, b3, 40, 15)
@@ -203,10 +221,27 @@ const MIXED_PARITY_ATOL_2K = 1e-5
 
 _mixed_pf_settings() = SolutionParameters(; validate_voltage_magnitudes = false)
 
+"""
+Solve `pf` on `sys` and return the results of `solve_power_flow`, or `missing` when the solve
+does not converge. With an outputs artifact directory, the solve starts from the operating
+point the artifact holds (`load_outputs!`); with `nothing`, from the `System`.
+"""
+_solve_power_flow_from(pf, sys::PSY.System, ::Nothing) = solve_power_flow(pf, sys)
+
+function _solve_power_flow_from(pf, sys::PSY.System, outputs::AbstractString)
+    data = PowerFlowData(pf, sys)
+    load_outputs!(data, outputs, sys)
+    if !solve_power_flow!(data)
+        return missing
+    end
+    return write_results(pf, sys, data, 1, PF.FlowReporting.ARC_FLOWS)
+end
+
 # Assert MCPB matches polar (and, when requested, rectangular CI) on the four
 # reported bus quantities, for an arbitrary AC solver. Mirrors
 # `_rect_polar_parity`, parametrized over `solver` so the same fixture matrix
 # validates Newton-Raphson and Trust-Region against the MCPB Jacobian.
+# `outputs`, an outputs artifact directory of the case, gives every solve its start.
 function _mixed_polar_parity(
     sys_p::PSY.System,
     sys_h::PSY.System;
@@ -214,14 +249,15 @@ function _mixed_polar_parity(
     pf_kwargs::NamedTuple = NamedTuple(),
     atol::Float64 = MIXED_PARITY_ATOL,
     solver = NewtonRaphsonACPowerFlow,
+    outputs::Union{Nothing, AbstractString} = nothing,
 )
     pf_p = ACPowerFlow{solver}(; pf_kwargs...)
     pf_h = ACMixedPowerFlow{solver}(;
         pf_kwargs...,
         solution_parameters = _mixed_pf_settings(),
     )
-    res_p = solve_power_flow(pf_p, sys_p)
-    res_h = solve_power_flow(pf_h, sys_h)
+    res_p = _solve_power_flow_from(pf_p, sys_p, outputs)
+    res_h = _solve_power_flow_from(pf_h, sys_h, outputs)
     @test res_p !== missing
     @test res_h !== missing
     bus_p = res_p["bus_results"]
@@ -240,7 +276,7 @@ function _mixed_polar_parity(
             pf_kwargs...,
             solution_parameters = _mixed_pf_settings(),
         )
-        res_r = solve_power_flow(pf_r, sys_r)
+        res_r = _solve_power_flow_from(pf_r, sys_r, outputs)
         @test res_r !== missing
         bus_r = res_r["bus_results"]
         @test maximum(abs.(bus_r.Vm .- bus_h.Vm)) < atol
@@ -292,9 +328,9 @@ end
 
 function _two_swing_mixed_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.06, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.REF, 230, 1.05, 0.05)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.06)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.REF, 230, 1.05)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_source!(sys, b2, 0.0, 0.0)
     _add_simple_load!(sys, b3, 40, 15)
@@ -373,8 +409,8 @@ function _build_zip_2bus_system(;
     zip_on_ref::Bool = false,
 )
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.1)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.1)
     _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     zip_bus = zip_on_ref ? b1 : b2
@@ -399,9 +435,9 @@ end
 
 function _rect_two_swing_system()
     sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230, 1.06, 0.0)
-    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.REF, 230, 1.05, 0.05)
-    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230, 1.06)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.REF, 230, 1.05)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230, 1.0)
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_source!(sys, b2, 0.0, 0.0)
     _add_simple_load!(sys, b3, 40, 15)
@@ -423,10 +459,11 @@ function _build_vsc_system(; g = 1 / 32.0, rated_dc_voltage = 400.0)
     to_bus = buses[4]
     arc = _get_or_make_arc(sys, from_bus, to_bus)
     vsc = PSY.TwoTerminalVSCLine(;
+        reactive_power_setpoint_from = 0.0,
+        reactive_power_setpoint_to = 0.0,
         name = "vsc_test",
         available = true,
         arc = arc,
-        active_power_flow = 0.5,
         rating = 1.0,
         g = g,
         # from converter: DC-voltage control (DC slack), no AC-voltage control
@@ -466,7 +503,6 @@ function _vsc_system_pv_terminal(; g = 1 / 36.0, rated_dc_voltage = 400.0)
         name = "vsc_pv",
         available = true,
         arc = arc,
-        active_power_flow = 0.3,
         rating = 2.0,
         g = g,
         dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
@@ -474,12 +510,12 @@ function _vsc_system_pv_terminal(; g = 1 / 36.0, rated_dc_voltage = 400.0)
         power_factor_setpoint_from = 1.0,
         dc_voltage_setpoint_from = 1.03,
         rated_dc_voltage = rated_dc_voltage,
-        reactive_power_from = 0.0,
+        reactive_power_setpoint_from = 0.0,
         dc_control_to = PSY.VSCDCControlModes.DC_POWER,
         ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
         power_factor_setpoint_to = 1.0,
         dc_power_setpoint_to = 0.35,
-        reactive_power_to = 0.05,
+        reactive_power_setpoint_to = 0.05,
         converter_loss_to = PSY.LossCurve(
             PSY.QuadraticCurve(0.01, 0.02, 0.005),
             PSY.NaturalUnit(),
@@ -530,13 +566,13 @@ end
 function _make_two_island_system()
     sys = System(100.0)
 
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.05, 0.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.05)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
 
-    b4 = _add_simple_bus!(sys, 4, ACBusTypes.REF, 230, 1.02, 0.0)
-    b5 = _add_simple_bus!(sys, 5, ACBusTypes.PQ, 230, 1.0, 0.0)
-    b6 = _add_simple_bus!(sys, 6, ACBusTypes.PQ, 230, 1.0, 0.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.REF, 230, 1.02)
+    b5 = _add_simple_bus!(sys, 5, ACBusTypes.PQ, 230, 1.0)
+    b6 = _add_simple_bus!(sys, 6, ACBusTypes.PQ, 230, 1.0)
 
     _add_simple_source!(sys, b1, 0.5, 0.1)
     _add_simple_source!(sys, b4, 0.4, 0.08)
@@ -566,4 +602,152 @@ function flat_start!(data)
         data.bus_angles[i, 1] = data.bus_angles[ref, 1]
     end
     return ref
+end
+
+"Copy the solved state of `solved` into `data`. Both hold the same system."
+function _load_solved_state!(data, solved)
+    copyto!(data.bus_type, solved.bus_type)
+    copyto!(data.bus_magnitude, solved.bus_magnitude)
+    copyto!(data.bus_angles, solved.bus_angles)
+    copyto!(data.bus_active_power_injections, solved.bus_active_power_injections)
+    copyto!(data.bus_reactive_power_injections, solved.bus_reactive_power_injections)
+    copyto!(data.lcc.rectifier.tap, solved.lcc.rectifier.tap)
+    copyto!(data.lcc.inverter.tap, solved.lcc.inverter.tap)
+    copyto!(data.lcc.rectifier.thyristor_angle, solved.lcc.rectifier.thyristor_angle)
+    copyto!(data.lcc.inverter.thyristor_angle, solved.lcc.inverter.thyristor_angle)
+    return
+end
+
+# --- POM-style voltage artifact (test_outputs_load, test_outputs_load_pom) ---
+
+# Julia axes (horizon, ACBus, execution), with the POM entries `VoltageAngle` and
+# `VoltageMagnitude` in `variables`.
+const _POM_EXECUTIONS = 2
+const _POM_HORIZON = 3
+
+# Each entry: (k, entry type, quantity kind, unit system, natural units, container).
+const _POM_VOLTAGE_ENTRIES = (
+    (0, "VoltageAngle", "Angle", IS.NU, "rad", "variables"),
+    (100, "VoltageMagnitude", "Voltage", IS.CU, "", "variables"),
+)
+
+# Value of dataset number `k` for the bus at sorted position `i`; independent of write order.
+_pom_value(k, e, t, i) = k + 0.01e + 0.001t + 1e-4i
+
+# With several `subsets`, the sorted buses split into one block per subset, each on its own
+# ACBus axis, and each entry has one dataset per block. The artifact holds no row for the buses
+# named in `skip`, and NaN in every value of the buses named in `nan`.
+function _write_pom_voltage_artifact(
+    dir,
+    sys;
+    entries = _POM_VOLTAGE_ENTRIES,
+    subsets = ("",),
+    skip = (),
+    nan = (),
+)
+    names = sort!([
+        PSY.get_name(b) for
+        b in PSY.get_components(PSY.ACBus, sys) if !(PSY.get_name(b) in skip)
+    ])
+    (ids, _) = IS.resolve_ids_and_names(sys, PSY.ACBus, names)
+    blocks = collect(
+        Iterators.partition(eachindex(names), cld(length(names), length(subsets))),
+    )
+    bus_axes = [
+        IS.ComponentAxis([IS.ComponentAxisColumn("ACBus")], length(block), subset)
+        for (subset, block) in zip(subsets, blocks)
+    ]
+    exec_axis = IS.ExecutionAxis(Dates.DateTime(2024, 1, 1), Dates.Day(1), _POM_EXECUTIONS)
+    horizon_axis = IS.HorizonAxis(Dates.Hour(1), _POM_HORIZON)
+    datasets = [
+        # Descriptor axes are in file order, the reverse of the Julia order.
+        IS.dataset_descriptor("$(entry)__$(IS.axis_name(bus_axis))", entry,
+            IS.OutputAxis[exec_axis, bus_axis, horizon_axis];
+            quantity_kind = kind, unit_system = unit_system, natural_units = natural,
+            annotations = Dict("container" => container))
+        for (_, entry, kind, unit_system, natural, container) in entries
+        for bus_axis in bus_axes
+    ]
+
+    uuid = string(PSY.get_system_uuid(sys))
+    bundle = IS.system_bundle_dirname(uuid)
+    model = IS.OutputsModel(;
+        name = "decision_model",
+        model_type = "decision",
+        source_data_uuid = uuid,
+        supports_realized_values_post_calculation = false,
+        settings = Dict{String, Any}(
+            "base_power" => PSY.get_base_power(sys, u"NU"),
+            "network_resolution" => "nodal",
+        ),
+        axes = IS.OutputAxis[exec_axis, horizon_axis, bus_axes...],
+        datasets = datasets,
+        tables = IS.OutputTable[],
+    )
+    doc = IS.OutputsDocument(
+        "single",
+        IS.ProducerInfo("POM", "test", "julia $(VERSION)"),
+        Dict(uuid => bundle),
+        [model],
+    )
+    axis_data = Dict(
+        ("decision_model", IS.axis_name(bus_axis)) => IS.AxisData(
+            reshape(Vector{Int64}(ids[block]), 1, :),
+            reshape(names[block], 1, :),
+        ) for (bus_axis, block) in zip(bus_axes, blocks)
+    )
+    writer = IS.open_outputs_writer(dir, doc; axis_data = axis_data,
+        check = PowerOutputSchemas.check_power_convention)
+    try
+        for (k, entry, _, _, _, _) in entries, (bus_axis, block) in zip(bus_axes, blocks),
+            e in 1:_POM_EXECUTIONS
+
+            slice = [_pom_value(k, e, t, i) for t in 1:_POM_HORIZON, i in block]
+            slice[:, [names[i] in nan for i in block]] .= NaN
+            IS.write_execution!(writer, "decision_model",
+                "$(entry)__$(IS.axis_name(bus_axis))", slice, e)
+        end
+        PSY.to_file(sys, joinpath(dir, bundle))
+        IS.finalize!(writer; status = IS.Simulation.RunStatus.SUCCESSFULLY_FINALIZED)
+    catch
+        IS.abort!(writer)
+        rethrow()
+    end
+    return (dir, names)
+end
+
+# --- outputs round trip (test_outputs_load, test_outputs_solver_roundtrip) ---
+
+_injection_arrays(data) =
+    (PF.get_bus_active_power_injections(data), PF.get_bus_reactive_power_injections(data))
+
+# --- PowerFlowFileParser artifacts (test_outputs_load_pffp, test_outputs_roundtrip_pffp) ---
+
+# The system base that the case file declares, read as text: `mpc.baseMVA` of a Matpower case,
+# SBASE (the second field of the first line) of a PSS/E case.
+function _file_base_power(case::AbstractString)
+    if endswith(case, ".m")
+        for line in eachline(case)
+            m = match(r"^\s*mpc\.baseMVA\s*=\s*([0-9.eE+-]+)\s*;", line)
+            if !isnothing(m)
+                return parse(Float64, m.captures[1])
+            end
+        end
+        error("No baseMVA in $case")
+    end
+    return parse(Float64, strip(split(first(eachline(case)), ',')[2]))
+end
+
+# The System is built on the base of the case file, not on the base of the artifact, so that
+# the base power check of the load still guards the base that the parser writes.
+function _write_case(case::AbstractString)
+    dir = joinpath(mktempdir(), "artifact")
+    PFP.write_power_flow_case(dir, case)
+    reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
+    model = only(IS.get_models(IS.get_document(reader)))
+    sys = PSY.from_file(
+        joinpath(dir, IS.system_bundle_dirname(IS.get_source_data_uuid(model)));
+        base_power = _file_base_power(case),
+    )
+    return (dir, sys)
 end

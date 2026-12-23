@@ -22,7 +22,6 @@ dc_reduction_types = Dict{String, Vector{PNM.NetworkReduction}}(
                 pf_type(; network_reductions = deepcopy(v), correct_bustypes = true)
             validate_reduced_power_flow(dc_pf_reduced, sys, v, unreduced)
             results = PF.solve_power_flow(dc_pf_reduced, sys, PF.FlowReporting.ARC_FLOWS)
-            # no write-results-to-system solve_and_store_power_flow! for DC: should we add one?
         end
     end
 end
@@ -60,8 +59,7 @@ end
         name = "b6",
         available = true,
         bustype = PowerSystems.ACBusTypes.PQ,
-        angle = 0.0,
-        magnitude = 1.0,
+        voltage_setpoint = 1.0,
         voltage_limits = (min = 0.9, max = 1.1),
         base_voltage = 230.0,
     )
@@ -73,8 +71,6 @@ end
     line_2_6 = Line(;
         name = "l_2_6",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = arc_2_6,
         r = 0.01,
         x = 0.2,
@@ -85,8 +81,6 @@ end
     line_4_6 = Line(;
         name = "l_4_6",
         available = true,
-        active_power_flow = 0.0,
-        reactive_power_flow = 0.0,
         arc = arc_4_6,
         r = 0.01,
         x = 0.2,

@@ -16,7 +16,7 @@ function compensated_c_sys14()
     from, to = PSY.get_from(PSY.get_arc(line)), PSY.get_to(PSY.get_arc(line))
     mid = PSY.ACBus(;
         number = 100, name = "mid", available = true, bustype = PSY.ACBusTypes.PQ,
-        angle = 0.0, magnitude = 1.0, voltage_limits = (min = 0.9, max = 1.1),
+        voltage_setpoint = 1.0, voltage_limits = (min = 0.9, max = 1.1),
         base_voltage = PSY.get_base_voltage(from), input_basis = u"CU",
     )
     PSY.add_component!(sys, mid)
@@ -28,8 +28,8 @@ function compensated_c_sys14()
     PSY.add_component!(
         sys,
         PSY.SeriesCompensator(;
-            name = "compensator", available = true, active_power_flow = 0.0,
-            reactive_power_flow = 0.0, arc = compensator_arc, r = 0.0,
+            name = "compensator", available = true,
+            arc = compensator_arc, r = 0.0,
             x = COMPENSATION * PSY.get_x(line, u"SU"), rating = PSY.get_rating(line, u"SU"),
             input_basis = u"CU",
         ),
@@ -62,7 +62,7 @@ end
     exporter = PSSEExporter(sys, :v33, dir)
     write_export(exporter, "compensated"; overwrite = true)
     raw_path, metadata_path = get_psse_export_paths(joinpath(dir, "compensated"))
-    sys2 = PSY.System(raw_path, Dict(JSON3.read(read(metadata_path, String), Dict)))
+    sys2 = PSY.System(raw_path, JSON.parsefile(metadata_path; dicttype = Dict{String, Any}))
     compensator = only(PSY.get_components(PSY.SeriesCompensator, sys2))
     @test !PSY.get_bypassed(compensator)
     @test PSY.get_x(compensator, u"SU") ≈ PSY.get_x(

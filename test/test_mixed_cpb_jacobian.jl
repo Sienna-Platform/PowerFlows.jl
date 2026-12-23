@@ -79,9 +79,11 @@ end
 
     function _build_mixed_x(sys)
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}()
-        @test PF.solve_and_store_power_flow!(pf_polar, sys)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_mixed = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}()
         data = PF.PowerFlowData(pf_mixed, sys)
+        _load_solved_state!(data, data_polar)
         R = PF.ACMixedCPBResidual(data, 1)
         x = Vector{Float64}(undef, length(R.Rv))
         PF.mixed_initial_state!(x, data, R.bus_state_offset, 1)
@@ -111,10 +113,12 @@ end
             impedance_pq = (1.5, 0.8),
         )
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}(; correct_bustypes = true)
-        @test PF.solve_and_store_power_flow!(pf_polar, sys)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_mixed = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(;
             correct_bustypes = true)
         data = PF.PowerFlowData(pf_mixed, sys)
+        _load_solved_state!(data, data_polar)
         R = PF.ACMixedCPBResidual(data, 1)
         x = Vector{Float64}(undef, length(R.Rv))
         PF.mixed_initial_state!(x, data, R.bus_state_offset, 1)
@@ -127,10 +131,12 @@ end
         settings = SolutionParameters(; validate_voltage_magnitudes = false)
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
             correct_bustypes = correct_bustypes, solution_parameters = settings)
-        @test PF.solve_and_store_power_flow!(pf_polar, sys)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_mixed = ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(;
             correct_bustypes = correct_bustypes, solution_parameters = settings)
         data = PF.PowerFlowData(pf_mixed, sys)
+        _load_solved_state!(data, data_polar)
         R = PF.ACMixedCPBResidual(data, 1)
         x = Vector{Float64}(undef, length(R.Rv))
         PF.mixed_initial_state!(x, data, R.bus_state_offset, 1)
@@ -149,7 +155,7 @@ end
         sys, _ = simple_lcc_system()
         b2 = PSY.get_component(ACBus, sys, "bus_2")
         PSY.set_bustype!(b2, ACBusTypes.PV)
-        PSY.set_magnitude!(b2, 1.05 * u"CU")
+        PSY.set_voltage_setpoint!(b2, 1.05)
         _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
         R, data, x = _build_mixed_lcc_x(sys)
         Random.seed!(2024)
@@ -161,7 +167,6 @@ end
         # Negative transfer setpoint → F_t_fb depends on the inverter-side
         # state; exercises the widened lcc_nz cache (rows 21–24) in MCPB.
         sys, lcc = simple_lcc_system()
-        PSY.set_inverter_extinction_angle!(lcc, 1.0)   # interior, off ϕ clamp
         PSY.set_power_transfer_setpoint!(lcc, -0.5 * u"CU")          # setpoint at inverter
         R, data, x = _build_mixed_lcc_x(sys)
         Random.seed!(2024)

@@ -80,10 +80,7 @@ function ACRectangularCIResidual(data::ACPowerFlowData, time_step::Int64)
 
     for ix in 1:n_buses
         # Constant-power net injection (no |V| dependence)
-        P_net_const[ix] =
-            data.bus_active_power_injections[ix, time_step] -
-            data.bus_active_power_withdrawals[ix, time_step] +
-            data.bus_hvdc_net_power[ix, time_step]
+        P_net_const[ix] = _scheduled_active_power_balance(data, ix, time_step)
         Q_net_const[ix] =
             data.bus_reactive_power_injections[ix, time_step] -
             data.bus_reactive_power_withdrawals[ix, time_step]

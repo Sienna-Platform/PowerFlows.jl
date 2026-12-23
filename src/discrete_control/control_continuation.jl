@@ -756,8 +756,8 @@ function _control_continuation!(
         return false
     end
     # Classify each FACTS endpoint against its voltage-dependent bound and setpoint (`saturated`
-    # reported by `get_controlled_device_results` and written back to PSY). The voltage is the
-    # final one from `snap_and_restore!`, but `b_lim` and `current` come from the last
+    # reported by `get_controlled_device_results`). The voltage is the final one from
+    # `snap_and_restore!`, but `b_lim` and `current` come from the last
     # regulation pass, before the snap. The snap solve can move voltage after that pass, so the
     # bound can be slightly stale. A failed solve leaves no valid voltage, so its devices are
     # not saturated.
@@ -1045,12 +1045,10 @@ both transformer arities: `family` is `"TransformerCircuit"`, and `device_name` 
 which for a three-winding winding is suffixed per circuit. Non-transformer families leave
 `device_name`/`circuit_index` `missing`.
 
-For a single-time-step solve (`time_steps == 1`), the solved settings are also written back
-to the `PSY.System` by [`solve_and_store_power_flow!`](@ref) under active controls, and
-applied to PSS/E exports by [`update_exporter!`](@ref) — see
-[`write_device_settings!`](@ref). For `time_steps > 1`, a PSY component cannot hold a
-per-time-step schedule, so this DataFrame is the only place the full per-step results
-are available. Returns an empty frame when the data was built without discrete control.
+For a single-time-step solve (`time_steps == 1`), [`update_exporter!`](@ref) applies the
+solved settings to the PSS/E export. The system is never changed. For `time_steps > 1`, a PSY
+component cannot hold a per-time-step schedule, so this DataFrame is the only place the full
+per-step results are available. Returns an empty frame when the data was built without discrete control.
 """
 function get_controlled_device_results(data)
     family = String[]

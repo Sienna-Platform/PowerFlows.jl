@@ -19,6 +19,19 @@ Pages = [
 ]
 ```
 
+## Outputs Artifact
+
+```@autodocs
+Modules = [PowerFlows]
+Public = false
+Private = true
+Pages = [
+    "outputs/output_types.jl",
+    "outputs/output_axes.jl",
+    "outputs/generator_rows.jl",
+]
+```
+
 # Power Flow Data
 
 ## Struct and Type Definitions

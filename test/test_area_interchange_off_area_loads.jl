@@ -364,7 +364,7 @@ end
 @testset "area interchange off-area load clear_injection_data! zeroes the records" begin
     sys = _off_area_fixture()
     data = PowerFlowData(_pf_loads(; time_steps = 2), sys)
-    records = PF.get_area_interchange_data(data).pristine_off_area_loads
+    records = PF.get_pristine_off_area_loads(PF.get_area_interchange_data(data))
     @test any(!iszero, only(records).p_constant_power)
     PF.clear_injection_data!(data)
     for r in records
@@ -377,4 +377,25 @@ end
     @test r.p_constant_power == [0.0, 0.2]
     @test r.p_constant_current == [0.0, 0.1]
     @test r.p_constant_impedance == [0.0, 0.08]
+end
+
+@testset "load_outputs! loads voltages into data with off-area load records" begin
+    sys = _off_area_fixture()
+    pf = _pf_loads()
+    data = PowerFlowData(pf, sys)
+    @test !isempty(PF.get_pristine_off_area_loads(PF.get_area_interchange_data(data)))
+    @test solve_power_flow!(data)
+    dir = write_outputs(mktempdir(), data, sys)
+
+    target = PowerFlowData(pf, sys)
+    off_area_power(d) = [
+        copy(r.p_constant_power) for
+        r in PF.get_pristine_off_area_loads(PF.get_area_interchange_data(d))
+    ]
+    off_area_before = off_area_power(target)
+    withdrawals = copy(PF.get_bus_active_power_withdrawals(target))
+    @test load_outputs!(target, dir, sys) === target
+    @test PF.get_bus_angles(target) == PF.get_bus_angles(data)
+    @test PF.get_bus_active_power_withdrawals(target) == withdrawals
+    @test off_area_power(target) == off_area_before
 end

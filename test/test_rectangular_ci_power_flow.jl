@@ -3,14 +3,14 @@
         sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
         pf_rect = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
             solution_parameters = _rect_pf_settings())
-        @test PF.solve_and_store_power_flow!(pf_rect, sys)
+        @test PF.solve_power_flow!(PF.PowerFlowData(pf_rect, sys))
     end
 
     @testset "c_sys14 converges" begin
         sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
         pf_rect = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
             solution_parameters = _rect_pf_settings())
-        @test PF.solve_and_store_power_flow!(pf_rect, sys)
+        @test PF.solve_power_flow!(PF.PowerFlowData(pf_rect, sys))
     end
 end
 
@@ -393,7 +393,7 @@ end
         @test bus_r.Vm[r1] ≈ 1.06 atol = 1e-9
         @test bus_r.θ[r1] ≈ 0.0 atol = 1e-9
         @test bus_r.Vm[r2] ≈ 1.05 atol = 1e-9
-        @test bus_r.θ[r2] ≈ 0.05 atol = 1e-9
+        @test bus_r.θ[r2] ≈ 0.0 atol = 1e-9
     end
 end
 

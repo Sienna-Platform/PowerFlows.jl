@@ -1,3 +1,19 @@
+# `removed_buses` from PNM covers merged/radial reductions. Topologically isolated buses are
+# also out of the power flow — excluded from `bus_lookup` with no merge representative — but
+# are not in that set, so a device (e.g. a load) still attached to one would KeyError in the
+# `_get_*` device loops. Fold them in so those loops skip them like any other removed bus.
+function _removed_buses(data::PowerFlowData, sys::PSY.System)
+    nrd = get_network_reduction_data(data)
+    bus_lookup = get_bus_lookup(data)
+    return union(
+        PNM.get_removed_buses(nrd),
+        Set(
+            PSY.get_number(b) for b in PSY.get_components(PSY.ACBus, sys) if
+            !haskey(bus_lookup, PNM.get_mapped_bus_number(nrd, b))
+        ),
+    )
+end
+
 """
 Sets the fields of a PowerFlowData struct to match the given System.
 """
@@ -13,30 +29,16 @@ function initialize_power_flow_data!(
     bus_reduction_map = PNM.get_bus_reduction_map(nrd)
     bus_lookup = get_bus_lookup(data)
     n_buses = length(bus_lookup)
-    # `removed_buses` from PNM covers merged/radial reductions. Topologically isolated buses are
-    # also out of the power flow — excluded from `bus_lookup` with no merge representative — but
-    # are not in that set, so a device (e.g. a load) still attached to one would KeyError in the
-    # `_get_*` device loops. Fold them in so those loops skip them like any other removed bus.
-    removed_buses = union(
-        PNM.get_removed_buses(nrd),
-        Set(
-            PSY.get_number(b) for b in PSY.get_components(PSY.ACBus, sys) if
-            !haskey(
-                bus_lookup,
-                get(reverse_bus_search_map, PSY.get_number(b), PSY.get_number(b)),
-            )
-        ),
-    )
+    removed_buses = _removed_buses(data, sys)
 
-    # bus types, angles, magnitudes
+    # bus types and magnitudes; every angle starts at 0.0
     bus_type = Vector{PSY.ACBusTypes.Value}(undef, n_buses)
-    bus_angles = zeros(Float64, n_buses)
     bus_magnitude = ones(Float64, n_buses)
     _initialize_bus_data!(
         pf,
         bus_type,
-        bus_angles,
         bus_magnitude,
+        data.unscheduled_buses,
         bus_lookup,
         bus_reduction_map,
         reverse_bus_search_map,
@@ -46,21 +48,44 @@ function initialize_power_flow_data!(
     )
     # initialize for all time steps, or just the first?
     data.bus_type[:, :] .= bus_type
-    data.bus_angles[:, :] .= bus_angles
+    data.bus_angles .= 0.0
     data.bus_magnitude[:, :] .= bus_magnitude
     data.bus_voltage_setpoint[:, :] .= bus_magnitude
+    data.start_bus_type .= bus_type
+    # A bus without a voltage target holds NaN, so that a solve cannot take the start value 1.0
+    # as its target.
+    for bus in keys(data.unscheduled_buses)
+        data.bus_voltage_setpoint[bus_lookup[bus], :] .= NaN
+    end
 
     # active, reactive power injections, withdrawals
     bus_active_power_injections = zeros(Float64, n_buses)
     bus_reactive_power_injections = zeros(Float64, n_buses)
+    null_active_setpoints = PSY.StaticInjection[]
+    null_reactive_setpoints = PSY.StaticInjection[]
     _get_injections!(
         pf,
         bus_active_power_injections,
         bus_reactive_power_injections,
+        null_active_setpoints,
+        null_reactive_setpoints,
         bus_lookup,
         reverse_bus_search_map,
         removed_buses,
         sys,
+    )
+    _record_null_active_inputs!(
+        data.null_active_inputs,
+        null_active_setpoints,
+        bus_type,
+        bus_lookup,
+        reverse_bus_search_map,
+    )
+    _check_null_reactive_setpoints(
+        null_reactive_setpoints,
+        bus_type,
+        bus_lookup,
+        reverse_bus_search_map,
     )
     # Broadcast seeds every column from the snapshot; time-varying callers (PSI, prepare_ts_data!)
     # overwrite columns afterward. An unfilled column would solve as zero, not the snapshot.
@@ -149,8 +174,7 @@ function initialize_power_flow_data!(
     # Headroom-proportional distributed slack: overwrite bus_slack_participation_factors
     # with R_k = P_max - P_setpoint values. This makes the standard distributed slack
     # machinery distribute slack proportional to headroom automatically.
-    # Also populate computed_generator_slack_participation_factors so that
-    # write_power_flow_solution! can redistribute among multiple generators at the same bus.
+    # Also populate computed_generator_slack_participation_factors.
     if get_distribute_slack_proportional_to_headroom(pf)
         n_time_steps = length(get_time_step_map(data))
         for ix in 1:n_buses
@@ -169,7 +193,7 @@ function initialize_power_flow_data!(
     # VSC + multi-terminal DC: lower all DC components into the joint DCNetwork (AC path only;
     # the empty placeholder is left in place for DC power flow).
     initialize_DCNetwork!(data, sys, bus_lookup, reverse_bus_search_map, removed_buses)
-    # LCCs and VSCs, DC only: accumulate net power into bus_hvdc_net_power.
+    # LCCs and VSCs, DC only: accumulate net power into bus_lcc_vsc_power.
     lcc_vsc_fixed_injections!(data, sys, bus_lookup, reverse_bus_search_map, removed_buses)
     # generic HVDC lines: calculate fixed flows and save to generic_hvdc_flows.
     initialize_generic_hvdc_flows!(
@@ -177,9 +201,9 @@ function initialize_power_flow_data!(
         sys,
         reverse_bus_search_map,
     )
-    # generic HVDC lines: accumulate net power into bus_hvdc_net_power.
+    # generic HVDC lines: accumulate net power into bus_generic_hvdc_power.
     hvdc_fixed_injections!(
-        data,
+        get_bus_generic_hvdc_power(data),
         PSY.TwoTerminalGenericHVDCLine,
         sys,
         bus_lookup,

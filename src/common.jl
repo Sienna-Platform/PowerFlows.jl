@@ -10,15 +10,45 @@ considers_reactive_power(::AbstractDCPowerFlow) = false
 
 _contributes_active_power(::PowerFlowEvaluationModel, source::PSY.StaticInjection) =
     contributes_active_power(source)
-# A lowered DC network injects the converter's power itself; the stored `active_power` is that
-# solution (written back on store), so counting it again would double the converter's P.
+# A lowered DC network injects the converter power itself. The input `active_power` would
+# count the same power again, so the converter gives no active power to the bus injection.
 _contributes_active_power(pf::AbstractACPowerFlow, ::PSY.InterconnectingConverter) =
     !get_solution_parameters(pf).model_dc_network
 
+_injects_active_power(pf::PowerFlowEvaluationModel, source::PSY.StaticInjection) =
+    _contributes_active_power(pf, source) &&
+    active_power_contribution_type(source) == PowerContributionType.INJECTION
+
+_injects_reactive_power(source::PSY.StaticInjection) =
+    contributes_reactive_power(source) &&
+    reactive_power_contribution_type(source) == PowerContributionType.INJECTION
+
+_injects_reactive_power(pf::PowerFlowEvaluationModel, source::PSY.StaticInjection) =
+    considers_reactive_power(pf) && _injects_reactive_power(source)
+
+# The value that `source` adds to its bus: its start value. A source with a null setpoint adds
+# 0.0 and is collected in `null_setpoints`.
+function _injection_value(
+    source::PSY.StaticInjection,
+    null_setpoints::Vector{PSY.StaticInjection},
+    has_setpoint::F,
+    start::G,
+) where {F <: Function, G <: Function}
+    if !has_setpoint(source)
+        push!(null_setpoints, source)
+        return 0.0
+    end
+    return start(source)
+end
+
+# A device with a null setpoint contributes zero here and is collected, so that the caller can
+# test it against the bus types of the build.
 function _get_injections!(
     pf::PowerFlowEvaluationModel,
     bus_active_power_injections::Vector{Float64},
     bus_reactive_power_injections::Vector{Float64},
+    null_active_setpoints::Vector{PSY.StaticInjection},
+    null_reactive_setpoints::Vector{PSY.StaticInjection},
     bus_lookup::Dict{Int, Int},
     reverse_bus_search_map::Dict{Int, Int},
     removed_buses::Set{Int},
@@ -27,26 +57,163 @@ function _get_injections!(
     for source in PSY.get_available_components(PSY.StaticInjection, sys)
         bus = PSY.get_bus(source)
         PSY.get_number(bus) in removed_buses && continue
-        if _contributes_active_power(pf, source) &&
-           active_power_contribution_type(source) == PowerContributionType.INJECTION
+        if _injects_active_power(pf, source)
             bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
-            bus_active_power_injections[bus_ix] += PSY.get_active_power(source, u"SU")
+            bus_active_power_injections[bus_ix] += _injection_value(
+                source, null_active_setpoints, _has_active_setpoint, _active_start)
         end
-        if considers_reactive_power(pf) && contributes_reactive_power(source) &&
-           reactive_power_contribution_type(source) == PowerContributionType.INJECTION
+        if _injects_reactive_power(pf, source)
             bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
-            # yet to implement control mode etc. for FACTS devices.
-            if source isa PSY.FACTSControlDevice
-                bus_reactive_power_injections[bus_ix] +=
-                    PSY.get_reactive_power_required(source)
-            else
-                bus_reactive_power_injections[bus_ix] +=
-                    PSY.get_reactive_power(source, u"SU")
-            end
+            bus_reactive_power_injections[bus_ix] += _injection_value(
+                source, null_reactive_setpoints, _has_reactive_setpoint, _reactive_start,
+            )
         end
     end
     # note: we handle the injections/withdrawals from simple HVDCs elsewhere.
     return
+end
+
+_active_power_is_state(bus_type::PSY.ACBusTypes.Value) = bus_type == PSY.ACBusTypes.REF
+_reactive_power_is_state(bus_type::PSY.ACBusTypes.Value) =
+    bus_type == PSY.ACBusTypes.PV || bus_type == PSY.ACBusTypes.REF
+
+_bus_label(name::String, number::Int) = "bus $name (number $number)"
+_bus_label(bus::PSY.ACBus) = _bus_label(PSY.get_name(bus), PSY.get_number(bus))
+
+_device_label(device::PSY.Component) =
+    _machine_label((typeof(device), PSY.get_name(device)))
+
+_device_at_bus(device::PSY.StaticInjection) =
+    "$(_device_label(device)) at $(_bus_label(PSY.get_bus(device)))"
+
+# `singular: listing` for one item, `plural: listing` for up to `MAX_LISTED_SHOWN` items, and
+# `plural<separator>the first MAX_LISTED_SHOWN: listing` beyond that.
+function _count_and_first(
+    n::Int,
+    singular::String,
+    plural::String,
+    listing::String;
+    separator::String = ", ",
+)
+    if n == 1
+        return "$singular: $listing"
+    elseif n <= MAX_LISTED_SHOWN
+        return "$plural: $listing"
+    end
+    return "$plural$(separator)the first $MAX_LISTED_SHOWN: $listing"
+end
+
+_null_setpoint_message(
+    device::PSY.StaticInjection,
+    bus_type::PSY.ACBusTypes.Value,
+    field::String,
+    reason::String,
+) =
+    "$(_device_at_bus(device)), which the power flow types as $(bus_type), has no " *
+    "`$field`. $reason: set `$field`."
+
+_null_setpoint_message(
+    ic::PSY.InterconnectingConverter,
+    ::PSY.ACBusTypes.Value,
+    ::String,
+    ::String,
+) = _null_converter_order_message(ic)
+
+"""
+Apply the null setpoint rule to the devices that `_get_injections!` collected, with the bus
+types of the build. A null setpoint starts at zero where the solve treats the value as a state
+(P at a REF bus, Q at a PV or REF bus) and the device is a machine that the outputs artifact
+lists. Elsewhere a null setpoint is an error. The data build does not apply the rule to P: it
+records those devices with [`_record_null_active_inputs!`](@ref).
+"""
+function _check_null_setpoints(
+    null_active_setpoints::Vector{PSY.StaticInjection},
+    null_reactive_setpoints::Vector{PSY.StaticInjection},
+    bus_type::Vector{PSY.ACBusTypes.Value},
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+)
+    for device in null_active_setpoints
+        _throw_null_setpoint(
+            _null_active_problem(
+                device, bus_type, bus_lookup, reverse_bus_search_map),
+        )
+    end
+    _check_null_reactive_setpoints(
+        null_reactive_setpoints, bus_type, bus_lookup, reverse_bus_search_map)
+    return
+end
+
+function _check_null_reactive_setpoints(
+    devices::Vector{PSY.StaticInjection},
+    bus_type::Vector{PSY.ACBusTypes.Value},
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+)
+    for device in devices
+        _throw_null_setpoint(
+            _null_setpoint_problem(device, _reactive_power_is_state,
+                "reactive_power_setpoint", "Q", bus_type, bus_lookup,
+                reverse_bus_search_map))
+    end
+    return
+end
+
+_throw_null_setpoint(::Nothing) = nothing
+_throw_null_setpoint(problem::String) = throw(ArgumentError(problem))
+
+"""
+Record in `null_active_inputs` each device of `null_active_setpoints` whose active power the
+solve needs as an input, with the message of its error. A caller can supply the power after the
+build with [`add_active_power!`](@ref), so only the solve can tell that it is missing.
+"""
+function _record_null_active_inputs!(
+    null_active_inputs::Dict{Tuple{DataType, String}, String},
+    null_active_setpoints::Vector{PSY.StaticInjection},
+    bus_type::Vector{PSY.ACBusTypes.Value},
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+)
+    for device in null_active_setpoints
+        problem =
+            _null_active_problem(device, bus_type, bus_lookup, reverse_bus_search_map)
+        if !isnothing(problem)
+            null_active_inputs[(typeof(device), PSY.get_name(device))] = problem
+        end
+    end
+    return
+end
+
+_null_active_problem(
+    device::PSY.StaticInjection,
+    bus_type::Vector{PSY.ACBusTypes.Value},
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+) = _null_setpoint_problem(device, _active_power_is_state, "active_power_setpoint", "P",
+    bus_type, bus_lookup, reverse_bus_search_map)
+
+# The error message for the null setpoint of `device`, or `nothing` where the rule allows it.
+function _null_setpoint_problem(
+    device::PSY.StaticInjection,
+    is_state::F,
+    field::String,
+    quantity::String,
+    bus_type::Vector{PSY.ACBusTypes.Value},
+    bus_lookup::Dict{Int, Int},
+    reverse_bus_search_map::Dict{Int, Int},
+) where {F <: Function}
+    bus_ix = _get_bus_ix(
+        bus_lookup, reverse_bus_search_map, PSY.get_number(PSY.get_bus(device)))
+    bt = bus_type[bus_ix]
+    if !is_state(bt)
+        return _null_setpoint_message(device, bt, field,
+            "$quantity is a target of the power flow at a $(bt) bus")
+    elseif !_is_listed_machine(device)
+        return _null_setpoint_message(device, bt, field,
+            "$quantity is a state of the power flow at a $(bt) bus, and a null " *
+            "`$field` there is allowed only for a $(_type_list(LISTED_MACHINE_TYPES))")
+    end
+    return nothing
 end
 
 function _has_finite_headroom(::PSY.Source, range_k::Float64)
@@ -62,8 +229,27 @@ function _has_finite_headroom(source::PSY.StaticInjection, range_k::Float64)
     )
 end
 
+# Headroom is measured from the setpoint, so a machine without one cannot be weighted.
+function _headroom_setpoint(source::PSY.StaticInjection)
+    _has_active_setpoint(source) && return _active_start(source)
+    throw(
+        ArgumentError(
+            "$(_device_at_bus(source)), a $(PSY.get_bustype(PSY.get_bus(source))) bus, " *
+            "has no `active_power_setpoint`, which headroom distributed slack needs: it " *
+            "weights each machine at a REF, PV or SLACK bus by its active power limit less " *
+            "its `active_power_setpoint`. Set `active_power_setpoint`, or use slack " *
+            "participation factors.",
+        ),
+    )
+end
+
+# A `Source` has no active power limits in the power flow, so `_has_finite_headroom` drops it
+# and its setpoint is never weighed.
+_headroom_setpoint(source::PSY.Source) = _active_start(source)
+
 """Compute per-bus active power range R_k = sum(P_max - P_setpoint) for generators at
-REF/PV buses. Used for headroom-proportional distributed slack.
+REF/PV buses. Used for headroom-proportional distributed slack. A generator at such a bus
+without an `active_power_setpoint` is an error.
 
 Only writes to column 1: PF uses single-value active power limits and setpoints
 (not time-varying). The caller copies column 1 to all time steps. For time-varying
@@ -78,9 +264,7 @@ function _compute_bus_active_power_range!(
     generator_headroom::Union{Dict{Tuple{DataType, String}, Float64}, Nothing} = nothing,
 )
     for source in PSY.get_available_components(PSY.StaticInjection, sys)
-        _contributes_active_power(pf, source) || continue
-        active_power_contribution_type(source) == PowerContributionType.INJECTION ||
-            continue
+        _injects_active_power(pf, source) || continue
         bus = PSY.get_bus(source)
         PSY.get_number(bus) in removed_buses && continue
         # Raw PSY bustype, so SLACK must be listed explicitly: it normalizes to PV
@@ -90,7 +274,7 @@ function _compute_bus_active_power_range!(
         PSY.get_bustype(bus) ∈
         (PSY.ACBusTypes.REF, PSY.ACBusTypes.PV, PSY.ACBusTypes.SLACK) || continue
         limits = get_active_power_limits_for_power_flow(source)
-        range_k = limits.max - PSY.get_active_power(source, u"SU")
+        range_k = limits.max - _headroom_setpoint(source)
         range_k <= 0.0 && continue
         _has_finite_headroom(source, range_k) || continue
         bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
@@ -102,7 +286,7 @@ function _compute_bus_active_power_range!(
     return
 end
 
-# `solved_admittance` replaces the engaged blocks; it is a pure susceptance.
+# `admittance_setting` replaces the engaged blocks; it is a pure susceptance.
 _switched_admittance(solved::Float64, ::Vector{Int}, ::Vector{Complex{Float64}}) =
     im * solved
 # PSY defaults `number_engaged` to `Int[]` regardless of block count; that alone is legal (0 engaged).
@@ -127,7 +311,7 @@ end
 # The function returns the (P, Q) withdrawal.
 function _switched_admittance_withdrawal(sa::PSY.SwitchedAdmittance)
     Y = _switched_admittance(
-        PSY.get_solved_admittance(sa),
+        PSY.get_admittance_setting(sa),
         PSY.get_number_engaged(sa),
         PSY.get_Y_increase(sa),
     )
@@ -313,7 +497,8 @@ function _get_withdrawals!(
         bus = PSY.get_bus(pt)
         PSY.get_number(bus) in removed_buses && continue
         bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
-        bus_active_power_withdrawals[bus_ix] += PSY.get_active_power_pump(pt, u"SU")
+        bus_active_power_withdrawals[bus_ix] +=
+            PSY.get_active_power_pump_setpoint(pt, u"SU")
     end
     return
 end
@@ -332,8 +517,7 @@ function _get_reactive_power_bound!(
         PSY.get_number(bus) in removed_buses && continue
         bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
         reactive_power_limits = get_reactive_power_limits_for_power_flow(source)
-        if !isnothing(reactive_power_limits) && !isinf(reactive_power_limits.min) &&
-           !isinf(reactive_power_limits.max)
+        if !isinf(reactive_power_limits.min) && !isinf(reactive_power_limits.max)
             bus_reactive_power_bounds[bus_ix] = (
                 bus_reactive_power_bounds[bus_ix][1] + reactive_power_limits.min,
                 bus_reactive_power_bounds[bus_ix][2] + reactive_power_limits.max,
@@ -346,55 +530,113 @@ function _get_reactive_power_bound!(
     return
 end
 
-function _set_bus_angles_and_magnitudes!(
-    ::AbstractDCPowerFlow,
-    bus_type::Vector{PSY.ACBusTypes.Value},
-    bus_angles::Vector{Float64},
-    bus_magnitude::Vector{Float64},
-    bus_lookup::Dict{Int, Int},
-    bus_reduction_map::Dict{Int, Set{Int}},
-    reverse_bus_search_map::Dict{Int, Int},
-    temp_bus_map::Dict{Int, String},
-    subnetwork_keys::Base.KeySet{Int, Dict{Int, Set{Int}}},
-    main_ref_bus::Int,
+_has_voltage_setpoint(bus::PSY.ACBus) = !isnothing(PSY.get_voltage_setpoint(bus))
+
+_member_buses(reduced_bus_nos::Set{Int}, bus_names::Dict{Int, String}, sys::PSY.System) =
+    PSY.ACBus[PSY.get_component(PSY.ACBus, sys, bus_names[n]) for n in reduced_bus_nos]
+
+# Whether a reduced node has a voltage setpoint: its representative `bus` or a member bus has one.
+_node_has_voltage_setpoint(
+    bus::PSY.ACBus,
+    reduced_bus_nos::Set{Int},
+    bus_names::Dict{Int, String},
+    sys::PSY.System,
+) =
+    _has_voltage_setpoint(bus) ||
+    any(_has_voltage_setpoint, _member_buses(reduced_bus_nos, bus_names, sys))
+
+# The voltage setpoint of a reduced node: that of its representative `bus`, else that of the
+# member bus that sets the node type: the highest start type in `per_bus_types` (REF before PV
+# before PQ), then the lowest number. A node without one starts at 1.0.
+function _node_voltage_setpoint(
+    bus::PSY.ACBus,
+    reduced_bus_nos::Set{Int},
+    per_bus_types::Dict{Int, PSY.ACBusTypes.Value},
+    bus_names::Dict{Int, String},
     sys::PSY.System,
 )
-    for bus_no in keys(bus_reduction_map)
-        ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_no)
-        bus_name = temp_bus_map[bus_no]
-        bus = PSY.get_component(PSY.ACBus, sys, bus_name)
-        bus_angles[ix] = PSY.get_angle(bus)
-        # use 0 as angle for REF buses in islanded subnetworks.
-        if bus_no in subnetwork_keys && bus_no != main_ref_bus
-            bus_angles[ix] = 0.0
-        end
-        bus_magnitude[ix] = 1.0  # DC power flow: voltage magnitude is always 1.0 p.u.
+    vset = PSY.get_voltage_setpoint(bus)
+    if !isnothing(vset)
+        return vset
+    end
+    members = filter!(_has_voltage_setpoint, _member_buses(reduced_bus_nos, bus_names, sys))
+    if isempty(members)
+        return 1.0
+    end
+    best = argmax(
+        member -> (
+            BUS_TYPE_PRIORITIES[per_bus_types[PSY.get_number(member)]],
+            -PSY.get_number(member),
+        ),
+        members,
+    )
+    return PSY.get_voltage_setpoint(best)::Float64
+end
+
+"""
+Add to each node of `unscheduled_buses` the `(type, name)` of the available machines at its
+representative bus and at its member buses, sorted by type name and name.
+"""
+function _record_machines!(
+    unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}},
+    reverse_bus_search_map::Dict{Int, Int},
+    sys::PSY.System,
+)
+    isempty(unscheduled_buses) && return
+    for machine in
+        PSY.get_available_components(_is_listed_machine, PSY.StaticInjection, sys)
+        bus_number = PSY.get_number(PSY.get_bus(machine))
+        node = get(reverse_bus_search_map, bus_number, bus_number)
+        haskey(unscheduled_buses, node) || continue
+        push!(unscheduled_buses[node], (typeof(machine), PSY.get_name(machine)))
+    end
+    for machines in values(unscheduled_buses)
+        sort!(machines; by = machine -> (nameof(machine[1]), machine[2]))
     end
     return
 end
 
-function _set_bus_angles_and_magnitudes!(
+# DC power flow never reads magnitudes: they stay at the flat 1.0, and it records no
+# unscheduled bus.
+_set_bus_magnitudes!(
+    ::AbstractDCPowerFlow,
+    ::Vector{PSY.ACBusTypes.Value},
+    ::Vector{Float64},
+    ::Dict{Int, Vector{Tuple{DataType, String}}},
+    ::Dict{Int, Int},
+    ::Dict{Int, Set{Int}},
+    ::Dict{Int, Int},
+    ::Dict{Int, PSY.ACBusTypes.Value},
+    ::Dict{Int, String},
+    ::PSY.System,
+) = nothing
+
+"""
+Set the start magnitudes of an AC build. A PV or REF node without a voltage setpoint (from its
+representative bus or a member bus) starts at 1.0 and is added to `unscheduled_buses` with its
+machines; an AC solve throws until its magnitude is supplied (see `mark_scheduled!`).
+"""
+function _set_bus_magnitudes!(
     ::AbstractACPowerFlow{<:ACPowerFlowSolverType},
     bus_type::Vector{PSY.ACBusTypes.Value},
-    bus_angles::Vector{Float64},
     bus_magnitude::Vector{Float64},
+    unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}},
     bus_lookup::Dict{Int, Int},
     bus_reduction_map::Dict{Int, Set{Int}},
     reverse_bus_search_map::Dict{Int, Int},
-    temp_bus_map::Dict{Int, String},
-    subnetwork_keys::Base.KeySet{Int, Dict{Int, Set{Int}}},
-    main_ref_bus::Int,
+    per_bus_types::Dict{Int, PSY.ACBusTypes.Value},
+    bus_names::Dict{Int, String},
     sys::PSY.System,
 )
-    for bus_no in keys(bus_reduction_map)
+    for (bus_no, reduced_bus_nos) in bus_reduction_map
         ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_no)
-        bus_name = temp_bus_map[bus_no]
+        bus_name = bus_names[bus_no]
         bus = PSY.get_component(PSY.ACBus, sys, bus_name)
-        bus_angles[ix] = PSY.get_angle(bus)
-        if bus_no in subnetwork_keys && bus_no != main_ref_bus
-            bus_angles[ix] = 0.0
+        if _reactive_power_is_state(bus_type[ix]) &&
+           !_node_has_voltage_setpoint(bus, reduced_bus_nos, bus_names, sys)
+            unscheduled_buses[bus_no] = Tuple{DataType, String}[]
         end
-        bus_vm = PSY.get_magnitude(bus, u"CU")
+        bus_vm = _node_voltage_setpoint(bus, reduced_bus_nos, per_bus_types, bus_names, sys)
         # prevent unfeasible starting values for voltage magnitude at PQ buses (for PV and REF buses we cannot do this):
         if bus_type[ix] == PSY.ACBusTypes.PQ &&
            bus_vm < BUS_VOLTAGE_MAGNITUDE_CUTOFF_MIN
@@ -411,23 +653,10 @@ function _set_bus_angles_and_magnitudes!(
             )
             bus_vm = BUS_VOLTAGE_MAGNITUDE_CUTOFF_MAX
         end
-        bus_magnitude[ix] = _scheduled_magnitude(
-            bus_type[ix], bus_vm, PSY.get_voltage_setpoint(bus),
-        )
+        bus_magnitude[ix] = bus_vm
     end
+    _record_machines!(unscheduled_buses, reverse_bus_search_map, sys)
     return
-end
-
-# A PV or REF bus holds its `voltage_setpoint` when set; `magnitude` stays the initial guess
-# for the other buses and for buses without a setpoint.
-_scheduled_magnitude(::PSY.ACBusTypes.Value, vm::Float64, ::Nothing) = vm
-function _scheduled_magnitude(
-    bus_type::PSY.ACBusTypes.Value, vm::Float64, vset::Float64,
-)
-    if bus_type == PSY.ACBusTypes.PV || bus_type == PSY.ACBusTypes.REF
-        return vset
-    end
-    return vm
 end
 
 # ensures that we don't error/warn for PV vs PQ bus types in DC power flow.
@@ -452,55 +681,123 @@ end
 _warn_slack_demoted_to_pq(::AbstractDCPowerFlow, ::String) = nothing
 
 """SLACK marks a bus for area-interchange redistribution (PSS/E ISW), not a formulation
-bus type; normalize it at ingestion like PV/REF: PV if the bus has an in-service
-voltage-regulating source, else PQ (DC demotes silently — see `_warn_slack_demoted_to_pq`).
-A SLACK bus that normalizes to PQ cannot serve as an area slack; the area-interchange
-enrollment guard then de-enrolls its area."""
+bus type; normalize it at ingestion like PV/REF: PV if an available device at the bus regulates
+its voltage (`regulating`, from [`regulating_buses`](@ref)), else PQ (DC demotes silently — see
+`_warn_slack_demoted_to_pq`). A SLACK bus that normalizes to PQ cannot serve as an area slack;
+the area-interchange enrollment guard then de-enrolls its area."""
 function _normalize_slack_bustype(
     pf::PowerFlowEvaluationModel,
     bt::PSY.ACBusTypes.Value,
     bus_no::Int,
     bus_name::String,
-    possible_PV::Set{Int},
+    regulating::Set{Int},
 )
     if bt != PSY.ACBusTypes.SLACK
         return bt
     end
-    if bus_no in possible_PV
+    if bus_no in regulating
         return PSY.ACBusTypes.PV
     end
     _warn_slack_demoted_to_pq(pf, bus_name)
     return PSY.ACBusTypes.PQ
 end
 
-"""Whether a solved bus type should be written back onto the `PSY.ACBus`.
-
-`data.bus_type` holds the NORMALIZED type, so a SLACK bus legitimately solves as PV
-(`_normalize_slack_bustype`). Writing that back would erase the ISW designation, and
-`_area_slack_buses` reads it from the bus, so the area would silently de-enroll from
-interchange control on the next `PowerFlowData` build. A SLACK→PQ demotion is still
-written back: it mirrors the PV→PQ Q-limit flip and is already warned about."""
-function _bustype_write_back_needed(
-    bus_bt::PSY.ACBusTypes.Value,
-    solved_bt::PSY.ACBusTypes.Value,
-)
-    if bus_bt == PSY.ACBusTypes.SLACK && solved_bt == PSY.ACBusTypes.PV
-        return false
-    end
-    return bus_bt != solved_bt
+"""
+The warning for the PV or REF buses `demoted` that a build treats as PQ because none of their
+available devices regulates voltage: the count, then the first `MAX_LISTED_SHOWN` buses.
+"""
+function _demoted_buses_message(demoted::Vector{Int}, bus_names::Dict{Int, String})
+    n = length(demoted)
+    shown = first(sort(demoted), MAX_LISTED_SHOWN)
+    listing = join((_bus_label(bus_names[bus], bus) for bus in shown), "; ")
+    head = _count_and_first(
+        n,
+        "1 PV or REF bus has available devices but none that regulates voltage, so the " *
+        "power flow treats it as PQ",
+        "$n PV or REF buses have available devices but none that regulates voltage, so " *
+        "the power flow treats them as PQ",
+        listing;
+        separator = "; ",
+    )
+    return "$head. A device regulates when its `reactive_power_setpoint` is null or its " *
+           "reactive power limits have max > min; a $(_type_list(ALWAYS_REGULATING_TYPES)) " *
+           "always does."
 end
+
+"""Voltage regulation is irrelevant to DC power flow, so the demotion of PV or REF buses
+without a regulating device warns only for AC evaluation models; DC demotes silently."""
+function _warn_demoted_to_pq(
+    ::AbstractACPowerFlow{<:ACPowerFlowSolverType},
+    demoted::Vector{Int},
+    bus_names::Dict{Int, String},
+)
+    isempty(demoted) && return
+    @warn _demoted_buses_message(demoted, bus_names)
+    return
+end
+_warn_demoted_to_pq(::AbstractDCPowerFlow, ::Vector{Int}, ::Dict{Int, String}) = nothing
 
 function _initialize_bus_data!(
     pf::PowerFlowEvaluationModel,
     bus_type::Vector{PSY.ACBusTypes.Value},
-    bus_angles::Vector{Float64},
     bus_magnitude::Vector{Float64},
+    unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}},
     bus_lookup::Dict{Int, Int},
     bus_reduction_map::Dict{Int, Set{Int}},
     reverse_bus_search_map::Dict{Int, Int},
     sys::PSY.System,
     correct_bustypes::Bool = false;
     subnetworks::Dict{Int, Set{Int}} = PNM.find_subnetworks(sys),
+)
+    start = _start_bus_types(
+        pf,
+        bus_lookup,
+        bus_reduction_map,
+        reverse_bus_search_map,
+        sys,
+        correct_bustypes,
+        subnetworks,
+    )
+    bus_type .= start.bus_type
+    _warn_demoted_to_pq(pf, start.demoted, start.bus_names)
+    _set_bus_magnitudes!(
+        pf,
+        bus_type,
+        bus_magnitude,
+        unscheduled_buses,
+        bus_lookup,
+        bus_reduction_map,
+        reverse_bus_search_map,
+        start.per_bus_types,
+        start.bus_names,
+        sys,
+    )
+    return
+end
+
+"""
+The types of the buses of the power flow data when the solve starts: `bus_type`, one per row
+in the row order of `bus_lookup`, and `per_bus_types`, one per bus number before the merge of
+a network reduction. Also `demoted`, the numbers of the buses made PQ for want of a regulating
+device, and `bus_names`, the name of each bus by number. `_initialize_bus_data!` and
+[`initial_bus_types`](@ref) share it.
+
+A SLACK bus is normalized ([`_normalize_slack_bustype`](@ref)). The key bus of each island
+other than the main one becomes REF. A PV or REF bus without an available device becomes PQ
+when `correct_bustypes` is set, and is an error otherwise (a DC power flow checks only the REF
+buses). A PV or REF bus whose available devices include none that regulates voltage
+([`regulating_buses`](@ref)) becomes PQ whatever `correct_bustypes` says, and is `demoted`; the
+key bus of an island, the main one included, keeps its type. The buses that a network reduction
+merged into one row take the highest of their types, REF > PV > PQ.
+"""
+function _start_bus_types(
+    pf::PowerFlowEvaluationModel,
+    bus_lookup::Dict{Int, Int},
+    bus_reduction_map::Dict{Int, Set{Int}},
+    reverse_bus_search_map::Dict{Int, Int},
+    sys::PSY.System,
+    correct_bustypes::Bool,
+    subnetworks::Dict{Int, Set{Int}},
 )
     # correct/validate the bus types. We don't care about PV vs PQ for DC power flow,
     # but due to the network reduction logic, it's simpler to handle the bus types the same
@@ -520,20 +817,16 @@ function _initialize_bus_data!(
     )
     main_ref_bus =
         argmax(x -> (x[1] in system_ref_buses, length(x[2]), -x[1]), subnetworks)[1]
-    # correct/validate the bus types.
-    forced_PV = must_be_PV(sys)
-    possible_PV = can_be_PV(sys)
-    bus_numbers = PSY.get_bus_numbers(sys)
-    temp_bus_types = Dict{Int, PSY.ACBusTypes.Value}()
-    sizehint!(temp_bus_types, length(bus_numbers))
-    temp_bus_map = Dict{Int, String}()
-    sizehint!(temp_bus_map, length(bus_numbers))
+    pv_buses = _pv_bus_sets(sys)
+    demoted = Int[]
+    per_bus_types = Dict{Int, PSY.ACBusTypes.Value}()
+    bus_names = Dict{Int, String}()
     for bus in PSY.get_components(PSY.ACBus, sys)
         bt = PSY.get_bustype(bus)
         bus_no = PSY.get_number(bus)
         bus_name = PSY.get_name(bus)
-        temp_bus_map[bus_no] = bus_name
-        bt = _normalize_slack_bustype(pf, bt, bus_no, bus_name, possible_PV)
+        bus_names[bus_no] = bus_name
+        bt = _normalize_slack_bustype(pf, bt, bus_no, bus_name, pv_buses.regulating)
         if bus_no in subnetwork_keys && bus_no != main_ref_bus
             bt = PSY.ACBusTypes.REF
             @warn("Island detected, containing $(summary(bus)).", maxlog = PF_MAX_LOG)
@@ -542,14 +835,8 @@ function _initialize_bus_data!(
                     "Treating $(summary(bus)) as REF bus for its subnetwork " *
                     "for the power flow.", maxlog = PF_MAX_LOG
                 )
-            PSY.get_angle(bus) != 0.0 &&
-                @warn(
-                    "Using angle 0.0 for subnetwork REF bus $(summary(bus)), " *
-                    "instead of system value $(PSY.get_angle(bus)).",
-                    maxlog = PF_MAX_LOG
-                )
         elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
-               !(bus_no in possible_PV)
+               !(bus_no in pv_buses.possible)
             if correct_bustypes
                 _considers_bustype(pf, bt) &&
                     @warn "No available sources at bus $bus_name of " *
@@ -564,39 +851,35 @@ function _initialize_bus_data!(
                     ),
                 )
             end
-        elseif bt == PSY.ACBusTypes.PQ && bus_no in forced_PV && _considers_bustype(pf, bt)
+        elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
+               !(bus_no in pv_buses.regulating) && bus_no != main_ref_bus
+            push!(demoted, bus_no)
+            bt = PSY.ACBusTypes.PQ
+        elseif bt == PSY.ACBusTypes.PQ && bus_no in pv_buses.forced &&
+               _considers_bustype(pf, bt)
             @warn "Active generators found at bus $bus_name of bus" *
                   " type 1 (PQ), i.e. different than 2 (PV). Consider checking your data " *
                   "inputs." maxlog = PF_MAX_LOG
         end
-        temp_bus_types[bus_no] = bt
+        per_bus_types[bus_no] = bt
     end
 
+    bus_type = Vector{PSY.ACBusTypes.Value}(undef, length(bus_lookup))
     for (bus_no, reduced_bus_nos) in bus_reduction_map
         # pick the "highest" bus type among the reduced buses, where REF > PV > PQ.
         corrected_bus_types =
-            [temp_bus_types[reduced_bus_no] for reduced_bus_no in reduced_bus_nos]
-        push!(corrected_bus_types, temp_bus_types[bus_no])
+            [per_bus_types[reduced_bus_no] for reduced_bus_no in reduced_bus_nos]
+        push!(corrected_bus_types, per_bus_types[bus_no])
         combined_bus_type = findmax(bt -> BUS_TYPE_PRIORITIES[bt], corrected_bus_types)[1]
         ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, bus_no)
         bus_type[ix] = combined_bus_type
     end
-    # fill in the bus angles and magnitudes: for DC power flow, we only
-    # care about the angle at the reference bus(es).
-    _set_bus_angles_and_magnitudes!(
-        pf,
-        bus_type,
-        bus_angles,
-        bus_magnitude,
-        bus_lookup,
-        bus_reduction_map,
-        reverse_bus_search_map,
-        temp_bus_map,
-        subnetwork_keys,
-        main_ref_bus,
-        sys,
+    return (
+        bus_type = bus_type,
+        demoted = demoted,
+        per_bus_types = per_bus_types,
+        bus_names = bus_names,
     )
-    return
 end
 
 handle_zip_loads!(
@@ -687,6 +970,48 @@ function _add_gspf_to_ijv!(
     return
 end
 
+"""
+The slack participation `factors` keyed by the concrete type and the name of each component,
+so that a device's factor is found under `(typeof(device), PSY.get_name(device))`. A key may
+name its component with an abstract type, such as `PSY.ThermalGen`, which `PSY.get_component`
+resolves. Throws an `ArgumentError` for a key that names no component of `sys`, whatever its
+factor, and for two keys that name the same component. `resolved` caches the concrete key of
+each input key across calls.
+"""
+function _concrete_participation_factors(
+    sys::System,
+    factors::Dict{Tuple{DataType, String}, Float64},
+    resolved::Dict{Tuple{DataType, String}, Tuple{DataType, String}} =
+    Dict{Tuple{DataType, String}, Tuple{DataType, String}}(),
+)
+    concrete = Dict{Tuple{DataType, String}, Float64}()
+    for (input_key, val) in factors
+        key = get!(resolved, input_key) do
+            (gen_type, gen_name) = input_key
+            gen = PSY.get_component(gen_type, sys, gen_name)
+            if isnothing(gen)
+                throw(
+                    ArgumentError(
+                        "Slack participation factor for $(nameof(gen_type)) $gen_name: the " *
+                        "system has no such component.",
+                    ),
+                )
+            end
+            return (typeof(gen), PSY.get_name(gen))
+        end
+        if haskey(concrete, key)
+            throw(
+                ArgumentError(
+                    "Slack participation factors name $(nameof(key[1])) $(key[2]) more " *
+                    "than once; expected one factor per component.",
+                ),
+            )
+        end
+        concrete[key] = val
+    end
+    return concrete
+end
+
 function make_bus_slack_participation_factors!(
     data::PowerFlowData,
     sys::System,
@@ -702,12 +1027,14 @@ function make_bus_slack_participation_factors!(
     J = Int[]
     V = Float64[]
 
+    factors =
+        _concrete_participation_factors(sys, generator_slack_participation_factors_input)
     _add_gspf_to_ijv!(
         I,
         J,
         V,
         sys,
-        generator_slack_participation_factors_input,
+        factors,
         bus_lookup,
         reverse_bus_search_map,
         removed_buses,
@@ -715,10 +1042,7 @@ function make_bus_slack_participation_factors!(
     )
 
     data.bus_slack_participation_factors .= sparse(I, J, V, n_buses, time_steps)
-    append!(
-        get_computed_gspf(data),
-        repeat([generator_slack_participation_factors_input], time_steps),
-    )
+    append!(get_computed_gspf(data), repeat([factors], time_steps))
     return
 end
 
@@ -766,10 +1090,12 @@ function make_bus_slack_participation_factors!(
             ),
         )
     end
-    append!(
-        get_computed_gspf(data),
-        generator_slack_participation_factors_input,
-    )
+    resolved = Dict{Tuple{DataType, String}, Tuple{DataType, String}}()
+    step_factors = [
+        _concrete_participation_factors(sys, factors, resolved) for
+        factors in generator_slack_participation_factors_input
+    ]
+    append!(get_computed_gspf(data), step_factors)
 
     # A sparse matrix constructor is used here, and the duplicates at the same locations are summed by default.
     # This way, the generator slack participation factors are aggregated per bus.
@@ -777,7 +1103,7 @@ function make_bus_slack_participation_factors!(
     J = Int[]
     V = Float64[]
 
-    for (time_step, factors) in enumerate(generator_slack_participation_factors_input)
+    for (time_step, factors) in enumerate(step_factors)
         _add_gspf_to_ijv!(
             I,
             J,

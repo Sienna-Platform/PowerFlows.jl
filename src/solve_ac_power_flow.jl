@@ -1,82 +1,5 @@
-"""
-    solve_and_store_power_flow!(pf::AbstractACPowerFlow{<:ACPowerFlowSolverType}, system::PSY.System; kwargs...)
-
-Solves the power flow in the system and writes the solution into the relevant structs.
-Updates active and reactive power setpoints for generators and active and reactive
-power flows for branches (calculated in the From - To direction and in the To - From direction).
-
-Configuration options like `time_steps`, `time_step_names`, `network_reductions`, and
-`correct_bustypes` should be set on the `ACPowerFlow` object.
-
-The bus types can be changed from PV to PQ if the reactive power limits are violated.
-
-# Arguments
-- [`pf::AbstractACPowerFlow{<:ACPowerFlowSolverType}`](@ref AbstractACPowerFlow): the power flow struct,
-    which contains configuration options.
-- `system::PSY.System`: The power system model, a [`PowerSystems.System`](@extref) struct.
-- `kwargs...`: Additional keyword arguments passed to the solver.
-
-When the solve ran with `control_discrete_devices`, the solved tap ratios / shunt admittances /
-phase-shifter angles are written back into the system (see [`write_device_settings!`](@ref)): the
-stored branch flows are only self-consistent with the mutated device settings, so the input
-system's controlled devices are updated to the solved values. With no controls active this is a
-no-op. This write-back only happens for single-period solves; for multiperiod solves
-(`time_steps > 1`) it is skipped with a warning, since a PSY component holds one scalar per
-setting and cannot round-trip a per-time-step schedule — use
-[`get_controlled_device_results`](@ref) for the per-time-step schedule instead.
-
-## Keyword Arguments
-- `tol`: Infinite norm of residuals under which convergence is declared. Default is `1e-9`.
-- `maxIterations`: Maximum number of Newton-Raphson iterations. Default is
-  `$DEFAULT_NR_MAX_ITER`.
-
-# Returns
-- `converged::Bool`: Indicates whether the power flow solution converged.
-- The power flow results are written into the system struct.
-
-# Examples
-
-```julia
-solve_and_store_power_flow!(pf, sys)
-
-# With correct_bustypes enabled
-pf = ACPowerFlow(; correct_bustypes = true)
-solve_and_store_power_flow!(pf, sys)
-
-# Passing solver keyword arguments
-solve_and_store_power_flow!(pf, sys; maxIterations=100)
-```
-"""
-function solve_and_store_power_flow!(
-    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
-    system::PSY.System;
-    kwargs...,
-)
-    # converged must be defined in the outer scope to be visible for return
-    converged = false
-    data = PowerFlowData(pf, system)
-
-    converged = solve_power_flow!(data; kwargs...)
-
-    if converged
-        # Write moved device settings back BEFORE write_power_flow_solution! recomputes flows —
-        # its consistency assertion compares against the stored (moved) flows. Self-guards to a
-        # no-op when no discrete controls ran.
-        write_device_settings!(system, data)
-        write_power_flow_solution!(
-            system,
-            pf,
-            data,
-            get(kwargs, :maxIterations, DEFAULT_NR_MAX_ITER),
-        )
-        @info("PowerFlow solve converged, the results have been stored in the system")
-    end
-
-    return converged
-end
-
 # Re-resolve a branch device's owning transformer in `system` by name, rather than holding a reference,
-# so the write lands in the caller's system even when it is not the one enrollment read.
+# so the write lands in the PSS/E exporter's copy of the system, not the one enrollment read.
 # Looked up under the concrete arity types, never abstract `PSY.ACTransmission`: a `Line`
 # sharing the transformer's name would otherwise make the lookup ambiguous.
 function _lookup_tap_transformer(system::PSY.System, name::String)
@@ -119,15 +42,18 @@ _write_actuator!(circuit::PSY.TransformerCircuit, d::ControlledBranch{PhaseAngle
 """
     write_device_settings!(system::PSY.System, data)
 
-Write solved discrete-control device settings back onto the components of `system`: tap
-ratios and phase-shift angles onto the owning `PSY.TransformerCircuit` (of either transformer
-arity), and switched shunt and FACTS settings onto their devices. A no-op when `data` carries no controlled
-devices.
+Write solved discrete-control device settings onto the components of `system`. These are tap
+ratios and phase-shift angles on the owning `PSY.TransformerCircuit` (of either transformer
+arity), and switched shunt settings on their devices. A FACTS device has no field for its solved
+reactive output, so none is written. Do nothing when `data` has no controlled devices.
 
-Skips with a warning when `get_time_steps(data) > 1`: a PSY component holds a single scalar
-setting and cannot represent a per-time-step schedule, so writing back would silently
-discard every step but one. Use [`get_controlled_device_results`](@ref) for the full
-per-step settings.
+This function writes onto the private copy of the system that the PSS/E exporter holds. It is
+internal to the PSS/E export. Do not call it on a user system: the system is an input to
+PowerFlows. Use [`write_outputs`](@ref) to store results.
+
+Skip with a warning when `get_time_steps(data) > 1`. A PSY component holds one scalar
+setting and cannot represent a per-time-step schedule. Use
+[`get_controlled_device_results`](@ref) for the settings at each step.
 """
 function write_device_settings!(system::PSY.System, data)
     set = get_controlled_devices(data)
@@ -149,35 +75,24 @@ function write_device_settings!(system::PSY.System, data)
             continue
         end
         if d.psse_convention
-            PSY.set_solved_admittance!(sa, d.current)
+            PSY.set_admittance_setting!(sa, d.current)
         else
             realizable = sum(d.block_n .* d.block_dB; init = 0.0)
             if abs(realizable - d.current) <= BOUNDS_TOLERANCE
                 PSY.set_number_engaged!(sa, copy(d.block_n))
-                PSY.set_solved_admittance!(sa, nothing)
+                PSY.set_admittance_setting!(sa, nothing)
             else
                 PSY.set_number_engaged!(sa, zeros(Int, length(d.block_n)))
-                PSY.set_solved_admittance!(sa, d.current)
+                PSY.set_admittance_setting!(sa, d.current)
             end
         end
-    end
-    for d in set.facts
-        fd = PSY.get_component(PSY.FACTSControlDevice, system, d.name)
-        if isnothing(fd)
-            @warn "write_device_settings!: FACTSControlDevice \"$(d.name)\" not found in \
-                the system; its solved reactive output was NOT written back."
-            continue
-        end
-        # Delivered reactive power Q = b·|V_local|² (MVA) at the device's own bus.
-        PSY.set_reactive_power_required!(
-            fd, delivered_q_mvar(d, data.bus_magnitude[d.bus_ix, 1]))
     end
     return
 end
 
 """
-Similar to [`solve_and_store_power_flow!`](@ref) but does not update the system struct with results.
-Returns the results in a dictionary of dataframes.
+Solve the power flow for `pf` and `system`. The function does not change `system`.
+Return the results in a dictionary of dataframes.
 
 ## Examples
 
@@ -218,6 +133,88 @@ function solve_power_flow(
     return df_results
 end
 
+# The AC solve models LCC and VSC lines through `data.lcc` and the DC network, so fixed LCC or
+# VSC power in the data would count them a second time.
+function _check_no_lcc_vsc_power(data::ACPowerFlowData)
+    power = get_bus_lcc_vsc_power(data)
+    idx = findfirst(!iszero, power)
+    if isnothing(idx)
+        return
+    end
+    (row, t) = Tuple(idx)
+    bus = findfirst(==(row), get_bus_lookup(data))
+    error(
+        "ACPowerFlowData holds the fixed LCC/VSC power $(power[idx]) at bus $bus in time " *
+        "step \"$(get_time_step_map(data)[t])\". The AC solve models LCC and VSC " *
+        "lines itself, so bus_lcc_vsc_power must be zero for AC data. Generic HVDC " *
+        "power belongs in bus_generic_hvdc_power.",
+    )
+end
+
+_machine_label(machine::Tuple{DataType, String}) = "$(nameof(machine[1])) $(machine[2])"
+
+function _machines_label(machines::Vector{Tuple{DataType, String}})
+    if isempty(machines)
+        return "no machine"
+    end
+    return join(_machine_label.(machines), ", ")
+end
+
+_unscheduled_bus_label(bus_number::Int, machines::Vector{Tuple{DataType, String}}) =
+    "bus $bus_number ($(_machines_label(machines)))"
+
+_unscheduled_bus_label(
+    bus_number::Int,
+    name::String,
+    machines::Vector{Tuple{DataType, String}},
+) = "bus $bus_number \"$name\" ($(_machines_label(machines)))"
+
+# "1 PV or REF bus <qualifier>: <listing>", or the count of `n` buses, with "the first ..."
+# once `listing` stops at `MAX_LISTED_SHOWN` buses.
+_pv_ref_buses_head(n::Int, qualifier::String, listing::String) = _count_and_first(
+    n, "1 PV or REF bus $qualifier", "$n PV or REF buses $qualifier", listing)
+
+function _they_have(n::Int)
+    if n == 1
+        return "It has"
+    end
+    return "They have"
+end
+
+"""
+The message of the error for an AC solve with unscheduled buses: the count, then the first
+`MAX_LISTED_SHOWN` buses of `buses` with the machines that `record` lists for them.
+When a shown bus has no machine, the message names the three ways a bus without one is PV or
+REF.
+"""
+function _unscheduled_buses_message(
+    buses::Vector{Int},
+    record::Dict{Int, Vector{Tuple{DataType, String}}},
+)
+    n = length(buses)
+    shown = first(buses, MAX_LISTED_SHOWN)
+    listing = join((_unscheduled_bus_label(bus, record[bus]) for bus in shown), "; ")
+    head = _pv_ref_buses_head(n, "without a voltage target", listing)
+    message =
+        "The AC power flow has $head. $(_they_have(n)) no voltage setpoint (remote " *
+        "regulation or a machine at fixed reactive power); `load_outputs!` on an artifact " *
+        "of the solved case supplies the magnitude."
+    if any(bus -> isempty(record[bus]), shown)
+        message *=
+            " A bus with no machine ($(_type_list(LISTED_MACHINE_TYPES))) is " *
+            "the key bus of an island, made REF, a PV bus held by a switched admittance, or " *
+            "a PV bus that a device of another type regulates; set its `voltage_setpoint`."
+    end
+    return message
+end
+
+# The AC solve holds a PV or REF bus at its magnitude, so a bus without one cannot be solved.
+function _check_scheduled_buses(data::ACPowerFlowData)
+    buses = get_unscheduled_buses(data)
+    isempty(buses) && return
+    throw(ArgumentError(_unscheduled_buses_message(buses, data.unscheduled_buses)))
+end
+
 """
     solve_power_flow!(data::ACPowerFlowData; kwargs...)
 
@@ -236,6 +233,12 @@ The power flow solver settings are taken from the `ACPowerFlow` object stored in
 
 The number of tasks solving contiguous chunks of `time_steps` concurrently is the stored
 `n_threads` of the model's [`SolutionParameters`](@ref).
+
+The function throws an `ArgumentError` before it solves any time step when a PV or REF bus has
+no voltage setpoint and no magnitude was supplied for it (see [`get_unscheduled_buses`](@ref)).
+[`load_outputs!`](@ref) on an artifact of the solved case supplies it.
+It throws the same way when a device has no active power (see
+[`get_missing_active_power_inputs`](@ref)).
 
 # Description
 This function solves the AC power flow problem for each time step specified in `data`.
@@ -273,6 +276,8 @@ function solve_power_flow!(
             ),
         )
     end
+    _check_scheduled_buses(data)
+    _check_active_power_inputs(data)
     merged_kwargs = merge(get_solver_kwargs(pf), NamedTuple(kwargs))
     merged_kwargs.maxIterations < 1 && error(
         "maxIterations must be >= 1, got $(merged_kwargs.maxIterations) for $(typeof(pf)).",
@@ -298,6 +303,7 @@ function solve_power_flow!(
     # preallocate results
     ts_converged = fill(false, length(sorted_time_steps))
     validate_device_store_width(get_controlled_devices(data), get_time_steps(data))
+    _check_no_lcc_vsc_power(data)
     n_work = min(get_n_threads(pf), length(sorted_time_steps))
     if n_work > 1
         _solve_columns_threaded!(

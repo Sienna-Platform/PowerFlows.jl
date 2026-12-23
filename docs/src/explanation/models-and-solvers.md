@@ -101,13 +101,15 @@ types, but not reactive-power limits, distributed slack, discrete control, or ar
 
 ## 3. The user-facing call
 
-Once you have an evaluation model, solving and storing results always look
-the same:
+Once you have an evaluation model, solving always looks the same. The `System`
+is an input and is never modified:
 
 ```julia
 results = solve_power_flow(model, sys)            # returns Dicts of DataFrames
-solve_and_store_power_flow!(model, sys)           # writes results back into `sys`
 ```
+
+To keep the solved state, build a `PowerFlowData`, solve it with
+`solve_power_flow!`, and save it with `write_outputs`.
 
 The dispatcher inspects `model`, picks the right setup (`PowerFlowData`,
 state vector, residual, Jacobian) and integration loop, and returns a uniform

@@ -330,11 +330,8 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
     solver_cache = get_aux_network_matrix(data).K
     # factored in constructor; no need to factor again (as long as network is same)
     valid_ix = get_valid_ix(data)
-    p_inj =
-        data.bus_active_power_injections[valid_ix, time_step] -
-        data.bus_active_power_withdrawals[valid_ix, time_step] +
-        data.bus_hvdc_net_power[valid_ix, time_step] +
-        data.bus_phase_shift_injections[valid_ix]
+    rows = axes(data.bus_active_power_injections, 1)[valid_ix]
+    p_inj = Float64[_net_active_power_injection(data, ix, time_step) for ix in rows]
     # PNM's KLUWrapper.KLULinSolveCache exposes solve! (in-place) instead of ldiv!.
     # Threaded time-step workers share the factored ABA, and a KLU solve writes its numeric
     # workspace. One global lock is enough: the fallback runs only on a large residual.

@@ -21,7 +21,7 @@ function GANodalPower(data::ACPowerFlowData, part::GAPartition, conv::GAConverte
         complex(
             get_bus_active_power_withdrawals(data)[ix, t] -
             get_bus_active_power_injections(data)[ix, t] -
-            get_bus_hvdc_net_power(data)[ix, t] + conv.p_lcc[ix] - conv.p_c[ix],
+            get_bus_total_hvdc_power(data, ix, t) + conv.p_lcc[ix] - conv.p_c[ix],
             get_bus_reactive_power_withdrawals(data)[ix, t] -
             get_bus_reactive_power_injections(data)[ix, t] + conv.q_lcc[ix] -
             conv.q_c[ix],

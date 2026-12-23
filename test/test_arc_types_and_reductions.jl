@@ -13,11 +13,6 @@ function test_all_power_flow_types(
     data = PF.PowerFlowData(pf, sys)
     solve_power_flow!(data) # should run without errors.
     @test !isempty(data.arc_active_power_flow_from_to)
-    pf = ACPowerFlow{PF.TrustRegionACPowerFlow}(;
-        network_reductions = deepcopy(network_reductions),
-        correct_bustypes = true,
-    )
-    solve_and_store_power_flow!(pf, sys)
     pf = PF.DCPowerFlow(; network_reductions = deepcopy(network_reductions))
     data = PF.PowerFlowData(pf, sys)
     solve_power_flow!(data) # should run without errors.

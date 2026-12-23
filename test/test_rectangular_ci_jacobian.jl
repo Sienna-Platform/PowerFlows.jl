@@ -2,9 +2,11 @@
     @testset "c_sys5 at polar-converged + perturbation" begin
         sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}()
-        PF.solve_and_store_power_flow!(pf_polar, sys)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_rect = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}()
         data = PF.PowerFlowData(pf_rect, sys)
+        _load_solved_state!(data, data_polar)
         R = PF.ACRectangularCIResidual(data, 1)
         J = PF.ACRectangularCIJacobian(data, R, 1)
         x = Vector{Float64}(undef, length(R.Rv))
@@ -21,9 +23,11 @@
     @testset "c_sys14 at polar-converged + perturbation" begin
         sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}()
-        PF.solve_and_store_power_flow!(pf_polar, sys)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_rect = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}()
         data = PF.PowerFlowData(pf_rect, sys)
+        _load_solved_state!(data, data_polar)
         R = PF.ACRectangularCIResidual(data, 1)
         J = PF.ACRectangularCIJacobian(data, R, 1)
         x = Vector{Float64}(undef, length(R.Rv))
@@ -37,8 +41,8 @@
 
     @testset "ZIP constant-current load at perturbed state" begin
         sys = System(100.0)
-        b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230, 1.1, 0.0)
-        b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230, 1.1, 0.0)
+        b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230, 1.1)
+        b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230, 1.1)
         _add_simple_line!(sys, b1, b2, 5e-3, 5e-3, 1e-3)
         _add_simple_source!(sys, b1, 0.0, 0.0)
         _add_simple_zip_load!(
@@ -49,12 +53,14 @@
             constant_current_reactive_power = 1.0,
         )
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}()
-        PF.solve_and_store_power_flow!(pf_polar, sys)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_rect = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
             correct_bustypes = true,
             solution_parameters = SolutionParameters(; validate_voltage_magnitudes = false),
         )
         data = PF.PowerFlowData(pf_rect, sys)
+        _load_solved_state!(data, data_polar)
         R = PF.ACRectangularCIResidual(data, 1)
         J = PF.ACRectangularCIJacobian(data, R, 1)
         x = Vector{Float64}(undef, length(R.Rv))
@@ -76,9 +82,11 @@
     @testset "c_sys5 at perturbed (non-converged) state" begin
         sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
         pf_polar = ACPowerFlow{NewtonRaphsonACPowerFlow}()
-        PF.solve_and_store_power_flow!(pf_polar, sys)
+        data_polar = PF.PowerFlowData(pf_polar, sys)
+        @test PF.solve_power_flow!(data_polar)
         pf_rect = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}()
         data = PF.PowerFlowData(pf_rect, sys)
+        _load_solved_state!(data, data_polar)
         R = PF.ACRectangularCIResidual(data, 1)
         J = PF.ACRectangularCIJacobian(data, R, 1)
         x = Vector{Float64}(undef, length(R.Rv))
