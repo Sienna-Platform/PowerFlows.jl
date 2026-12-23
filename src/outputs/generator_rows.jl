@@ -113,7 +113,7 @@ function generator_output_rows(
                 adjusted,
                 P_gen[ix],
                 get_bus_reactive_power_injections(data)[ix, t],
-                built[ix],
+                built[ix] + _supplied_power(T, data, devices, t),
                 t,
             )
             offset += length(positions)
@@ -144,6 +144,38 @@ function _row_participates_in_slack(
     return any(d -> !iszero(get(factors, (typeof(d), PSY.get_name(d)), 0.0)), devices)
 end
 
+# The power that `add_active_power!` supplied for the null setpoints of the devices of a row.
+function _supplied_power(
+    ::Type{PowerFlowGeneratorActivePower},
+    data::PowerFlowData,
+    devices::Vector{PSY.StaticInjection},
+    time_step::Int,
+)
+    supplied = data.supplied_active_inputs
+    total = 0.0
+    isempty(supplied) && return total
+    for device in devices
+        key = (typeof(device), PSY.get_name(device))
+        if haskey(supplied, key)
+            total += supplied[key][time_step]
+        end
+    end
+    return total
+end
+
+_supplied_power(
+    ::Type{PowerFlowGeneratorReactivePower},
+    ::PowerFlowData,
+    ::Vector{PSY.StaticInjection},
+    ::Int,
+) = 0.0
+
+# The power of a device where the power is a target of the solve.
+_target_power(::Type{PowerFlowGeneratorActivePower}, data, device, time_step) =
+    _input_active_power(data, device, time_step)
+_target_power(::Type{PowerFlowGeneratorReactivePower}, data, device, time_step) =
+    _reactive_start(device)
+
 _row_injection(::Type{PowerFlowGeneratorActivePower}, P_gen, _) = P_gen
 _row_injection(::Type{PowerFlowGeneratorReactivePower}, _, Q_gen) = Q_gen
 
@@ -173,7 +205,7 @@ function _row_power(
     end
     if !_writer_power_is_state(T, start, adjusted)
         _check_built_injection(T, bus, injection, built, time_step)
-        return Float64[_start(T, devices[i]) for i in positions]
+        return Float64[_target_power(T, data, devices[i], time_step) for i in positions]
     end
     splits_active = _writer_power_is_state(PowerFlowGeneratorActivePower, start, adjusted)
     active_power = _row_active_power(data, devices, bus, splits_active, P_gen, time_step)

@@ -420,10 +420,13 @@ function _vsc_dc_set_to(line::PSY.TwoTerminalVSCLine)
 end
 
 # `q_set` of `_push_converter!`. Where the mode holds |V_ac|, Q is a state and the setpoint is
-# only its start value; in every other mode the second row is `Q_c - Q_set`, a target.
+# only its start value; in every other mode the second row is `Q_c - Q_set`, a target. A
+# power-factor target has no fixed Q, except at unity, where Q is zero at any P.
 function _vsc_q_set(
     line::PSY.TwoTerminalVSCLine,
     mode::VSCControlMode,
+    ac_control::PSY.VSCACControlModes.Value,
+    power_factor::Union{Nothing, Float64},
     setpoint,
     limits::NamedTuple,
     field::Symbol,
@@ -431,13 +434,35 @@ function _vsc_q_set(
     if controls_ac_voltage(mode)
         return _clamped_vsc_setpoint(setpoint, limits)
     end
+    if ac_control == PSY.VSCACControlModes.AC_POWER_FACTOR && isnothing(setpoint)
+        return _power_factor_q_set(line, power_factor)
+    end
     return _required_setpoint(setpoint, line, field)
+end
+
+function _power_factor_q_set(
+    line::PSY.TwoTerminalVSCLine,
+    power_factor::Union{Nothing, Float64},
+)
+    if power_factor == 1.0
+        return 0.0
+    end
+    throw(
+        ArgumentError(
+            "$(_device_label(line)) has a converter with ac_control AC_POWER_FACTOR and " *
+            "power factor $power_factor. The AC power flow models this mode only at power " *
+            "factor 1.0. Set a reactive power setpoint for the converter, or use " *
+            "AC_REACTIVE_POWER or AC_VOLTAGE.",
+        ),
+    )
 end
 
 function _vsc_q_set_from(line::PSY.TwoTerminalVSCLine)
     mode = _vsc_control_mode(PSY.get_dc_control_from(line), PSY.get_ac_control_from(line))
     return _vsc_q_set(
         line, mode,
+        PSY.get_ac_control_from(line),
+        PSY.get_power_factor_setpoint_from(line),
         PSY.get_reactive_power_setpoint_from(line, u"SU"),
         PSY.get_reactive_power_limits_from(line, u"SU"),
         :reactive_power_setpoint_from,
@@ -448,6 +473,8 @@ function _vsc_q_set_to(line::PSY.TwoTerminalVSCLine)
     mode = _vsc_control_mode(PSY.get_dc_control_to(line), PSY.get_ac_control_to(line))
     return _vsc_q_set(
         line, mode,
+        PSY.get_ac_control_to(line),
+        PSY.get_power_factor_setpoint_to(line),
         PSY.get_reactive_power_setpoint_to(line, u"SU"),
         PSY.get_reactive_power_limits_to(line, u"SU"),
         :reactive_power_setpoint_to,

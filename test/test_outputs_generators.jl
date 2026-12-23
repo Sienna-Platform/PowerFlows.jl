@@ -348,3 +348,39 @@ end
     row = PF.get_bus_lookup(data)[2]
     @test isapprox(total, PF.get_bus_reactive_power_injections(data)[row, 1]; atol = 1e-9)
 end
+
+@testset "the Q split accepts a machine that absorbs active power beside one that supplies it" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.02)
+    _add_simple_source!(sys, b1)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1)
+    _add_simple_thermal_standard!(sys, b2, 0.4, nothing; name = "supplies")
+    _add_simple_thermal_standard!(sys, b2, -0.1, nothing; name = "absorbs")
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(data)
+    row = PF.get_bus_lookup(data)[2]
+    Q_bus = PF.get_bus_reactive_power_injections(data)[row, 1]
+    groups = PF.generator_output_rows(_GEN_Q, data, sys)
+    @test isapprox(_value(groups, ThermalStandard, "supplies"), 0.8 * Q_bus; atol = 1e-9)
+    @test isapprox(_value(groups, ThermalStandard, "absorbs"), 0.2 * Q_bus; atol = 1e-9)
+    @test isdir(write_outputs(joinpath(mktempdir(), "artifact"), data, sys))
+end
+
+@testset "write_outputs writes the power that a caller supplied for a null P" begin
+    for pf in (ACPowerFlow(; time_steps = 2), DCPowerFlow(; time_steps = 2))
+        sys = _c_sys14()
+        gen = get_component(ThermalStandard, sys, "Bus6")
+        set_active_power_setpoint!(gen, nothing)
+        data = PowerFlowData(pf, sys)
+        PF.add_active_power!(data, gen, [0.2, 0.1])
+        solve_power_flow!(data)
+        rows = PF.generator_output_rows(_GEN_P, data, sys)[ThermalStandard]
+        i = findfirst(==("Bus6"), PF.get_names(rows))
+        @test PF.get_values(rows)[i, :] == [0.2, 0.1]
+        @test isdir(write_outputs(joinpath(mktempdir(), "artifact"), data, sys))
+        # Other changes of the injections after the build are still an error.
+        data.bus_active_power_injections[PF.get_bus_lookup(data)[6], 1] += 0.05
+        @test_throws ArgumentError PF.generator_output_rows(_GEN_P, data, sys)
+    end
+end

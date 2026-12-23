@@ -589,3 +589,16 @@ end
         @test PF.initial_bus_types(data) == expected
     end
 end
+
+@testset "a VSC converter in power-factor mode holds Q = 0 at unity and is an error elsewhere" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    vsc = _add_simple_vsc!(sys, b1, b2)
+    set_ac_control_from!(vsc, PSY.VSCACControlModes.AC_POWER_FACTOR)
+    set_reactive_power_setpoint_from!(vsc, nothing)
+    set_power_factor_setpoint_from!(vsc, 1.0)
+    @test PF._vsc_q_set_from(vsc) == 0.0
+    set_power_factor_setpoint_from!(vsc, 0.95)
+    @test_throws r"VSC_1_2.*AC_POWER_FACTOR.*power factor 0\.95" PF._vsc_q_set_from(vsc)
+end

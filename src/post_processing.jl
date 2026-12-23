@@ -452,7 +452,7 @@ end
 
 Split the reactive power `Q_gen` of PV or REF bus `bus` across `devices`, the available devices
 at the bus, by the Q rules of [Setpoints and the Outputs Artifact](@ref). `active_power` holds
-their active power, aligned with `devices`, and sets their shares. A device that contributes no
+their active power, aligned with `devices`, and its magnitude sets their shares. A device that contributes no
 reactive power gets 0.0, and a device with no Q control (both Q limits zero) starts at its
 setpoint, which a residual can move toward zero. A residual that the sharing devices cannot
 take goes to the devices with headroom ([`_place_residual!`](@ref)); when every device keeps its
@@ -543,7 +543,8 @@ function _share_reactive_power(
     end
     order = sortperm(devices; by = x -> get_reactive_power_limits_for_power_flow(x).max)
     sorted = devices[order]
-    p = active_power[order]
+    # A machine can absorb active power, so the magnitude sets its share.
+    p = abs.(active_power[order])
     total_active_power = 0.0
     for (d, p_d) in zip(sorted, p)
         if PSY.get_available(d)
@@ -2275,6 +2276,23 @@ function write_results(
     return results
 end
 
+# Write onto `devices` the power that `add_active_power!` supplied for a null setpoint. A
+# converter keeps its fields: its control mode, not a caller, gives it an order.
+function _write_supplied_powers!(
+    data::PowerFlowData,
+    devices::Vector{PSY.StaticInjection},
+    time_step::Int,
+)
+    isempty(data.supplied_active_inputs) && return
+    for device in devices
+        if haskey(data.supplied_active_inputs, (typeof(device), PSY.get_name(device))) &&
+           !_holds_fixed_active_power(device)
+            set_active_power_input!(device, _input_active_power(data, device, time_step))
+        end
+    end
+    return
+end
+
 # Write the solved P and Q of one AC bus row onto its `devices`. P is split at a REF bus and
 # where the solve moved it (`adjusted`), and Q where it was a state at the start of the solve,
 # which includes a PV bus that a Q limit switched to PQ.
@@ -2350,7 +2368,8 @@ end
 
 Write the solved machine powers of `data` onto `sys`: P at a REF bus and at each bus where
 distributed slack or an enforced area moved it, and Q at each bus where it was a state at the
-start of the solve. The machine shares are those of [`generator_output_rows`](@ref). A unit that
+start of the solve, and each power that [`add_active_power!`](@ref) supplied for a null setpoint
+of a machine. The machine shares are those of [`generator_output_rows`](@ref). A unit that
 regulates through a null reactive power setpoint, and would stop regulating with one, keeps its
 null setpoint ([`_keeps_null_reactive_setpoint`](@ref)), so the reactive power of the devices at
 that bus in `sys` falls short of the solved Q by its share. DC data holds no reactive power, so
@@ -2395,6 +2414,7 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
         adjusted =
             row in enforced_slack_rows ||
             _row_participates_in_slack(data, devices, time_step)
+        _write_supplied_powers!(data, devices, time_step)
         _write_solved_powers!(
             sys, data, bus_injectors, bus, row, P_gen[row], adjusted, time_step)
     end

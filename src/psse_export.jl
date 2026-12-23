@@ -394,7 +394,7 @@ function _sync_scheduled_net_interchange!(sys::PSY.System, data::ACPowerFlowData
     for area in data.area_interchange.pristine_areas
         PSY.set_scheduled_net_interchange!(
             PSY.get_component(PSY.Area, sys, area.name),
-            area.pdes[1] * PSY.SU,
+            area.pdes[1] * u"SU",
         )
     end
     return

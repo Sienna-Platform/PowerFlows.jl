@@ -114,7 +114,7 @@ A bus that a Q-limit check switched from PV to PQ keeps the shares of its clampe
 The machines of one bus share its solved power by these rules:
 
   - Q: a device that does not regulate keeps its setpoint, and so does a `Source` beside other regulating devices.
-    The regulating devices share the rest, in proportion to their active power within their limits, or to their base power when the bus has no active power.
+    The regulating devices share the rest, in proportion to the magnitude of their active power within their limits, or to their base power when the bus has no active power.
   - P: a converter's DC power order and a condenser's zero stay as they are, and a `Source` beside other devices keeps its setpoint.
     Under distributed slack, the devices with a participation factor take the part of the rest beyond the setpoints of all the sharing devices, in proportion to their factors, on top of their own setpoints, and the others keep their setpoints.
     Otherwise the other devices share the rest in proportion to their maximum active power.
@@ -128,6 +128,7 @@ The rows assume that the injections of `data` are those of the data build from t
 Where the power of a bus is not a state, the writer compares the injection of `data` with the sum of the setpoints of the devices there.
 A difference above 1e-6 pu throws an `ArgumentError` that names the entry, the bus and the time step, before anything is written.
 This happens when a caller changes the injections after the build, for example with [`add_active_power!`](@ref) or [`add_reactive_power!`](@ref).
+A power that [`add_active_power!`](@ref) supplied for a null `active_power_setpoint` is an exception: the writer knows it and writes it as the row of the machine.
 
 ## What `load_outputs!` takes from an artifact
 

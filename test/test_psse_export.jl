@@ -1745,3 +1745,38 @@ end
     exported = get_component(ThermalStandard, exporter.system, "Bus2")
     @test get_reactive_power_setpoint(exported, u"SU") == 0.3
 end
+
+@testset "update_exporter! writes the power that a caller supplied for a null P" begin
+    for pf in (ACPowerFlow(), DCPowerFlow())
+        sys = _c_sys14()
+        gen = get_component(ThermalStandard, sys, "Bus6")
+        set_active_power_setpoint!(gen, nothing)
+        data = PowerFlowData(pf, sys)
+        PF.add_active_power!(data, gen, [0.2])
+        solve_power_flow!(data)
+        exporter = PSSEExporter(sys, :v33, mktempdir())
+        update_exporter!(exporter, data)
+        exported = get_component(ThermalStandard, exporter.system, "Bus6")
+        @test get_active_power_setpoint(exported, u"SU") == 0.2
+        @test isnothing(get_active_power_setpoint(gen, u"SU"))
+    end
+end
+
+@testset "update_exporter! writes the solved P and the schedule of an enforced area" begin
+    sys = _make_two_area_system()
+    _set_slack!(sys, "Bus 6")
+    _set_schedule!(sys, "Area2", -0.2)
+    data = PowerFlowData(ACPolarPowerFlow(; net_interchange_control = true), sys)
+    @test solve_power_flow!(data)
+    @test !isempty(data.area_interchange.pristine_areas)
+    exporter = PSSEExporter(sys, :v33, mktempdir())
+    update_exporter!(exporter, data)
+    area = get_component(Area, exporter.system, "Area2")
+    @test isapprox(PSY.get_scheduled_net_interchange(area, u"SU"), -0.2; atol = 1e-12)
+    groups = PF.generator_output_rows(PF.PowerFlowGeneratorActivePower, data, sys)
+    for (T, rows) in groups, (i, name) in enumerate(PF.get_names(rows))
+        machine = get_component(T, exporter.system, name)
+        @test isapprox(
+            PF._active_start(machine), PF.get_values(rows)[i, 1]; atol = 1e-8)
+    end
+end
