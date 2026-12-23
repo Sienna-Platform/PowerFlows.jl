@@ -312,15 +312,25 @@ end
 @testset "LCC + control: non-polar formulation (ACRectangularPowerFlow)" begin
     # The linear sensitivity path is polar-Jacobian-only, so a non-polar formulation drives
     # the continuation through the FD `_plant_sign` probe fallback instead.
+    # Bus 101 is close to an infinite bus. The devices cannot reach the 1.06 target of the
+    # fixture, and the point where the outer loop stops depends on round-off. This target is in
+    # reach.
+    function reachable_system()
+        sys = build_lcc_control_system()
+        PSY.set_voltage_setpoint!(PSY.get_bus(sys, 101), 1.0012)
+        shunt = PSY.get_component(SwitchedAdmittance, sys, "ctrl_shunt_101")
+        PSY.set_voltage_limits!(shunt, (min = 1.0, max = 1.08))
+        return sys
+    end
     data_polar = PowerFlowData(
-        ACPolarPowerFlow(; control_discrete_devices = true), build_lcc_control_system(),
+        ACPolarPowerFlow(; control_discrete_devices = true), reachable_system(),
     )
     solve_power_flow!(data_polar)
     @test all(data_polar.converged)
 
     data_rect = PowerFlowData(
         ACRectangularPowerFlow(; control_discrete_devices = true),
-        build_lcc_control_system(),
+        reachable_system(),
     )
     solve_power_flow!(data_rect)
     @test all(data_rect.converged)
@@ -329,6 +339,8 @@ end
     # the physical quantities compare directly.
     # The two paths take different sensitivity routes, so they agree to the control tolerance
     # `CONTROL_PARAM_TOL`, not to the solver tolerance.
+    row = PF.get_bus_lookup(data_polar)[101]
+    @test isapprox(data_polar.bus_magnitude[row, 1], 1.0012; atol = 5e-5)
     @test _parity(
         data_rect.bus_magnitude[:, 1],
         data_polar.bus_magnitude[:, 1];
