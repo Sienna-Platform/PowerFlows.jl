@@ -237,7 +237,7 @@ const _P_ENTRY = "PowerFlowGeneratorActivePower"
     @test PSY.get_voltage_setpoint(bus3) != 1.03
     PSY.set_voltage_setpoint!(bus3, 1.03)
     data = PowerFlowData(ACPowerFlow(), sys)
-    start = PF.initial_bus_types(data, sys)
+    start = PF.initial_bus_types(data)
     load_outputs!(data, dir, sys)
     reactive = PF.get_bus_reactive_power_injections(data)
     active = PF.get_bus_active_power_injections(data)

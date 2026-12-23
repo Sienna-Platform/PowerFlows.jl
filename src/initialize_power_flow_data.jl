@@ -51,6 +51,12 @@ function initialize_power_flow_data!(
     data.bus_angles .= 0.0
     data.bus_magnitude[:, :] .= bus_magnitude
     data.bus_voltage_setpoint[:, :] .= bus_magnitude
+    data.start_bus_type .= bus_type
+    # A bus without a voltage target holds NaN, so that a solve cannot take the start value 1.0
+    # as its target.
+    for bus in keys(data.unscheduled_buses)
+        data.bus_voltage_setpoint[bus_lookup[bus], :] .= NaN
+    end
 
     # active, reactive power injections, withdrawals
     bus_active_power_injections = zeros(Float64, n_buses)

@@ -105,8 +105,8 @@ function _fill_circuit!(
 ) where {T <: PowerFlowBranchOutputType}
     if haskey(groups, key)
         source = output_array(T, groups[key])
-        for (i, row) in enumerate(rows)
-            dest[row, :] .= @view source[i, :]
+        for t in axes(dest, 2), (i, row) in enumerate(rows)
+            dest[row, t] = source[i, t]
         end
     end
     return dest
@@ -327,7 +327,7 @@ function _write_outputs(
         end
     end
 
-    start = initial_bus_types(data, sys)
+    start = initial_bus_types(data)
     for T in GENERATOR_OUTPUT_TYPES
         if has_output(T, data)
             generator_groups = generator_output_rows(T, data, sys, start)

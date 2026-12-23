@@ -15,27 +15,13 @@ get_names(rows::GeneratorRows) = rows.names
 get_values(rows::GeneratorRows) = rows.values
 
 """
-    initial_bus_types(data::PowerFlowData, sys::PSY.System) -> Vector{PSY.ACBusTypes.Value}
+    initial_bus_types(data::PowerFlowData) -> Vector{PSY.ACBusTypes.Value}
 
-The type of each bus row of `data` when the solve starts, recomputed from `sys` and the islands
-of the data build with the bus type rules of the build ([`_start_bus_types`](@ref)). It can
-differ from `get_bus_type(data)` after a solve, since a Q-limit check switches a PV bus to PQ.
-Each call logs the bus type warnings of the build again, except the one for the buses without
-a regulating device. See [Setpoints and the Outputs Artifact](@ref).
+The type of each bus row of `data` at the data build ([`_start_bus_types`](@ref)). It can differ
+from `get_bus_type(data)` after a solve, since a Q-limit check switches a PV bus to PQ. See
+[Setpoints and the Outputs Artifact](@ref).
 """
-function initial_bus_types(data::PowerFlowData, sys::PSY.System)
-    nrd = get_network_reduction_data(data)
-    pf = get_pf(data)
-    return _start_bus_types(
-        pf,
-        get_bus_lookup(data),
-        PNM.get_bus_reduction_map(nrd),
-        PNM.get_reverse_bus_search_map(nrd),
-        sys,
-        get_correct_bustypes(data),
-        _subnetworks(pf, sys, _island_matrix(data)),
-    ).bus_type
-end
+initial_bus_types(data::PowerFlowData) = data.start_bus_type
 
 # The matrix of `data` that holds the islands of the Ybus that the data build used: that Ybus
 # for AC data, and the ABA matrix built from it for DC data.
@@ -68,7 +54,7 @@ function generator_output_rows(
     data::PowerFlowData,
     sys::PSY.System,
 ) where {T <: PowerFlowGeneratorOutputType}
-    return generator_output_rows(T, data, sys, initial_bus_types(data, sys))
+    return generator_output_rows(T, data, sys, initial_bus_types(data))
 end
 
 function generator_output_rows(
@@ -136,17 +122,25 @@ function generator_output_rows(
     return _generator_rows_by_type(listed, values)
 end
 
+# The slack participation factors of `time_step`, empty without distributed slack.
+function _step_participation(data::PowerFlowData, time_step::Int)
+    gspf = get_computed_gspf(data)
+    if isempty(gspf)
+        return Dict{Tuple{DataType, String}, Float64}()
+    end
+    return gspf[time_step]
+end
+
 """Whether a device of a row has a nonzero slack participation factor at `time_step`."""
 function _row_participates_in_slack(
     data::PowerFlowData,
     devices::Vector{PSY.StaticInjection},
     time_step::Int,
 )
-    gspf = get_computed_gspf(data)
-    if isempty(gspf)
+    factors = _step_participation(data, time_step)
+    if isempty(factors)
         return false
     end
-    factors = gspf[time_step]
     return any(d -> !iszero(get(factors, (typeof(d), PSY.get_name(d)), 0.0)), devices)
 end
 
@@ -264,15 +258,16 @@ function _row_active_power(
     time_step::Int,
 )
     if !splits_active
-        return Float64[_active_start(d) for d in devices]
-    end
-    gspf = get_computed_gspf(data)
-    participation = nothing
-    if !isempty(gspf)
-        participation = gspf[time_step]
+        return Float64[_input_active_power(data, d, time_step) for d in devices]
     end
     return _split_active_power(
-        devices, P_gen, participation, bus, DEFAULT_MAX_REDISTRIBUTION_ITERATIONS)
+        devices,
+        P_gen,
+        _step_participation(data, time_step),
+        bus,
+        DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
+        Float64[_input_active_power(data, d, time_step) for d in devices],
+    )
 end
 
 """Write into `P_gen` the solved active power of each row of `data` at `time_step`: the bus

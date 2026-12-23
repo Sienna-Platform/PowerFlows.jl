@@ -60,11 +60,6 @@ function modify_rts_system!(sys::System)
         PF.DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
         bus_injectors,
     )
-
-    # For PQ bus, active and reactive are fixed; update voltage
-    pq_bus = get_bus(sys, 117)  # "Aston"
-    @assert get_bustype(pq_bus) == ACBusTypes.PQ
-    set_voltage_setpoint!(pq_bus, 0.84783)
 end
 
 """Active power input of a device in system base: the load value for loads, else the start
@@ -86,10 +81,6 @@ function modify_rts_power_flow!(data::PowerFlowData)
 
     # For PV bus, active and voltage are fixed; update reactive
     data.bus_reactive_power_injections[bus_lookup[202]] = 0.37267
-
-    # For PQ bus, active and reactive are fixed; update voltage
-    data.bus_magnitude[bus_lookup[117]] = 0.84783
-    data.bus_voltage_setpoint[bus_lookup[117]] = 0.84783
 end
 
 function _system_generation_power(

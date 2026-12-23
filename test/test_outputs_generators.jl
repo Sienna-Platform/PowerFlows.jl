@@ -272,7 +272,7 @@ end
 @testset "generator rows need one start bus type per row" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     data = PowerFlowData(ACPowerFlow(), sys)
-    start = PF.initial_bus_types(data, sys)[1:(end - 1)]
+    start = PF.initial_bus_types(data)[1:(end - 1)]
     @test_throws r"one start bus type per bus row .* \(14\); got 13" PF.generator_output_rows(
         _GEN_P, data, sys, start)
 end
@@ -312,4 +312,39 @@ end
         @test _value(q_groups, ThermalStandard, name) ==
               get_reactive_power_setpoint(gen, u"SU")
     end
+end
+
+@testset "a REF bus splits P with the supplied power of a converter without an order" begin
+    sys = _build_mtdc_system()
+    ref = only(get_components(b -> get_bustype(b) == ACBusTypes.REF, ACBus, sys))
+    ic1 = get_component(InterconnectingConverter, sys, "ic1")
+    set_bus!(ic1, ref)
+    data = PowerFlowData(DCPowerFlow(), sys)
+    PF.add_active_power!(data, ic1, [-0.15])
+    PF.add_active_power!(data, ic1, [-0.05])
+    solve_power_flow!(data)
+    row = PF.get_bus_lookup(data)[get_number(ref)]
+    at_ref = [
+        (typeof(d), get_name(d)) for
+        d in get_available_components(PF._is_listed_machine, StaticInjection, sys) if
+        get_bus(d) == ref
+    ]
+    groups = PF.generator_output_rows(_GEN_P, data, sys)
+    machines = sum(_value(groups, T, name) for (T, name) in at_ref)
+    @test isapprox(
+        machines - 0.2, PF.get_bus_active_power_injections(data)[row, 1]; atol = 1e-9)
+end
+
+@testset "the Q split does not need a power factor" begin
+    sys = _c_sys14()
+    unit = _add_simple_renewable_non_dispatch!(sys, get_bus(sys, 2), 0.1, nothing)
+    set_power_factor_setpoint!(unit, nothing)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(data)
+    groups = PF.generator_output_rows(_GEN_Q, data, sys)
+    total =
+        _value(groups, ThermalStandard, "Bus2") +
+        _value(groups, RenewableNonDispatch, get_name(unit))
+    row = PF.get_bus_lookup(data)[2]
+    @test isapprox(total, PF.get_bus_reactive_power_injections(data)[row, 1]; atol = 1e-9)
 end

@@ -31,7 +31,7 @@ const AC_FORMULATIONS = (ACPowerFlow(), ACRectangularPowerFlow(), ACMixedPowerFl
         @test data.unscheduled_buses == Dict(2 => [(ThermalStandard, "Bus2")])
         @test isempty(data.filled_buses)
         @test data.bus_magnitude[ix, 1] === 1.0
-        @test data.bus_voltage_setpoint[ix, 1] === 1.0
+        @test isnan(data.bus_voltage_setpoint[ix, 1])
         message = _argument_error_message(() -> solve_power_flow!(data))
         @test occursin("1 PV or REF bus", message)
         @test occursin("bus 2 (ThermalStandard Bus2)", message)
@@ -48,7 +48,9 @@ end
     for pf in AC_FORMULATIONS
         data = PowerFlowData(pf, _sys14_without_setpoint(2))
         ix = _row(data, 2)
-        data.bus_magnitude[ix, :] .= 1.045
+        message = _argument_error_message(() -> PF.mark_scheduled!(data, 2))
+        @test occursin("bus 2 has no voltage target at time step 1", message)
+        @test PF.get_unscheduled_buses(data) == [2]
         data.bus_voltage_setpoint[ix, :] .= 1.045
         @test PF.mark_scheduled!(data, 2) === nothing
         @test isempty(PF.get_unscheduled_buses(data))
@@ -95,7 +97,9 @@ end
     message = _argument_error_message(() -> solve_power_flow!(data))
     @test occursin("2 PV or REF buses", message)
     @test occursin("bus 1 (ThermalStandard Bus1); bus 6 (ThermalStandard Bus6)", message)
+    data.bus_voltage_setpoint[_row(data, 6), :] .= 1.07
     PF.mark_scheduled!(data, 6)
+    @test data.bus_magnitude[_row(data, 6), 1] == 1.07
     @test PF.get_unscheduled_buses(data) == [1]
 end
 

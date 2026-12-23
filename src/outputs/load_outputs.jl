@@ -478,10 +478,15 @@ function _applies_listed_value(
     return _power_is_state(T, start[_device_row(data, device)]) && !_has_setpoint(T, device)
 end
 
-# Rule 5 of `load_outputs!`: the listed values that the load takes, one dictionary per time step,
-# and the entries of the rows that they change. A NaN in a value that the load takes throws; a
+# The listed values that the load takes: the row and the value per time step of each device, keyed
+# by `(typeof(device), get_name(device))`, per unit on the system base.
+const LoadedPowers =
+    OrderedDict{Tuple{DataType, String}, @NamedTuple{row::Int, values::Vector{Float64}}}
+
+# Rule 5 of `load_outputs!`: the listed values that the load takes, and the entries of the rows
+# that they change. A NaN in a value that the load takes throws; a
 # NaN in a row that it skips does not.
-function _read_generator_overrides(
+function _read_generator_powers(
     ::Type{T},
     listed::ListedMachines,
     reader::IS.OutputsReader,
@@ -494,7 +499,7 @@ function _read_generator_overrides(
     entry = entry_name(T)
     time_steps = get_time_step_map(data)
     n_steps = length(time_steps)
-    overrides = [InjectionOverrides() for _ in 1:n_steps]
+    loaded = LoadedPowers()
     changed = falses(length(start), n_steps)
     for (U, devices) in listed.by_type
         (matrix, _) =
@@ -504,7 +509,6 @@ function _read_generator_overrides(
                 continue
             end
             row = _device_row(data, device)
-            key = (U, PSY.get_name(device))
             for t in 1:n_steps
                 value = matrix[i, t]
                 if isnan(value)
@@ -517,12 +521,12 @@ function _read_generator_overrides(
                         ),
                     )
                 end
-                overrides[t][key] = value
-                changed[row, t] = true
             end
+            loaded[(U, PSY.get_name(device))] = (row = row, values = matrix[i, :])
+            changed[row, :] .= true
         end
     end
-    return (overrides, changed)
+    return (loaded, changed)
 end
 
 # The devices with a null setpoint at a state row that the model does not list, when the model
@@ -580,11 +584,21 @@ function _check_listed_null_setpoints(
     )
 end
 
-# The P and Q injections of every row at each time step in `steps`, summed as the data build
-# sums them, with the listed values in place of the start values of their devices; zero at the
-# other steps. Applies the null setpoint rule of the build with the start types, and throws for
-# a device with a null setpoint at a state row that a listed entry does not list. The listed
-# devices are the same at every step, so step 1 is always summed for these checks.
+# The injections of every row at each time step: `built`, the sum of the setpoints, plus the
+# `loaded` values. The load takes a value only for a device with a null setpoint, which adds 0.0
+# to `built`, so no device counts twice.
+function _add_loaded_powers(built::Vector{Float64}, loaded::LoadedPowers, n_steps::Int)
+    injections = repeat(built, 1, n_steps)
+    for (row, powers) in values(loaded)
+        @views injections[row, :] .+= powers
+    end
+    return injections
+end
+
+# The P and Q injections of every row at each time step, summed as the data build sums them, with
+# the listed values in place of the start values of their devices. Applies the null setpoint rule
+# of the build with the start types, and throws for a device with a null setpoint at a state row
+# that a listed entry does not list. `active_writes` holds the P entries that the load writes.
 function _rebuilt_injections(
     data::PowerFlowData,
     sys::PSY.System,
@@ -592,57 +606,53 @@ function _rebuilt_injections(
     start::Vector{PSY.ACBusTypes.Value},
     removed_buses::Set{Int},
     listed::NamedTuple{(:reactive, :active), Tuple{ListedMachines, ListedMachines}},
-    active::Vector{InjectionOverrides},
-    reactive::Vector{InjectionOverrides},
-    steps::Vector{Bool},
+    active::LoadedPowers,
+    reactive::LoadedPowers,
+    active_writes::BitMatrix,
 )
-    pf = get_pf(data)
     bus_lookup = get_bus_lookup(data)
     reverse_bus_search_map =
         PNM.get_reverse_bus_search_map(get_network_reduction_data(data))
-    n_rows = length(start)
-    rebuilt_active = zeros(n_rows, length(active))
-    rebuilt_reactive = zeros(n_rows, length(reactive))
-    active_column = zeros(n_rows)
-    reactive_column = zeros(n_rows)
+    built_active = zeros(length(start))
+    built_reactive = zeros(length(start))
     null_active_setpoints = PSY.StaticInjection[]
     null_reactive_setpoints = PSY.StaticInjection[]
-    for t in axes(rebuilt_active, 2)
-        if t != 1 && !steps[t]
-            continue
-        end
-        fill!(active_column, 0.0)
-        fill!(reactive_column, 0.0)
-        empty!(null_active_setpoints)
-        empty!(null_reactive_setpoints)
-        _get_injections!(
-            pf,
-            active_column,
-            reactive_column,
-            null_active_setpoints,
-            null_reactive_setpoints,
-            bus_lookup,
-            reverse_bus_search_map,
-            removed_buses,
-            sys;
-            active_overrides = active[t],
-            reactive_overrides = reactive[t],
-        )
-        _check_null_setpoints(
-            null_active_setpoints,
-            null_reactive_setpoints,
-            start,
-            bus_lookup,
-            reverse_bus_search_map,
-        )
-        _check_listed_null_setpoints(PowerFlowGeneratorReactivePower, listed.reactive,
-            null_reactive_setpoints, data, start, model_name)
-        _check_listed_null_setpoints(PowerFlowGeneratorActivePower, listed.active,
-            null_active_setpoints, data, start, model_name)
-        rebuilt_active[:, t] .= active_column
-        rebuilt_reactive[:, t] .= reactive_column
+    _get_injections!(
+        get_pf(data),
+        built_active,
+        built_reactive,
+        null_active_setpoints,
+        null_reactive_setpoints,
+        bus_lookup,
+        reverse_bus_search_map,
+        removed_buses,
+        sys,
+    )
+    # A power that a caller supplied stays in `data` where the load does not write its row.
+    filter!(null_active_setpoints) do d
+        key = (typeof(d), PSY.get_name(d))
+        is_supplied =
+            haskey(data.supplied_active_inputs, key) &&
+            !any(view(active_writes, _device_row(data, d), :))
+        return !haskey(active, key) && !is_supplied
     end
-    return (rebuilt_active, rebuilt_reactive)
+    filter!(d -> !haskey(reactive, (typeof(d), PSY.get_name(d))), null_reactive_setpoints)
+    _check_null_setpoints(
+        null_active_setpoints,
+        null_reactive_setpoints,
+        start,
+        bus_lookup,
+        reverse_bus_search_map,
+    )
+    _check_listed_null_setpoints(PowerFlowGeneratorReactivePower, listed.reactive,
+        null_reactive_setpoints, data, start, model_name)
+    _check_listed_null_setpoints(PowerFlowGeneratorActivePower, listed.active,
+        null_active_setpoints, data, start, model_name)
+    n_steps = length(get_time_step_map(data))
+    return (
+        _add_loaded_powers(built_active, active, n_steps),
+        _add_loaded_powers(built_reactive, reactive, n_steps),
+    )
 end
 
 _nan_columns(values::Matrix{Float64}) =
@@ -672,9 +682,9 @@ function _read_generator_injections(
        !any(any, values(nan_columns))
         return injections
     end
-    start = initial_bus_types(data, sys)
+    start = initial_bus_types(data)
     removed_buses = _removed_buses(data, sys)
-    (reactive, reactive_changed) = _read_generator_overrides(
+    (reactive, reactive_changed) = _read_generator_powers(
         PowerFlowGeneratorReactivePower,
         listed.reactive,
         reader,
@@ -684,7 +694,7 @@ function _read_generator_injections(
         removed_buses,
         execution,
     )
-    (active, active_changed) = _read_generator_overrides(
+    (active, active_changed) = _read_generator_powers(
         PowerFlowGeneratorActivePower,
         listed.active,
         reader,
@@ -699,9 +709,18 @@ function _read_generator_injections(
         PowerFlowGeneratorActivePower => active_changed,
     )
     writes = Dict(T => changed[T] .| permutedims(nan_columns[T]) for (T, _) in targets)
-    steps = [any(w -> any(view(w, :, t)), values(writes)) for t in eachindex(active)]
     (rebuilt_active, rebuilt_reactive) = _rebuilt_injections(
-        data, sys, model_name, start, removed_buses, listed, active, reactive, steps)
+        data, sys, model_name, start, removed_buses, listed, active, reactive,
+        writes[PowerFlowGeneratorActivePower])
+    if any(any, values(nan_columns))
+        failed = [
+            time_step for time_step in eachindex(first(values(nan_columns))) if
+            any(columns -> columns[time_step], values(nan_columns))
+        ]
+        @warn "load_outputs! sums the injections of the time steps $failed again from the " *
+              "System, because a failed solve left NaN there. Injections that a caller set " *
+              "for these time steps are lost: set them again before the solve."
+    end
     rebuilt = Dict(
         PowerFlowGeneratorReactivePower => rebuilt_reactive,
         PowerFlowGeneratorActivePower => rebuilt_active,

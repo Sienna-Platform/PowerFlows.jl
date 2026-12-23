@@ -1693,3 +1693,55 @@ end
     bad_exporter = PSSEExporter(sys, :v33, export_location; overwrite = true)
     @test_throws r"Area \"---\"" write_export(bad_exporter, "bad_area"; overwrite = true)
 end
+
+@testset "update_exporter! keeps the voltage target of a PV bus that a Q limit made PQ" begin
+    sys = _c_sys14()
+    set_reactive_power_limits!(
+        get_component(ThermalStandard, sys, "Bus8"),
+        (min = -0.01 * u"SU", max = 0.02 * u"SU"))
+    data = PowerFlowData(ACPowerFlow(; check_reactive_power_limits = true), sys)
+    @test solve_power_flow!(data)
+    ix = PF.get_bus_lookup(data)[8]
+    @test data.bus_type[ix, 1] == ACBusTypes.PQ
+    @test !isapprox(data.bus_magnitude[ix, 1], 1.09; atol = 1e-2)
+    exporter = PSSEExporter(sys, :v33, mktempdir())
+    update_exporter!(exporter, data)
+    @test get_voltage_setpoint(get_bus(exporter.system, 8)) == 1.09
+    @test exporter.solved_magnitudes[8] == data.bus_magnitude[ix, 1]
+end
+
+@testset "update_exporter! writes the active power that distributed slack moved" begin
+    sys = _c_sys14()
+    factors = Dict((ThermalStandard, "Bus1") => 0.5, (ThermalStandard, "Bus2") => 0.5)
+    for pf in (
+        ACPowerFlow(; generator_slack_participation_factors = factors),
+        DCPowerFlow(; generator_slack_participation_factors = factors),
+    )
+        data = PowerFlowData(pf, sys)
+        solve_power_flow!(data)
+        rows = PF.generator_output_rows(PF.PowerFlowGeneratorActivePower, data, sys)
+        rows = rows[ThermalStandard]
+        exporter = PSSEExporter(sys, :v33, mktempdir())
+        update_exporter!(exporter, data)
+        exported = [
+            get_active_power_setpoint(
+                get_component(ThermalStandard, exporter.system, name), u"SU") for
+            name in PF.get_names(rows)
+        ]
+        @test exported ≈ PF.get_values(rows)[:, 1]
+        bus2 = findfirst(==("Bus2"), PF.get_names(rows))
+        @test !isapprox(exported[bus2], 0.4; atol = 1e-3)
+    end
+end
+
+@testset "update_exporter! with DC data keeps the reactive power setpoints" begin
+    sys = _c_sys14()
+    gen = get_component(ThermalStandard, sys, "Bus2")
+    set_reactive_power_setpoint!(gen, 0.3 * u"SU")
+    data = PowerFlowData(DCPowerFlow(), sys)
+    solve_power_flow!(data)
+    exporter = PSSEExporter(sys, :v33, mktempdir())
+    update_exporter!(exporter, data)
+    exported = get_component(ThermalStandard, exporter.system, "Bus2")
+    @test get_reactive_power_setpoint(exported, u"SU") == 0.3
+end

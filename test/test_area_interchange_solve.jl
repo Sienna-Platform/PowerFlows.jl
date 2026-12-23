@@ -788,7 +788,7 @@ end
         sys = _two_area_slack_fixture()
         data = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
         row = _row(data, sys, "Bus 6")
-        @test PF.initial_bus_types(data, sys)[row] == ACBusTypes.PV
+        @test PF.initial_bus_types(data)[row] == ACBusTypes.PV
         @test solve_power_flow!(data)
         @test PF.get_bus_type(data)[row, 1] == ACBusTypes.PV
         @test isapprox(_written_active_power(data, sys, "Bus6"), setpoint; atol = 1e-12)
@@ -798,7 +798,7 @@ end
         pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; net_interchange_control = true)
         data = PowerFlowData(pf, sys)
         row = _row(data, sys, "Bus 6")
-        @test PF.initial_bus_types(data, sys)[row] == ACBusTypes.PV
+        @test PF.initial_bus_types(data)[row] == ACBusTypes.PV
         @test solve_power_flow!(data)
         @test PF.get_bus_type(data)[row, 1] == ACBusTypes.PV
         area2 = only(eachrow(PF.area_interchange_results_dataframe(sys, data, 1)))

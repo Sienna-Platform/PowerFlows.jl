@@ -293,10 +293,7 @@ function _distribute_dc_slack!(
             end
             imbalance = 0.0
             for r in rows
-                imbalance +=
-                    data.bus_active_power_injections[r, t] -
-                    data.bus_active_power_withdrawals[r, t] +
-                    get_bus_total_hvdc_power(data, r, t)
+                imbalance += _scheduled_active_power_balance(data, r, t)
             end
             for r in rows
                 f = spf[r, t]
@@ -336,17 +333,11 @@ function _adjust_dc_slack_injections!(
             imbalance = 0.0
             for bus in subnetwork_buses
                 row = bus_lookup[bus]
-                imbalance +=
-                    data.bus_active_power_injections[row, t] -
-                    data.bus_active_power_withdrawals[row, t] +
-                    get_bus_total_hvdc_power(data, row, t)
+                imbalance += _scheduled_active_power_balance(data, row, t)
             end
             # Include the reference bus itself so the imbalance is the total subnetwork
             # imbalance; subtracting it from the reference-bus injection closes the balance.
-            imbalance +=
-                data.bus_active_power_injections[ref_row, t] -
-                data.bus_active_power_withdrawals[ref_row, t] +
-                get_bus_total_hvdc_power(data, ref_row, t)
+            imbalance += _scheduled_active_power_balance(data, ref_row, t)
             data.bus_active_power_injections[ref_row, t] -= imbalance
             power_injections[ref_row, t] -= imbalance
         end

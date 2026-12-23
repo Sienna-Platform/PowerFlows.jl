@@ -199,7 +199,7 @@ end
     )
 end
 
-@testset "_get_injections! takes an override in place of a setpoint" begin
+@testset "_get_injections! adds zero for a null setpoint and collects the device" begin
     sys = _c_sys14()
     gen = get_component(ThermalStandard, sys, "Bus2")
     set_reactive_power_setpoint!(gen, nothing)
@@ -208,39 +208,22 @@ end
     data = PowerFlowData(pf, sys)
     nrd = PF.get_network_reduction_data(data)
     n = length(PF.get_bus_lookup(data))
-    function injections(active_overrides, reactive_overrides)
-        p = zeros(n)
-        q = zeros(n)
-        null_p = PSY.StaticInjection[]
-        null_q = PSY.StaticInjection[]
-        PF._get_injections!(
-            pf, p, q, null_p, null_q,
-            PF.get_bus_lookup(data),
-            PNM.get_reverse_bus_search_map(nrd),
-            PF._removed_buses(data, sys),
-            sys;
-            active_overrides = active_overrides,
-            reactive_overrides = reactive_overrides,
-        )
-        return p, q, null_p, null_q
-    end
-    ix = _row(data, 2)
-    p, q, null_p, null_q = injections(PF.NO_OVERRIDES, PF.NO_OVERRIDES)
+    p = zeros(n)
+    q = zeros(n)
+    null_p = PSY.StaticInjection[]
+    null_q = PSY.StaticInjection[]
+    PF._get_injections!(
+        pf, p, q, null_p, null_q,
+        PF.get_bus_lookup(data),
+        PNM.get_reverse_bus_search_map(nrd),
+        PF._removed_buses(data, sys),
+        sys,
+    )
     @test p ≈ data.bus_active_power_injections[:, 1]
     @test q ≈ data.bus_reactive_power_injections[:, 1]
     @test isempty(null_p)
     @test null_q == PSY.StaticInjection[gen]
-    key = (ThermalStandard, "Bus2")
-    p, q, null_p, null_q = injections(
-        PF.InjectionOverrides(key => 0.77),
-        PF.InjectionOverrides(key => 0.33),
-    )
-    @test p[ix] ≈ 0.77 + 0.1
-    @test q[ix] ≈ 0.33 + 0.05
-    @test isempty(null_q)
-    others = setdiff(1:n, ix)
-    @test p[others] ≈ data.bus_active_power_injections[others, 1]
-    @test q[others] ≈ data.bus_reactive_power_injections[others, 1]
+    @test q[_row(data, 2)] ≈ 0.05
 end
 
 @testset "headroom slack with a null P at the REF bus is an error naming the machine" begin
@@ -584,7 +567,7 @@ end
     @test isempty(PF.get_area_interchange_data(data).areas)
 end
 
-@testset "initial_bus_types repeats the start bus types of the build without warning" begin
+@testset "initial_bus_types keeps the start bus types of the build" begin
     sys = _c_sys14()
     _fix_reactive_power!(get_component(ThermalStandard, sys, "Bus6"), 0.1)
     start = Dict(
@@ -600,9 +583,9 @@ end
             expected[_row(data, bus_number)] = get(start, bus_number, ACBusTypes.PQ)
         end
         @test PF.get_bus_type(data)[:, 1] == expected
-        types = @test_logs min_level = Logging.Warn PF.initial_bus_types(data, sys)
+        types = @test_logs min_level = Logging.Warn PF.initial_bus_types(data)
         @test types == expected
         PF.get_bus_type(data)[_row(data, 2), 1] = ACBusTypes.PQ
-        @test PF.initial_bus_types(data, sys) == expected
+        @test PF.initial_bus_types(data) == expected
     end
 end

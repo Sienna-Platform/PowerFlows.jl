@@ -1106,3 +1106,37 @@ end
         r"Dataset VoltageAngle of model decision_model holds NaN at time step .* for bus \"Bus 1\"",
         data, dir, sys; execution = 2)
 end
+
+@testset "load_outputs! keeps a power that a caller supplied for a null P" begin
+    sys = _c_sys14()
+    solved = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(solved)
+    dir = write_outputs(joinpath(mktempdir(), "artifact"), solved, sys)
+    gen = get_component(ThermalStandard, sys, "Bus6")
+    set_active_power_setpoint!(gen, nothing)
+
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test_throws "Bus6" load_outputs!(data, dir, sys)
+    PF.add_active_power!(data, gen, [0.2])
+    before = copy(PF.get_bus_active_power_injections(data))
+    load_outputs!(data, dir, sys)
+    @test PF.get_bus_active_power_injections(data) == before
+    @test solve_power_flow!(data)
+
+    # The load rebuilds a NaN column from the System, which has no power for the device.
+    PF.get_bus_active_power_injections(data)[:, 1] .= NaN
+    @test_throws "Bus6" load_outputs!(data, dir, sys)
+end
+
+@testset "load_outputs! warns that it rebuilds the injections of a failed step" begin
+    sys = _c_sys14()
+    solved = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(solved)
+    dir = write_outputs(joinpath(mktempdir(), "artifact"), solved, sys)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    built = copy(PF.get_bus_active_power_injections(data))
+    PF.get_bus_active_power_injections(data)[:, 1] .= NaN
+    @test_logs (:warn, r"time steps \[1\] again from the System") match_mode = :any min_level =
+        Logging.Warn load_outputs!(data, dir, sys)
+    @test PF.get_bus_active_power_injections(data) ≈ built
+end

@@ -76,7 +76,7 @@ A PV or REF bus is held at the `voltage_setpoint` of the bus, whichever device r
 A bus can lack one, because its machine regulates a remote bus or holds a fixed reactive power.
 PowerFlows does not model remote regulation.
 
-An AC data build records each such bus with the machines at it ([`get_unscheduled_buses`](@ref)) and starts its magnitude at 1.0.
+An AC data build records each such bus with the machines at it ([`get_unscheduled_buses`](@ref)) and starts its magnitude at 1.0 and its voltage target at NaN.
 A node that a network reduction merged has a setpoint when its representative bus or any member bus has one.
 An AC solve with such a bus still unfilled throws an `ArgumentError` before it solves any time step, for example:
 
@@ -90,7 +90,7 @@ When a bus it names has no machine (Generator, Storage, Source or SynchronousCon
 [`load_outputs!`](@ref) fills these buses on every call.
 It writes the artifact magnitude of each, at every time step, into both the magnitude and the voltage setpoint of `data`, since the rectangular and mixed solves read the second.
 For a merged node, the magnitude is that of its representative bus.
-It marks each bus scheduled ([`mark_scheduled!`](@ref)) and logs one warning per call, for example:
+It marks each bus scheduled ([`mark_scheduled!`](@ref)), which throws while a time step has no target, and logs one warning per call, for example:
 
 ```text
 load_outputs! sets the voltage targets of 1 PV or REF bus from the magnitudes of model model: bus 2. It has no voltage setpoint (remote regulation or a machine at fixed reactive power). PowerFlows does not model remote regulation, so the solve holds each such bus at its magnitude.
@@ -168,6 +168,8 @@ An island without a REF bus, in DC data of a `System` without one, takes the ang
 Before it writes, the loader resets each time step that a failed AC solve left with NaN voltages: angle 0.0, and the voltage setpoint as magnitude.
 It also sums the injections again from the `System`, with the loaded machine values in place, at each bus where rule 5 took a value and in each time step whose injections hold NaN.
 There the sums replace any injection that a caller set after the build, from time series or by POM.
+The loader logs one warning with the time steps that a failed solve left with NaN injections: set those injections again before the solve.
+A power that [`add_active_power!`](@ref) supplied for a null setpoint stays where the load does not write its row; where the load writes it, the null setpoint is an error.
 So data whose AC solve failed solves again after a load.
 The loader does not change bus types, the withdrawals, or the `System`.
 

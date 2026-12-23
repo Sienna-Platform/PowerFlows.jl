@@ -82,8 +82,8 @@ the respective type of power flow evaluations.
         the PV and REF buses that have no voltage setpoint, each with the
         `(type, name)` of the available machines at it. Filled at build; a reduced node is
         keyed by its representative bus and lists the machines of all its member buses.
-        Their magnitude starts at 1.0, and an AC solve throws until each is marked
-        scheduled. [`load_outputs!`](@ref) writes the magnitude of the artifact into
+        Their magnitude starts at 1.0 and their `bus_voltage_setpoint` at NaN, and an AC
+        solve throws until each is marked scheduled. [`load_outputs!`](@ref) writes the magnitude of the artifact into
         `bus_magnitude` and `bus_voltage_setpoint` of each and marks it scheduled. See
         [`get_unscheduled_buses`](@ref).
 - `filled_buses::Set{Int}`:
@@ -94,9 +94,13 @@ the respective type of power flow evaluations.
         whose setpoint is null, with the message of its error. Filled at build. A solve throws
         until [`add_active_power!`](@ref) supplies the power of each. See
         [`get_missing_active_power_inputs`](@ref).
-- `supplied_active_inputs::Set{Tuple{DataType, String}}`:
-        the devices of `null_active_inputs` whose power has been supplied since the build or the
-        last [`clear_injection_data!`](@ref).
+- `supplied_active_inputs::Dict{Tuple{DataType, String}, Vector{Float64}}`:
+        the power per time step, per unit on the system base, of each device of
+        `null_active_inputs` that has been supplied since the build or the last
+        [`clear_injection_data!`](@ref).
+- `start_bus_type::Vector{PSY.ACBusTypes.Value}`:
+        the type of each bus row at the data build. A solve can switch `bus_type` from PV to
+        PQ, but it never writes this vector.
 - `bus_angles::Matrix{Float64}`:
         matrix containing the bus voltage angles.
 - `arc_active_power_flow_from_to::Matrix{Float64}`:
@@ -165,7 +169,8 @@ struct PowerFlowData{
     unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}}
     filled_buses::Set{Int}
     null_active_inputs::Dict{Tuple{DataType, String}, String}
-    supplied_active_inputs::Set{Tuple{DataType, String}}
+    supplied_active_inputs::Dict{Tuple{DataType, String}, Vector{Float64}}
+    start_bus_type::Vector{PSY.ACBusTypes.Value}
     bus_angles::Matrix{Float64}
     arc_active_power_flow_from_to::Matrix{Float64}
     arc_reactive_power_flow_from_to::Matrix{Float64}
@@ -314,15 +319,28 @@ end
 """
     mark_scheduled!(data::PowerFlowData, bus_number::Int)
 
-Record that the magnitude of `bus_number`, a bus of `data.unscheduled_buses`, has been written
-into `bus_magnitude` and `bus_voltage_setpoint`, so that an AC solve accepts the bus.
-[`load_outputs!`](@ref) writes both and calls it for every such bus. A bus can be marked again
-when a later load replaces its magnitude. A bus outside the record is an `ArgumentError`.
+Record that the voltage target of `bus_number`, a bus of `data.unscheduled_buses`, has been
+written into `bus_voltage_setpoint`, so that an AC solve accepts the bus, and copy the target
+into `bus_magnitude`. [`load_outputs!`](@ref) calls it for every such bus. A bus can be marked
+again when a later load replaces its target. A bus outside the record, or one whose target is
+still NaN at a time step, is an `ArgumentError`.
 """
 function mark_scheduled!(data::PowerFlowData, bus_number::Int)
     if !haskey(data.unscheduled_buses, bus_number)
         throw(ArgumentError(_not_recorded_message(bus_number, data.unscheduled_buses)))
     end
+    row = get_bus_lookup(data)[bus_number]
+    target = view(get_bus_voltage_setpoint(data), row, :)
+    if any(isnan, target)
+        throw(
+            ArgumentError(
+                "mark_scheduled!: bus $bus_number has no voltage target at time step " *
+                "$(findfirst(isnan, target)). Write its magnitude into " *
+                "`bus_voltage_setpoint` at every time step first.",
+            ),
+        )
+    end
+    view(get_bus_magnitude(data), row, :) .= target
     push!(data.filled_buses, bus_number)
     return
 end
@@ -350,19 +368,44 @@ is null, and whose power [`add_active_power!`](@ref) has not supplied since the 
 function get_missing_active_power_inputs(data::PowerFlowData)
     devices = [
         device for device in keys(data.null_active_inputs) if
-        device ∉ data.supplied_active_inputs
+        !haskey(data.supplied_active_inputs, device)
     ]
     sort!(devices; by = _machine_label)
     return devices
 end
 
-function _mark_active_power_supplied!(data::PowerFlowData, device::PSY.StaticInjection)
+function _record_supplied_active_power!(
+    data::PowerFlowData,
+    device::PSY.StaticInjection,
+    power::AbstractVector{Float64},
+)
     isempty(data.null_active_inputs) && return
     key = (typeof(device), PSY.get_name(device))
     if haskey(data.null_active_inputs, key)
-        push!(data.supplied_active_inputs, key)
+        supplied = get!(data.supplied_active_inputs, key) do
+            zeros(length(power))
+        end
+        supplied .+= power
     end
     return
+end
+
+"""The active power that `device` gives the injections of `data` at `time_step`, per unit on the
+system base: the power that [`add_active_power!`](@ref) supplied for its null setpoint, else its
+start value."""
+function _input_active_power(
+    data::PowerFlowData,
+    device::PSY.StaticInjection,
+    time_step::Int,
+)
+    supplied = data.supplied_active_inputs
+    if !isempty(supplied)
+        key = (typeof(device), PSY.get_name(device))
+        if haskey(supplied, key)
+            return supplied[key][time_step]
+        end
+    end
+    return _active_start(device)
 end
 
 # A missing input would solve as 0.0 and move its power to the reference bus.
@@ -570,7 +613,8 @@ function PowerFlowData(
         Dict{Int, Vector{Tuple{DataType, String}}}(), # unscheduled_buses
         Set{Int}(), # filled_buses
         Dict{Tuple{DataType, String}, String}(), # null_active_inputs
-        Set{Tuple{DataType, String}}(), # supplied_active_inputs
+        Dict{Tuple{DataType, String}, Vector{Float64}}(), # supplied_active_inputs
+        fill(PSY.ACBusTypes.PQ, n_buses), # start_bus_type
         zeros(n_buses, n_time_steps), # bus_angles
         zeros(n_arcs, n_time_steps), # arc_active_power_flow_from_to
         zeros(n_arcs, n_time_steps), # arc_reactive_power_flow_from_to
@@ -629,12 +673,17 @@ end
 @inline get_bus_total_hvdc_power(pfd::ACPowerFlowData, ix::Int, time_step::Int) =
     pfd.bus_generic_hvdc_power[ix, time_step]
 
-# The net active power injection of a bus row: injections less withdrawals, plus the HVDC power
-# and the phase-shifter injection.
-@inline _net_active_power_injection(pfd::PowerFlowData, ix::Int, time_step::Int) =
+# The scheduled active power balance of a bus row: injections less constant power withdrawals,
+# plus the HVDC power.
+@inline _scheduled_active_power_balance(pfd::PowerFlowData, ix::Int, time_step::Int) =
     pfd.bus_active_power_injections[ix, time_step] -
     pfd.bus_active_power_withdrawals[ix, time_step] +
-    get_bus_total_hvdc_power(pfd, ix, time_step) + pfd.bus_phase_shift_injections[ix]
+    get_bus_total_hvdc_power(pfd, ix, time_step)
+
+# The balance that a DC solve reads, with the phase-shifter injection.
+@inline _net_active_power_injection(pfd::PowerFlowData, ix::Int, time_step::Int) =
+    _scheduled_active_power_balance(pfd, ix, time_step) +
+    pfd.bus_phase_shift_injections[ix]
 
 """Total active power withdrawn at a bus, including the ZIP terms: the constant-power
 withdrawal plus the constant-current and constant-impedance withdrawals evaluated at the
@@ -710,12 +759,24 @@ function reset_nan_voltages!(data::PowerFlowData)
             angles[:, t] .= 0.0
         end
         if any(isnan, view(magnitudes, :, t))
-            magnitudes[:, t] .= view(setpoints, :, t)
+            for row in axes(magnitudes, 1)
+                # NaN marks a bus without a voltage target.
+                magnitudes[row, t] =
+                    ifelse(isnan(setpoints[row, t]), 1.0, setpoints[row, t])
+            end
         end
     end
     return
 end
 
+"""
+    clear_injection_data!(pfd::PowerFlowData)
+
+Set the injections and the withdrawals of `pfd` to zero, so that a caller can add new ones. Also
+reset the NaN voltages that a failed solve left ([`reset_nan_voltages!`](@ref)), the off-area
+loads and the FACTS state, and forget the active powers that [`add_active_power!`](@ref)
+supplied.
+"""
 function clear_injection_data!(pfd::PowerFlowData)
     pfd.bus_active_power_injections .= 0.0
     pfd.bus_reactive_power_injections .= 0.0

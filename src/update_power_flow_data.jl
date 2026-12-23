@@ -147,7 +147,7 @@ function add_active_power!(
     _with_bus_ix(data, component) do bus_ix
         @views get_bus_active_power_injections(data)[bus_ix, :] .+= net_injection
     end
-    _mark_active_power_supplied!(data, component)
+    _record_supplied_active_power!(data, component, net_injection)
     return
 end
 
@@ -237,7 +237,7 @@ function add_active_power!(
             @views get_bus_active_power_injections(data)[bus_ix, :] .+= p
         end
     end
-    _mark_active_power_supplied!(data, ic)
+    _record_supplied_active_power!(data, ic, p)
     return
 end
 

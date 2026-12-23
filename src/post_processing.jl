@@ -47,10 +47,11 @@ _holds_fixed_active_power(::PSY.SynchronousCondenser) = true
 function _only_fixed_active_power_error(
     bus::PSY.ACBus,
     fixed::Vector{<:PSY.StaticInjection},
+    fixed_power::Vector{Float64},
     P_gen::Float64,
 )
     devices = join(
-        ["$(_device_label(d)) ($(_active_start(d)))" for d in fixed],
+        ["$(_device_label(d)) ($p)" for (d, p) in zip(fixed, fixed_power)],
         ", ",
     )
     return ArgumentError(
@@ -154,21 +155,23 @@ _keeps_null_reactive_setpoint(device::PSY.StaticInjection) =
     !_has_reactive_setpoint(device) && !_regulates_with_setpoint(device)
 
 """The indices of the devices at REF bus `bus` without a fixed active power
-([`_holds_fixed_active_power`](@ref)), and the part of `P_gen` left for them. Errors when the
-devices with a fixed active power are the only devices at the bus."""
+([`_holds_fixed_active_power`](@ref)), and the part of `P_gen` left for them. `start` holds the
+input active power of `devices`. Errors when the devices with a fixed active power are the only
+devices at the bus."""
 function _split_fixed_active_power(
     devices::Vector{<:PSY.StaticInjection},
     P_gen::Float64,
     bus::PSY.ACBus,
+    start::Vector{Float64},
 )
-    fixed = filter(_holds_fixed_active_power, devices)
+    fixed = findall(_holds_fixed_active_power, devices)
     others = findall(!_holds_fixed_active_power, devices)
     if isempty(fixed)
         return others, P_gen
     end
-    P_rest = P_gen - sum(_active_start.(fixed))
+    P_rest = P_gen - sum(start[fixed])
     if isempty(others)
-        throw(_only_fixed_active_power_error(bus, fixed, P_rest))
+        throw(_only_fixed_active_power_error(bus, devices[fixed], start[fixed], P_rest))
     end
     return others, P_rest
 end
@@ -221,11 +224,12 @@ function _sources_active_power(
 end
 
 """
-    _split_active_power(devices, P_gen, participation, bus, max_iterations) -> Vector{Float64}
+    _split_active_power(devices, P_gen, participation, bus, max_iterations, start) -> Vector{Float64}
 
 Split the solved active power `P_gen` of `bus` across `devices`, the available devices at the
 bus, by the P rules of [Setpoints and the Outputs Artifact](@ref). `participation` maps
-`(component type, name)` to a slack participation factor, or is `nothing`. A residual beyond
+`(component type, name)` to a slack participation factor, or is `nothing`. `start` holds the
+input active power of `devices`, their start values by default. A residual beyond
 the limits goes to the devices with headroom, and several `Source`s alone share the rest as
 [`_sources_active_power`](@ref) does, so the result always sums to `P_gen`. Returns their
 active power in per unit on the system base, aligned with `devices`. Writes nothing to the
@@ -237,9 +241,10 @@ function _split_active_power(
     participation::Union{Nothing, Dict{Tuple{DataType, String}, Float64}},
     bus::PSY.ACBus,
     max_iterations::Int,
+    start::Vector{Float64} = Float64[_active_start(d) for d in devices],
 )
-    others, P_rest = _split_fixed_active_power(devices, P_gen, bus)
-    active_power = Float64[_active_start(d) for d in devices]
+    others, P_rest = _split_fixed_active_power(devices, P_gen, bus, start)
+    active_power = copy(start)
     n_others = length(others)
     kept = filter(i -> _keeps_setpoint(devices[i], n_others), others)
     sharing = filter(i -> !_keeps_setpoint(devices[i], n_others), others)
@@ -536,7 +541,7 @@ function _share_reactive_power(
         end
         return [Q_gen]
     end
-    order = sortperm(devices; by = x -> PSY.get_max_reactive_power(x, u"SU"))
+    order = sortperm(devices; by = x -> get_reactive_power_limits_for_power_flow(x).max)
     sorted = devices[order]
     p = active_power[order]
     total_active_power = 0.0
@@ -691,8 +696,9 @@ function _check_sources_supply_active_power(
     devices::Vector{<:PSY.StaticInjection},
     P_gen::Float64,
     bus::PSY.ACBus,
+    start::Vector{Float64},
 )
-    others, P_rest = _split_fixed_active_power(devices, P_gen, bus)
+    others, P_rest = _split_fixed_active_power(devices, P_gen, bus, start)
     sources = devices[others]
     _only_setpoint_sources(sources) || return
     P_sources = sum(_active_start, sources)
@@ -766,31 +772,54 @@ _writes_reactive_split(device::PSY.StaticInjection, n_regulating::Int, q::Float6
     contributes_reactive_power(device) && !_keeps_null_reactive_setpoint(device) &&
     (!_keeps_reactive_power(device, n_regulating) || q != _reactive_start(device))
 
+"""Write the split `active_power` of a solved bus P onto `devices`. A device that keeps its active
+power is written only when the split moved it, and a device with a fixed active power is never
+written."""
+function _set_active_power_split!(
+    devices::Vector{<:PSY.StaticInjection},
+    active_power::Vector{Float64},
+    start::Vector{Float64},
+)
+    n_others = count(!_holds_fixed_active_power, devices)
+    for (device, p, p_start) in zip(devices, active_power, start)
+        if _holds_fixed_active_power(device)
+            continue
+        end
+        if !_keeps_active_power(device, n_others) || p != p_start
+            set_active_power_input!(device, p)
+        end
+    end
+    return
+end
+
 """Write the split of the solved P and Q of REF bus `bus` (see [`_split_active_power`](@ref)
-and [`_split_reactive_power`](@ref)) onto its devices in `sys`. A device that keeps its active
-power is not written. A device that keeps its reactive power is written only when the split
+and [`_split_reactive_power`](@ref)) onto its devices. `participation` holds the slack
+participation factors and `start` the input active power of the devices. A device that keeps its
+active power is written only when the split moved it. A device that keeps its reactive power is written only when the split
 moved it, and a unit that [`_keeps_null_reactive_setpoint`](@ref) keeps its null reactive
 power setpoint. Throws, before writing, when `Source`s that keep their setpoints cannot supply
 the solved P or Q ([`_check_sources_supply_active_power`](@ref),
 [`_check_sources_supply_reactive_power`](@ref))."""
 function _power_redistribution_ref(
-    sys::PSY.System,
+    ::PSY.System,
     P_gen::Float64,
     Q_gen::Float64,
     bus::PSY.ACBus,
     max_iterations::Int,
     bus_injectors::Dict{Int, Vector{PSY.StaticInjection}},
+    participation::Dict{Tuple{DataType, String}, Float64} =
+    Dict{Tuple{DataType, String}, Float64}(),
+    start::Vector{Float64} =
+    Float64[_active_start(d) for d in _bus_sources(bus, bus_injectors)],
 )
     devices = _bus_sources(bus, bus_injectors)
-    _check_sources_supply_active_power(devices, P_gen, bus)
-    _check_sources_supply_reactive_power(devices, Q_gen, bus, PSY.ACBusTypes.REF)
-    active_power = _split_active_power(devices, P_gen, nothing, bus, max_iterations)
-    n_others = count(!_holds_fixed_active_power, devices)
-    for (device, p) in zip(devices, active_power)
-        if !_keeps_active_power(device, n_others)
-            set_active_power_input!(device, p)
-        end
+    if isempty(_participation_factors(participation, devices, bus))
+        _check_sources_supply_active_power(devices, P_gen, bus, start)
     end
+    _check_sources_supply_reactive_power(devices, Q_gen, bus, PSY.ACBusTypes.REF)
+    active_power =
+        _split_active_power(devices, P_gen, participation, bus, max_iterations, start)
+    _set_active_power_split!(devices, active_power, start)
     reactive_power =
         _split_reactive_power(devices, active_power, Q_gen, bus, max_iterations)
     _set_reactive_power_split!(devices, reactive_power)
@@ -798,13 +827,13 @@ function _power_redistribution_ref(
 end
 
 """Write the split of the solved Q of PV bus `bus` (see [`_split_reactive_power`](@ref)) onto
-its devices in `sys`. The shares follow the active power setpoints in `sys`. A device that
+its devices. The shares follow their active power setpoints. A device that
 keeps its setpoint is written only when the split moved it, and a unit that
 [`_keeps_null_reactive_setpoint`](@ref) keeps its null setpoint. Throws, before writing, when
 `Source`s that keep their setpoints cannot supply the solved Q
 ([`_check_sources_supply_reactive_power`](@ref))."""
 function _reactive_power_redistribution_pv(
-    sys::PSY.System,
+    ::PSY.System,
     Q_gen::Float64,
     bus::PSY.ACBus,
     max_iterations::Int,
@@ -1124,6 +1153,13 @@ function _solved_ybus_entries(
     end
     return y
 end
+
+# A line has no tap or phase angle, so it is never a controlled circuit.
+_solved_ybus_entries(
+    segment::PSY.Line,
+    nrd::PNM.NetworkReductionData,
+    ::_SolvedBranchTerms,
+) = PNM.ybus_branch_entries(segment, nrd)
 
 """
     _compute_segment_flows(arc_entry, data, arc, time_step, solved) -> Vector{BranchFlowEntry}
@@ -2239,37 +2275,94 @@ function write_results(
     return results
 end
 
-function _write_pq_voltage_setpoint!(
-    bus::PSY.ACBus,
+# Write the solved P and Q of one AC bus row onto its `devices`. P is split at a REF bus and
+# where the solve moved it (`adjusted`), and Q where it was a state at the start of the solve,
+# which includes a PV bus that a Q limit switched to PQ.
+function _write_solved_powers!(
+    sys::PSY.System,
     data::ACPowerFlowData,
-    bus_index::Int,
+    bus_injectors::Dict{Int, Vector{PSY.StaticInjection}},
+    bus::PSY.ACBus,
+    row::Int,
+    P_gen::Float64,
+    adjusted::Bool,
     time_step::Int,
 )
-    PSY.set_voltage_setpoint!(bus, data.bus_magnitude[bus_index, time_step])
+    devices = _bus_sources(bus, bus_injectors)
+    start_type = initial_bus_types(data)[row]
+    Q_gen = data.bus_reactive_power_injections[row, time_step]
+    if _active_power_is_state(start_type)
+        _power_redistribution_ref(
+            sys,
+            P_gen,
+            Q_gen,
+            bus,
+            DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
+            bus_injectors,
+            _step_participation(data, time_step),
+            Float64[_input_active_power(data, d, time_step) for d in devices],
+        )
+        return
+    end
+    if adjusted
+        _write_adjusted_active_power!(data, devices, bus, P_gen, time_step)
+    end
+    if _reactive_power_is_state(start_type) && !isempty(devices)
+        _reactive_power_redistribution_pv(
+            sys, Q_gen, bus, DEFAULT_MAX_REDISTRIBUTION_ITERATIONS, bus_injectors)
+    end
     return
 end
 
-# The magnitudes of DC data are a placeholder 1.0.
-_write_pq_voltage_setpoint!(
-    ::PSY.ACBus,
-    ::PowerFlowData{<:AbstractDCPowerFlow},
-    ::Int,
-    ::Int,
-) = nothing
+# DC data holds no reactive power, so the devices keep their reactive power setpoints.
+function _write_solved_powers!(
+    ::PSY.System,
+    data::PowerFlowData{<:AbstractDCPowerFlow},
+    bus_injectors::Dict{Int, Vector{PSY.StaticInjection}},
+    bus::PSY.ACBus,
+    row::Int,
+    P_gen::Float64,
+    adjusted::Bool,
+    time_step::Int,
+)
+    if adjusted || _active_power_is_state(initial_bus_types(data)[row])
+        devices = _bus_sources(bus, bus_injectors)
+        _write_adjusted_active_power!(data, devices, bus, P_gen, time_step)
+    end
+    return
+end
+
+function _write_adjusted_active_power!(
+    data::PowerFlowData,
+    devices::Vector{PSY.StaticInjection},
+    bus::PSY.ACBus,
+    P_gen::Float64,
+    time_step::Int,
+)
+    start = Float64[_input_active_power(data, d, time_step) for d in devices]
+    active_power = _row_active_power(data, devices, bus, true, P_gen, time_step)
+    _set_active_power_split!(devices, active_power, start)
+    return
+end
 
 """
      update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
 
-Write the solved `data` onto `sys`, so that a new `PowerFlowData` built from `sys` equals
-`data`, with one exception. A unit that regulates through a null reactive power setpoint, and
-would stop regulating with one, keeps its null setpoint
-([`_keeps_null_reactive_setpoint`](@ref)). Its share of the bus Q is not written, so the
-reactive power of the devices at that bus in `sys` falls short of the solved Q by that share.
+Write the solved machine powers of `data` onto `sys`: P at a REF bus and at each bus where
+distributed slack or an enforced area moved it, and Q at each bus where it was a state at the
+start of the solve. The machine shares are those of [`generator_output_rows`](@ref). A unit that
+regulates through a null reactive power setpoint, and would stop regulating with one, keeps its
+null setpoint ([`_keeps_null_reactive_setpoint`](@ref)), so the reactive power of the devices at
+that bus in `sys` falls short of the solved Q by its share. DC data holds no reactive power, so
+its write leaves the reactive power setpoints unchanged.
+
+A bus voltage setpoint is a target, not a solved value, so this function does not write it. The
+exporter keeps the solved voltages apart.
+
 This function writes onto the private copy of the system that the PSS/E exporter
 holds. It is internal to the PSS/E export. Do not call it on a user system: the system is
 an input to PowerFlows. Use [`write_outputs`](@ref) to store results. This function assumes
-that `data` was initialized from `sys` and solved with no further modification. DC data
-holds no voltage magnitudes, so it leaves the voltage setpoints of the PQ buses unchanged.
+that `data` was initialized from `sys` and solved with no further modification.
 """
 function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
     nrd = PNM.get_network_reduction_data(get_power_network_matrix(data))
@@ -2279,6 +2372,8 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
     bus_injectors = _build_bus_injector_map(get_pf(data), sys)
     removed_buses = PNM.get_removed_buses(nrd)
     bus_lookup = get_bus_lookup(data)
+    P_gen = Vector{Float64}(undef, length(bus_lookup))
+    enforced_slack_rows = _solved_bus_active_power!(P_gen, data, time_step)
     for bus in PSY.get_components(PSY.ACBus, sys)
         # PNM records ISOLATED buses as removed. Unlike `_with_bus_ix`, merged buses are
         # not mapped to their surviving bus: see #564.
@@ -2295,43 +2390,13 @@ function update_system!(sys::PSY.System, data::PowerFlowData; time_step = 1)
         if !haskey(bus_lookup, bus_number)
             error("Bus $(PSY.get_name(bus)) ($(bus_number)) is not in the power flow.")
         end
-        bus_index = bus_lookup[bus_number]
-        bus_type = data.bus_type[bus_index, time_step]  # use this instead of bus.bustype to account for PV -> PQ
-        if bus_type == PSY.ACBusTypes.REF
-            # For REF bus, voltage and angle are fixed; update active and reactive
-            P_gen = data.bus_active_power_injections[bus_index, time_step]
-            Q_gen = data.bus_reactive_power_injections[bus_index, time_step]
-            _power_redistribution_ref(
-                sys,
-                P_gen,
-                Q_gen,
-                bus,
-                DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
-                bus_injectors,
-            )
-        elseif bus_type == PSY.ACBusTypes.PV
-            # For PV bus, active and voltage are fixed; update reactive
-            Q_gen = data.bus_reactive_power_injections[bus_index, time_step]
-            _reactive_power_redistribution_pv(
-                sys,
-                Q_gen,
-                bus,
-                DEFAULT_MAX_REDISTRIBUTION_ITERATIONS,
-                bus_injectors,
-            )
-        elseif bus_type == PSY.ACBusTypes.PQ
-            # For PQ bus, active and reactive are fixed; update voltage
-            _write_pq_voltage_setpoint!(bus, data, bus_index, time_step)
-            # if it used to be a PV bus, also set the Q value -- unless correct_bustypes
-            # demoted it to PQ for having no available source, in which case there is no
-            # device left to redistribute reactive power onto.
-            if bus.bustype == PSY.ACBusTypes.PV &&
-               haskey(bus_injectors, PSY.get_number(bus))
-                Q_gen = data.bus_reactive_power_injections[bus_index, time_step]
-                _reactive_power_redistribution_pv(sys, Q_gen, bus,
-                    DEFAULT_MAX_REDISTRIBUTION_ITERATIONS, bus_injectors)
-                # now both the Q and the Vm are correct for this kind of buses
-            end
-        end
+        row = bus_lookup[bus_number]
+        devices = _bus_sources(bus, bus_injectors)
+        adjusted =
+            row in enforced_slack_rows ||
+            _row_participates_in_slack(data, devices, time_step)
+        _write_solved_powers!(
+            sys, data, bus_injectors, bus, row, P_gen[row], adjusted, time_step)
     end
+    return
 end

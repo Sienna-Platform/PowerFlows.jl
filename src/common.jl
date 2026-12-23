@@ -26,29 +26,14 @@ _injects_reactive_power(source::PSY.StaticInjection) =
 _injects_reactive_power(pf::PowerFlowEvaluationModel, source::PSY.StaticInjection) =
     considers_reactive_power(pf) && _injects_reactive_power(source)
 
-"""
-Values that replace the setpoints of some devices in the injection sum, keyed by
-`(typeof(device), get_name(device))`, per unit on the system base.
-"""
-const InjectionOverrides = Dict{Tuple{DataType, String}, Float64}
-
-const NO_OVERRIDES = InjectionOverrides()
-
-# The value that `source` adds to its bus: its override, else its start value. A source with a
-# null setpoint and no override adds 0.0 and is collected in `null_setpoints`.
+# The value that `source` adds to its bus: its start value. A source with a null setpoint adds
+# 0.0 and is collected in `null_setpoints`.
 function _injection_value(
     source::PSY.StaticInjection,
-    overrides::InjectionOverrides,
     null_setpoints::Vector{PSY.StaticInjection},
     has_setpoint::F,
     start::G,
 ) where {F <: Function, G <: Function}
-    if !isempty(overrides)
-        key = (typeof(source), PSY.get_name(source))
-        if haskey(overrides, key)
-            return overrides[key]
-        end
-    end
     if !has_setpoint(source)
         push!(null_setpoints, source)
         return 0.0
@@ -56,9 +41,8 @@ function _injection_value(
     return start(source)
 end
 
-# A device with a null setpoint and no override contributes zero here and is collected, so
-# that the caller can test it against the bus types of the build. A device in
-# `active_overrides` or `reactive_overrides` contributes that value instead of its setpoint.
+# A device with a null setpoint contributes zero here and is collected, so that the caller can
+# test it against the bus types of the build.
 function _get_injections!(
     pf::PowerFlowEvaluationModel,
     bus_active_power_injections::Vector{Float64},
@@ -68,9 +52,7 @@ function _get_injections!(
     bus_lookup::Dict{Int, Int},
     reverse_bus_search_map::Dict{Int, Int},
     removed_buses::Set{Int},
-    sys::PSY.System;
-    active_overrides::InjectionOverrides = NO_OVERRIDES,
-    reactive_overrides::InjectionOverrides = NO_OVERRIDES,
+    sys::PSY.System,
 )
     for source in PSY.get_available_components(PSY.StaticInjection, sys)
         bus = PSY.get_bus(source)
@@ -78,14 +60,13 @@ function _get_injections!(
         if _injects_active_power(pf, source)
             bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
             bus_active_power_injections[bus_ix] += _injection_value(
-                source, active_overrides, null_active_setpoints, _has_active_setpoint,
-                _active_start)
+                source, null_active_setpoints, _has_active_setpoint, _active_start)
         end
         if _injects_reactive_power(pf, source)
             bus_ix = _get_bus_ix(bus_lookup, reverse_bus_search_map, PSY.get_number(bus))
             bus_reactive_power_injections[bus_ix] += _injection_value(
-                source, reactive_overrides, null_reactive_setpoints,
-                _has_reactive_setpoint, _reactive_start)
+                source, null_reactive_setpoints, _has_reactive_setpoint, _reactive_start,
+            )
         end
     end
     # note: we handle the injections/withdrawals from simple HVDCs elsewhere.
