@@ -191,3 +191,13 @@ whole solved active output — its scheduled injection **plus its distributed-sl
 ``\Delta P_a`` — so the two effects compound rather than being checked in isolation. An area
 whose ``\Delta P_a`` fits on its own can still be flagged once its slack-participation share is
 added. The flag never clamps anything; it is a diagnostic.
+
+### The area slack machine in the outputs artifact
+
+The machine at a SLACK bus keeps its `active_power_setpoint`, and the bus is PV in the solve when a device there regulates its voltage.
+Its P is an input unless the solve enforces its area at the time step or gives it a slack participation factor.
+As an input, its `PowerFlowGeneratorActivePower` row in [`write_outputs`](@ref) is its setpoint.
+When the solve enforces the area, the machines at the slack bus share the solved P of the bus plus the converged ``\Delta P_a``.
+A lone machine without distributed slack then writes its setpoint plus ``\Delta P_a``.
+A null `active_power_setpoint` at a SLACK bus is an error at the solve unless a caller supplies the power, as at any bus other than REF.
+See [Setpoints and the Outputs Artifact](@ref) for the other rows.

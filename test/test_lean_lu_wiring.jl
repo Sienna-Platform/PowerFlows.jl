@@ -619,13 +619,19 @@ end
 @testset "lean LU: a failed solve on a paused plan is not rerun" begin
     data = _lean_rm_data(ACMixedPowerFlow; params = (; maxIterations = 1))
     vm0, va0 = copy(data.bus_magnitude), copy(data.bus_angles)
+    p0, q0 =
+        copy(data.bus_active_power_injections), copy(data.bus_reactive_power_injections)
     with_logger(() -> solve_power_flow!(data), NullLogger())
     cache = data.solver_cache[]
     @test cache.lean.valid
     k = findfirst(==(PSY.ACBusTypes.PV), data.bus_type[:, 1])
     data.bus_type[k, 1] = PSY.ACBusTypes.PQ
+    # The one-iteration first solve fails, which sets voltages and injections to NaN. All four
+    # are restored, so the second solve fails on its iteration limit, not on NaN inputs.
     copyto!(data.bus_magnitude, vm0)
     copyto!(data.bus_angles, va0)
+    copyto!(data.bus_active_power_injections, p0)
+    copyto!(data.bus_reactive_power_injections, q0)
     retries = PF._cold_retries(data)
     @test !with_logger(() -> solve_power_flow!(data), NullLogger())
     @test data.solver_cache[] === cache

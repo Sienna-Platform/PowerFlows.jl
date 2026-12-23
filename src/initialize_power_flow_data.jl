@@ -31,15 +31,14 @@ function initialize_power_flow_data!(
     n_buses = length(bus_lookup)
     removed_buses = _removed_buses(data, sys)
 
-    # bus types, angles, magnitudes
+    # bus types and magnitudes; every angle starts at 0.0
     bus_type = Vector{PSY.ACBusTypes.Value}(undef, n_buses)
-    bus_angles = zeros(Float64, n_buses)
     bus_magnitude = ones(Float64, n_buses)
     _initialize_bus_data!(
         pf,
         bus_type,
-        bus_angles,
         bus_magnitude,
+        data.unscheduled_buses,
         bus_lookup,
         bus_reduction_map,
         reverse_bus_search_map,
@@ -49,35 +48,48 @@ function initialize_power_flow_data!(
     )
     # initialize for all time steps, or just the first?
     data.bus_type[:, :] .= bus_type
-    data.bus_angles[:, :] .= bus_angles
+    data.bus_angles .= 0.0
     data.bus_magnitude[:, :] .= bus_magnitude
     data.bus_voltage_setpoint[:, :] .= bus_magnitude
+    data.start_bus_type .= bus_type
+    # A bus without a voltage target holds NaN, so that a solve cannot take the start value 1.0
+    # as its target.
+    for bus in keys(data.unscheduled_buses)
+        data.bus_voltage_setpoint[bus_lookup[bus], :] .= NaN
+    end
 
     # active, reactive power injections, withdrawals
     bus_active_power_injections = zeros(Float64, n_buses)
     bus_reactive_power_injections = zeros(Float64, n_buses)
+    null_active_setpoints = PSY.StaticInjection[]
+    null_reactive_setpoints = PSY.StaticInjection[]
     _get_injections!(
         pf,
         bus_active_power_injections,
         bus_reactive_power_injections,
+        null_active_setpoints,
+        null_reactive_setpoints,
         bus_lookup,
         reverse_bus_search_map,
         removed_buses,
         sys,
+    )
+    _record_null_active_inputs!(
+        data.null_active_inputs,
+        null_active_setpoints,
+        bus_type,
+        bus_lookup,
+        reverse_bus_search_map,
+    )
+    _check_null_reactive_setpoints(
+        null_reactive_setpoints,
+        bus_type,
+        bus_lookup,
+        reverse_bus_search_map,
     )
     # Broadcast seeds every column from the snapshot; time-varying callers (PSI, prepare_ts_data!)
     # overwrite columns afterward. An unfilled column would solve as zero, not the snapshot.
     data.bus_active_power_injections .= bus_active_power_injections
-    converter_active_power = zeros(Float64, n_buses)
-    _get_converter_injections!(
-        pf,
-        converter_active_power,
-        bus_lookup,
-        reverse_bus_search_map,
-        removed_buses,
-        sys,
-    )
-    data.bus_converter_active_power .= converter_active_power
     data.bus_reactive_power_injections .= bus_reactive_power_injections
 
     # bus active power range and per-generator headroom for headroom-proportional
@@ -191,7 +203,7 @@ function initialize_power_flow_data!(
     )
     # generic HVDC lines: accumulate net power into bus_generic_hvdc_power.
     hvdc_fixed_injections!(
-        data,
+        get_bus_generic_hvdc_power(data),
         PSY.TwoTerminalGenericHVDCLine,
         sys,
         bus_lookup,

@@ -46,6 +46,11 @@ _conv_ix_by_bus_number(dcn, number::Int) =
     @test isfinite(Idc)
     i_base_ka = PF._vsc_current_base_ka(vsc, base)
     @test isapprox(
+        Idc,
+        -PF._vsc_pdc(dcn, cf, Vm_from, 1) / Vdc_from * i_base_ka;
+        atol = 1e-6,
+    )
+    @test isapprox(
         PSY.get_reactive_power_setpoint_from(vsc, u"SU"),
         dcn.q_c[cf, 1];
         atol = 1e-6,

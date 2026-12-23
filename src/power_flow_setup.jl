@@ -35,8 +35,9 @@ _large_residual(residual) = sum(abs, residual.Rv) > LARGE_RESIDUAL * length(resi
 # The System stores no operating point, and Newton never starts from a bad point. A cold start
 # (no converged earlier step) always takes the smart flat-start magnitudes (PV and REF at their
 # setpoints, PQ at the mean setpoint of the island) and then the DC angles. A warm start (after a
-# converged step, a contingency off a solved base) with a large residual tries both and keeps
-# each only if it lowers the residual. `dc_warm_start = false` only means the ABA is not stored:
+# converged step, a contingency off a solved base, a loaded solution) with a large residual tries
+# both and keeps each only if it lowers the residual. A start that already meets the tolerance
+# stays: an island with one non-REF bus always looks flat. `dc_warm_start = false` only means the ABA is not stored:
 # the stage then factors it for this solve.
 function _dc_warm_start!(
     x0::Vector{Float64},
@@ -46,9 +47,10 @@ function _dc_warm_start!(
     time_step::Int64,
     prev::Union{Nothing, Int64},
 )
+    params = get_solution_parameters(pf)
     large = _large_residual(residual)
-    cold = isnothing(prev) && (large || _is_flat_start(residual, data, time_step))
-    if !(cold || large)
+    cold = isnothing(prev) && _is_flat_start(residual, data, time_step)
+    if !(cold || large) || norm(residual.Rv, Inf) <= params.tol
         @debug "skipping DC warm start"
         return
     end
@@ -61,14 +63,14 @@ function _dc_warm_start!(
     else
         _pick_better_x0(x0, newx0, time_step, residual, data, "flat-start magnitudes")
     end
-    # The DC angles do not improve a start that is already at `handoff_tol`.
-    norm(residual.Rv, Inf) <= get_solution_parameters(pf).handoff_tol && return
+    # The DC angles do not improve a GA iterate that is already at `handoff_tol`.
+    ga_improved && norm(residual.Rv, Inf) <= params.handoff_tol && return
     # Every bus is a REF bus: there is no angle to solve for.
     _has_non_ref_bus(data) || return
     # A flat start puts zero angle across each phase shifter, which the residual sees as a
     # large false flow. The DC angles include the phase shift.
     _dc_power_flow_fallback!(data, time_step) || return
-    newx0 = copy(x0)
+    copyto!(newx0, x0)
     _set_dc_angles!(newx0, data, residual, time_step)
     # A GA iterate that improved the start is kept unless the DC angles do better.
     if cold && !ga_improved
@@ -87,16 +89,17 @@ _has_non_ref_bus(data::ACPowerFlowData) =
     length(PNM.get_ref_bus_position(get_power_network_matrix(data))) <
     size(get_power_network_matrix(data), 1)
 
-# A failed solve leaves NaN in its time step. Newton never starts from it, nor from a zero |V|.
+# A failed solve leaves NaN in its time step. Newton never starts from it, nor from a zero or infinite |V|.
 function _check_start_magnitudes(data::ACPowerFlowData, time_step::Int64)
     vm = view(data.bus_magnitude, :, time_step)
-    ix = findfirst(v -> !(v > 0.0), vm)
+    ix = findfirst(v -> !(isfinite(v) && v > 0.0), vm)
     if !isnothing(ix)
         throw(
             ArgumentError(
                 "Time step $(get_time_step_map(data)[time_step]) has no usable start: bus " *
                 "$(get_bus_axis(data)[ix]) has voltage magnitude $(vm[ix]). A failed solve " *
-                "writes NaN into its time step; build a new PowerFlowData to solve it again.",
+                "writes NaN into its time step: call `clear_injection_data!` and set the " *
+                "injections again, call `load_outputs!`, or build a new PowerFlowData.",
             ),
         )
     end
@@ -437,12 +440,8 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
         return false
     end
     valid_ix = get_valid_ix(data)
-    valid_rows = collect(1:length(get_bus_axis(data)))[valid_ix]
-    p_inj =
-        data.bus_active_power_injections[valid_ix, time_step] -
-        data.bus_active_power_withdrawals[valid_ix, time_step] +
-        get_bus_total_hvdc_power.(Ref(data), valid_rows, time_step) +
-        data.bus_phase_shift_injections[valid_ix]
+    rows = axes(data.bus_active_power_injections, 1)[valid_ix]
+    p_inj = Float64[_net_active_power_injection(data, ix, time_step) for ix in rows]
     # PNM's KLUWrapper.KLULinSolveCache exposes solve! (in-place) instead of ldiv!.
     # Threaded time-step workers share the factored ABA, and a KLU solve writes its numeric
     # workspace. One global lock is enough: the fallback runs only on a cold start or a large

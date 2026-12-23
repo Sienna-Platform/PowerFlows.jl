@@ -1,5 +1,3 @@
-import PowerOutputSchemas
-
 _outputs_model(reader) = IS.get_model(reader, "model")
 
 _dataset_entries(reader) = Set(IS.get_entry_type.(IS.get_datasets(_outputs_model(reader))))
@@ -37,7 +35,7 @@ function _test_dataset_identity(reader)
 end
 
 function _check_power_convention(dir)
-    document = JSON3.read(read(joinpath(dir, "outputs.json"), String), Dict{String, Any})
+    document = JSON.parsefile(joinpath(dir, "outputs.json"); dicttype = Dict{String, Any})
     return PowerOutputSchemas.check_power_convention(document)
 end
 
@@ -95,17 +93,47 @@ function _winding_axis_layout(reader)
     )
 end
 
-function _divergent_step_data(sys)
-    data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
-    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 10.0
-    PF.get_bus_reactive_power_withdrawals(data)[:, 2] .*= 10.0
-    @test_logs(
-        (:error, r"did not converge in"),
-        match_mode = :any,
-        min_level = Logging.Error,
-        solve_power_flow!(data)
+_generator_datasets(reader) = [
+    d for d in IS.get_datasets(_outputs_model(reader)) if
+    startswith(IS.get_entry_type(d), "PowerFlowGenerator")
+]
+
+_axis_labels(reader, axis) = vec(IS.get_labels(IS.read_axis_data(reader, "model", axis)))
+
+# Each generator dataset is the `generator_output_rows` group of its entry and device type, on
+# the component axis `<device type>__<subset>` that lists the names of the group.
+function _test_generator_datasets(reader, data, sys)
+    model = _outputs_model(reader)
+    time_name = IS.axis_name(first(IS.get_axes(model)))
+    n_datasets = 0
+    for T in PF.GENERATOR_OUTPUT_TYPES
+        if PF.has_output(T, data)
+            for (U, rows) in PF.generator_output_rows(T, data, sys)
+                axis = "$(nameof(U))__$(PF.axis_subset(T))"
+                name = _dataset_name(T, nameof(U))
+                descriptor =
+                    only(d for d in IS.get_datasets(model) if IS.get_name(d) == name)
+                @test IS.get_axis_names(descriptor) == [time_name, axis]
+                @test IS.get_quantity_kind(descriptor) == PF.quantity_kind(T)
+                @test IS.get_unit_system(descriptor) == IS.SU
+                @test _axis_labels(reader, axis) == PF.get_names(rows)
+                (values, axis_names) = IS.read_dataset(reader, "model", name)
+                @test axis_names == [axis, time_name]
+                @test isequal(values, PF.get_values(rows))
+                n_datasets += 1
+            end
+        end
+    end
+    @test n_datasets == length(_generator_datasets(reader))
+end
+
+function _machine_setpoints(sys)
+    return Dict(
+        (nameof(typeof(g)), PSY.get_name(g)) => (
+            PSY.get_active_power_setpoint(g, u"SU"),
+            PSY.get_reactive_power_setpoint(g, u"SU"),
+        ) for g in PSY.get_components(PSY.Generator, sys)
     )
-    return data
 end
 
 @testset "write_outputs, AC polar, 2 steps on c_sys14" begin
@@ -125,10 +153,18 @@ end
             @test axis_names == ["ACBus", "time_step"]
         end
     end
-    @test isdisjoint(
-        _dataset_entries(reader),
-        ("PowerFlowLossFactors", "PowerFlowVoltageStabilityFactors"),
-    )
+    @test _dataset_entries(reader) == Set([
+        "PowerFlowVoltageMagnitude",
+        "PowerFlowVoltageAngle",
+        "PowerFlowBranchActivePowerFromTo",
+        "PowerFlowBranchActivePowerToFrom",
+        "PowerFlowBranchActivePowerLoss",
+        "PowerFlowBranchReactivePowerFromTo",
+        "PowerFlowBranchReactivePowerToFrom",
+        "PowerFlowGeneratorActivePower",
+        "PowerFlowGeneratorReactivePower",
+        "PowerFlowConverged",
+    ])
     (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged")
     @test converged == [true, true]
     stats = IS.read_table(reader, "model", "solver_stats")
@@ -149,18 +185,205 @@ end
     IS.validate_components(reader, "model", sys.data)
     source_data_uuid = IS.get_source_data_uuid(IS.get_model(reader, "model"))
     bundle = joinpath(dir, IS.system_bundle_dirname(source_data_uuid))
-    reloaded = PSY.from_file(bundle)
-    IS.validate_components(reader, "model", reloaded.data)
-    PSY.set_system_uuid!(reloaded, Base.UUID(source_data_uuid))
-    @test PSY.get_system_uuid(reloaded) == PSY.get_system_uuid(sys)
+    IS.validate_components(reader, "model", PSY.from_file(bundle).data)
+    @test source_data_uuid == string(PSY.get_system_uuid(sys))
 
     @test_throws ArgumentError write_outputs(dir, data, sys)
+end
+
+@testset "write_outputs writes QG and PG of every available machine of AC data" begin
+    sys = _c_sys14()
+    _add_simple_source!(sys, PSY.get_component(PSY.ACBus, sys, "Bus 2"), 0.0, 0.1)
+    setpoints = _machine_setpoints(sys)
+    n_time_steps = PF.PF_MAX_LOG + 2
+    data = PowerFlowData(ACPowerFlow(; time_steps = n_time_steps), sys)
+    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.1
+    solve_power_flow!(data)
+    dir = mktempdir()
+    (logs, _) = Test.collect_test_logs(; min_level = Logging.Warn) do
+        write_outputs(dir, data, sys)
+    end
+    @test count(
+        r -> occursin("Found sources and non-source devices", string(r.message)),
+        logs,
+    ) == PF.PF_MAX_LOG
+    @test isnothing(_check_power_convention(dir))
+
+    reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
+    @test Set(IS.get_name.(_generator_datasets(reader))) == Set([
+        "PowerFlowGeneratorReactivePower__ThermalStandard",
+        "PowerFlowGeneratorReactivePower__Source",
+        "PowerFlowGeneratorActivePower__ThermalStandard",
+        "PowerFlowGeneratorActivePower__Source",
+    ])
+    machines = ["Bus1", "Bus2", "Bus3", "Bus6", "Bus8"]
+    @test _axis_labels(reader, "ThermalStandard__reactive_power") == machines
+    @test _axis_labels(reader, "ThermalStandard__active_power") == machines
+    (p, _) =
+        IS.read_dataset(reader, "model", "PowerFlowGeneratorActivePower__ThermalStandard")
+    @test size(p) == (5, n_time_steps)
+    # Bus1 is the REF unit, which supplies the extra withdrawal of step 2.
+    @test p[1, 2] > p[1, 1]
+    # A Source beside a regulating unit keeps its setpoints.
+    (source_q, _) =
+        IS.read_dataset(reader, "model", "PowerFlowGeneratorReactivePower__Source")
+    @test source_q == fill(0.1, 1, n_time_steps)
+    _test_generator_datasets(reader, data, sys)
+    _test_dataset_identity(reader)
+    IS.validate_components(reader, "model", sys.data)
+    @test _machine_setpoints(sys) == setpoints
+end
+
+@testset "write_outputs throws for injections that did not come from the System" begin
+    @testset "active power at a PV bus" begin
+        sys = _c_sys14()
+        data = PowerFlowData(ACPowerFlow(), sys)
+        PF.add_active_power!(
+            data,
+            PSY.get_component(PSY.ThermalStandard, sys, "Bus2"),
+            [0.1],
+        )
+        solve_power_flow!(data)
+        dir = mktempdir()
+        @test_throws r"bus Bus 2 \(number 2\) at time step 1.* 0\.4 .* 0\.5 .*`add_active_power!`" write_outputs(
+            dir, data, sys)
+        @test isempty(readdir(dir))
+    end
+    @testset "reactive power at a PQ bus" begin
+        sys = _c_sys14()
+        unit = _add_simple_thermal_standard!(
+            sys, PSY.get_component(PSY.ACBus, sys, "Bus 4"), 0.1, 0.05)
+        data = PowerFlowData(ACPowerFlow(), sys)
+        PF.add_reactive_power!(data, unit, [0.02])
+        solve_power_flow!(data)
+        @test_throws r"bus Bus 4 \(number 4\) at time step 1.* 0\.05 .* 0\.07 .*`add_reactive_power!`" write_outputs(
+            mktempdir(), data, sys)
+    end
+end
+
+# c_sys14 with the thermal unit at `bus_name` out of service and two Sources there.
+function _sources_only_bus_system(bus_name::String, thermal_name::String)
+    sys = _c_sys14()
+    PSY.set_available!(PSY.get_component(PSY.ThermalStandard, sys, thermal_name), false)
+    bus = PSY.get_component(PSY.ACBus, sys, bus_name)
+    _add_simple_source!(sys, bus, 0.2, 0.1)
+    _add_simple_source!(sys, bus, 0.2, 0.1)
+    return sys
+end
+
+@testset "write_outputs splits the power of a bus that holds only Sources" begin
+    @testset "at a PV bus" begin
+        sys = _sources_only_bus_system("Bus 2", "Bus2")
+        data = _solved_two_step_data(ACPowerFlow(; time_steps = 2), sys)
+        reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+        for axis in ("Source__reactive_power", "Source__active_power")
+            @test _axis_labels(reader, axis) == ["source_2", "source_2_2"]
+        end
+        (q, _) = IS.read_dataset(reader, "model", "PowerFlowGeneratorReactivePower__Source")
+        row = _row(data, sys, "Bus 2")
+        @test vec(sum(q; dims = 1)) ≈ PF.get_bus_reactive_power_injections(data)[row, :] atol =
+            1e-9
+        (p, _) = IS.read_dataset(reader, "model", "PowerFlowGeneratorActivePower__Source")
+        @test p == fill(0.2, 2, 2)
+        _test_generator_datasets(reader, data, sys)
+    end
+    @testset "at a REF bus" begin
+        sys = _sources_only_bus_system("Bus 1", "Bus1")
+        data = _solved_two_step_data(ACPowerFlow(; time_steps = 2), sys)
+        reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+        row = _row(data, sys, "Bus 1")
+        for (axis, name, bus_values) in (
+            ("Source__reactive_power", "PowerFlowGeneratorReactivePower__Source",
+                PF.get_bus_reactive_power_injections(data)),
+            ("Source__active_power", "PowerFlowGeneratorActivePower__Source",
+                PF.get_bus_active_power_injections(data)),
+        )
+            @test _axis_labels(reader, axis) == ["source_1", "source_1_2"]
+            (values, _) = IS.read_dataset(reader, "model", name)
+            @test vec(sum(values; dims = 1)) ≈ bus_values[row, :] atol = 1e-9
+        end
+        _test_generator_datasets(reader, data, sys)
+    end
+end
+
+@testset "write_outputs splits Q across devices without reactive power limits" begin
+    sys = _c_sys14()
+    bus2 = PSY.get_component(PSY.ACBus, sys, "Bus 2")
+    unlimited = [
+        PSY.get_component(PSY.ThermalStandard, sys, "Bus2"),
+        PSY.get_component(PSY.ThermalStandard, sys, "Bus3"),
+        _add_simple_thermal_standard!(sys, bus2, 0.2, 0.0),
+    ]
+    for device in unlimited
+        PSY.set_reactive_power_limits!(device, nothing)
+    end
+    data = _solved_two_step_data(ACPowerFlow(; time_steps = 2), sys)
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+    (q, _) =
+        IS.read_dataset(reader, "model", "PowerFlowGeneratorReactivePower__ThermalStandard")
+    labels = _axis_labels(reader, "ThermalStandard__reactive_power")
+    for (bus_name, names) in
+        (("Bus 2", PSY.get_name.(unlimited[[1, 3]])), ("Bus 3", ["Bus3"]))
+        rows = [findfirst(==(name), labels) for name in names]
+        @test vec(sum(q[rows, :]; dims = 1)) ≈
+              PF.get_bus_reactive_power_injections(data)[
+            _row(data, sys, bus_name),
+            :,
+        ] atol =
+            1e-9
+    end
+    _test_generator_datasets(reader, data, sys)
+end
+
+@testset "write_outputs on c_ramp_test, whose REF bus units have no reactive power limits" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_ramp_test")
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(data)
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+    @test _axis_labels(reader, "ThermalStandard__reactive_power") == ["Alta", "Park City"]
+    (q, _) =
+        IS.read_dataset(reader, "model", "PowerFlowGeneratorReactivePower__ThermalStandard")
+    @test sum(q) ≈ only(PF.get_bus_reactive_power_injections(data)) atol = 1e-9
+    _test_generator_datasets(reader, data, sys)
+end
+
+@testset "write_outputs writes the clamped Q of a bus that a Q-limit check switched to PQ" begin
+    sys = _c_sys14()
+    pf = ACPowerFlow(; check_reactive_power_limits = true)
+    limited = PowerFlowData(pf, sys)
+    @test solve_power_flow!(limited)
+    row = _row(limited, sys, "Bus 8")
+    @test PF.get_bus_type(limited)[row, 1] == PSY.ACBusTypes.PQ
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), limited, sys))
+    (q, _) =
+        IS.read_dataset(reader, "model", "PowerFlowGeneratorReactivePower__ThermalStandard")
+    bus8 = findfirst(==("Bus8"), _axis_labels(reader, "ThermalStandard__reactive_power"))
+    @test isapprox(q[bus8, 1], 0.24; atol = 1e-9)
+
+    @testset "a unit without reactive power limits keeps its bus PV" begin
+        PSY.set_reactive_power_limits!(
+            PSY.get_component(PSY.ThermalStandard, sys, "Bus8"),
+            nothing,
+        )
+        data =
+            @test_logs (:warn, r"Reactive Power Bounds at Bus Bus 8 set to \(-Inf, Inf\)") match_mode =
+                :any PowerFlowData(pf, sys)
+        @test solve_power_flow!(data)
+        @test PF.get_bus_type(data)[row, 1] == PSY.ACBusTypes.PV
+        reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+        (q, _) = IS.read_dataset(
+            reader, "model", "PowerFlowGeneratorReactivePower__ThermalStandard")
+        labels = _axis_labels(reader, "ThermalStandard__reactive_power")
+        @test q[findfirst(==("Bus8"), labels), 1] ≈
+              PF.get_bus_reactive_power_injections(data)[row, 1] atol = 1e-9
+    end
 end
 
 @testset "write_outputs with a time axis" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
     solve_power_flow!(data)
+    @test IS.get_labels(PF.time_axis(data)) == ["1", "2"]
     start = DateTime(2024, 1, 1)
     dir = write_outputs(mktempdir(), data, sys, start, Hour(1))
     reader = IS.open_outputs_reader(dir)
@@ -238,24 +461,21 @@ end
 @testset "write_outputs, DC with a three-winding transformer" begin
     sys = PSB.build_system(PSB.PSITestSystems, "case10_radial_series_reductions")
     data = PowerFlowData(DCPowerFlow(; time_steps = 2), sys)
-    PF.get_bus_active_power_injections(data)[:, 2] .*= 0.5
+    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 0.5
     solve_power_flow!(data)
     dir = write_outputs(mktempdir(), data, sys)
 
     reader = IS.open_outputs_reader(dir)
     @test isnothing(_check_power_convention(dir))
-    entries = _dataset_entries(reader)
-    for name in (
-        "PowerFlowVoltageMagnitude",
-        "PowerFlowReactivePowerInjection",
-        "PowerFlowReactivePowerWithdrawal",
-        "PowerFlowReactivePowerConstantCurrentWithdrawal",
-        "PowerFlowReactivePowerConstantImpedanceWithdrawal",
-        "PowerFlowBranchReactivePowerFromTo",
-        "PowerFlowBranchReactivePowerToFrom",
-    )
-        @test !(name in entries)
-    end
+    @test _dataset_entries(reader) == Set([
+        "PowerFlowVoltageAngle",
+        "PowerFlowBranchActivePowerFromTo",
+        "PowerFlowBranchActivePowerToFrom",
+        "PowerFlowBranchActivePowerLoss",
+        "PowerFlowGeneratorActivePower",
+        "PowerFlowConverged",
+    ])
+    _test_generator_datasets(reader, data, sys)
     (angles, _) = IS.read_dataset(reader, "model", "PowerFlowVoltageAngle__ACBus")
     @test angles == PF.get_bus_angles(data)
     (converged, _) = IS.read_dataset(reader, "model", "PowerFlowConverged")
@@ -266,15 +486,7 @@ end
     IS.validate_components(reader, "model", sys.data)
 end
 
-@testset "write_outputs, DC, three-winding transformers on PSS/E systems" begin
-    sys = PSB.build_system(PSB.PSSEParsingTestSystems, "pti_case16_complete_sys")
-    @test length(PSY.get_components(PSY.ThreeWindingTransformer, sys)) == 2
-    data = PowerFlowData(DCPowerFlow(), sys)
-    solve_power_flow!(data)
-    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
-    _test_branch_datasets(reader, data)
-    IS.validate_components(reader, "model", sys.data)
-
+@testset "write_outputs, DC, a three-winding transformer with an unavailable circuit" begin
     sys_open =
         deepcopy(PSB.build_system(PSB.PSSEParsingTestSystems, "pti_frankenstein_20_sys"))
     tx = first(PSY.get_components(PSY.ThreeWindingTransformer, sys_open))
@@ -287,34 +499,13 @@ end
     )
     reader_open = IS.open_outputs_reader(write_outputs(mktempdir(), data_open, sys_open))
     @test _winding_axis_layout(reader_open)
-    for T in PF.BRANCH_OUTPUT_TYPES
-        if PF.has_output(T, data_open)
-            (values, axis_names) = IS.read_dataset(
-                reader_open, "model", _dataset_name(T, "ThreeWindingTransformer"))
-            @test axis_names == ["winding", "ThreeWindingTransformer", "time_step"]
-            @test all(iszero, values[3, :, :])
-            for circuit in 1:2
-                group =
-                    PF.branch_output_rows(data_open)[(PSY.ThreeWindingTransformer, circuit)]
-                labels = vec(
-                    IS.get_labels(
-                        IS.read_axis_data(reader_open, "model", "ThreeWindingTransformer"),
-                    ),
-                )
-                for (i, name) in enumerate(PF.get_names(group))
-                    @test values[circuit, findfirst(==(name), labels), :] ==
-                          PF.output_array(T, group)[i, :]
-                end
-            end
-        end
-    end
     _test_dataset_identity(reader_open)
     _test_branch_datasets(reader_open, data_open)
 end
 
 @testset "write_outputs with a step that did not converge" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    data = _divergent_step_data(sys)
+    data = _divergent_step_data(ACPowerFlow(; time_steps = 2), sys)
     @test PF.get_converged(data) == [true, false]
     dir = write_outputs(mktempdir(), data, sys)
 
@@ -324,6 +515,15 @@ end
     @test IS.read_table(reader, "model", "solver_stats").converged == [true, false]
     @test IS.get_status(IS.get_document(reader)) ==
           IS.Simulation.RunStatus.SUCCESSFULLY_FINALIZED
+    # The generator rows of the step that did not converge are NaN.
+    for name in (
+        "PowerFlowGeneratorReactivePower__ThermalStandard",
+        "PowerFlowGeneratorActivePower__ThermalStandard",
+    )
+        (values, _) = IS.read_dataset(reader, "model", name)
+        @test all(isfinite, values[:, 1])
+        @test all(isnan, values[:, 2])
+    end
 end
 
 # On Windows `ispath` is true for a dangling link, so the bundle guard throws first.
@@ -383,51 +583,7 @@ end
     )
 end
 
-_hvdc_row(dir) = first(
-    IS.read_dataset(
-        IS.open_outputs_reader(dir), "model",
-        _dataset_name(PF.PowerFlowHVDCNetPower, "ACBus"),
-    ),
-)
-
-# The HVDC row holds the generic two-terminal HVDC power only. Neither system has a
-# TwoTerminalGenericHVDCLine, so the row is zero at every bus and step.
-@testset "write_outputs, the DC HVDC row ignores a VSC changed after the build" begin
-    sys = _build_vsc_system()
-    @test isempty(PSY.get_components(PSY.TwoTerminalGenericHVDCLine, sys))
-    data = PowerFlowData(DCPowerFlow(), sys)
-    solve_power_flow!(data)
-    vsc = PSY.get_component(PSY.TwoTerminalVSCLine, sys, "vsc_test")
-    PSY.set_dc_power_setpoint_from!(vsc, -0.2u"SU")
-    row = _hvdc_row(write_outputs(mktempdir(), data, sys))
-    @test row == zeros(size(row))
-end
-
-@testset "write_outputs, the DC HVDC row ignores LCC power that a caller writes" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false)
-    @test isempty(PSY.get_components(PSY.TwoTerminalGenericHVDCLine, sys))
-    data = PowerFlowData(DCPowerFlow(), sys)
-    @test !all(iszero, PF.get_bus_lcc_vsc_power(data))
-    # Power flow in the loop replaces the LCC power with an optimized flow: here 80 % of it.
-    PF.get_bus_lcc_vsc_power(data) .*= 0.8
-    solve_power_flow!(data)
-    row = _hvdc_row(write_outputs(mktempdir(), data, sys))
-    @test row == zeros(size(row))
-
-    # The solve counts the LCC power once: moved into the injection row, it gives the same
-    # angles.
-    moved = PowerFlowData(DCPowerFlow(), sys)
-    PF.get_bus_active_power_injections(moved) .+= 0.8 .* PF.get_bus_lcc_vsc_power(moved)
-    PF.get_bus_lcc_vsc_power(moved) .= 0.0
-    solve_power_flow!(moved)
-    @test isapprox(PF.get_bus_angles(moved), PF.get_bus_angles(data); atol = 1e-10)
-end
-
-# The recompute of a direct-branch row from the PSY component, as before the solved arc flows.
-_recomputed_entries(data, time_step) =
-    PF._recomputed_branch_flow_entries(data, time_step)
-
-@testset "write_outputs, AC direct-branch rows hold the solved arc flows of a moved tap" begin
+@testset "write_outputs, an AC direct-branch row follows the solved tap" begin
     sys = _make_solvable_tap_shunt_system()
     data = PowerFlowData(ACPolarPowerFlow(; control_discrete_devices = true), sys)
     solve_power_flow!(data)
@@ -438,8 +594,9 @@ _recomputed_entries(data, time_step) =
     dir = write_outputs(mktempdir(), data, sys)
 
     reader = IS.open_outputs_reader(dir)
-    arc_lookup = PF.get_arc_lookup(data)
-    ix = arc_lookup[(1, 2)]
+    labels = vec(IS.get_labels(IS.read_axis_data(reader, "model", "TwoWindingTransformer")))
+    row = findfirst(==("tap_1_2"), labels)
+    ix = PF.get_arc_lookup(data)[(1, 2)]
     for (T, stored) in (
         (PF.PowerFlowBranchActivePowerFromTo, PF.get_arc_active_power_flow_from_to(data)),
         (PF.PowerFlowBranchActivePowerToFrom, PF.get_arc_active_power_flow_to_from(data)),
@@ -450,26 +607,25 @@ _recomputed_entries(data, time_step) =
     )
         (values, _) =
             IS.read_dataset(reader, "model", _dataset_name(T, "TwoWindingTransformer"))
-        labels =
-            vec(IS.get_labels(IS.read_axis_data(reader, "model", "TwoWindingTransformer")))
-        @test values[findfirst(==("tap_1_2"), labels), 1] == stored[ix, 1]
+        @test values[row, 1] ≈ stored[ix, 1] atol = 1e-6
     end
     (losses, _) = IS.read_dataset(
         reader, "model", "PowerFlowBranchActivePowerLoss__TwoWindingTransformer")
-    @test only(losses) ==
+    @test losses[row, 1] ≈
           PF.get_arc_active_power_flow_from_to(data)[ix, 1] +
-          PF.get_arc_active_power_flow_to_from(data)[ix, 1]
+          PF.get_arc_active_power_flow_to_from(data)[ix, 1] atol = 1e-6
 
-    (entry, _) = only(
-        filter(
-            e -> PSY.get_name(e[1].segment) == "tap_1_2",
-            _recomputed_entries(data, 1),
-        ),
-    )
-    @test abs(entry.P_from_to - PF.get_arc_active_power_flow_from_to(data)[ix, 1]) > 1e-3
+    # At the PSY tap the row would differ from the one written.
+    tx = PSY.get_component(PSY.TwoWindingTransformer, sys, "tap_1_2")
+    (V_from, V_to) = PF._get_arc_endpoint_voltages(data, (1, 2), 1)
+    nrd = PF.get_network_reduction_data(data)
+    at_psy_tap = PF._segment_flow_entry(tx, V_from, V_to, PNM.ybus_branch_entries(tx, nrd))
+    (values, _) = IS.read_dataset(
+        reader, "model", "PowerFlowBranchActivePowerFromTo__TwoWindingTransformer")
+    @test abs(at_psy_tap.P_from_to - values[row, 1]) > 1e-3
 end
 
-@testset "write_outputs errors for a moved tap in a parallel group" begin
+@testset "write_outputs, AC rows of a parallel group follow the solved tap" begin
     sys = _make_solvable_tap_shunt_system()
     b1 = PSY.get_component(PSY.ACBus, sys, "bus_1")
     b2 = PSY.get_component(PSY.ACBus, sys, "bus_2")
@@ -477,9 +633,39 @@ end
     data = PowerFlowData(ACPolarPowerFlow(; control_discrete_devices = true), sys)
     solve_power_flow!(data)
     @test all(PF.get_converged(data))
-    @test !isempty(PNM.get_parallel_branch_map(PF.get_network_reduction_data(data)))
-    @test_throws r"\"tap_1_2\" sits in a parallel or series group.*time step" write_outputs(
-        mktempdir(), data, sys)
-    PF.write_device_settings!(sys, data)
-    @test isdir(write_outputs(mktempdir(), data, sys))
+    nrd = PF.get_network_reduction_data(data)
+    @test haskey(PNM.get_parallel_branch_map(nrd), (1, 2))
+    results = PF.get_controlled_device_results(data)
+    tap_result = only(eachrow(results[results.family .== "TransformerCircuit", :]))
+    @test tap_result.final != tap_result.initial
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+
+    function row_value(T, U, name)
+        type_name = string(nameof(U))
+        labels = vec(IS.get_labels(IS.read_axis_data(reader, "model", type_name)))
+        (values, _) = IS.read_dataset(reader, "model", _dataset_name(T, type_name))
+        return values[findfirst(==(name), labels), 1]
+    end
+    ix = PF.get_arc_lookup(data)[(1, 2)]
+    for (T, stored) in (
+        (PF.PowerFlowBranchActivePowerFromTo, PF.get_arc_active_power_flow_from_to(data)),
+        (PF.PowerFlowBranchActivePowerToFrom, PF.get_arc_active_power_flow_to_from(data)),
+        (PF.PowerFlowBranchReactivePowerFromTo,
+            PF.get_arc_reactive_power_flow_from_to(data)),
+        (PF.PowerFlowBranchReactivePowerToFrom,
+            PF.get_arc_reactive_power_flow_to_from(data)),
+    )
+        group_flow =
+            row_value(T, PSY.TwoWindingTransformer, "tap_1_2") +
+            row_value(T, PSY.Line, "line_1_2")
+        @test group_flow ≈ stored[ix, 1] atol = 1e-6
+    end
+
+    # At the PSY tap the transformer row would differ from the one written.
+    tx = PSY.get_component(PSY.TwoWindingTransformer, sys, "tap_1_2")
+    (V_from, V_to) = PF._get_arc_endpoint_voltages(data, (1, 2), 1)
+    at_psy_tap = PF._segment_flow_entry(tx, V_from, V_to, PNM.ybus_branch_entries(tx, nrd))
+    written = row_value(
+        PF.PowerFlowBranchActivePowerFromTo, PSY.TwoWindingTransformer, "tap_1_2")
+    @test abs(at_psy_tap.P_from_to - written) > 1e-3
 end

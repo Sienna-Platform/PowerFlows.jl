@@ -200,7 +200,9 @@ end
         @allocated solve_power_flow!(data)
     end
     @test data.converged[1]
-    @test a < 128 * 1024
+    # `reset!` gives a cold start, so each solve also runs the DC start (about 50 KB) and holds
+    # its candidate start vectors.
+    @test a < 224 * 1024
 end
 
 @testset "DC PCM-reuse allocation regression" begin

@@ -374,7 +374,7 @@ function _make_qlimit_cascade_system(; n_buses::Int = 16)
         _add_simple_bus!(
             sys, i,
             i == 1 ? ACBusTypes.REF : (i == n_buses ? ACBusTypes.PQ : ACBusTypes.PV),
-            230, 1.0, 0.0,
+            230, 1.0,
         ) for i in 1:n_buses
     ]
     _add_simple_source!(sys, buses[1], 0.0, 0.0)

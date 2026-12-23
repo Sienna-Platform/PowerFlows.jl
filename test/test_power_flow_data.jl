@@ -69,7 +69,13 @@ end
     # TODO test that update_system! errors if the PowerFlowData doesn't correspond to the system
     for ACSolver in AC_SOLVERS_TO_TEST
         @testset "AC Solver: $(ACSolver)" begin
-            sys_original = build_system(PSISystems, "RTS_GMLC_DA_sys")
+            # The rooftop PV units (`RenewableNonDispatch`) have no Q setpoint, so they
+            # regulate with unbounded reactive limits; `update_system!` must keep them so.
+            sys_original = deepcopy(build_system(PSISystems, "RTS_GMLC_DA_sys"))
+            @test any(
+                !PF._has_reactive_setpoint(d) for
+                d in get_available_components(RenewableNonDispatch, sys_original)
+            )
             data_original =
                 PowerFlowData(
                     ACPowerFlow{ACSolver}(; correct_bustypes = true),
@@ -94,7 +100,6 @@ end
                     ACPowerFlow{ACSolver}(; correct_bustypes = true),
                     sys_null_updated,
                 )
-            # TODO this is the next test failure to address.
             @test IS.compare_values(power_flow_match_fn, data_null_updated, data_original)
 
             # Modified versions should not be the same as unmodified versions
@@ -147,6 +152,28 @@ function set_availability_at_bus(
     )
 end
 
+@testset "update_system! on a solved system keeps the voltage regulation of every device" begin
+    sys = deepcopy(build_system(PSISystems, "RTS_GMLC_DA_sys"))
+    # Wind and utility PV units without a Q setpoint and with Q limits (0, 0) regulate.
+    @test !isempty(
+        get_available_components(
+            d -> !PF._has_reactive_setpoint(d),
+            RenewableDispatch,
+            sys,
+        ),
+    )
+    devices = get_available_components(PF._injects_reactive_power, StaticInjection, sys)
+    regulates = Dict((typeof(d), get_name(d)) => PF._regulates_voltage(d) for d in devices)
+    data = PowerFlowData(ACPowerFlow(; correct_bustypes = true), sys)
+    @test solve_power_flow!(data)
+    PF.update_system!(sys, data)
+    changed = [
+        key for (key, before) in regulates if
+        PF._regulates_voltage(get_component(first(key), sys, last(key))) != before
+    ]
+    @test isempty(changed)
+end
+
 @testset "test correct_bustypes" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     buses = collect(PSY.get_components(PSY.ACBus, sys))
@@ -174,18 +201,20 @@ end
     end
 end
 
-@testset "clear_injection_data! resets NaN columns to flat start" begin
+@testset "clear_injection_data! resets NaN columns to the build start" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     data = PowerFlowData(ACPowerFlow(; correct_bustypes = true, time_steps = 2), sys)
+    build_magnitude = copy(data.bus_magnitude[:, 1])
+    @test any(!=(1.0), build_magnitude)
     # Seed column 1 with NaNs, leave column 2 untouched.
     orig_angles_2 = copy(data.bus_angles[:, 2])
     orig_mag_2 = copy(data.bus_magnitude[:, 2])
     data.bus_angles[:, 1] .= NaN
     data.bus_magnitude[:, 1] .= NaN
     PF.clear_injection_data!(data)
-    # NaN column reset to flat start.
+    # NaN column reset to the start of the build: angle 0 and the build magnitudes.
     @test all(data.bus_angles[:, 1] .== 0.0)
-    @test all(data.bus_magnitude[:, 1] .== 1.0)
+    @test data.bus_magnitude[:, 1] == build_magnitude
     # Non-NaN column unchanged.
     @test data.bus_angles[:, 2] == orig_angles_2
     @test data.bus_magnitude[:, 2] == orig_mag_2
@@ -298,26 +327,25 @@ function _shunt_only_pv_system(; band, mode)
     sys = PSY.System(100.0)
     mk_bus(num, name, bt, vm) = PSY.ACBus(;
         input_basis = u"CU", number = num, name = name, available = true,
-        bustype = bt, angle = 0.0, magnitude = vm,
+        bustype = bt, voltage_setpoint = vm,
         voltage_limits = (min = 0.5, max = 1.5), base_voltage = 230.0,
     )
     b1 = mk_bus(1, "b1", PSY.ACBusTypes.REF, 1.0)
     b2 = mk_bus(2, "b2", PSY.ACBusTypes.PV, 1.02)
-    PSY.set_voltage_setpoint!(b2, 1.02)
     PSY.add_component!(sys, b1)
     PSY.add_component!(sys, b2)
     PSY.add_component!(
         sys,
         PSY.Source(;
             input_basis = u"CU", name = "s1", available = true, bus = b1,
-            active_power = 0.0, reactive_power = 0.0, R_th = 0.0, X_th = 1e-5,
+            active_power_setpoint = 0.0, reactive_power_setpoint = 0.0,
+            R_th = 0.0, X_th = 1e-5,
         ),
     )
     PSY.add_component!(
         sys,
         PSY.Line(;
             input_basis = u"CU", name = "l12", available = true,
-            active_power_flow = 0.0, reactive_power_flow = 0.0,
             arc = PSY.Arc(; from = b1, to = b2), r = 0.01, x = 0.10,
             b = (from = 0.0, to = 0.0), rating = 10.0,
             angle_limits = (min = -1.5, max = 1.5),
@@ -386,4 +414,23 @@ end
         PF.PowerFlowData(pf_on, sys_pq)
     end
     @test !any(l -> occursin("Active generators found", l.message), logs)
+end
+
+@testset "a shunt beside a source that does not regulate leaves the PV bus PQ" begin
+    band = (min = 1.0, max = 1.04)
+    mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE
+    for control_discrete_devices in (true, false)
+        sys = _shunt_only_pv_system(; band = band, mode = mode)
+        gen = _add_simple_thermal_standard!(sys, get_bus(sys, 2), 0.1, 0.0)
+        _fix_reactive_power!(gen, 0.05)
+        pf = PF.ACPolarPowerFlow(; control_discrete_devices = control_discrete_devices)
+        data =
+            @test_logs (:warn, r"treats it as PQ: bus b2") match_mode = :any PF.PowerFlowData(
+                pf, sys)
+        row = PF.get_bus_lookup(data)[2]
+        @test data.bus_type[row, 1] == PSY.ACBusTypes.PQ
+        @test isempty(data.unscheduled_buses)
+        @test isapprox(data.bus_reactive_power_injections[row, 1], 0.05; atol = 1e-12)
+        @test PF.solve_power_flow!(data)
+    end
 end

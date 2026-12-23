@@ -130,6 +130,16 @@ function _shift_angles_to_stored_reference!(
     end
 end
 
+function _net_active_power_injections!(
+    power_injections::Matrix{Float64},
+    data::PowerFlowData,
+)
+    for t in axes(power_injections, 2), ix in axes(power_injections, 1)
+        power_injections[ix, t] = _net_active_power_injection(data, ix, t)
+    end
+    return
+end
+
 # Function barriers: `scratch`/`cache` come out of a `Ref{Any}`, so these typed workers
 # let Julia specialize the body on concrete types — one dynamic dispatch at the boundary.
 function _run_ptdf_solve!(
@@ -138,12 +148,7 @@ function _run_ptdf_solve!(
     scratch::DCSolveScratch,
 )
     power_injections = scratch.power_injections
-    @. power_injections =
-        data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+=
-        get_bus_total_hvdc_power.(
-            Ref(data), axes(power_injections, 1), transpose(axes(power_injections, 2)))
-    power_injections .+= data.bus_phase_shift_injections
+    _net_active_power_injections!(power_injections, data)
     mul!(
         data.arc_active_power_flow_from_to,
         transpose(data.power_network_matrix.data),
@@ -174,12 +179,7 @@ function _run_vptdf_solve!(
     scratch::DCSolveScratch,
 )
     power_injections = scratch.power_injections
-    @. power_injections =
-        data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+=
-        get_bus_total_hvdc_power.(
-            Ref(data), axes(power_injections, 1), transpose(axes(power_injections, 2)))
-    power_injections .+= data.bus_phase_shift_injections
+    _net_active_power_injections!(power_injections, data)
     valid_ix = scratch.valid_ix
     p_inj = scratch.p_inj
     @views p_inj .= power_injections[valid_ix, :]
@@ -214,12 +214,7 @@ function _run_aba_solve!(
     scratch::DCSolveScratch,
 )
     power_injections = scratch.power_injections
-    @. power_injections =
-        data.bus_active_power_injections - data.bus_active_power_withdrawals
-    power_injections .+=
-        get_bus_total_hvdc_power.(
-            Ref(data), axes(power_injections, 1), transpose(axes(power_injections, 2)))
-    power_injections .+= data.bus_phase_shift_injections
+    _net_active_power_injections!(power_injections, data)
     valid_ix = scratch.valid_ix
     p_inj = scratch.p_inj
     @views p_inj .= power_injections[valid_ix, :]
@@ -298,10 +293,7 @@ function _distribute_dc_slack!(
             end
             imbalance = 0.0
             for r in rows
-                imbalance +=
-                    data.bus_active_power_injections[r, t] -
-                    data.bus_active_power_withdrawals[r, t] +
-                    get_bus_total_hvdc_power(data, r, t)
+                imbalance += _scheduled_active_power_balance(data, r, t)
             end
             for r in rows
                 f = spf[r, t]
@@ -341,17 +333,11 @@ function _adjust_dc_slack_injections!(
             imbalance = 0.0
             for bus in subnetwork_buses
                 row = bus_lookup[bus]
-                imbalance +=
-                    data.bus_active_power_injections[row, t] -
-                    data.bus_active_power_withdrawals[row, t] +
-                    get_bus_total_hvdc_power(data, row, t)
+                imbalance += _scheduled_active_power_balance(data, row, t)
             end
             # Include the reference bus itself so the imbalance is the total subnetwork
             # imbalance; subtracting it from the reference-bus injection closes the balance.
-            imbalance +=
-                data.bus_active_power_injections[ref_row, t] -
-                data.bus_active_power_withdrawals[ref_row, t] +
-                get_bus_total_hvdc_power(data, ref_row, t)
+            imbalance += _scheduled_active_power_balance(data, ref_row, t)
             data.bus_active_power_injections[ref_row, t] -= imbalance
             power_injections[ref_row, t] -= imbalance
         end
@@ -375,6 +361,7 @@ function solve_power_flow!(
     data::PTDFPowerFlowData;
     linear_solver::Union{Nothing, AbstractString} = nothing,
 )
+    _check_active_power_inputs(data)
     _distribute_dc_slack!(data)
     backend = resolve_linear_solver_backend(linear_solver)
     _dc_solve!(
@@ -411,6 +398,7 @@ function solve_power_flow!(
     data::vPTDFPowerFlowData;
     linear_solver::Union{Nothing, AbstractString} = nothing,
 )
+    _check_active_power_inputs(data)
     _distribute_dc_slack!(data)
     backend = resolve_linear_solver_backend(_vptdf_linear_solver(data, linear_solver))
     _dc_solve!(
@@ -454,6 +442,7 @@ function solve_power_flow!(
     data::ABAPowerFlowData;
     linear_solver::Union{Nothing, AbstractString} = nothing,
 )
+    _check_active_power_inputs(data)
     _distribute_dc_slack!(data)
     backend = resolve_linear_solver_backend(linear_solver)
     _dc_solve!(

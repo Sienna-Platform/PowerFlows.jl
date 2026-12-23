@@ -336,8 +336,10 @@ end
     biso_exported = get_component(ACBus, exporter.system, "bus_99")
     @test get_voltage_setpoint(biso_exported) == 0.97
     b2_exported = get_component(ACBus, exporter.system, "bus_2")
-    @test get_voltage_setpoint(b2_exported) ≈
+    @test get_voltage_setpoint(b2_exported) == 1.0
+    @test exporter.solved_magnitudes[2] ==
           PF.get_bus_magnitude(data)[PF.get_bus_lookup(data)[2], 1]
+    @test !haskey(exporter.solved_magnitudes, 99)
     for n in (1, 3)
         src = get_component(Source, exporter.system, "source_$n")
         p_ref = PF.get_bus_active_power_injections(data)[PF.get_bus_lookup(data)[n], 1]

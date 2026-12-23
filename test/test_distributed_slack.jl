@@ -455,3 +455,69 @@ end
         end
     end
 end
+
+@testset "participation factors keyed by an abstract type resolve to the concrete component" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    concrete = Dict{Tuple{DataType, String}, Float64}(
+        (ThermalStandard, "Bus1") => 1.0,
+        (ThermalStandard, "Bus2") => 2.0,
+        (ThermalStandard, "Bus3") => 0.0,
+    )
+    abstract_keys = Dict{Tuple{DataType, String}, Float64}(
+        (ThermalStandard, "Bus1") => 1.0,
+        (ThermalGen, "Bus2") => 2.0,
+        (PSY.Generator, "Bus3") => 0.0,
+    )
+
+    @testset "the stored factors are keyed by the concrete type" begin
+        data = PowerFlowData(
+            ACPowerFlow(; generator_slack_participation_factors = abstract_keys),
+            sys,
+        )
+        @test PF.get_computed_gspf(data) == [concrete]
+        step_data = PowerFlowData(
+            ACPowerFlow(;
+                time_steps = 2,
+                generator_slack_participation_factors = [abstract_keys, abstract_keys],
+            ),
+            sys,
+        )
+        @test PF.get_computed_gspf(step_data) == [concrete, concrete]
+    end
+    @testset "the solve is the same for abstract and concrete keys" begin
+        solved = Dict(
+            name => PowerFlowData(
+                ACPowerFlow(; generator_slack_participation_factors = factors),
+                sys,
+            ) for (name, factors) in (:concrete => concrete, :abstract => abstract_keys)
+        )
+        for data in values(solved)
+            @test solve_power_flow!(data)
+        end
+        @test PF.get_bus_magnitude(solved[:abstract]) ==
+              PF.get_bus_magnitude(solved[:concrete])
+        @test PF.get_bus_angles(solved[:abstract]) == PF.get_bus_angles(solved[:concrete])
+        @test PF.get_bus_active_power_injections(solved[:abstract]) ==
+              PF.get_bus_active_power_injections(solved[:concrete])
+    end
+    @testset "two keys that name one component are an error" begin
+        twice = Dict{Tuple{DataType, String}, Float64}(
+            (ThermalStandard, "Bus2") => 1.0,
+            (ThermalGen, "Bus2") => 1.0,
+        )
+        @test_throws r"ThermalStandard Bus2.*more than once" PowerFlowData(
+            ACPowerFlow(; generator_slack_participation_factors = twice),
+            sys,
+        )
+    end
+    @testset "a key that names no component is an error, even with a zero factor" begin
+        unknown = Dict{Tuple{DataType, String}, Float64}(
+            (ThermalStandard, "Bus1") => 1.0,
+            (ThermalGen, "no such generator") => 0.0,
+        )
+        @test_throws r"ThermalGen no such generator" PowerFlowData(
+            ACPowerFlow(; generator_slack_participation_factors = unknown),
+            sys,
+        )
+    end
+end
