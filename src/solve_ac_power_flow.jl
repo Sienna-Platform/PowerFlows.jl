@@ -137,19 +137,82 @@ end
 # VSC power in the data would count them a second time.
 function _check_no_lcc_vsc_power(data::ACPowerFlowData)
     power = get_bus_lcc_vsc_power(data)
-    for t in axes(power, 2), row in axes(power, 1)
-        value = power[row, t]
-        if !iszero(value)
-            bus = findfirst(==(row), get_bus_lookup(data))
-            error(
-                "ACPowerFlowData holds the fixed LCC/VSC power $value at bus $bus in time " *
-                "step \"$(get_time_step_map(data)[t])\". The AC solve models LCC and VSC " *
-                "lines itself, so bus_lcc_vsc_power must be zero for AC data. Generic HVDC " *
-                "power belongs in bus_generic_hvdc_power.",
-            )
-        end
+    idx = findfirst(!iszero, power)
+    if isnothing(idx)
+        return
     end
-    return
+    (row, t) = Tuple(idx)
+    bus = findfirst(==(row), get_bus_lookup(data))
+    error(
+        "ACPowerFlowData holds the fixed LCC/VSC power $(power[idx]) at bus $bus in time " *
+        "step \"$(get_time_step_map(data)[t])\". The AC solve models LCC and VSC " *
+        "lines itself, so bus_lcc_vsc_power must be zero for AC data. Generic HVDC " *
+        "power belongs in bus_generic_hvdc_power.",
+    )
+end
+
+_machine_label(machine::Tuple{DataType, String}) = "$(nameof(machine[1])) $(machine[2])"
+
+function _machines_label(machines::Vector{Tuple{DataType, String}})
+    if isempty(machines)
+        return "no machine"
+    end
+    return join(_machine_label.(machines), ", ")
+end
+
+_unscheduled_bus_label(bus_number::Int, machines::Vector{Tuple{DataType, String}}) =
+    "bus $bus_number ($(_machines_label(machines)))"
+
+_unscheduled_bus_label(
+    bus_number::Int,
+    name::String,
+    machines::Vector{Tuple{DataType, String}},
+) = "bus $bus_number \"$name\" ($(_machines_label(machines)))"
+
+# "1 PV or REF bus <qualifier>: <listing>", or the count of `n` buses, with "the first ..."
+# once `listing` stops at `MAX_LISTED_SHOWN` buses.
+_pv_ref_buses_head(n::Int, qualifier::String, listing::String) = _count_and_first(
+    n, "1 PV or REF bus $qualifier", "$n PV or REF buses $qualifier", listing)
+
+function _they_have(n::Int)
+    if n == 1
+        return "It has"
+    end
+    return "They have"
+end
+
+"""
+The message of the error for an AC solve with unscheduled buses: the count, then the first
+`MAX_LISTED_SHOWN` buses of `buses` with the machines that `record` lists for them.
+When a shown bus has no machine, the message names the three ways a bus without one is PV or
+REF.
+"""
+function _unscheduled_buses_message(
+    buses::Vector{Int},
+    record::Dict{Int, Vector{Tuple{DataType, String}}},
+)
+    n = length(buses)
+    shown = first(buses, MAX_LISTED_SHOWN)
+    listing = join((_unscheduled_bus_label(bus, record[bus]) for bus in shown), "; ")
+    head = _pv_ref_buses_head(n, "without a voltage target", listing)
+    message =
+        "The AC power flow has $head. $(_they_have(n)) no voltage setpoint (remote " *
+        "regulation or a machine at fixed reactive power); `load_outputs!` on an artifact " *
+        "of the solved case supplies the magnitude."
+    if any(bus -> isempty(record[bus]), shown)
+        message *=
+            " A bus with no machine ($(_type_list(LISTED_MACHINE_TYPES))) is " *
+            "the key bus of an island, made REF, or " *
+            "a PV bus that a device of another type regulates; set its `voltage_setpoint`."
+    end
+    return message
+end
+
+# The AC solve holds a PV or REF bus at its magnitude, so a bus without one cannot be solved.
+function _check_scheduled_buses(data::ACPowerFlowData)
+    buses = get_unscheduled_buses(data)
+    isempty(buses) && return
+    throw(ArgumentError(_unscheduled_buses_message(buses, data.unscheduled_buses)))
 end
 
 """
@@ -170,6 +233,12 @@ The power flow solver settings are taken from the `ACPowerFlow` object stored in
 
 The number of tasks solving contiguous chunks of `time_steps` concurrently is the stored
 `n_threads` of the model's [`SolutionParameters`](@ref).
+
+The function throws an `ArgumentError` before it solves any time step when a PV or REF bus has
+no voltage setpoint and no magnitude was supplied for it (see [`get_unscheduled_buses`](@ref)).
+[`load_outputs!`](@ref) on an artifact of the solved case supplies it.
+It throws the same way when a device has no active power (see
+[`get_missing_active_power_inputs`](@ref)).
 
 # Description
 This function solves the AC power flow problem for each time step specified in `data`.
@@ -208,6 +277,8 @@ function solve_power_flow!(
             ),
         )
     end
+    _check_scheduled_buses(data)
+    _check_active_power_inputs(data)
     merged_kwargs = merge(get_solver_kwargs(pf), NamedTuple(kwargs))
     merged_kwargs.maxIterations < 1 && error(
         "maxIterations must be >= 1, got $(merged_kwargs.maxIterations) for $(typeof(pf)).",
@@ -904,6 +975,7 @@ function _ac_power_flow_with_area_relax!(
     try
         aid = data.area_interchange
         relaxed_this_step = RelaxedAreaRecord[]
+        start = _solve_start(data, time_step)
         converged = false
         while true
             converged = _ac_power_flow(data, pf, time_step; kwargs...)
@@ -922,6 +994,8 @@ function _ac_power_flow_with_area_relax!(
             push!(relaxed_this_step, RelaxedAreaRecord(area.name, area.pdes[time_step]))
             _deenroll_area!(data, worst_ix)
             data.q_limit_rounds[time_step] = 0
+            # A failed solve leaves its last iterate, which is no start for the next one.
+            _restore_solve_start!(data, start, time_step)
         end
         if !converged
             _report_area_interchange_failure(data, time_step)
@@ -954,6 +1028,26 @@ function _ac_power_flow_with_area_relax!(
     finally
         _restore_pristine_area_set!(data, full_memo)
     end
+end
+
+# The columns that a solve overwrites and the next solve of the step reads as its start.
+_start_columns(data::ACPowerFlowData, time_step::Int) = (
+    view(data.bus_magnitude, :, time_step),
+    view(data.bus_angles, :, time_step),
+    view(data.bus_active_power_injections, :, time_step),
+    view(data.bus_reactive_power_injections, :, time_step),
+)
+
+_solve_start(data::ACPowerFlowData, time_step::Int) =
+    map(collect, _start_columns(data, time_step))
+
+function _restore_solve_start!(
+    data::ACPowerFlowData,
+    start::NTuple{4, Vector{Float64}},
+    time_step::Int,
+)
+    map(copyto!, _start_columns(data, time_step), start)
+    return
 end
 
 """Return each Q-limit-flipped bus of column `ts` to PV at its saved setpoint, then clear the

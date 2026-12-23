@@ -191,6 +191,23 @@ end
     @test length(set.shunts) == 1   # the shunt still enrolls
 end
 
+@testset "discrete control: a voltage-controlled circuit without regulated_bus is an error" begin
+    sys = _make_tap_shunt_system()
+    tx = first(PSY.get_components(PSY.TwoWindingTransformer, sys))
+    # PSY validates `regulated_bus` when the component is added; the setter does not.
+    PSY.set_regulated_bus!(PSY.get_circuit(tx), nothing)
+    data = PowerFlowData(ACPolarPowerFlow(), sys)
+    message =
+        "TwoWindingTransformer \"$(PSY.get_name(tx))\" (circuit 1) is voltage-controlled " *
+        "but has no regulated_bus. Set regulated_bus on the circuit."
+    build() = PowerFlows.build_controlled_device_set(
+        sys, PF.get_bus_lookup(data), data.power_network_matrix)
+    @test_throws ArgumentError build()
+    @test_throws message build()
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = DiscreteControl())
+    @test_throws message PowerFlowData(pf, sys)
+end
+
 @testset "discrete control: tap reads first-class control fields" begin
     # The builder reads regulated_bus (controlled bus), control_limits (ratio band),
     # number_of_tap_positions, and controlled_quantity_limits (VMI/VMA) off the PSY circuit.
@@ -341,7 +358,8 @@ end
     circuit = PSY.get_circuit(tx)
     PSY.set_tap_ratio_limits!(circuit, (min = 0.9, max = 1.1))
     md = PowerFlows._circuit_metadata(
-        PowerFlows.ControlledVoltageTap, circuit, "ControlledVoltageTap", 1, 2)
+        PowerFlows.ControlledVoltageTap, circuit, "ControlledVoltageTap", 1,
+        "TwoWindingTransformer \"$(PSY.get_name(tx))\" (circuit 1)")
     @test md.pmin ≈ 0.9
     @test md.pmax ≈ 1.1
 end
@@ -1356,6 +1374,7 @@ end
                         arc = Arc(; from = ref, to = bl), r = 0.01, x = 0.10,
                         tap = 1.0, rating = 1.0, base_power = 100.0,
                         control_objective = PSY.TransformerControlObjective.VOLTAGE,
+                        regulated_bus = bl,
                         controlled_voltage_limits = (min = 0.9, max = 1.1),
                         tap_ratio_limits = (min = 0.9, max = 1.1),
                         input_basis = u"CU"), input_basis = u"CU"),
@@ -2098,7 +2117,10 @@ end
 
 @testset "polar sensitivities fall back when the lean Newton factor fails the residual guard" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    pf = ACPolarPowerFlow()
+    # Only KLU has a lean plan.
+    pf = ACPolarPowerFlow(;
+        solution_parameters = SolutionParameters(; linear_solver = "KLU"),
+    )
     data = PowerFlowData(pf, sys)
     # The first solve builds the lean plan; the second runs on it.
     @test solve_power_flow!(data)
@@ -2108,13 +2130,13 @@ end
     cache = data.polar_nr_cache[]
     @test PF._skips_refinement(cache.linSolveCache)
     # The guard accepts the factor at the default tolerance.
-    ctx = PF._newton_sensitivity_context(pf, data, 1)
+    ctx = PF._newton_sensitivity_context(pf, data, 1; linear_solver = "KLU")
     @test PF._wraps_newton_cache(ctx, cache)
     # A negative tolerance fails every residual: the own factor is built.
     n0 = PF.get_control_sensitivity_refactor_count(data)
     PF._NEWTON_FACTOR_GUARD_TOL[] = -1.0
     try
-        ctx = PF._newton_sensitivity_context(pf, data, 1)
+        ctx = PF._newton_sensitivity_context(pf, data, 1; linear_solver = "KLU")
     finally
         PF._NEWTON_FACTOR_GUARD_TOL[] = PF.DEFAULT_REFINEMENT_THRESHOLD
     end

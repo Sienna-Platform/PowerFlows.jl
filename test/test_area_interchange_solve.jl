@@ -761,6 +761,57 @@ end
     @test area2_row.schedule_status == :enforced
 end
 
+# Area2 of the two-area c_sys14 holds the area slack at Bus 6, whose one machine has an active
+# power setpoint of 0.2 pu. The schedule keeps its solved output within its limits.
+function _two_area_slack_fixture()
+    sys = _make_two_area_system()
+    _set_slack!(sys, "Bus 6")
+    _set_schedule!(sys, "Area2", -0.5)
+    gen6 = PSY.get_component(PSY.ThermalStandard, sys, "Bus6")
+    PSY.set_active_power_setpoint!(gen6, 0.2 * u"SU")
+    return sys
+end
+
+function _written_active_power(data::PowerFlowData, sys::PSY.System, name::String)
+    reader = IS.open_outputs_reader(write_outputs(mktempdir(), data, sys))
+    (values, _) =
+        IS.read_dataset(reader, "model", "PowerFlowGeneratorActivePower__ThermalStandard")
+    labels = vec(
+        IS.get_labels(IS.read_axis_data(reader, "model", "ThermalStandard__active_power")),
+    )
+    return values[findfirst(==(name), labels), 1]
+end
+
+@testset "an area slack machine writes its setpoint, plus ΔP_a where its area is enforced" begin
+    setpoint = 0.2
+    @testset "without area interchange" begin
+        sys = _two_area_slack_fixture()
+        data = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+        row = _row(data, sys, "Bus 6")
+        @test PF.initial_bus_types(data)[row] == ACBusTypes.PV
+        @test solve_power_flow!(data)
+        @test PF.get_bus_type(data)[row, 1] == ACBusTypes.PV
+        @test isapprox(_written_active_power(data, sys, "Bus6"), setpoint; atol = 1e-12)
+    end
+    @testset "with an enforced area" begin
+        sys = _two_area_slack_fixture()
+        pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; net_interchange_control = true)
+        data = PowerFlowData(pf, sys)
+        row = _row(data, sys, "Bus 6")
+        @test PF.initial_bus_types(data)[row] == ACBusTypes.PV
+        @test solve_power_flow!(data)
+        @test PF.get_bus_type(data)[row, 1] == ACBusTypes.PV
+        area2 = only(eachrow(PF.area_interchange_results_dataframe(sys, data, 1)))
+        @test area2.area == "Area2"
+        @test area2.schedule_status == :enforced
+        delta_p = area2.delta_p / PSY.get_base_power(sys)
+        @test abs(delta_p) > 0.1
+        written = _written_active_power(data, sys, "Bus6")
+        @test isapprox(written, setpoint + delta_p; atol = 1e-9)
+        @test isapprox(written, _generation_from_voltages(data, row, 1); atol = 1e-6)
+    end
+end
+
 @testset "area interchange beyond_limits compounds ΔP_a with distributed slack" begin
     # ΔP_a and the slack bus's distributed-slack share add up at the same machine, so a ΔP_a
     # that fits on its own can still breach the limits once the share is included. The two
@@ -1515,11 +1566,8 @@ end
     @test area3_row_fd.ni_solved < 0.5 * area3_row_fd.pdes
 
     sys_fdfj = _weak_tie_three_area_fixture()
-    # From the DC warm start, the failed Area3 solve restores a best state from which the
-    # fixed-Jacobian re-solve does not converge on this weak tie.
     pf_fdfj = ACPolarPowerFlow{FastDecoupledACPowerFlow{FDFixedJacobian, FDSchemeXB}}(;
         net_interchange_control = true,
-        dc_warm_start = false,
     )
     data_fdfj = PowerFlowData(pf_fdfj, sys_fdfj)
     @test PF.n_controlled_areas(data_fdfj) == 2
@@ -2619,4 +2667,19 @@ end
     delta_p[:, 1] .= 100.0
     PF._restore_state!(data, 1, snap)
     @test delta_p[:, 1] == ref
+end
+
+@testset "area interchange relax restarts each solve from the start of the step" begin
+    sys = _weak_tie_three_area_fixture()
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; net_interchange_control = true)
+    data = PowerFlowData(pf, sys)
+    start = PF._solve_start(data, 1)
+    data.bus_magnitude[:, 1] .= -89.8
+    data.bus_angles[:, 1] .= 1.0e3
+    data.bus_active_power_injections[:, 1] .= 7.0
+    data.bus_reactive_power_injections[:, 1] .= 7.0
+    PF._restore_solve_start!(data, start, 1)
+    @test all(isequal.(PF._solve_start(data, 1), start))
+    @test with_logger(() -> solve_power_flow!(data), NullLogger())
+    @test only(data.area_interchange.relaxed[1]).name == "Area3"
 end

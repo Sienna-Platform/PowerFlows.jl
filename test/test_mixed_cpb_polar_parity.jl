@@ -154,11 +154,13 @@ end
 
 # ACTIVSg2000 is large enough that the converged-state round-off floor exceeds
 # 1e-7; 1e-5 still pins formulation parity (see MIXED_PARITY_ATOL_2K). NR
-# additionally cross-checks rectangular CI; TR is polar-only.
+# additionally cross-checks rectangular CI; TR is polar-only. Every solve starts
+# from the solved operating point of the case file, which its outputs artifact holds.
 @testset "Mixed CPB polar parity: ACTIVSg2000 ($(solver))" for solver in
                                                                MIXED_PARITY_SOLVERS
     use_rect = solver === NewtonRaphsonACPowerFlow
-    sys_p = PSB.build_system(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
+    (sys_p, outputs) =
+        PSB.build_system_with_outputs(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
     sys_h = PSB.build_system(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
     sys_r = if use_rect
         PSB.build_system(PSB.MatpowerTestSystems, "matpower_ACTIVSg2000_sys")
@@ -171,6 +173,7 @@ end
         pf_kwargs = (; correct_bustypes = true),
         atol = MIXED_PARITY_ATOL_2K,
         solver = solver,
+        outputs = outputs,
     )
 end
 

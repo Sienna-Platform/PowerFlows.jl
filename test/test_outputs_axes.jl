@@ -92,9 +92,7 @@ end
     sys = PSB.build_system(PSB.PSITestSystems, "case10_radial_series_reductions")
     pf = ACPowerFlow{PF.TrustRegionACPowerFlow}(;
         correct_bustypes = true,
-        network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
-            reduce_reactive_power_injectors = false,
-        )],
+        network_reductions = _degree_two(),
     )
     data = PowerFlowData(pf, sys)
     bus_lookup = PF.get_bus_lookup(data)
@@ -110,32 +108,18 @@ end
     @test_throws ErrorException PF.bus_row_index(data, sys, [first(reduced)])
 
     all_labels = sort!([PSY.get_name(b) for b in PSY.get_components(PSY.ACBus, sys)])
-    (rows, is_representative, has_row) = PF._bus_rows(data, sys, all_labels)
-    @test length(rows) == length(is_representative) == length(has_row) == length(all_labels)
+    (rows, is_representative) = PF._bus_rows(data, sys, all_labels)
+    @test length(rows) == length(is_representative) == length(all_labels)
     for (i, label) in enumerate(all_labels)
-        @test has_row[i] == !(label in reduced)
-        @test iszero(rows[i]) == !has_row[i]
+        @test iszero(rows[i]) == (label in reduced)
     end
-    @test count(!, has_row) == length(reduced)
+    @test count(iszero, rows) == length(reduced)
 
     solve_power_flow!(data)
     rows = PF.branch_output_rows(data)
     res = write_results(pf, sys, data, 1, PF.FlowReporting.BRANCH_FLOWS)
     _test_rows_match_flow_results(
         rows, res["flow_results"], PSY.get_base_power(sys, u"NU"), 1)
-end
-
-@testset "time axis" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    data = PowerFlowData(PF.DCPowerFlow(; time_steps = 3), sys)
-    axis = PF.time_axis(data)
-    @test IS.axis_name(axis) == "time_step"
-    @test IS.get_labels(axis) == ["1", "2", "3"]
-    t0 = Dates.DateTime(2024, 1, 1)
-    axis = PF.time_axis(data, t0, Dates.Hour(1))
-    @test IS.get_initial_timestamp(axis) == t0
-    @test IS.get_resolution(axis) == Dates.Millisecond(Dates.Hour(1))
-    @test IS.axis_length(axis) == 3
 end
 
 @testset "branch output rows reject a Ward equivalent on a branch arc" begin
@@ -153,7 +137,7 @@ end
     line = PSY.get_component(PSY.Line, sys, "line_1_3")
     PSY.set_name!(sys, line, "flow_tap_1_2")
     data = PowerFlowData(ACPowerFlow(; device_control = PF.DiscreteControl()), sys)
-    controlled = PF._controlled_branch_circuits(data)
-    @test controlled == Set([((PSY.TwoWindingTransformer, 1), "flow_tap_1_2")])
+    controlled = keys(PF._solved_branch_terms(data, 1))
+    @test Set(controlled) == Set([((PSY.TwoWindingTransformer, 1), "flow_tap_1_2")])
     @test !(((PSY.Line, 1), "flow_tap_1_2") in controlled)
 end

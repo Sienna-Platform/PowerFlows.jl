@@ -65,7 +65,7 @@ function _populate_loss_injections!(data::ABAPowerFlowData, sys::PSY.System)
     bus_voltage = Dict{Int, ComplexF64}()
     for bus in PSY.get_components(PSY.ACBus, sys)
         bus_voltage[PSY.get_number(bus)] =
-            _voltage_or_flat(PSY.get_voltage_setpoint(bus)) + 0.0im
+            something(PSY.get_voltage_setpoint(bus), 1.0) + 0.0im
     end
 
     rs, xs, taps, shifts = _get_arc_branch_params(data)

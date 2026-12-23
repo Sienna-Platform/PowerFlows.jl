@@ -774,7 +774,7 @@ end
 end
 
 @testset "a converter adds to the bus injection without a DC network" begin
-    sys = _build_mtdc_system()
+    sys = _set_ic1_power_order!(_build_mtdc_system(), 0.0)
     ic2 = PSY.get_component(PSY.InterconnectingConverter, sys, "ic2")
     pf_no_dc = ACPowerFlow(;
         time_steps = 2,

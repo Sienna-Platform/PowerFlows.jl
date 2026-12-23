@@ -1,4 +1,4 @@
-# The PSY getter of the value that `get_active_power_input` / `get_reactive_power_input` read.
+# The PSY getter of the value that `_active_start` / `_reactive_start` read.
 _active_power_getter(::Type) = PSY.get_active_power_setpoint
 _active_power_getter(::Type{<:PSY.ElectricLoad}) = PSY.get_active_power
 _active_power_getter(::Type{PSY.InterconnectingConverter}) = PSY.get_dc_power_setpoint

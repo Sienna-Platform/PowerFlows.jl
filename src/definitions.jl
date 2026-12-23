@@ -67,6 +67,10 @@ const LARGE_RESIDUAL = 10 # threshold for "bad initial guess": default
 # norm(residual, 1)/length(residual) > 10.
 
 const ISAPPROX_ZERO_TOLERANCE = 1e-6
+# Largest difference, in per unit on the system base, between the injection of a row in the
+# data and the power its devices add at the data build, where the generator outputs write
+# setpoints.
+const BUILT_INJECTION_TOLERANCE = 1e-6
 
 # Lower bound on |V|² (e² + f²) where a term divides by |V|²
 const V_FLOOR2 = 1e-16
@@ -76,6 +80,10 @@ const PSSE_EXPORT_METADATA_EXTENSION = "_export_metadata.json"
 
 const LCC_sinϕ_TOLERANCE = 1e-8 # if sin(ϕ) < this, treat dQ/dV as zero to avoid singularity in Jacobian
 const LCC_SMALL_ANGLE_THRESHOLD = deg2rad(5) # warn if converged LCC thyristor angle α_r/α_i falls outside (this, π/2 − this)
+
+# Fixed-point iteration for the sending-end DC power of a VSC line ordered at its receiving end.
+const VSC_SENDING_POWER_TOL_MW = 1e-9
+const VSC_SENDING_POWER_MAX_ITER = 100
 
 const DEFAULT_NR_MAX_ITER = 50 # default maxIterations for the NR power flow
 """`SolutionParameters.maxIterations` value for "unset": the formulation constructor replaces
@@ -109,6 +117,14 @@ const DEFAULT_AUTOSCALE = false # correct for scaling of the system
 const DEFAULT_IWAMOTO_FALLBACK = true # when a trust region step is rejected, try Iwamoto damping
 
 const PF_MAX_LOG = 10
+# The most buses or devices that a message lists after their count.
+const MAX_LISTED_SHOWN = 5
+
+# The machine types that the outputs artifact lists, and the device types that always regulate
+# the voltage of their bus.
+const LISTED_MACHINE_TYPES =
+    (PSY.Generator, PSY.Storage, PSY.Source, PSY.SynchronousCondenser)
+const ALWAYS_REGULATING_TYPES = (PSY.Source, PSY.Storage, PSY.SynchronousCondenser)
 # only used for Levenberg-Maquardt
 const DEFAULT_λ_0 = 1e-5
 # Upper bound on the LM damping factor μ. μ only grows on rejected steps, so
