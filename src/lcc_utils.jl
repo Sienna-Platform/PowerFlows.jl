@@ -820,12 +820,15 @@ end
 function _lcc_schedule(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
     mode = PSY.get_control_mode(lcc)
     if mode == PSY.LCCControlMode.POWER
-        setpoint = PSY.get_power_transfer_setpoint(lcc, u"SU")
+        setpoint = _required_setpoint(
+            PSY.get_power_transfer_setpoint(lcc, u"SU"), lcc, :power_transfer_setpoint,
+        )
         return (setpoint >= 0.0, abs(setpoint))
     elseif mode == PSY.LCCControlMode.CURRENT
-        i_dc =
-            abs(PSY.get_current_transfer_setpoint(lcc)) *
-            PSY.get_scheduled_dc_voltage(lcc) / base_power
+        current = _required_setpoint(
+            PSY.get_current_transfer_setpoint(lcc), lcc, :current_transfer_setpoint,
+        )
+        i_dc = abs(current) * PSY.get_scheduled_dc_voltage(lcc) / base_power
         return (true, i_dc + _lcc_dc_resistance(lcc, base_power) * i_dc^2)
     end
     return (true, 0.0)
@@ -930,28 +933,6 @@ function initialize_LCCParameters!(
     lcc_inverter_extinction_angle .=
         [(x.min + x.max) / 2 for x in PSY.get_inverter_extinction_angle_limits.(lccs)]
     return
-end
-
-"""
-Add the generic two-terminal HVDC lines to `bus_generic_hvdc_power`, modeling each line as a
-fixed injection/withdrawal at each terminal.
-"""
-function hvdc_fixed_injections!(
-    data::PowerFlowData,
-    hvdc_type::Type{PSY.TwoTerminalGenericHVDCLine},
-    sys::PSY.System,
-    bus_lookup::Dict{Int, Int},
-    reverse_bus_search_map::Dict{Int, Int},
-    removed_buses::Set{Int},
-)
-    return hvdc_fixed_injections!(
-        get_bus_generic_hvdc_power(data),
-        hvdc_type,
-        sys,
-        bus_lookup,
-        reverse_bus_search_map,
-        removed_buses,
-    )
 end
 
 """

@@ -124,6 +124,75 @@ end
     )
 end
 
+@testset "a VSC order holds at its terminal and the converter losses fall on the other end" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 1.0, 0.0)
+    _add_simple_load!(sys, b2, 0.3, 0.1)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.05, 0.02)
+    vsc = _add_simple_vsc!(sys, b1, b2; loss_coefficient = 0.01)
+    # Each converter loses 1% of the DC power P that leaves the sending end, so the receiving
+    # end gets 0.98 P: a 50 MW order at the receiving end needs P = 50 / 0.98.
+    cases = (
+        (-0.5u"SU", nothing, (-50.0, 49.0)),
+        (nothing, -0.5u"SU", (49.0, -50.0)),
+        (nothing, 0.5u"SU", (-50.0 / 0.98, 50.0)),
+        (0.5u"SU", nothing, (50.0, -50.0 / 0.98)),
+    )
+    for (from_order, to_order, (P_from, P_to)) in cases
+        set_dc_power_setpoint_from!(vsc, from_order)
+        set_dc_power_setpoint_to!(vsc, to_order)
+        injections = PF.hvdc_injections_natural_units(vsc, 100.0)
+        @test injections[1] ≈ P_from atol = 1e-6
+        @test injections[2] ≈ P_to atol = 1e-6
+        data = PowerFlowData(DCPowerFlow(), sys)
+        lcc_vsc_power = PF.get_bus_lcc_vsc_power(data)
+        @test lcc_vsc_power[_row(data, 1), 1] ≈ P_from / 100.0 atol = 1e-8
+        @test lcc_vsc_power[_row(data, 2), 1] ≈ P_to / 100.0 atol = 1e-8
+    end
+    # Losses that grow faster than the power leave no DC power that delivers the order.
+    steep = LossCurve(LinearCurve(0.6), NaturalUnit())
+    set_converter_loss_from!(vsc, steep)
+    set_converter_loss_to!(vsc, steep)
+    message = "TwoTerminalVSCLine $(get_name(vsc)): no DC power delivers its receiving-end order"
+    @test_throws message PF.hvdc_injections_natural_units(vsc, 100.0)
+    @test_throws ArgumentError PF.hvdc_injections_natural_units(vsc, 100.0)
+end
+
+@testset "a null transfer setpoint of an HVDC line is an error naming the line and field" begin
+    sys, lcc = simple_lcc_system()
+    set_power_transfer_setpoint!(lcc, nothing)
+    lcc_message = "TwoTerminalLCCLine $(get_name(lcc)) has no power_transfer_setpoint"
+    @test_throws lcc_message PF.hvdc_injections_natural_units(lcc, 100.0)
+    @test_throws ArgumentError PF.hvdc_injections_natural_units(lcc, 100.0)
+    # POWER mode schedules the line from the setpoint in both formulations.
+    for pf in (ACPowerFlow(), DCPowerFlow())
+        @test_throws lcc_message PowerFlowData(pf, sys)
+        @test_throws ArgumentError PowerFlowData(pf, sys)
+    end
+    set_control_mode!(lcc, PSY.LCCControlMode.CURRENT)
+    # The fixed-injection helpers read the power setpoint in every control mode.
+    @test_throws lcc_message PF.hvdc_injections_natural_units(lcc, 100.0)
+    set_current_transfer_setpoint!(lcc, nothing)
+    @test_throws "TwoTerminalLCCLine $(get_name(lcc)) has no current_transfer_setpoint" PowerFlowData(
+        DCPowerFlow(), sys)
+    @test_throws ArgumentError PowerFlowData(DCPowerFlow(), sys)
+
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 1.0, 0.0)
+    _add_simple_load!(sys, b2, 0.3, 0.1)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.05, 0.02)
+    vsc = _add_simple_vsc!(sys, b1, b2)
+    set_dc_power_setpoint_from!(vsc, nothing)
+    set_dc_power_setpoint_to!(vsc, nothing)
+    @test_throws "TwoTerminalVSCLine $(get_name(vsc)) has neither dc_power_setpoint_from " *
+                 "nor dc_power_setpoint_to" PowerFlowData(DCPowerFlow(), sys)
+    @test_throws ArgumentError PowerFlowData(DCPowerFlow(), sys)
+end
+
 @testset "Test AC on generic HVDC" begin
     sys = build_system(MatpowerTestSystems, "matpower_case5_dc_sys")
 

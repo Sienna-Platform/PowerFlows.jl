@@ -106,23 +106,6 @@ end
 # --- jacobian (test_jacobian, test_rectangular_ci_jacobian, test_mixed_cpb_power_flow,
 # test_rectangular_ci_power_flow) ---
 
-# The System stores no solved state, so a "start at the polar solution" test copies it from a polar `PowerFlowData` into a fresh one.
-function _start_at_solution!(data::PF.PowerFlowData, solved::PF.PowerFlowData)
-    data.bus_magnitude .= solved.bus_magnitude
-    data.bus_angles .= solved.bus_angles
-    data.bus_active_power_injections .= solved.bus_active_power_injections
-    data.bus_reactive_power_injections .= solved.bus_reactive_power_injections
-    for side in (:rectifier, :inverter)
-        c = getfield(data.lcc, side)
-        s = getfield(solved.lcc, side)
-        c.tap .= s.tap
-        c.thyristor_angle .= s.thyristor_angle
-        c.phi .= s.phi
-    end
-    data.lcc.i_dc .= solved.lcc.i_dc
-    return data
-end
-
 """Set the LCC firing-angle start values of `data`. The System stores no firing angles, so
 the data starts at the middle of each limit band."""
 function _set_lcc_start_angles!(
@@ -238,10 +221,27 @@ const MIXED_PARITY_ATOL_2K = 1e-5
 
 _mixed_pf_settings() = SolutionParameters(; validate_voltage_magnitudes = false)
 
+"""
+Solve `pf` on `sys` and return the results of `solve_power_flow`, or `missing` when the solve
+does not converge. With an outputs artifact directory, the solve starts from the operating
+point the artifact holds (`load_outputs!`); with `nothing`, from the `System`.
+"""
+_solve_power_flow_from(pf, sys::PSY.System, ::Nothing) = solve_power_flow(pf, sys)
+
+function _solve_power_flow_from(pf, sys::PSY.System, outputs::AbstractString)
+    data = PowerFlowData(pf, sys)
+    load_outputs!(data, outputs, sys)
+    if !solve_power_flow!(data)
+        return missing
+    end
+    return write_results(pf, sys, data, 1, PF.FlowReporting.ARC_FLOWS)
+end
+
 # Assert MCPB matches polar (and, when requested, rectangular CI) on the four
 # reported bus quantities, for an arbitrary AC solver. Mirrors
 # `_rect_polar_parity`, parametrized over `solver` so the same fixture matrix
 # validates Newton-Raphson and Trust-Region against the MCPB Jacobian.
+# `outputs`, an outputs artifact directory of the case, gives every solve its start.
 function _mixed_polar_parity(
     sys_p::PSY.System,
     sys_h::PSY.System;
@@ -249,14 +249,15 @@ function _mixed_polar_parity(
     pf_kwargs::NamedTuple = NamedTuple(),
     atol::Float64 = MIXED_PARITY_ATOL,
     solver = NewtonRaphsonACPowerFlow,
+    outputs::Union{Nothing, AbstractString} = nothing,
 )
     pf_p = ACPowerFlow{solver}(; pf_kwargs...)
     pf_h = ACMixedPowerFlow{solver}(;
         pf_kwargs...,
         solution_parameters = _mixed_pf_settings(),
     )
-    res_p = solve_power_flow(pf_p, sys_p)
-    res_h = solve_power_flow(pf_h, sys_h)
+    res_p = _solve_power_flow_from(pf_p, sys_p, outputs)
+    res_h = _solve_power_flow_from(pf_h, sys_h, outputs)
     @test res_p !== missing
     @test res_h !== missing
     bus_p = res_p["bus_results"]
@@ -275,7 +276,7 @@ function _mixed_polar_parity(
             pf_kwargs...,
             solution_parameters = _mixed_pf_settings(),
         )
-        res_r = solve_power_flow(pf_r, sys_r)
+        res_r = _solve_power_flow_from(pf_r, sys_r, outputs)
         @test res_r !== missing
         bus_r = res_r["bus_results"]
         @test maximum(abs.(bus_r.Vm .- bus_h.Vm)) < atol
@@ -615,4 +616,138 @@ function _load_solved_state!(data, solved)
     copyto!(data.lcc.rectifier.thyristor_angle, solved.lcc.rectifier.thyristor_angle)
     copyto!(data.lcc.inverter.thyristor_angle, solved.lcc.inverter.thyristor_angle)
     return
+end
+
+# --- POM-style voltage artifact (test_outputs_load, test_outputs_load_pom) ---
+
+# Julia axes (horizon, ACBus, execution), with the POM entries `VoltageAngle` and
+# `VoltageMagnitude` in `variables`.
+const _POM_EXECUTIONS = 2
+const _POM_HORIZON = 3
+
+# Each entry: (k, entry type, quantity kind, unit system, natural units, container).
+const _POM_VOLTAGE_ENTRIES = (
+    (0, "VoltageAngle", "Angle", IS.NU, "rad", "variables"),
+    (100, "VoltageMagnitude", "Voltage", IS.CU, "", "variables"),
+)
+
+# Value of dataset number `k` for the bus at sorted position `i`; independent of write order.
+_pom_value(k, e, t, i) = k + 0.01e + 0.001t + 1e-4i
+
+# With several `subsets`, the sorted buses split into one block per subset, each on its own
+# ACBus axis, and each entry has one dataset per block. The artifact holds no row for the buses
+# named in `skip`, and NaN in every value of the buses named in `nan`.
+function _write_pom_voltage_artifact(
+    dir,
+    sys;
+    entries = _POM_VOLTAGE_ENTRIES,
+    subsets = ("",),
+    skip = (),
+    nan = (),
+)
+    names = sort!([
+        PSY.get_name(b) for
+        b in PSY.get_components(PSY.ACBus, sys) if !(PSY.get_name(b) in skip)
+    ])
+    (ids, _) = IS.resolve_ids_and_names(sys, PSY.ACBus, names)
+    blocks = collect(
+        Iterators.partition(eachindex(names), cld(length(names), length(subsets))),
+    )
+    bus_axes = [
+        IS.ComponentAxis([IS.ComponentAxisColumn("ACBus")], length(block), subset)
+        for (subset, block) in zip(subsets, blocks)
+    ]
+    exec_axis = IS.ExecutionAxis(Dates.DateTime(2024, 1, 1), Dates.Day(1), _POM_EXECUTIONS)
+    horizon_axis = IS.HorizonAxis(Dates.Hour(1), _POM_HORIZON)
+    datasets = [
+        # Descriptor axes are in file order, the reverse of the Julia order.
+        IS.dataset_descriptor("$(entry)__$(IS.axis_name(bus_axis))", entry,
+            IS.OutputAxis[exec_axis, bus_axis, horizon_axis];
+            quantity_kind = kind, unit_system = unit_system, natural_units = natural,
+            annotations = Dict("container" => container))
+        for (_, entry, kind, unit_system, natural, container) in entries
+        for bus_axis in bus_axes
+    ]
+
+    uuid = string(PSY.get_system_uuid(sys))
+    bundle = IS.system_bundle_dirname(uuid)
+    model = IS.OutputsModel(;
+        name = "decision_model",
+        model_type = "decision",
+        source_data_uuid = uuid,
+        supports_realized_values_post_calculation = false,
+        settings = Dict{String, Any}(
+            "base_power" => PSY.get_base_power(sys, u"NU"),
+            "network_resolution" => "nodal",
+        ),
+        axes = IS.OutputAxis[exec_axis, horizon_axis, bus_axes...],
+        datasets = datasets,
+        tables = IS.OutputTable[],
+    )
+    doc = IS.OutputsDocument(
+        "single",
+        IS.ProducerInfo("POM", "test", "julia $(VERSION)"),
+        Dict(uuid => bundle),
+        [model],
+    )
+    axis_data = Dict(
+        ("decision_model", IS.axis_name(bus_axis)) => IS.AxisData(
+            reshape(Vector{Int64}(ids[block]), 1, :),
+            reshape(names[block], 1, :),
+        ) for (bus_axis, block) in zip(bus_axes, blocks)
+    )
+    writer = IS.open_outputs_writer(dir, doc; axis_data = axis_data,
+        check = PowerOutputSchemas.check_power_convention)
+    try
+        for (k, entry, _, _, _, _) in entries, (bus_axis, block) in zip(bus_axes, blocks),
+            e in 1:_POM_EXECUTIONS
+
+            slice = [_pom_value(k, e, t, i) for t in 1:_POM_HORIZON, i in block]
+            slice[:, [names[i] in nan for i in block]] .= NaN
+            IS.write_execution!(writer, "decision_model",
+                "$(entry)__$(IS.axis_name(bus_axis))", slice, e)
+        end
+        PSY.to_file(sys, joinpath(dir, bundle))
+        IS.finalize!(writer; status = IS.Simulation.RunStatus.SUCCESSFULLY_FINALIZED)
+    catch
+        IS.abort!(writer)
+        rethrow()
+    end
+    return (dir, names)
+end
+
+# --- outputs round trip (test_outputs_load, test_outputs_solver_roundtrip) ---
+
+_injection_arrays(data) =
+    (PF.get_bus_active_power_injections(data), PF.get_bus_reactive_power_injections(data))
+
+# --- PowerFlowFileParser artifacts (test_outputs_load_pffp, test_outputs_roundtrip_pffp) ---
+
+# The system base that the case file declares, read as text: `mpc.baseMVA` of a Matpower case,
+# SBASE (the second field of the first line) of a PSS/E case.
+function _file_base_power(case::AbstractString)
+    if endswith(case, ".m")
+        for line in eachline(case)
+            m = match(r"^\s*mpc\.baseMVA\s*=\s*([0-9.eE+-]+)\s*;", line)
+            if !isnothing(m)
+                return parse(Float64, m.captures[1])
+            end
+        end
+        error("No baseMVA in $case")
+    end
+    return parse(Float64, strip(split(first(eachline(case)), ',')[2]))
+end
+
+# The System is built on the base of the case file, not on the base of the artifact, so that
+# the base power check of the load still guards the base that the parser writes.
+function _write_case(case::AbstractString)
+    dir = joinpath(mktempdir(), "artifact")
+    PFP.write_power_flow_case(dir, case)
+    reader = IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
+    model = only(IS.get_models(IS.get_document(reader)))
+    sys = PSY.from_file(
+        joinpath(dir, IS.system_bundle_dirname(IS.get_source_data_uuid(model)));
+        base_power = _file_base_power(case),
+    )
+    return (dir, sys)
 end

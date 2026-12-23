@@ -1,25 +1,77 @@
+# A null setpoint means the source gave none. The data build starts it at 0.0 where the power is
+# a state of the solve. Where it is a target, a null Q is an error at the build, and a null P is
+# recorded in `null_active_inputs`: the solve throws unless a caller supplies the power.
+_has_reactive_setpoint(device::PSY.StaticInjection) =
+    !isnothing(PSY.get_reactive_power_setpoint(device, u"SU"))
+_reactive_start(device::PSY.StaticInjection, units = u"SU") =
+    something(PSY.get_reactive_power_setpoint(device, units), 0.0)
+_has_active_setpoint(device::PSY.StaticInjection) =
+    !isnothing(PSY.get_active_power_setpoint(device, u"SU"))
+_active_start(device::PSY.StaticInjection, units = u"SU") =
+    something(PSY.get_active_power_setpoint(device, units), 0.0)
+
+# Where the power flow takes a setpoint as an input, a null one is an error naming `device` and
+# `field`; `context` ends the message.
+_required_setpoint(value::Float64, ::Any, ::Symbol, ::String = "") = value
+function _required_setpoint(
+    ::Nothing,
+    device,
+    field::Symbol,
+    context::String = " for its control mode",
+)
+    throw(ArgumentError("$(_device_label(device)) has no $(field)$(context)."))
+end
+
+_active_start(::PSY.SynchronousCondenser, units = u"SU") = 0.0
+
+_has_active_setpoint(ic::PSY.InterconnectingConverter) =
+    !isnothing(PSY.get_dc_power_setpoint(ic, u"SU"))
+
+"""
+The active power that `ic` injects at its AC bus when the power flow does not model the DC
+network: its DC power order. The order is an input, so a converter without one (a converter
+that is not in `DC_POWER` mode) is an error. Its power is an output of the DC network
+solution, which the power flow does not compute.
+"""
+_active_start(ic::PSY.InterconnectingConverter, units = u"SU") =
+    _converter_power_order(ic, PSY.get_dc_power_setpoint(ic, units))
+
+_converter_power_order(::PSY.InterconnectingConverter, order::Float64) = order
+_converter_power_order(ic::PSY.InterconnectingConverter, ::Nothing) =
+    throw(ArgumentError(_null_converter_order_message(ic)))
+
+_null_converter_order_message(ic::PSY.InterconnectingConverter) =
+    "$(_device_at_bus(ic)) has dc_control $(PSY.get_dc_control(ic)) and no " *
+    "`dc_power_setpoint`. The power flow does not model the DC network, so the " *
+    "converter power is an input: expected a `DC_POWER` converter with a " *
+    "`dc_power_setpoint`, or a power flow that models the DC network."
+
+# A null setpoint at a state row starts at 0.0, and the outputs artifact supplies its solved
+# value. The artifact lists only the `LISTED_MACHINE_TYPES`.
+_is_listed_machine(::PSY.StaticInjection) = false
+for T in LISTED_MACHINE_TYPES
+    @eval _is_listed_machine(::$T) = true
+end
+
+_type_list(types) = join(nameof.(types), ", ", " or ")
+
 """
 Return the reactive power limits that should be used in power flow calculations and PSS/E
-exports. Redirects to `PSY.get_reactive_power_limits` in all but special cases.
+exports. Redirects to `PSY.get_reactive_power_limits` in all but special cases. A device
+without reactive power limits is unbounded, `(min = -Inf, max = Inf)`.
 """
 get_reactive_power_limits_for_power_flow(gen::PSY.Device, units = u"SU") =
-    PSY.get_reactive_power_limits(gen, units)
+    something(PSY.get_reactive_power_limits(gen, units), (min = -Inf, max = Inf))
 
-_zero_if_nothing(x::Float64) = x
-_zero_if_nothing(::Nothing) = 0.0
-
+# A RenewableNonDispatch holds its reactive setpoint. Without one, a regulating unit lets Q
+# float so that its bus holds its voltage, like storage without reactive limits.
 function get_reactive_power_limits_for_power_flow(
     gen::PSY.RenewableNonDispatch,
     units = u"SU",
 )
-    val = _zero_if_nothing(PSY.get_reactive_power_setpoint(gen, units))
+    _has_reactive_setpoint(gen) || return (min = -Inf, max = Inf)
+    val = _reactive_start(gen, units)
     return (min = val, max = val)
-end
-
-function get_reactive_power_limits_for_power_flow(gen::PSY.Storage, units = u"SU")
-    limits = PSY.get_reactive_power_limits(gen, units)
-    isnothing(limits) && return (min = -Inf, max = Inf)  # TODO decide on proper behavior in this case
-    return limits
 end
 
 """
@@ -43,7 +95,7 @@ function get_active_power_limits_for_power_flow(
     gen::PSY.RenewableNonDispatch,
     units = u"SU",
 )
-    val = _zero_if_nothing(PSY.get_active_power_setpoint(gen, units))
+    val = _active_start(gen, units)
     return (min = val, max = val)
 end
 
@@ -53,41 +105,6 @@ get_active_power_limits_for_power_flow(gen::PSY.RenewableDispatch, units = u"SU"
 # TODO verify whether this is the correct behavior for Storage, (a) for redistribution and (b) for exporting
 get_active_power_limits_for_power_flow(gen::PSY.Storage, units = u"SU") =
     (min = 0.0, max = PSY.get_output_active_power_limits(gen, units).max)
-
-# A setpoint is the input; an unset one (`nothing`) defaults to 0.0 clamped into the limits.
-_setpoint_or_clamped(x::Float64, ::Any) = x
-_setpoint_or_clamped(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, limits.max)
-_setpoint_or_clamped(::Nothing, ::Nothing) = 0.0
-
-"""
-Return the active power input of an injector: its `active_power_setpoint`, or 0.0 clamped into
-its power flow limits when the setpoint is `nothing`.
-"""
-get_active_power_input(gen::PSY.StaticInjection, units = u"SU") =
-    _setpoint_or_clamped(
-        PSY.get_active_power_setpoint(gen, units),
-        get_active_power_limits_for_power_flow(gen, units),
-    )
-
-# A synchronous condenser has no active power field.
-get_active_power_input(::PSY.SynchronousCondenser, units = u"SU") = 0.0
-
-# The DC side power of an `InterconnectingConverter` is its active power input.
-get_active_power_input(ic::PSY.InterconnectingConverter, units = u"SU") =
-    _setpoint_or_clamped(
-        PSY.get_dc_power_setpoint(ic, units),
-        PSY.get_active_power_limits(ic, units),
-    )
-
-"""
-Return the reactive power input of an injector: its `reactive_power_setpoint`, or 0.0 clamped
-into its power flow limits when the setpoint is `nothing`.
-"""
-get_reactive_power_input(gen::PSY.StaticInjection, units = u"SU") =
-    _setpoint_or_clamped(
-        PSY.get_reactive_power_setpoint(gen, units),
-        get_reactive_power_limits_for_power_flow(gen, units),
-    )
 
 set_active_power_input!(gen::PSY.StaticInjection, p::Float64) =
     PSY.set_active_power_setpoint!(gen, p * u"SU")
@@ -99,25 +116,79 @@ set_reactive_power_input!(gen::PSY.StaticInjection, q::Float64) =
     PSY.set_reactive_power_setpoint!(gen, q * u"SU")
 
 """
-Return the active and reactive power generation from a generator component.
+Return the active and reactive power generation from a generator component: its setpoints, or
+0.0 for a null setpoint (see `_active_start` and `_reactive_start`).
 """
 function get_active_and_reactive_power_from_generator(gen, units = u"SU")
-    pg = get_active_power_input(gen, units)
-    qg = get_reactive_power_input(gen, units)
+    pg = _active_start(gen, units)
+    qg = _reactive_start(gen, units)
     return pg, qg
 end
 
-"""Return set of all bus numbers that must be PV: i.e. have an available generator."""
-function must_be_PV(sys::System)
-    gen_buses = Set{Int}()
-    for gen in PSY.get_available_components(PSY.Generator, sys)
-        push!(gen_buses, PSY.get_number(PSY.get_bus(gen)))
+# A switched shunt or a FACTS device does not make its bus PV: under discrete control it regulates
+# a PQ bus (`_enrolled_bus_regulators`).
+_must_be_pv(::PSY.StaticInjection) = false
+_must_be_pv(::PSY.Generator) = true
+_must_be_pv(::PSY.SynchronousCondenser) = true
+
+_can_be_pv(device::PSY.StaticInjection) =
+    _must_be_pv(device) || _injects_reactive_power(device)
+
+_regulates_bus(device::PSY.StaticInjection) =
+    _injects_reactive_power(device) && _regulates_voltage(device)
+
+function _available_device_buses(predicate::F, sys::System) where {F <: Function}
+    buses = Set{Int}()
+    for device in PSY.get_available_components(predicate, PSY.StaticInjection, sys)
+        push!(buses, PSY.get_number(PSY.get_bus(device)))
     end
-    for gen in PSY.get_available_components(PSY.SynchronousCondenser, sys)
-        push!(gen_buses, PSY.get_number(PSY.get_bus(gen)))
-    end
-    return gen_buses
+    return buses
 end
+
+"""Return set of all bus numbers that must be PV: i.e. have an available generator."""
+must_be_PV(sys::System) = _available_device_buses(_must_be_pv, sys)
+
+"""Return the set of bus numbers that can be PV: those with an available device that injects
+reactive power, and those that [`must_be_PV`](@ref) returns."""
+can_be_PV(sys::System) = _available_device_buses(_can_be_pv, sys)
+
+"""
+    _regulates_voltage(device::PSY.StaticInjection) -> Bool
+
+Whether `device`, which injects reactive power, holds the voltage of its bus: its
+`reactive_power_setpoint` is null, or it regulates with a setpoint
+([`_regulates_with_setpoint`](@ref)). A device that does not regulate holds its reactive power
+setpoint.
+"""
+_regulates_voltage(device::PSY.StaticInjection) =
+    !_has_reactive_setpoint(device) || _regulates_with_setpoint(device)
+
+"""
+    _regulates_with_setpoint(device::PSY.StaticInjection) -> Bool
+
+Whether `device` regulates the voltage of its bus while it holds a reactive power setpoint:
+its limits from [`get_reactive_power_limits_for_power_flow`](@ref) have `max > min`. A
+`RenewableNonDispatch` takes those limits from its setpoint, so it does not. A device of the
+`ALWAYS_REGULATING_TYPES` (`Source`, `Storage`, `SynchronousCondenser`) always does.
+"""
+_regulates_with_setpoint(device::PSY.StaticInjection) =
+    _has_reactive_range(get_reactive_power_limits_for_power_flow(device, u"SU"))
+_regulates_with_setpoint(::PSY.RenewableNonDispatch) = false
+for T in ALWAYS_REGULATING_TYPES
+    @eval _regulates_with_setpoint(::$T) = true
+end
+
+_has_reactive_range(limits::PSY.MinMax) = limits.max > limits.min
+
+"""
+    regulating_buses(sys::PSY.System) -> Set{Int}
+
+The numbers of the buses whose voltage an available device holds: a device that injects
+reactive power and regulates ([`_regulates_voltage`](@ref)). A PV or REF bus outside this set
+with an available device is PQ in the power flow, unless it is the key bus of an island (see
+[`_start_bus_types`](@ref)).
+"""
+regulating_buses(sys::System) = _available_device_buses(_regulates_bus, sys)
 
 _is_voltage_mode(sa::PSY.SwitchedAdmittance) =
     PSY.get_control_mode(sa) in (
@@ -140,37 +211,48 @@ _target_description(sa::PSY.SwitchedAdmittance) =
     "voltage band $(PSY.get_voltage_limits(sa))"
 _target_description(::PSY.FACTSControlDevice) = "the bus voltage setpoint as its target"
 
-_bus_voltage_setpoint(bus::PSY.ACBus) = _voltage_or_flat(PSY.get_voltage_setpoint(bus))
+_bus_voltage_setpoint(bus::PSY.ACBus) = something(PSY.get_voltage_setpoint(bus), 1.0)
 
-"""Return set of all bus numbers that can be PV: i.e. have an available generator,
-or certain voltage regulation devices."""
-function can_be_PV(sys::System)
-    pv_buses = must_be_PV(sys)
-    for source in PSY.get_available_components(PSY.Source, sys)
-        push!(pv_buses, PSY.get_number(PSY.get_bus(source)))
+# The bus numbers of `must_be_PV`, `can_be_PV` and `regulating_buses`, in one pass over the
+# available devices.
+function _pv_bus_sets(sys::System)
+    forced = Set{Int}()
+    possible = Set{Int}()
+    regulating = Set{Int}()
+    for device in PSY.get_available_components(PSY.StaticInjection, sys)
+        bus_no = PSY.get_number(PSY.get_bus(device))
+        _must_be_pv(device) && push!(forced, bus_no)
+        _can_be_pv(device) && push!(possible, bus_no)
+        _regulates_bus(device) && push!(regulating, bus_no)
     end
-    # Storage can also be considered PV (and are not Generator)
-    for gen in PSY.get_available_components(PSY.Storage, sys)
-        push!(pv_buses, PSY.get_number(PSY.get_bus(gen)))
-    end
-    return pv_buses
+    return (forced = forced, possible = possible, regulating = regulating)
 end
 
 # The scheduled from→to DC flow of a line, from its setpoints.
 _hvdc_flow_input(hvdc::PSY.TwoTerminalGenericHVDCLine, units) =
     PSY.get_active_power_setpoint(hvdc, units)
 
-_hvdc_flow_input(hvdc::PSY.TwoTerminalLCCLine, units) =
-    _zero_if_nothing(PSY.get_power_transfer_setpoint(hvdc, units))
+_hvdc_flow_input(hvdc::PSY.TwoTerminalLCCLine, units) = _required_setpoint(
+    PSY.get_power_transfer_setpoint(hvdc, units), hvdc, :power_transfer_setpoint, "")
 
-# The setpoints are AC-side injections (positive supplies the AC network), so the from→to flow
-# is minus the from order. With only a to order, the flow is that order; converter losses are
-# not undone.
-_vsc_flow_input(from::Float64, ::Any) = -from
-_vsc_flow_input(::Nothing, to::Float64) = to
-_vsc_flow_input(::Nothing, ::Nothing) = 0.0
+# The scheduled from→to flow of a VSC line and whether its order is at the sending end. The
+# setpoints are AC-side injections (positive supplies the AC network), so the flow is minus the
+# from order, or the to order when only that one is set. A from order ≤ 0 or a to order < 0 is
+# the power the sending end withdraws; any other order is the power the receiving end delivers
+# after the converter losses.
+_vsc_flow_input(::PSY.TwoTerminalVSCLine, from::Float64, ::Any) = (-from, from <= 0.0)
+_vsc_flow_input(::PSY.TwoTerminalVSCLine, ::Nothing, to::Float64) = (to, to < 0.0)
+function _vsc_flow_input(hvdc::PSY.TwoTerminalVSCLine, ::Nothing, ::Nothing)
+    throw(
+        ArgumentError(
+            "TwoTerminalVSCLine $(PSY.get_name(hvdc)) has neither dc_power_setpoint_from " *
+            "nor dc_power_setpoint_to, so its flow is not scheduled.",
+        ),
+    )
+end
 
-_hvdc_flow_input(hvdc::PSY.TwoTerminalVSCLine, units) = _vsc_flow_input(
+_vsc_flow_input(hvdc::PSY.TwoTerminalVSCLine, units) = _vsc_flow_input(
+    hvdc,
     PSY.get_dc_power_setpoint_from(hvdc, units),
     PSY.get_dc_power_setpoint_to(hvdc, units),
 )
@@ -246,12 +328,8 @@ function hvdc_power_loss_natural_units(hvdc::PSY.TwoTerminalHVDC, sys_base::Floa
     return (P_dc, clamp(P_loss, 0.0, P_dc), flow_reversed)
 end
 
-# VSC lines have separate converter losses on each end
-function hvdc_power_loss_natural_units(hvdc::PSY.TwoTerminalVSCLine, sys_base::Float64)
-    P_dc = _hvdc_flow_input(hvdc, u"NU")
-    flow_reversed = P_dc < 0
-    P_dc = abs(P_dc)
-    # Sum losses from both converters
+# The summed loss (MW) of both converters of `hvdc` when it carries `P_dc` MW from its sending end.
+function _vsc_converter_loss(hvdc::PSY.TwoTerminalVSCLine, P_dc::Float64)
     loss_from = _eval_loss_function(
         hvdc,
         _vsc_power_axis_loss(hvdc, PSY.get_converter_loss_from(hvdc)),
@@ -262,7 +340,46 @@ function hvdc_power_loss_natural_units(hvdc::PSY.TwoTerminalVSCLine, sys_base::F
         _vsc_power_axis_loss(hvdc, PSY.get_converter_loss_to(hvdc)),
         P_dc,
     )
-    P_loss = loss_from + loss_to
+    return loss_from + loss_to
+end
+
+# The DC power (MW) that leaves the sending end of `hvdc` for an order of `order` MW. An order
+# at the receiving end is the power left after both converter losses, so `P_dc` solves
+# `P_dc - loss(P_dc) = order`; the fixed-point iteration converges while the loss slope is
+# below 1.
+function _vsc_sending_power(
+    hvdc::PSY.TwoTerminalVSCLine,
+    order::Float64,
+    at_sending_end::Bool,
+)
+    if at_sending_end
+        return order
+    end
+    P_dc = order
+    for _ in 1:VSC_SENDING_POWER_MAX_ITER
+        next_P_dc = order + _vsc_converter_loss(hvdc, P_dc)
+        if abs(next_P_dc - P_dc) <= VSC_SENDING_POWER_TOL_MW
+            return next_P_dc
+        end
+        P_dc = next_P_dc
+    end
+    throw(
+        ArgumentError(
+            "TwoTerminalVSCLine $(PSY.get_name(hvdc)): no DC power delivers its receiving-end " *
+            "order of $order MW after the converter losses within " *
+            "$VSC_SENDING_POWER_MAX_ITER iterations; its converter loss curves must grow " *
+            "slower than the power they carry.",
+        ),
+    )
+end
+
+# VSC lines have separate converter losses on each end. The ordered terminal holds its order, and
+# the losses fall on the other terminal.
+function hvdc_power_loss_natural_units(hvdc::PSY.TwoTerminalVSCLine, sys_base::Float64)
+    (flow, at_sending_end) = _vsc_flow_input(hvdc, u"NU")
+    flow_reversed = flow < 0
+    P_dc = _vsc_sending_power(hvdc, abs(flow), at_sending_end)
+    P_loss = _vsc_converter_loss(hvdc, P_dc)
     P_loss > P_dc && @warn "The converter losses of $(PSY.summary(hvdc)) " *
           "indicate losses greater than the transmitted power $P_dc. " *
           "Setting the loss equal to the transmitted power instead."

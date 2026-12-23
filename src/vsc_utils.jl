@@ -390,12 +390,8 @@ end
 # A converter has no active-power band of its own: its MVA rating bounds P in both directions.
 _symmetric_limits(rating::Float64) = (min = -rating, max = rating)
 
-_required_setpoint(value::Float64, ::Any, ::Symbol) = value
-function _required_setpoint(::Nothing, device, field::Symbol)
-    error(
-        "$(typeof(device)) $(PSY.get_name(device)) has no $(field) for its control mode.",
-    )
-end
+_clamped_vsc_setpoint(setpoint::Float64, ::NamedTuple) = setpoint
+_clamped_vsc_setpoint(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, limits.max)
 
 # `dc_set` of `_push_converter!`: the DC voltage target (per unit) when the mode holds V_dc, else
 # the DC power order (system per unit).
@@ -420,6 +416,68 @@ function _vsc_dc_set_to(line::PSY.TwoTerminalVSCLine)
     end
     return _required_setpoint(
         PSY.get_dc_power_setpoint_to(line, u"SU"), line, :dc_power_setpoint_to,
+    )
+end
+
+# `q_set` of `_push_converter!`. Where the mode holds |V_ac|, Q is a state and the setpoint is
+# only its start value; in every other mode the second row is `Q_c - Q_set`, a target. A
+# power-factor target has no fixed Q, except at unity, where Q is zero at any P.
+function _vsc_q_set(
+    line::PSY.TwoTerminalVSCLine,
+    mode::VSCControlMode,
+    ac_control::PSY.VSCACControlModes.Value,
+    power_factor::Union{Nothing, Float64},
+    setpoint,
+    limits::NamedTuple,
+    field::Symbol,
+)
+    if controls_ac_voltage(mode)
+        return _clamped_vsc_setpoint(setpoint, limits)
+    end
+    if ac_control == PSY.VSCACControlModes.AC_POWER_FACTOR && isnothing(setpoint)
+        return _power_factor_q_set(line, power_factor)
+    end
+    return _required_setpoint(setpoint, line, field)
+end
+
+function _power_factor_q_set(
+    line::PSY.TwoTerminalVSCLine,
+    power_factor::Union{Nothing, Float64},
+)
+    if power_factor == 1.0
+        return 0.0
+    end
+    throw(
+        ArgumentError(
+            "$(_device_label(line)) has a converter with ac_control AC_POWER_FACTOR and " *
+            "power factor $power_factor. The AC power flow models this mode only at power " *
+            "factor 1.0. Set a reactive power setpoint for the converter, or use " *
+            "AC_REACTIVE_POWER or AC_VOLTAGE.",
+        ),
+    )
+end
+
+function _vsc_q_set_from(line::PSY.TwoTerminalVSCLine)
+    mode = _vsc_control_mode(PSY.get_dc_control_from(line), PSY.get_ac_control_from(line))
+    return _vsc_q_set(
+        line, mode,
+        PSY.get_ac_control_from(line),
+        PSY.get_power_factor_setpoint_from(line),
+        PSY.get_reactive_power_setpoint_from(line, u"SU"),
+        PSY.get_reactive_power_limits_from(line, u"SU"),
+        :reactive_power_setpoint_from,
+    )
+end
+
+function _vsc_q_set_to(line::PSY.TwoTerminalVSCLine)
+    mode = _vsc_control_mode(PSY.get_dc_control_to(line), PSY.get_ac_control_to(line))
+    return _vsc_q_set(
+        line, mode,
+        PSY.get_ac_control_to(line),
+        PSY.get_power_factor_setpoint_to(line),
+        PSY.get_reactive_power_setpoint_to(line, u"SU"),
+        PSY.get_reactive_power_limits_to(line, u"SU"),
+        :reactive_power_setpoint_to,
     )
 end
 
@@ -508,10 +566,7 @@ function _lower_vsc_lines!(
             PSY.get_reactive_power_limits_from(line, u"SU"),
             _vsc_dc_set_from(line),
             _vsc_ac_set_from(line),
-            _setpoint_or_clamped(
-                PSY.get_reactive_power_setpoint_from(line, u"SU"),
-                PSY.get_reactive_power_limits_from(line, u"SU"),
-            ),
+            _vsc_q_set_from(line),
         )
         _push_converter!(
             b, "$(PSY.get_name(line)) (to)", to_ix, to_number, nt,
@@ -529,10 +584,7 @@ function _lower_vsc_lines!(
             _symmetric_limits(PSY.get_rating_to(line, u"SU")),
             PSY.get_reactive_power_limits_to(line, u"SU"), _vsc_dc_set_to(line),
             _vsc_ac_set_to(line),
-            _setpoint_or_clamped(
-                PSY.get_reactive_power_setpoint_to(line, u"SU"),
-                PSY.get_reactive_power_limits_to(line, u"SU"),
-            ),
+            _vsc_q_set_to(line),
         )
         push!(b.branch_from, nf)
         push!(b.branch_to, nt)

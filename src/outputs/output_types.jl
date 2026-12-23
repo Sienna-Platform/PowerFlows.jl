@@ -9,11 +9,13 @@ named by `entry_name`. The methods on the type give its descriptor and its value
   - `has_output`: true when the `PowerFlowData` holds the values of the type.
   - `output_array`: the values in `PowerFlowData` (bus types) or in `BranchFlowRows`
     (branch types).
+  - `axis_subset`: for a generator type, the subset of its component axis, which names the
+    axis `<device type>__<subset>`, as the file parser names it.
 
 The subgroups set the axes: [`PowerFlowBusOutputType`](@ref) (time × bus),
-[`PowerFlowBusInputType`](@ref) (the bus inputs that `load_outputs!` reads back),
 [`PowerFlowBranchOutputType`](@ref) (time × branch, with a winding axis for a three-winding transformer),
-[`PowerFlowLCCOutputType`](@ref) (time × LCC), and
+[`PowerFlowLCCOutputType`](@ref) (time × LCC),
+[`PowerFlowGeneratorOutputType`](@ref) (time × device, one dataset per device type), and
 [`PowerFlowStepOutputType`](@ref) (time only).
 """
 abstract type PowerFlowOutputType end
@@ -22,12 +24,6 @@ abstract type PowerFlowOutputType end
 Outputs with one value per bus and time step.
 """
 abstract type PowerFlowBusOutputType <: PowerFlowOutputType end
-
-"""
-Bus outputs that are also power flow inputs. `load_outputs!` copies them into the injection
-data of a `PowerFlowData`.
-"""
-abstract type PowerFlowBusInputType <: PowerFlowBusOutputType end
 
 """
 Outputs with one value per branch and time step. A `ThreeWindingTransformer` has one dataset
@@ -43,21 +39,18 @@ state of the solve.
 abstract type PowerFlowLCCOutputType <: PowerFlowOutputType end
 
 """
+Outputs with one value per device and time step: the power of the machines that
+[`generator_output_rows`](@ref) lists, with one dataset per device type.
+"""
+abstract type PowerFlowGeneratorOutputType <: PowerFlowOutputType end
+
+"""
 Outputs with one value per time step.
 """
 abstract type PowerFlowStepOutputType <: PowerFlowOutputType end
 
 struct PowerFlowVoltageMagnitude <: PowerFlowBusOutputType end
 struct PowerFlowVoltageAngle <: PowerFlowBusOutputType end
-struct PowerFlowActivePowerInjection <: PowerFlowBusInputType end
-struct PowerFlowReactivePowerInjection <: PowerFlowBusInputType end
-struct PowerFlowActivePowerWithdrawal <: PowerFlowBusInputType end
-struct PowerFlowReactivePowerWithdrawal <: PowerFlowBusInputType end
-struct PowerFlowActivePowerConstantCurrentWithdrawal <: PowerFlowBusInputType end
-struct PowerFlowReactivePowerConstantCurrentWithdrawal <: PowerFlowBusInputType end
-struct PowerFlowActivePowerConstantImpedanceWithdrawal <: PowerFlowBusInputType end
-struct PowerFlowReactivePowerConstantImpedanceWithdrawal <: PowerFlowBusInputType end
-struct PowerFlowHVDCNetPower <: PowerFlowBusInputType end
 struct PowerFlowLossFactors <: PowerFlowBusOutputType end
 struct PowerFlowVoltageStabilityFactors <: PowerFlowBusOutputType end
 
@@ -76,6 +69,11 @@ struct PowerFlowLCCRectifierThyristorAngle <: PowerFlowLCCOutputType end
 "Inverter thyristor angle of each LCC (`get_lcc_inverter_thyristor_angle`), in radians."
 struct PowerFlowLCCInverterThyristorAngle <: PowerFlowLCCOutputType end
 
+"Active power of each machine that [`generator_output_rows`](@ref) lists, per unit on the system base."
+struct PowerFlowGeneratorActivePower <: PowerFlowGeneratorOutputType end
+"Reactive power of each machine that [`generator_output_rows`](@ref) lists, per unit on the system base."
+struct PowerFlowGeneratorReactivePower <: PowerFlowGeneratorOutputType end
+
 struct PowerFlowConverged <: PowerFlowStepOutputType end
 
 entry_name(::Type{T}) where {T <: PowerFlowOutputType} = string(nameof(T))
@@ -86,18 +84,9 @@ output_dtype(::Type{PowerFlowConverged}) = "bool"
 
 quantity_kind(::Type{PowerFlowVoltageMagnitude}) = "Voltage"
 quantity_kind(::Type{PowerFlowVoltageAngle}) = "Angle"
-quantity_kind(::Type{PowerFlowActivePowerInjection}) = "ActivePower"
-quantity_kind(::Type{PowerFlowActivePowerWithdrawal}) = "ActivePower"
-quantity_kind(::Type{PowerFlowActivePowerConstantCurrentWithdrawal}) = "ActivePower"
-quantity_kind(::Type{PowerFlowActivePowerConstantImpedanceWithdrawal}) = "ActivePower"
-quantity_kind(::Type{PowerFlowHVDCNetPower}) = "ActivePower"
 quantity_kind(::Type{PowerFlowBranchActivePowerFromTo}) = "ActivePower"
 quantity_kind(::Type{PowerFlowBranchActivePowerToFrom}) = "ActivePower"
 quantity_kind(::Type{PowerFlowBranchActivePowerLoss}) = "ActivePower"
-quantity_kind(::Type{PowerFlowReactivePowerInjection}) = "ReactivePower"
-quantity_kind(::Type{PowerFlowReactivePowerWithdrawal}) = "ReactivePower"
-quantity_kind(::Type{PowerFlowReactivePowerConstantCurrentWithdrawal}) = "ReactivePower"
-quantity_kind(::Type{PowerFlowReactivePowerConstantImpedanceWithdrawal}) = "ReactivePower"
 quantity_kind(::Type{PowerFlowBranchReactivePowerFromTo}) = "ReactivePower"
 quantity_kind(::Type{PowerFlowBranchReactivePowerToFrom}) = "ReactivePower"
 quantity_kind(::Type{PowerFlowLossFactors}) = "Fraction"
@@ -106,10 +95,12 @@ quantity_kind(::Type{PowerFlowLCCRectifierTap}) = "Dimensionless"
 quantity_kind(::Type{PowerFlowLCCInverterTap}) = "Dimensionless"
 quantity_kind(::Type{PowerFlowLCCRectifierThyristorAngle}) = "Angle"
 quantity_kind(::Type{PowerFlowLCCInverterThyristorAngle}) = "Angle"
+quantity_kind(::Type{PowerFlowGeneratorActivePower}) = "ActivePower"
+quantity_kind(::Type{PowerFlowGeneratorReactivePower}) = "ReactivePower"
 quantity_kind(::Type{PowerFlowConverged}) = "Dimensionless"
 
-output_unit_system(::Type{<:PowerFlowBusInputType}) = IS.SU
 output_unit_system(::Type{<:PowerFlowBranchOutputType}) = IS.SU
+output_unit_system(::Type{<:PowerFlowGeneratorOutputType}) = IS.SU
 output_unit_system(::Type{PowerFlowVoltageMagnitude}) = IS.CU
 output_unit_system(::Type{PowerFlowVoltageAngle}) = IS.NU
 output_unit_system(::Type{PowerFlowLossFactors}) = IS.NU
@@ -129,26 +120,6 @@ natural_units(::Type{PowerFlowLCCInverterThyristorAngle}) = "rad"
 output_array(::Type{PowerFlowVoltageMagnitude}, data::PowerFlowData) =
     get_bus_magnitude(data)
 output_array(::Type{PowerFlowVoltageAngle}, data::PowerFlowData) = get_bus_angles(data)
-output_array(::Type{PowerFlowActivePowerInjection}, data::PowerFlowData) =
-    get_bus_active_power_injections(data)
-output_array(::Type{PowerFlowReactivePowerInjection}, data::PowerFlowData) =
-    get_bus_reactive_power_injections(data)
-output_array(::Type{PowerFlowActivePowerWithdrawal}, data::PowerFlowData) =
-    get_bus_active_power_withdrawals(data)
-output_array(::Type{PowerFlowReactivePowerWithdrawal}, data::PowerFlowData) =
-    get_bus_reactive_power_withdrawals(data)
-output_array(::Type{PowerFlowActivePowerConstantCurrentWithdrawal}, data::PowerFlowData) =
-    get_bus_active_power_constant_current_withdrawals(data)
-output_array(::Type{PowerFlowReactivePowerConstantCurrentWithdrawal}, data::PowerFlowData) =
-    get_bus_reactive_power_constant_current_withdrawals(data)
-output_array(::Type{PowerFlowActivePowerConstantImpedanceWithdrawal}, data::PowerFlowData) =
-    get_bus_active_power_constant_impedance_withdrawals(data)
-output_array(
-    ::Type{PowerFlowReactivePowerConstantImpedanceWithdrawal},
-    data::PowerFlowData,
-) = get_bus_reactive_power_constant_impedance_withdrawals(data)
-output_array(::Type{PowerFlowHVDCNetPower}, data::PowerFlowData) =
-    get_bus_generic_hvdc_power(data)
 output_array(::Type{PowerFlowLCCRectifierTap}, data::PowerFlowData) =
     get_lcc_rectifier_tap(data)
 output_array(::Type{PowerFlowLCCInverterTap}, data::PowerFlowData) =
@@ -173,30 +144,25 @@ end
 _is_stored(::AbstractMatrix{Float64}) = true
 _is_stored(::Nothing) = false
 
-has_output(::Type{<:PowerFlowOutputType}, data::PowerFlowData) = true
-has_output(::Type{PowerFlowLossFactors}, data::PowerFlowData) =
+_holds_values(::Type{<:PowerFlowOutputType}, ::PowerFlowData) = true
+_holds_values(::Type{PowerFlowLossFactors}, data::PowerFlowData) =
     _is_stored(get_loss_factors(data))
-has_output(::Type{PowerFlowVoltageStabilityFactors}, data::PowerFlowData) =
+_holds_values(::Type{PowerFlowVoltageStabilityFactors}, data::PowerFlowData) =
     _is_stored(get_voltage_stability_factors(data))
-
-# The LCC taps and thyristor angles are AC solve state.
-has_output(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData{<:AbstractACPowerFlow}) =
+_holds_values(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData) =
     get_lcc_count(data) > 0
-has_output(::Type{<:PowerFlowLCCOutputType}, ::PowerFlowData{<:AbstractDCPowerFlow}) =
-    false
 
-_is_reactive(::Type{<:PowerFlowOutputType}) = false
-_is_reactive(::Type{PowerFlowReactivePowerInjection}) = true
-_is_reactive(::Type{PowerFlowReactivePowerWithdrawal}) = true
-_is_reactive(::Type{PowerFlowReactivePowerConstantCurrentWithdrawal}) = true
-_is_reactive(::Type{PowerFlowReactivePowerConstantImpedanceWithdrawal}) = true
-_is_reactive(::Type{PowerFlowBranchReactivePowerFromTo}) = true
-_is_reactive(::Type{PowerFlowBranchReactivePowerToFrom}) = true
+# A DC power flow has no reactive power, a fixed voltage magnitude and no LCC solve state (taps
+# and thyristor angles).
+_needs_ac(::Type{<:PowerFlowOutputType}) = false
+_needs_ac(::Type{PowerFlowVoltageMagnitude}) = true
+_needs_ac(::Type{PowerFlowBranchReactivePowerFromTo}) = true
+_needs_ac(::Type{PowerFlowBranchReactivePowerToFrom}) = true
+_needs_ac(::Type{PowerFlowGeneratorReactivePower}) = true
+_needs_ac(::Type{<:PowerFlowLCCOutputType}) = true
 
-# A DC power flow has no reactive power and a fixed voltage magnitude.
-has_output(::Type{PowerFlowVoltageMagnitude}, ::PowerFlowData{<:AbstractDCPowerFlow}) =
-    false
-has_output(
-    ::Type{T},
-    ::PowerFlowData{<:AbstractDCPowerFlow},
-) where {T <: Union{PowerFlowBusInputType, PowerFlowBranchOutputType}} = !_is_reactive(T)
+has_output(::Type{T}, data::PowerFlowData) where {T <: PowerFlowOutputType} =
+    _holds_values(T, data) && (considers_reactive_power(get_pf(data)) || !_needs_ac(T))
+
+axis_subset(::Type{PowerFlowGeneratorActivePower}) = "active_power"
+axis_subset(::Type{PowerFlowGeneratorReactivePower}) = "reactive_power"

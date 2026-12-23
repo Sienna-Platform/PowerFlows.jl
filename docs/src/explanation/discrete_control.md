@@ -132,9 +132,11 @@ and rejected with an `ArgumentError` for combinations that are not supported:
 [Multiperiod solves](@ref discrete-control-multiperiod)).
 
 Per-device data problems (unresolvable controlled buses, degenerate tap/step ranges,
-unsupported shunt control modes, implausible voltage setpoints) never abort construction: the
+unsupported shunt control modes, implausible voltage setpoints) do not abort construction: the
 device is de-enrolled with a `@warn` and stays at its current setting. This is the same *warn and
 lock* posture that PSS/E takes for bad control data.
+A device that lacks a field its control law requires (a target or actuator band, or the
+`regulated_bus` of a voltage-controlled circuit) is an error.
 
 `ControlledFACTS` is enrolled unconditionally (no flag). Its metadata sourcing caveats are in
 [Metadata sourcing](@ref discrete-control-metadata).
@@ -148,12 +150,11 @@ state. The tier clears the pins of a time step at the start of its solve, so a s
 depends on an earlier solve of the same `data`. Branch flows are computed inside the time-step
 loop, so every step's flows reflect that step's actuator positions.
 
-Two multiperiod-specific behaviors:
+The solve never writes to the `System`, for one time step or many.
+[`get_controlled_device_results`](@ref) reports the setting of each device at each time step, one row per device per time step (`time_step` column).
 
-  - **No PSY write-back:** a PSY component holds a single scalar setting, so it
-    cannot hold a per-time-step schedule. Per-step settings are reported by
-    [`get_controlled_device_results`](@ref), one row per device per time step
-    (`time_step` column).
+One multiperiod-specific behavior:
+
   - **Same-snapshot seeding:** time-invariant inputs (constant-power,
     constant-current, and constant-impedance withdrawals, injections, reactive
     limits) are seeded into every column from the system snapshot; callers with
@@ -217,15 +218,15 @@ regulating objectives are described [below](@ref discrete-control-flow-circuits)
 
 | Parameter      | First-class field on the circuit                |
 |:-------------- |:----------------------------------------------- |
-| Controlled bus | `regulated_bus` (`nothing` ⇒ to bus)            |
+| Controlled bus | `regulated_bus` (required)                      |
 | Orientation    | `regulated_bus_orientation` (UNDEFINED/FROM/TO) |
 | Tap ratio min  | `tap_ratio_limits.min`                          |
 | Tap ratio max  | `tap_ratio_limits.max`                          |
 | Tap positions  | `number_of_tap_positions`                       |
 | Voltage band   | `controlled_voltage_limits` (VMI/VMA)           |
 
-A set `regulated_bus` wins for the controlled bus, otherwise the
-to-bus is used. The tap is held anywhere inside the VMA/VMI band and regulates
+The controlled bus is `regulated_bus`; a circuit without one is an error that names
+the transformer. The tap is held anywhere inside the VMA/VMI band and regulates
 toward its midpoint on an excursion — the same posture as a switched shunt's
 VSWLO/VSWHI. The discrete tap levels are `range(p_min, p_max; length=NTP)`,
 collected once at construction. The phase shift is taken from
@@ -277,8 +278,9 @@ included in `Y_ff`. The analytic sensitivity `dS_f/dp` adds the explicit change 
 `Y_ff`, `Y_ft` and the response of the two terminal voltages. The flow groups do not
 share a controlled bus, so they never split the correction.
 
-The write-back sets `PSY.set_tap!` for a `TapRatio` device and `PSY.set_alpha!` for a
-`PhaseAngle` device.
+The solve does not write the solved setting to the `System`.
+The per-branch flows of [`write_outputs`](@ref) and `write_results` use the solved setting of each controlled circuit, alone or in a parallel group.
+For a single-time-step solve, [`update_exporter!`](@ref) writes it to the private copy of the `System` that the PSS/E exporter holds, with `PSY.set_tap!` for a `TapRatio` device and `PSY.set_alpha!` for a `PhaseAngle` device.
 
 ### `SwitchedAdmittance` → `ControlledSwitchedShunt`
 
@@ -291,7 +293,7 @@ The write-back sets `PSY.set_tap!` for a `TapRatio` device and `PSY.set_alpha!` 
 | Block structure   | `get_number_of_steps`, `get_Y_increase`, `get_number_engaged`                                                    |
 
 `SwitchedAdmittance` has no fixed base admittance. The current baseline is
-`get_solved_admittance` when set (PSS/E `BINIT`, a case read in as solved);
+`get_admittance_setting` when set (PSS/E `BINIT`, a case read in as solved);
 otherwise `Σ number_engaged · Y_increase`. Either way the baseline is clamped
 into the block-reachable range, with a warning if the source value falls
 outside it.
@@ -313,8 +315,8 @@ susceptance `b` to hold its regulated bus at that bus's `voltage_setpoint`, inje
 
 `max_shunt_current` is the PSS/E `SHMX` shunt *current* capability, **not** a
 reactive-power limit. The series-branch current `IMX` and `RMPCT` are not
-modeled and are out of scope. `reactive_power_required` is a solver *output*
-(the delivered `Q`), not a parsed input.
+modeled and are out of scope.
+The component has no field for the delivered `Q`; [`get_controlled_device_results`](@ref) reports it.
 
 **Voltage-dependent limit.** The effective susceptance bound `b ∈ [−b_lim, b_lim]`
 is refreshed each outer iteration from the measured regulated-bus voltage `V`,
@@ -332,7 +334,5 @@ its last `b_lim` instead of continuing to track voltage.
 **Saturation reporting.** After the solve each FACTS device is classified: one
 pinned at `b_lim` while its regulated bus remains off its `voltage_setpoint` is
 flagged `saturated = true` (with a warning). `get_controlled_device_results`
-carries that flag plus `delivered_q_mvar = b·|V|²·S_base` on the FACTS rows, and
-under active controls the solved `Q` is written back to the component's
-`reactive_power_required` (single time step only; see
-[Multiperiod solves](@ref discrete-control-multiperiod)).
+carries that flag plus `delivered_q_mvar = b·|V|²·S_base` on the FACTS rows.
+Neither is written to the `System` or to the PSS/E export.

@@ -181,7 +181,8 @@ function solution_record_values(
     # constructor (see `_default_max_iterations`), so no branch is needed here.
     iterations = params.maxIterations
 
-    if params.dc_warm_start
+    # `ga_flat_start` implies the DC warm start.
+    if params.dc_warm_start || get_ga_flat_start(pf)
         flatst = 1
     else
         flatst = 0

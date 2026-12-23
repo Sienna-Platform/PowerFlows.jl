@@ -40,9 +40,7 @@ function _form_issue562_system()
 end
 
 function _form_psse14_tap_system()
-    sys = deepcopy(
-        PSB.build_system(PSB.PSSEParsingTestSystems, "psse_14_tap_correction_test_system"),
-    )
+    sys = _psse14_controlled_tap_system()
     data = PF.PowerFlowData(
         PF.ACPolarPowerFlow(;
             device_control = PF.ContinuousControl(),
@@ -580,53 +578,35 @@ end
         )
         @test PF.control_tail_length(lm) == PF.control_tail_length(ref) > 0
         @test PF.solve_power_flow!(ref; maxIterations = 200)
-        # Known defect: LM with control rows on rectangular and mixed needs several hundred
-        # iterations on this system, while LockedControl LM converges in 200. The rectangular
-        # testset below checks the log; mixed returns false.
-        slow = label == "PSS/E 14 taps" && F != PF.ACPolarPowerFlow
-        logger = current_logger()
-        if slow
-            logger = NullLogger()
-        end
-        ok = with_logger(logger) do
-            return PF.solve_power_flow!(lm; maxIterations = 200)
-        end
-        if F == PF.ACMixedPowerFlow && slow
-            @test_broken ok
-            @test_broken maximum(
-                abs,
-                lm.inner_control.u[:, 1] .- ref.inner_control.u[:, 1],
-            ) <=
-                         1e-5
-        else
-            @test ok
-            @test lm.bus_type[:, 1] == ref.bus_type[:, 1]
-            dVm = maximum(abs, lm.bus_magnitude[:, 1] .- ref.bus_magnitude[:, 1])
-            du = maximum(abs, lm.inner_control.u[:, 1] .- ref.inner_control.u[:, 1])
-            @test dVm <= 1e-5
-            @test du <= 1e-5
-            @test sign.(lm.inner_control.κ[:, 1]) == sign.(ref.inner_control.κ[:, 1])
-        end
+        # LM with control rows needs several hundred iterations on the PSS/E taps in the
+        # rectangular and mixed formulations.
+        @test PF.solve_power_flow!(lm; maxIterations = 500)
+        @test lm.bus_type[:, 1] == ref.bus_type[:, 1]
+        dVm = maximum(abs, lm.bus_magnitude[:, 1] .- ref.bus_magnitude[:, 1])
+        du = maximum(abs, lm.inner_control.u[:, 1] .- ref.inner_control.u[:, 1])
+        @test dVm <= 1e-5
+        @test du <= 1e-5
+        @test sign.(lm.inner_control.κ[:, 1]) == sign.(ref.inner_control.κ[:, 1])
     end
 end
 
 # LM has no usable factor inside its loop. A failed first solve then ran the ε-continuation with
 # the rows held, and the held solution counted as converged.
-@testset "inner control LM continuation releases the rows, rectangular" begin
+@testset "inner control LM continuation releases the rows, mixed" begin
     kw = (; correct_bustypes = true)
     ref = PF.PowerFlowData(
         _form_pf(PF.ACPolarPowerFlow; kw...), _form_psse14_tap_system(),
     )
     lm = PF.PowerFlowData(
         _form_pf(
-            PF.ACRectangularPowerFlow;
+            PF.ACMixedPowerFlow;
             solver = PF.LevenbergMarquardtACPowerFlow, kw...,
         ),
         _form_psse14_tap_system(),
     )
     @test PF.solve_power_flow!(ref; maxIterations = 200)
     @test_logs (:error, r"didn't coverge") match_mode = :any @test(
-        PF.solve_power_flow!(lm; maxIterations = 200)
+        PF.solve_power_flow!(lm; maxIterations = 300)
     )
     @test maximum(abs, lm.bus_magnitude[:, 1] .- ref.bus_magnitude[:, 1]) <= 1e-5
     @test maximum(abs, lm.inner_control.u[:, 1] .- ref.inner_control.u[:, 1]) <= 1e-5

@@ -379,7 +379,7 @@ end
     @test r.p_constant_impedance == [0.0, 0.08]
 end
 
-@testset "load_outputs! errors on off-area load records when it loads injections" begin
+@testset "load_outputs! loads voltages into data with off-area load records" begin
     sys = _off_area_fixture()
     pf = _pf_loads()
     data = PowerFlowData(pf, sys)
@@ -388,19 +388,14 @@ end
     dir = write_outputs(mktempdir(), data, sys)
 
     target = PowerFlowData(pf, sys)
-    snapshot() = (
-        [
-            copy(PF.output_array(T, target)) for
-            T in PF.BUS_INPUT_TYPES if PF.has_output(T, target)
-        ],
-        copy(PF.get_bus_angles(target)),
-        copy(PF.get_bus_magnitude(target)),
-        copy(PF.get_bus_type(target)),
-    )
-    before = snapshot()
-    @test_throws r"off-area load records.*OffAreaLoad.*injections = false" load_outputs!(
-        target, dir, sys)
-    @test isequal(snapshot(), before)
-    @test load_outputs!(target, dir, sys; injections = false) === target
+    off_area_power(d) = [
+        copy(r.p_constant_power) for
+        r in PF.get_pristine_off_area_loads(PF.get_area_interchange_data(d))
+    ]
+    off_area_before = off_area_power(target)
+    withdrawals = copy(PF.get_bus_active_power_withdrawals(target))
+    @test load_outputs!(target, dir, sys) === target
     @test PF.get_bus_angles(target) == PF.get_bus_angles(data)
+    @test PF.get_bus_active_power_withdrawals(target) == withdrawals
+    @test off_area_power(target) == off_area_before
 end
