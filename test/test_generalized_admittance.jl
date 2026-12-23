@@ -646,9 +646,13 @@ end
         end
 
         @testset "large ACTIVSg10k: plain solve from a true flat start" begin
-            sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_ACTIVSg10k_sys")
+            (sys, outputs) = PSB.build_system_with_outputs(
+                PSB.MatpowerTestSystems, "matpower_ACTIVSg10k_sys")
+            # The NR reference starts from the solved operating point of the case file;
+            # only the GA solves below start flat.
             data_nr = PowerFlowData(
                 ACPowerFlow{NewtonRaphsonACPowerFlow}(; correct_bustypes = true), sys)
+            load_outputs!(data_nr, outputs, sys)
             @test solve_power_flow!(data_nr)
             pf = ACPowerFlow{GA}(; correct_bustypes = true)
             data = PowerFlowData(pf, sys)

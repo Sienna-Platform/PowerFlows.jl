@@ -35,6 +35,7 @@ pages = OrderedDict(
         "VSC Model Implementation" => "explanation/vsc_model.md",
         "Discrete Control via λ-Continuation" => "explanation/discrete_control.md",
         "Area Interchange Control" => "explanation/area_interchange.md",
+        "Setpoints and the Outputs Artifact" => "explanation/outputs_artifact.md",
     ],
     "Reference" => Any[
         "Public API Reference" => "reference/api/public.md",

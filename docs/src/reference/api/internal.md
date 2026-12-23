@@ -28,6 +28,7 @@ Private = true
 Pages = [
     "outputs/output_types.jl",
     "outputs/output_axes.jl",
+    "outputs/generator_rows.jl",
 ]
 ```
 

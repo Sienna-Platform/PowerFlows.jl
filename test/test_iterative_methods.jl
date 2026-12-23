@@ -203,7 +203,8 @@ function _decouple_pq_bus!(data)
 end
 
 @testset "Singular Jacobian triggers backend-agnostic fallback" begin
-    # A PQ bus decoupled in the Y-bus makes the Newton Jacobian singular. KLU signals this
+    # A start with |V| = 0 at the PQ buses makes the Newton Jacobian singular: the P and Q rows
+    # of those buses are zero and their mismatch is not. KLU signals this
     # by throwing SingularException; AppleAccelerate and MKLPardiso instead return a
     # finite garbage solution. The backend-agnostic residual guard in `_set_Δx_nr!`
     # must route every backend through the regularized fallback, which emits the
@@ -219,11 +220,13 @@ end
             solution_parameters = SolutionParameters(; maxIterations = 3, linear_solver),
         )
         data = PowerFlowData(pf, sys)
-        _decouple_pq_bus!(data)
+        # An explicit `x0` skips the start stage, which rejects a zero |V|.
+        x0 = PF.calculate_x0(data, 1)
+        x0[PF._pq_validate_indices(PF.get_bus_type(data)[:, 1])] .= 0.0
         @test_logs(
             (:warn, r"Jacobian is singular"),
             match_mode = :any,
-            solve_power_flow!(data),
+            solve_power_flow!(data; x0 = x0),
         )
     end
 end
@@ -463,7 +466,8 @@ end
 # step must still hand the caller a J and residual at its `x` (accepted, damped, reverted, or
 # rejected), or the next Newton step solves with a stale Jacobian.
 function _step_state(pf, sys)
-    data = PowerFlowData(pf, sys)
+    # Perturbed from the flat start, no Iwamoto step is a full fused step.
+    data = _start_at_published_ieee14!(PowerFlowData(pf, sys))
     residual = PF.ACPowerFlowResidual(data, 1)
     J = PF.ACPowerFlowJacobian(data, residual, 1)
     x0 = PF.calculate_x0(data, 1)

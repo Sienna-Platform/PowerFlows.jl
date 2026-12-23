@@ -756,8 +756,8 @@ function _control_continuation!(
         return false
     end
     # Classify each FACTS endpoint against its voltage-dependent bound and setpoint (`saturated`
-    # reported by `get_controlled_device_results` and written back to PSY). The voltage is the
-    # final one from `snap_and_restore!`, but `b_lim` and `current` come from the last
+    # reported by `get_controlled_device_results`). The voltage is the final one from
+    # `snap_and_restore!`, but `b_lim` and `current` come from the last
     # regulation pass, before the snap. The snap solve can move voltage after that pass, so the
     # bound can be slightly stale. A failed solve leaves no valid voltage, so its devices are
     # not saturated.

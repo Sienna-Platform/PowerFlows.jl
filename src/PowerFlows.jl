@@ -54,7 +54,7 @@ import PowerSystems: System
 using PowerSystems: @u_str, PerUnit
 import LinearAlgebra
 import LinearAlgebra: norm, normalize!, dot, ldiv!, mul!
-import JSON3
+import JSON
 import SparseArrays
 import InfrastructureSystems as IS
 import PowerOutputSchemas
@@ -134,6 +134,7 @@ include("GeneralizedAdmittance/ga_method.jl")
 include("post_processing.jl")
 include("outputs/output_types.jl")
 include("outputs/output_axes.jl")
+include("outputs/generator_rows.jl")
 include("outputs/write_outputs.jl")
 include("outputs/load_outputs.jl")
 end
