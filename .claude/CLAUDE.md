@@ -18,8 +18,8 @@ Coupling (all wired via `[sources]` — compat numbers stay unbumped until relea
 
 Under psy6, PSY getters on convertible fields take an explicit unit-system argument and the
 power-flow layer works in **system base**: `PSY.get_x(br, u"SU")`. PNM aggregators already
-return system base. A bare `PSY.get_*` on a convertible field in this repo is a defect; when you touch a file,
-fix the bare getters you see. Angle limits are radians (no base conversion). Wrong
+return system base. A bare `PSY.get_*` on a convertible field in this repo is a defect. Do not add one.
+Report the bare getters you see outside your task; do not fix them. Angle limits are radians (no base conversion). Wrong
 flow/limit magnitudes after a refactor → suspect units first.
 
 ## Architecture & `src/` layout
@@ -39,12 +39,12 @@ File names map to solvers and formulations. The non-obvious parts:
 ## Public API / entry points
 
 Exported solver-model types and functions (see `src/PowerFlows.jl`):
-- Solve: `solve_power_flow`, `solve_power_flow!` (in-place; not exported but PSI-stable), `solve_and_store_power_flow!`.
+- Solve: `solve_power_flow`, `solve_power_flow!` (in-place; not exported but PSI-stable).
 - DC models: `DCPowerFlow`, `PTDFDCPowerFlow`, `vPTDFDCPowerFlow` (all `<: AbstractDCPowerFlow`).
 - AC formulation/solver types — **two-axis design**: a *formulation* type parameterized by an `S <: ACPowerFlowSolverType`:
   - Formulations: `ACPolarPowerFlow{S}`, `ACRectangularPowerFlow{S}`, `ACMixedPowerFlow{S}`, all `<: AbstractACPowerFlow{S}`. `const ACPowerFlow = ACPolarPowerFlow`. POM calls `ACPowerFlow()`; do not remove the alias without a POM change.
   - Solver types `S`: `NewtonRaphsonACPowerFlow`, `TrustRegionACPowerFlow`, `LevenbergMarquardtACPowerFlow`, `RobustHomotopyPowerFlow`, `GradientDescentACPowerFlow`, `GeneralizedAdmittanceACPowerFlow`, and `FastDecoupledACPowerFlow{V<:FDVariant,S<:FDScheme}` (the one *parametric* solver — variant/scheme are type params, not settings: `FDDecoupled`/`FDFixedJacobian` × `FDSchemeXB`/`FDSchemeBX`; bare `FastDecoupledACPowerFlow` picks per-formulation defaults).
-  - Example: `ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}`. The solver is the type parameter — there is no `:step_strategy`/`:formulation` settings flag.
+  - Example: `ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}`. The solver is the type parameter.
 - Export: `PSSEExportPowerFlow`, `PSSEExporter`, `update_exporter!`, `write_export`, `get_psse_export_paths`, `FlowReporting`.
 - `PowerFlowData` and aliases, plus `write_results`, are not exported but are PSI-stable; treat as protected interface.
 
@@ -72,7 +72,7 @@ Exported solver-model types and functions (see `src/PowerFlows.jl`):
 
 **MCPB (mixed current-power-balance).** PQ buses use divided current balance (imag-first row order); PV buses use real-power balance + `|V|²` constraint with **only 2 vars/bus** (no Q state). REF = (P_gen, Q_gen). System size is exactly 2n. MCPB is opt-in, not the default; do not deprecate rectangular. `test_mixed_cpb_polar_parity.jl` checks parity with polar. Jacobian kernels are called as concrete top-level functions, never stored as abstract `::Function` fields (that forces dynamic dispatch on the hot path).
 
-**`validate_voltage_magnitudes`** exists for polar, rectangular, and mixed. For rect/mixed it checks squared bounds (`e²+f² ∈ [min²,max²]`) for PQ and PV (PV `(e,f)` are real state vars and `|V|²` can drift mid-iteration before the constraint row pins it); REF skipped. Toggle via the `validate_voltage_magnitudes` keyword of the formulation constructor (a `SolutionParameters` field; the old `solver_settings` Dict is gone).
+**`validate_voltage_magnitudes`** exists for polar, rectangular, and mixed. For rect/mixed it checks squared bounds (`e²+f² ∈ [min²,max²]`) for PQ and PV (PV `(e,f)` are real state vars and `|V|²` can drift mid-iteration before the constraint row pins it); REF skipped. Toggle via the `validate_voltage_magnitudes` keyword of the formulation constructor (a `SolutionParameters` field).
 
 **Linear-solver backends (PNM-owned).** PowerFlows has no KLU cache of its own, and KLU is **not** a direct dependency. Backends come from PNM, which re-exports them from PowerMatricesCore: `PNM.KLULinSolveCache{Tv,Ti}`, `PNM.AAFactorCache` for AppleAccelerate, and `PNM.PardisoLinSolveCache` (PowerMatricesCore's `MKLPardisoExt`, loaded on `import Pardiso`). Selection = PNM preference default + the `linear_solver` keyword (AC: a `SolutionParameters` field, resolved to a `String` at construction; DC: per-solve kwarg). `"Dense"` is rejected at resolution time.
 - Index width gates the AppleAccelerate path: `INDEX_TYPE = @static Sys.isapple() ? Int64 : Int32` (drives `J_INDEX_TYPE`/`REC_INDEX_TYPE`). AA's Apple `libSparse` ABI needs Int64 `columnStarts`; KLU uses Int32 elsewhere. Any cache-type `Union` must list both `KLULinSolveCache{Float64,Int32}` and `{…,Int64}` (PNM's DC ABA factorization is always Int64 — omitting it MethodErrors on Linux).
@@ -83,7 +83,7 @@ Exported solver-model types and functions (see `src/PowerFlows.jl`):
 
 **LCC / network reduction.** PNM's zero-impedance reduction merges LCC-terminal buses; `data.lcc.arcs` stores REDUCED tuples. An arc does not identify an LCC (parallel LCCs share one, and a reduction can map several onto one), so post-processing uses `data.lcc.names`, never an arc-keyed lookup. `RadialReduction` and raw data can also give `fb == tb`, so the LCC tail-row × bus-column Jacobian slots are zeroed and then accumulated. Degree-2 parity tests must build systems with `reduce_reactive_power_injectors=false` (the default drops susceptive-FA shunts).
 
-**Perf NR-cache reuse (polar).** `PolarNRCache` (slot `data.polar_nr_cache::RefValue{Union{Nothing,AbstractNRCache}}`) reuses residual/Jacobian/symbolic factorization across Q-limit retries and time steps; LCC or a changed subnetwork/slack forces a rebuild. Residuals, Jacobians and `HomotopyHessian` never store `data` — it is passed explicitly (`R(data, x, t)`, `J(data, t)`, `ACPowerFlowJacobian(data, residual, t)`), because the cache hangs off `data` and a stored back-reference would form a cycle; `test_nr_cache_reuse.jl` guards this. `data.solver_cache::RefValue{Union{Nothing,SolverCache}}` holds the analogous per-solve cache — `DCSolverCache` (DC/PTDF) or `FastDecoupledCache` (FDNR factor-once B′/B″); the getters dispatch on the concrete subtype, so a cross-use is a loud `MethodError`, not a silent mis-read (no sentinel tag).
+**Perf NR-cache reuse (polar).** `PolarNRCache` (slot `data.polar_nr_cache::RefValue{Union{Nothing,AbstractNRCache}}`) reuses residual/Jacobian/symbolic factorization across Q-limit retries and time steps; LCC or a changed subnetwork/slack forces a rebuild. Residuals, Jacobians and `HomotopyHessian` never store `data` — it is passed explicitly (`R(data, x, t)`, `J(data, t)`, `ACPowerFlowJacobian(data, residual, t)`), because the cache hangs off `data` and a stored back-reference would form a cycle; `test_nr_cache_reuse.jl` guards this. `data.solver_cache::RefValue{Union{Nothing,SolverCache}}` holds the analogous per-solve cache — `DCSolverCache` (DC/PTDF), `RectMixedNRCache` (rectangular/mixed NR), `FastDecoupledCache` (FDNR factor-once B′/B″), `FDFixedJacobianCache` (fixed-Jacobian FD), or `GeneralizedAdmittanceCache` (GA); the getters dispatch on the concrete subtype, so a cross-use is a loud `MethodError`, not a silent mis-read (no sentinel tag).
 
 **Benchmark measurement trap.** Repeated `_ac_power_flow`/`solve_power_flow!` on the same `data` warm-starts to 0-iteration convergence (lazy early-return). Perturb injections per rep or you measure nothing. Use iteration count (not wall-clock) as the robust metric; the wall-clock timer is noisy. Background heavy compute (10k benchmark, full perf suite) — never block synchronously in a subagent.
 
