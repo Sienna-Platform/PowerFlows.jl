@@ -80,6 +80,15 @@ struct ConstantImpedanceLoadModel <: ThresholdLoadModel
         new(_check_v_break(Float64(v_break)))
 end
 
+"""The [`LowVoltageLoadModel`](@ref) in a concrete form for the kernels: the voltages below which a
+constant-power and a constant-current load change (0 for never), and the shape of the
+constant-power load."""
+struct LoadCut
+    v_power::Float64
+    v_current::Float64
+    elliptical::Bool
+end
+
 """Default [`SolutionParameters`](@ref) `handoff_solver`: the staged solver (fast decoupled or
 generalized admittance) runs without a handoff. A singleton type, not `nothing`, keeps the
 field concrete."""

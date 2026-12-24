@@ -506,8 +506,7 @@ function _finish_residual!(
         F[2 * ix - 1] -= P_net[ix]
         F[2 * ix] -= Q_net[ix]
     end
-    _subtract_load_cut!(
-        get_low_voltage_load_model(get_pf(data)), F, Vm, _load_arrays(data)..., time_step)
+    _subtract_load_cut!(F, Vm, data, time_step)
 
     # ΔP_a couples into the P-balance row at each area's slack bus. Applied directly to
     # `F` (not folded into `P_net[ix]`) because `P_net[ix]` persists across calls once the

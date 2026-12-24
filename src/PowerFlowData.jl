@@ -187,6 +187,9 @@ the respective type of power flow evaluations.
 - `bus_reactive_power_constant_impedance_withdrawals::Matrix{Float64}`:
         matrix containing the bus reactive power constant impedance
         withdrawals.
+- `load_cut::LoadCut`:
+        what a load does below its threshold voltage, from the
+        `low_voltage_load_model` of the solution parameters.
 - `bus_reactive_power_bounds::Matrix{Float64}`:
         matrix containing upper and lower bounds for the reactive supply at each
         bus at each time period.
@@ -280,6 +283,7 @@ struct PowerFlowData{
     bus_reactive_power_constant_current_withdrawals::Matrix{Float64}
     bus_active_power_constant_impedance_withdrawals::Matrix{Float64}
     bus_reactive_power_constant_impedance_withdrawals::Matrix{Float64}
+    load_cut::LoadCut
     bus_reactive_power_bounds::Matrix{Tuple{Float64, Float64}}
     bus_slack_participation_factors::SparseMatrixCSC{Float64, Int}
     bus_active_power_range::Matrix{Float64}
@@ -754,6 +758,7 @@ function PowerFlowData(
         zeros(n_buses, n_time_steps), # bus_reactive_power_constant_current_withdrawals
         zeros(n_buses, n_time_steps), # bus_active_power_constant_impedance_withdrawals
         zeros(n_buses, n_time_steps), # bus_reactive_power_constant_impedance_withdrawals
+        LoadCut(get_low_voltage_load_model(pf)), # load_cut
         fill((-Inf, Inf), (n_buses, n_time_steps)), # bus_reactive_power_bounds
         spzeros(n_buses, n_time_steps), # bus_slack_participation_factors
         zeros(n_buses, n_time_steps), # bus_active_power_range

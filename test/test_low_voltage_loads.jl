@@ -79,28 +79,29 @@ end
     for m in (LOW_VOLTAGE_MODELS..., PF.StrictConstantPower()),
         V in (0.05, 0.2, 0.4, 0.499, 0.501, 0.6, 0.69, 0.71, 0.8, 1.0)
 
-        a, da, b, db = PF._load_cut_factors(m, V)
+        a, da, b, db = PF._load_cut_factors(PF.LoadCut(m), V)
         @test 1 - a ≈ _drawn(m, 1.0, 0.0, V) atol = 1e-12
         @test V - b ≈ _drawn(m, 0.0, 1.0, V) atol = 1e-12
         h = 1e-7
-        ap, _, bp, _ = PF._load_cut_factors(m, V + h)
-        am, _, bm, _ = PF._load_cut_factors(m, V - h)
+        ap, _, bp, _ = PF._load_cut_factors(PF.LoadCut(m), V + h)
+        am, _, bm, _ = PF._load_cut_factors(PF.LoadCut(m), V - h)
         @test da ≈ (ap - am) / 2h atol = 1e-5
         @test db ≈ (bp - bm) / 2h atol = 1e-5
     end
     for m in LOW_VOLTAGE_MODELS
         # No load and no slope at V = 0. The drawn load depends on |V|.
-        @test PF._load_cut_factors(m, 0.0)[1:3] == (1.0, 0.0, 0.0)
-        a, da, _, _ = PF._load_cut_factors(m, 0.2)
-        @test all(PF._load_cut_factors(m, -0.2)[1:2] .≈ (a, -da))
+        @test PF._load_cut_factors(PF.LoadCut(m), 0.0)[1:3] == (1.0, 0.0, 0.0)
+        a, da, _, _ = PF._load_cut_factors(PF.LoadCut(m), 0.2)
+        @test all(PF._load_cut_factors(PF.LoadCut(m), -0.2)[1:2] .≈ (a, -da))
     end
-    V_minus_b(V) = V - PF._load_cut_factors(PF.EllipticalLoadModel(), V)[3]
+    V_minus_b(V) = V - PF._load_cut_factors(PF.LoadCut(PF.EllipticalLoadModel()), V)[3]
     @test V_minus_b(-0.2) ≈ V_minus_b(0.2)
     # The ellipse is C1 at both thresholds. The constant impedance is only continuous.
     ellipse = PF.EllipticalLoadModel()
-    @test all(<(1e-6), abs.(PF._load_cut_factors(ellipse, 0.7 - 1e-9)[1:2]))
-    @test all(<(1e-6), abs.(PF._load_cut_factors(ellipse, 0.5 - 1e-9)[3:4]))
-    @test PF._load_cut_factors(PF.ConstantImpedanceLoadModel(), 0.7 - 1e-9)[1] < 1e-8
+    @test all(<(1e-6), abs.(PF._load_cut_factors(PF.LoadCut(ellipse), 0.7 - 1e-9)[1:2]))
+    @test all(<(1e-6), abs.(PF._load_cut_factors(PF.LoadCut(ellipse), 0.5 - 1e-9)[3:4]))
+    @test PF._load_cut_factors(PF.LoadCut(PF.ConstantImpedanceLoadModel()), 0.7 - 1e-9)[1] <
+          1e-8
     for T in (PF.EllipticalLoadModel, PF.ConstantImpedanceLoadModel), v in (0.0, -0.1, 1.1)
         @test_throws ArgumentError T(; v_break = v)
     end
@@ -242,9 +243,10 @@ end
 @testset "low-voltage loads: off-area load of the net interchange" begin
     load = PF.OffAreaLoad("load", 1, -1.0, 1, [0.2], [0.1], [0.08])
     for m in (LOW_VOLTAGE_MODELS..., PF.StrictConstantPower()), V in (0.3, 0.6, 0.9)
-        p(v) = PF._off_area_load_active_power(m, load, [v], 1)
+        p(v) = PF._off_area_load_active_power(PF.LoadCut(m), load, [v], 1)
         @test p(V) ≈ -(_drawn(m, 0.2, 0.1, V) + 0.08 * V^2)
-        @test PF._off_area_load_dV(m, load, [V], 1) ≈ (p(V + 1e-6) - p(V - 1e-6)) / 2e-6 atol =
+        @test PF._off_area_load_dV(PF.LoadCut(m), load, [V], 1) ≈
+              (p(V + 1e-6) - p(V - 1e-6)) / 2e-6 atol =
             1e-6
     end
 end

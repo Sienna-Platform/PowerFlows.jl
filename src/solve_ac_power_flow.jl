@@ -591,7 +591,7 @@ function _solve_column!(
     end
 
     newton_converged || _warn_voltage_collapse!(pf, data, time_step)
-    converged && _warn_load_cut(get_low_voltage_load_model(pf), data, time_step)
+    converged && _warn_load_cut(data, time_step)
 
     if OVERWRITE_NON_CONVERGED && !converged
         # A failed solve is invalid as a whole; see the `solve_power_flow!` docstring.

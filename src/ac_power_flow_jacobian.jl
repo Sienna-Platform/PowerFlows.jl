@@ -1071,8 +1071,12 @@ function _set_jacobian_tails!(
 )
     num_buses = first(size(data.bus_type))
     _subtract_load_cut_slope!(
-        get_low_voltage_load_model(get_pf(data)), SparseArrays.nonzeros(J.Jv), J.diag_jnz,
-        data.bus_type, J.bus_state.Vm, _load_arrays(data)..., time_step)
+        SparseArrays.nonzeros(J.Jv),
+        J.diag_jnz,
+        J.bus_state.Vm,
+        data,
+        time_step,
+    )
     _set_entries_for_lcc(data, J.Jv, num_buses, time_step)
     _set_entries_for_vsc(data, J.Jv, num_buses, time_step)
     _set_entries_for_area(data, J.Jv, time_step)

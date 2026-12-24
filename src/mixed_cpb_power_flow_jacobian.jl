@@ -475,9 +475,7 @@ function _update_mixed_cpb_jacobian_values!(
         end
     end
 
-    _add_load_cut_slope_mixed!(
-        get_low_voltage_load_model(get_pf(data)), Jvnz, diag_base_nz, data.bus_type,
-        e_state, f_state, _load_arrays(data)..., time_step)
+    _add_load_cut_slope_mixed!(Jvnz, diag_base_nz, e_state, f_state, data, time_step)
 
     # PV power-balance-row off-diagonals: ∂(e_i·Ir_i + f_i·Ii_i − P_i)/∂(e_k, f_k).
     # With Ir_acc[i] += G_ik·e_k − B_ik·f_k and Ii_acc[i] += G_ik·f_k + B_ik·e_k:

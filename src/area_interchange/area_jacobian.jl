@@ -56,28 +56,15 @@ end
 
 # `∂/∂|V|` of `_off_area_load_active_power`: the load term depends on its bus |V| only.
 function _off_area_load_dV(
-    model::LowVoltageLoadModel, load::OffAreaLoad, Vm::AbstractVector{Float64},
+    cut::LoadCut, load::OffAreaLoad, Vm::AbstractVector{Float64},
     time_step::Int,
 )
-    _, da, _, db = _load_cut_factors(model, Vm[load.bus_ix])
+    _, da, _, db = _load_cut_factors(cut, Vm[load.bus_ix])
     return load.sign * (
         load.p_constant_current[time_step] * (1 - db) -
         load.p_constant_power[time_step] * da +
         2 * load.p_constant_impedance[time_step] * Vm[load.bus_ix]
     )
-end
-
-# Function barrier: the type of `model` is not known at the call.
-function _add_off_area_load_entries!(
-    model, Jv, loads, bus_type, bus_magnitude, area_off::Int, time_step::Int,
-)
-    Vm = view(bus_magnitude, :, time_step)
-    @inbounds for load in loads
-        bus_type[load.bus_ix, time_step] == PSY.ACBusTypes.PQ || continue
-        Jv[area_off + load.area_tail, _off_area_load_vm_col(load)] +=
-            _off_area_load_dV(model, load, Vm, time_step)
-    end
-    return
 end
 
 _off_area_load_vm_col(load::OffAreaLoad) = 2 * load.bus_ix - 1
@@ -438,8 +425,10 @@ function _set_entries_for_area(
         end
     end
 
-    _add_off_area_load_entries!(
-        get_low_voltage_load_model(get_pf(data)), Jv, aid.off_area_loads, data.bus_type,
-        data.bus_magnitude, area_off, time_step)
+    @inbounds for load in aid.off_area_loads
+        bus_type[load.bus_ix] == PSY.ACBusTypes.PQ || continue
+        Jv[area_off + load.area_tail, _off_area_load_vm_col(load)] +=
+            _off_area_load_dV(data.load_cut, load, Vm, time_step)
+    end
     return
 end
