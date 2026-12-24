@@ -1,0 +1,539 @@
+# Continuation power flow. A path point is `u = [x; λ]`: the polar state and the loading. Each
+# step goes along the unit tangent `z` and is corrected in the plane normal to `z`, so the matrix
+# stays regular at the nose, where the power flow Jacobian is singular.
+
+const CONTINUATION_MAX_CORRECTIONS = 10
+# A step that converges in this many iterations or fewer makes the next one longer.
+const CONTINUATION_FAST_ITERATIONS = 2
+# A step that needs this many iterations or more makes the next one shorter.
+const CONTINUATION_SLOW_ITERATIONS = 5
+const CONTINUATION_STEP_GROWTH = 1.5
+const CONTINUATION_MAX_LOCATIONS = 50
+# How close to zero an event function must be: the λ part of the tangent, or a loading.
+const CONTINUATION_EVENT_TOL = 1e-9
+const CONTINUATION_MIN_BRACKET = 1e-12
+
+# Constant-power injections, one value per bus in per unit on the system base.
+const ContinuationInjections =
+    @NamedTuple{p_gen::Vector{Float64}, p_load::Vector{Float64}, q_load::Vector{Float64}}
+
+"""
+One solution on the path of a continuation power flow.
+
+# Fields
+- `loading::Float64`: the loading `λ`. The injections are `base + λ * direction`.
+- `x::Vector{Float64}`: the polar state.
+- `bus_magnitude::Vector{Float64}`, `bus_angles::Vector{Float64}`: the bus voltages, in per unit
+  and radians, in the bus order of the `PowerFlowData`.
+"""
+struct ContinuationPoint
+    loading::Float64
+    x::Vector{Float64}
+    bus_magnitude::Vector{Float64}
+    bus_angles::Vector{Float64}
+end
+
+"""
+The path of a continuation power flow.
+
+# Fields
+- `points::Vector{ContinuationPoint}`: the solutions in path order. The first is the base case.
+- `nose::Union{Nothing, ContinuationPoint}`: the point of largest loading, or `nothing` when the
+  path stopped before it.
+- `stop_reason::Symbol`: why the path ends.
+    - `:nose`: the largest loading, where the Jacobian is singular.
+    - `:target`: the loading `target`.
+    - `:full`: the base loading on the low-voltage branch, with `full_curve = true`.
+    - `:step_too_small`: a step shorter than `min_step` failed.
+    - `:max_points`: the path has `max_points` points.
+- `base::NamedTuple`, `direction::NamedTuple`: the injections at `λ = 0` and their change for a
+  unit of `λ`, as `(; p_gen, p_load, q_load)`.
+- `time_step::Int`: the time step of the data that the path belongs to.
+"""
+struct ContinuationResults
+    points::Vector{ContinuationPoint}
+    nose::Union{Nothing, ContinuationPoint}
+    stop_reason::Symbol
+    base::ContinuationInjections
+    direction::ContinuationInjections
+    time_step::Int
+end
+
+# The equations of the path at one time step.
+struct ContinuationProblem{D <: ACPowerFlowData, C <: PNM.LinearSolverCache}
+    data::D
+    time_step::Int
+    base::ContinuationInjections
+    direction::ContinuationInjections
+    tol::Float64
+    residual::ACPowerFlowResidual
+    jacobian::ACPowerFlowJacobian
+    # [J ∂F/∂λ; row], with every entry of the last column and row stored.
+    bordered::SparseMatrixCSC{Float64, J_INDEX_TYPE}
+    linear_solver::C
+    residual_slope::Vector{Float64}  # ∂F/∂λ
+    # Distance along the path: 1 / n_bus for angles and PQ magnitudes, 1 for λ, 0 for powers.
+    weights::Vector{Float64}
+end
+
+# --- Checks ---
+
+_check_continuation_formulation(::ACPolarPowerFlow) = nothing
+_check_continuation_formulation(pf::AbstractACPowerFlow) = _refuse_continuation(
+    string(nameof(typeof(pf))), "only ACPolarPowerFlow is supported")
+
+_refuse_continuation(option::String, reason::String) =
+    throw(ArgumentError("The continuation power flow does not support $option: $reason."))
+
+function _check_continuation_data(data::ACPowerFlowData, time_step::Int)
+    pf = get_pf(data)
+    _check_continuation_formulation(pf)
+    get_check_reactive_power_limits(pf) && _refuse_continuation(
+        "check_reactive_power_limits",
+        "the path does not switch a generator bus between PV and PQ")
+    get_lcc_count(data) > 0 &&
+        _refuse_continuation("LCC lines", "the path has no converter states")
+    has_dc_network(get_dc_network(data)) &&
+        _refuse_continuation("VSC lines", "the path has no converter states")
+    n_controlled_areas(data) > 0 && _refuse_continuation(
+        "net_interchange_control", "the path does not hold the area schedules")
+    isnothing(get_controlled_devices(data)) || _refuse_continuation(
+        "control_discrete_devices", "taps and shunts stay at their base values")
+    not_ref = view(get_bus_type(data), :, time_step) .!= PSY.ACBusTypes.REF
+    iszero(get_bus_slack_participation_factors(data)[not_ref, time_step]) ||
+        _refuse_continuation(
+            "distributed slack (generator_slack_participation_factors or " *
+            "distribute_slack_proportional_to_headroom)",
+            "the reference bus must balance the system alone")
+    return
+end
+
+function _check_continuation_settings(;
+    target::Real, step::Real, min_step::Real, max_step::Real, max_points::Int,
+)
+    target > 0 && max_points > 0 || throw(
+        ArgumentError(
+            "target and max_points must be positive, got $target and $max_points."),
+    )
+    0 < min_step <= step <= max_step || throw(
+        ArgumentError(
+            "The steps must satisfy 0 < min_step <= step <= max_step, got " *
+            "min_step = $min_step, step = $step, max_step = $max_step."),
+    )
+    return
+end
+
+# --- Injections along the path ---
+
+_continuation_injections(data::ACPowerFlowData, time_step::Int) = (;
+    p_gen = get_bus_active_power_injections(data)[:, time_step],
+    p_load = get_bus_active_power_withdrawals(data)[:, time_step],
+    q_load = get_bus_reactive_power_withdrawals(data)[:, time_step],
+)
+
+# Every constant-power load, and every generator outside the reference, grows by its base value.
+function _continuation_direction(::Nothing, data::ACPowerFlowData, time_step::Int)
+    direction = _continuation_injections(data, time_step)
+    is_ref = view(get_bus_type(data), :, time_step) .== PSY.ACBusTypes.REF
+    direction.p_gen[is_ref] .= 0.0
+    return direction
+end
+
+function _continuation_direction(direction::NamedTuple, data::ACPowerFlowData, ::Int)
+    names = (:p_gen, :p_load, :q_load)
+    n_buses = size(get_bus_type(data), 1)
+    is_valid = values -> length(values) == n_buses && all(isfinite, values)
+    issetequal(keys(direction), names) && all(is_valid, direction) || throw(
+        ArgumentError(
+            "direction must have the fields $names, each with one finite value for each of " *
+            "the $n_buses buses."),
+    )
+    return map(values -> collect(Float64, values), direction[names])
+end
+
+function _set_loading!(
+    data::ACPowerFlowData, base::ContinuationInjections, direction::ContinuationInjections,
+    λ::Float64, time_step::Int,
+)
+    @views begin
+        get_bus_active_power_injections(data)[:, time_step] .=
+            base.p_gen .+ λ .* direction.p_gen
+        get_bus_active_power_withdrawals(data)[:, time_step] .=
+            base.p_load .+ λ .* direction.p_load
+        get_bus_reactive_power_withdrawals(data)[:, time_step] .=
+            base.q_load .+ λ .* direction.q_load
+    end
+    return
+end
+
+# --- Equations ---
+
+function ContinuationProblem(
+    data::ACPowerFlowData, direction::ContinuationInjections, time_step::Int, tol::Real,
+)
+    parameters = get_solution_parameters(get_pf(data))
+    residual = ACPowerFlowResidual(data, time_step)
+    n = length(residual.Rv)
+    residual_slope = zeros(n)
+    weights = [zeros(n); 1.0]
+    # The powers that the direction moves are states at a REF bus (P, Q) and at a PV bus (Q), so
+    # their rows do not depend on λ.
+    bus_types = view(get_bus_type(data), :, time_step)
+    for (ix, bus_type) in enumerate(bus_types)
+        bus_type == PSY.ACBusTypes.REF && continue
+        residual_slope[2 * ix - 1] = direction.p_load[ix] - direction.p_gen[ix]
+        weights[2 * ix] = 1 / length(bus_types)
+        if bus_type == PSY.ACBusTypes.PQ
+            residual_slope[2 * ix] = direction.q_load[ix]
+            weights[2 * ix - 1] = 1 / length(bus_types)
+        end
+    end
+    jacobian = ACPowerFlowJacobian(data, residual, time_step)
+    # Ones, because a concatenation drops the stored zeros of J.
+    pattern = copy(jacobian.Jv)
+    fill!(SparseArrays.nonzeros(pattern), 1.0)
+    bordered = SparseMatrixCSC{Float64, J_INDEX_TYPE}(
+        [pattern sparse(ones(n)); sparse(ones(1, n + 1))])
+    return ContinuationProblem(
+        data,
+        time_step,
+        _continuation_injections(data, time_step),
+        direction,
+        # A point must also be a solved case for the model; see `set_continuation_point!`.
+        Float64(min(tol, parameters.tol)),
+        residual,
+        jacobian,
+        bordered,
+        make_linear_solver_cache(
+            resolve_linear_solver_backend(parameters.linear_solver), bordered),
+        residual_slope,
+        weights,
+    )
+end
+
+# Evaluate the power flow residual at `u`. It also leaves `data` at `u`.
+function _evaluate!(problem::ContinuationProblem, u::Vector{Float64})
+    (; data, time_step, residual) = problem
+    _set_loading!(data, problem.base, problem.direction, last(u), time_step)
+    _refresh_residual_setpoints!(residual, data, time_step)
+    residual(data, u[1:(end - 1)], time_step)
+    return residual.Rv
+end
+
+# Solve [J ∂F/∂λ; row] y = rhs, with J at the last evaluated point. Returns `nothing` when the
+# matrix is singular. KLU throws then; other backends return a `y` with a large residual.
+function _solve_bordered(
+    problem::ContinuationProblem, row::Vector{Float64}, rhs::Vector{Float64},
+)
+    (; bordered, linear_solver) = problem
+    problem.jacobian(problem.data, problem.time_step)
+    J = problem.jacobian.Jv
+    values = SparseArrays.nonzeros(bordered)
+    for column in axes(J, 2)
+        from = SparseArrays.nzrange(J, column)
+        to = SparseArrays.nzrange(bordered, column)
+        copyto!(values, first(to), SparseArrays.nonzeros(J), first(from), length(from))
+        values[last(to)] = row[column]
+    end
+    λ_column = SparseArrays.nzrange(bordered, size(bordered, 2))
+    values[λ_column] .= [problem.residual_slope; last(row)]
+    try
+        # The full factorization starts afresh, also after a singular matrix.
+        full_factor!(linear_solver, bordered)
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return nothing
+    end
+    y = copy(rhs)
+    solve!(linear_solver, y)
+    error_norm = norm(bordered * y .- rhs, 1)
+    return error_norm <= DEFAULT_REFINEMENT_THRESHOLD * norm(rhs, 1) ? y : nothing
+end
+
+# --- Steps ---
+
+# Unit tangent of the path at `u`, on the side of the tangent `previous`, or `nothing`.
+function _tangent(
+    problem::ContinuationProblem, u::Vector{Float64}, previous::Vector{Float64},
+)
+    _evaluate!(problem, u)
+    rhs = [zeros(length(u) - 1); 1.0]
+    z = _solve_bordered(problem, problem.weights .* previous, rhs)
+    isnothing(z) && return nothing
+    return z ./ sqrt(sum(problem.weights .* abs2.(z)))
+end
+
+# Go from `u0` along the tangent `z0`, and correct in the plane normal to `z0` with Newton.
+# Returns the new point `u` and its tangent `z`, or `nothing` when the step fails.
+function _take_step(
+    problem::ContinuationProblem, u0::Vector{Float64}, z0::Vector{Float64},
+    distance::Float64,
+)
+    row = problem.weights .* z0
+    u = u0 .+ distance .* z0
+    for iterations in 0:CONTINUATION_MAX_CORRECTIONS
+        rhs = [.-_evaluate!(problem, u); distance - dot(row, u .- u0)]
+        mismatch = norm(rhs, Inf)
+        if mismatch < problem.tol
+            z = _tangent(problem, u, z0)
+            isnothing(z) && return nothing
+            return (; u, z, distance, iterations)
+        end
+        isfinite(mismatch) || return nothing
+        Δu = _solve_bordered(problem, row, rhs)
+        isnothing(Δu) && return nothing
+        u .+= Δu
+    end
+    return nothing
+end
+
+# Shorten `step`, which starts at `u0`, to the point where `f(u, z)` crosses zero (regula falsi
+# with the Illinois rule). Returns `nothing` when a step fails.
+function _locate(
+    f::F, problem::ContinuationProblem, u0::Vector{Float64}, z0::Vector{Float64},
+    step::NamedTuple,
+) where {F <: Function}
+    low, f_low = 0.0, f(u0, z0)
+    high, f_high = step.distance, f(step.u, step.z)
+    kept = :none
+    for _ in 1:CONTINUATION_MAX_LOCATIONS
+        distance = (low * f_high - high * f_low) / (f_high - f_low)
+        step = _take_step(problem, u0, z0, distance)
+        isnothing(step) && return nothing
+        f_step = f(step.u, step.z)
+        if abs(f_step) < CONTINUATION_EVENT_TOL || high - low < CONTINUATION_MIN_BRACKET
+            return step
+        end
+        if f_step * f_high > 0.0
+            high, f_high = distance, f_step
+            kept == :low && (f_low /= 2)
+            kept = :low
+        else
+            low, f_low = distance, f_step
+            kept == :high && (f_high /= 2)
+            kept = :high
+        end
+    end
+    return nothing
+end
+
+# Shorten `step` to the first event in it: the nose, then the loading that ends the path.
+function _shorten_to_event(
+    problem::ContinuationProblem, u0::Vector{Float64}, z0::Vector{Float64},
+    step::NamedTuple, target::Float64, past_nose::Bool,
+)
+    if past_nose
+        last(step.u) > 0.0 && return step, :none
+        return _locate((u, z) -> last(u), problem, u0, z0, step), :full
+    end
+    event = :none
+    if last(step.z) < 0.0
+        step, event = _locate((u, z) -> last(z), problem, u0, z0, step), :nose
+    end
+    if !isnothing(step) && last(step.u) >= target
+        step, event = _locate((u, z) -> last(u) - target, problem, u0, z0, step), :target
+    end
+    return step, event
+end
+
+# --- Path ---
+
+function _continuation_point(problem::ContinuationProblem, u::Vector{Float64})
+    (; data, time_step) = problem
+    _evaluate!(problem, u)
+    return ContinuationPoint(
+        last(u),
+        u[1:(end - 1)],
+        get_bus_magnitude(data)[:, time_step],
+        get_bus_angles(data)[:, time_step],
+    )
+end
+
+function _next_distance(distance::Float64, iterations::Int)
+    iterations <= CONTINUATION_FAST_ITERATIONS && return CONTINUATION_STEP_GROWTH * distance
+    iterations >= CONTINUATION_SLOW_ITERATIONS && return distance / 2
+    return distance
+end
+
+function _trace_path(
+    problem::ContinuationProblem, u::Vector{Float64}, z::Vector{Float64};
+    target::Float64, full_curve::Bool, step::Float64, min_step::Float64, max_step::Float64,
+    max_points::Int,
+)
+    points = [_continuation_point(problem, u)]
+    nose = nothing
+    results(stop_reason, nose) = ContinuationResults(
+        points, nose, stop_reason, problem.base, problem.direction, problem.time_step)
+    distance = step
+    while length(points) < max_points
+        full_step = _take_step(problem, u, z, distance)
+        taken, event = full_step, :none
+        if !isnothing(full_step)
+            taken, event =
+                _shorten_to_event(problem, u, z, full_step, target, !isnothing(nose))
+        end
+        if isnothing(taken)
+            distance /= 2
+            distance < min_step && return results(:step_too_small, nose)
+            continue
+        end
+        (; u, z) = taken
+        push!(points, _continuation_point(problem, u))
+        if event == :nose
+            nose = last(points)
+            full_curve || return results(event, nose)
+        elseif event != :none
+            return results(event, nose)
+        end
+        distance = clamp(
+            _next_distance(distance, full_step.iterations), min_step, max_step)
+    end
+    return results(:max_points, nose)
+end
+
+# The columns of `data` that the base solve and the path change.
+_continuation_columns(data::ACPowerFlowData, time_step::Int) = map(
+    get_field -> view(get_field(data), :, time_step),
+    (
+        get_bus_magnitude,
+        get_bus_angles,
+        get_bus_active_power_injections,
+        get_bus_reactive_power_injections,
+        get_bus_active_power_withdrawals,
+        get_bus_reactive_power_withdrawals,
+        get_arc_active_power_flow_from_to,
+        get_arc_reactive_power_flow_from_to,
+        get_arc_active_power_flow_to_from,
+        get_arc_reactive_power_flow_to_from,
+        get_arc_angle_differences,
+    ),
+)
+
+"""
+    solve_continuation_power_flow!(data::ACPowerFlowData; kwargs...) -> ContinuationResults
+
+Solve the base case of `data` at one time step, then follow its solution as the injections grow
+as `base + λ * direction`, from `λ = 0` to the largest loading that has a solution (the nose).
+The nose is located on the path, not taken as the last point that converged.
+
+`data` holds the solved base case on return, and also when the path throws an error. When the base
+case itself does not converge, the function throws and `data` keeps its inputs.
+
+# Keyword Arguments
+- `direction::Union{Nothing, NamedTuple} = nothing`: the change of the injections for a unit of
+  `λ`, as `(; p_gen, p_load, q_load)`. Each field has one value per bus, in the bus order of
+  `data` and in per unit on the system base. By default every constant-power load, and every
+  generator outside the reference bus, grows by its base value.
+- `target::Real = Inf`: stop at this loading `λ` when the path gets there before the nose.
+- `full_curve::Bool = false`: go past the nose, down to `λ = 0` on the low-voltage branch.
+- `step::Real = 0.1`, `min_step::Real = 1e-5`, `max_step::Real = 0.5`: first, smallest and
+  largest length of a step.
+- `max_points::Int = 500`: largest number of points.
+- `tol::Real = 1e-9`: tolerance on the largest mismatch of a point, in per unit. A smaller `tol`
+  of the model wins.
+- `time_step::Int = 1`: the time step to solve.
+
+# Limitations
+- Constant-current and constant-impedance loads stay at their base values.
+- No generator limit, active or reactive, is checked.
+- The function throws an `ArgumentError` for the rectangular and mixed formulations,
+  `check_reactive_power_limits`, LCC and VSC lines, `net_interchange_control`,
+  `control_discrete_devices` with devices to control, and distributed slack.
+
+See also [`solve_continuation_power_flow`](@ref), [`set_continuation_point!`](@ref) and
+[`ContinuationResults`](@ref).
+"""
+function solve_continuation_power_flow!(
+    data::ACPowerFlowData;
+    direction::Union{Nothing, NamedTuple} = nothing,
+    target::Real = Inf,
+    full_curve::Bool = false,
+    step::Real = 0.1,
+    min_step::Real = 1e-5,
+    max_step::Real = 0.5,
+    max_points::Int = 500,
+    tol::Real = 1e-9,
+    time_step::Int = 1,
+)
+    _check_continuation_data(data, time_step)
+    _check_continuation_settings(; target, step, min_step, max_step, max_points)
+    columns = _continuation_columns(data, time_step)
+    saved = map(collect, columns)
+    try
+        solve_power_flow!(data; time_steps = [time_step]) ||
+            error("The base case of the continuation power flow does not converge.")
+        foreach(copyto!, saved, columns)
+        change = _continuation_direction(direction, data, time_step)
+        problem = ContinuationProblem(data, change, time_step, tol)
+        iszero(problem.residual_slope) && throw(
+            ArgumentError("The direction changes no injection outside the reference bus."))
+        # From the base case the path goes to larger loadings.
+        x0 = calculate_x0(data, time_step)
+        growing = [zeros(length(x0)); 1.0]
+        base = _take_step(problem, [x0; 0.0], growing, 0.0)
+        isnothing(base) && error(
+            "The base case of the continuation power flow does not converge to $tol, or its " *
+            "Jacobian is singular.")
+        return _trace_path(
+            problem, base.u, base.z; target = Float64(target), full_curve,
+            step = Float64(step), min_step = Float64(min_step),
+            max_step = Float64(max_step), max_points)
+    finally
+        foreach(copyto!, columns, saved)
+    end
+end
+
+"""
+    solve_continuation_power_flow(pf::AbstractACPowerFlow, sys::PSY.System; kwargs...)
+
+Follow the power flow solution of `sys` to its largest loading. Return the `PowerFlowData`, which
+holds the solved base case, and the [`ContinuationResults`](@ref). The function does not change
+`sys`. The keyword arguments are those of [`solve_continuation_power_flow!`](@ref).
+
+# Examples
+```julia
+data, path = solve_continuation_power_flow(ACPolarPowerFlow(), sys)
+path.nose.loading                                # the load can grow by this fraction
+[p.loading => minimum(p.bus_magnitude) for p in path.points]
+```
+"""
+function solve_continuation_power_flow(
+    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType}, sys::PSY.System; kwargs...,
+)
+    data = PowerFlowData(pf, sys)
+    return data, solve_continuation_power_flow!(data; kwargs...)
+end
+
+# `data` with the Newton-Raphson solver, sharing every array. Newton-Raphson keeps a start that
+# is already solved; other solvers can leave it for another solution.
+function _with_newton_raphson(data::ACPowerFlowData)
+    pf = get_pf(data)
+    newton = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(
+        map(name -> getfield(pf, name), fieldnames(typeof(pf)))...)
+    fields = Base.tail(fieldnames(typeof(data)))
+    return PowerFlowData(newton, map(name -> getfield(data, name), fields)...)
+end
+
+"""
+    set_continuation_point!(data::ACPowerFlowData, results::ContinuationResults, k::Int) -> Bool
+
+Leave `data` solved at point `k` of the path. Return whether the solve converged. `data` then
+holds the injections, voltages and branch flows of that loading, and a new `solve_power_flow!`
+starts from them. The `System` keeps its base injections. `data` must be the one that
+[`solve_continuation_power_flow!`](@ref) used, or one built from the same case.
+
+The function throws an `ArgumentError`, and does not change `data`, when `data` has an option that
+[`solve_continuation_power_flow!`](@ref) does not support.
+"""
+function set_continuation_point!(
+    data::ACPowerFlowData, results::ContinuationResults, k::Int,
+)
+    (; base, direction, time_step) = results
+    point = results.points[k]
+    _check_continuation_data(data, time_step)
+    get_bus_magnitude(data)[:, time_step] .= point.bus_magnitude
+    get_bus_angles(data)[:, time_step] .= point.bus_angles
+    _set_loading!(data, base, direction, point.loading, time_step)
+    update_data!(data, point.x, time_step)
+    return solve_power_flow!(_with_newton_raphson(data); time_steps = [time_step])
+end

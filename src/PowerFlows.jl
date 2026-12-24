@@ -57,6 +57,11 @@ export FlatStartStage
 export get_exit_status
 export ControlledDeviceSet
 export get_controlled_device_results
+export solve_continuation_power_flow
+export solve_continuation_power_flow!
+export set_continuation_point!
+export ContinuationResults
+export ContinuationPoint
 export get_hvdc_results
 export write_outputs
 export load_outputs!
@@ -160,6 +165,7 @@ include("GeneralizedAdmittance/ga_lcc.jl")
 include("GeneralizedAdmittance/ga_dc.jl")
 include("GeneralizedAdmittance/ga_method.jl")
 include("post_processing.jl")
+include("continuation_power_flow.jl")
 include("outputs/output_types.jl")
 include("outputs/output_axes.jl")
 include("outputs/generator_rows.jl")
