@@ -53,13 +53,16 @@ function _solve_sequential_and_threaded(
     params_kwargs = (;),
     pf_kwargs...,
 )
+    # One system for both solves: PSB builds a case on its first call and reads it from the cache
+    # after that, and the two can order the arcs differently.
+    sys = build_sys()
     return map((1, n_threads)) do n
         pf = F{ACSolver}(;
             time_steps = time_steps,
             solution_parameters = _threaded_params(n; params_kwargs...),
             pf_kwargs...,
         )
-        data = PowerFlowData(pf, build_sys())
+        data = PowerFlowData(pf, sys)
         setup!(data, time_steps)
         solve_power_flow!(data)
         data
