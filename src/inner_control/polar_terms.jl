@@ -738,18 +738,17 @@ function _write_control_tail!(set::InnerControlSet, x::AbstractVector{Float64}, 
     return
 end
 
-_is_pinned_bus(bt::PSY.ACBusTypes.Value) =
-    bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF
-
 """`true` when the PV-bus rule holds the row at `u0`. At a PV or REF regulated bus `|V|` is
 pinned. At a PV or REF terminal bus the Q row solves for the generator Q, so the actuator has
 no effect on the voltage. A flow row (`regulated_ix == 0`) and a branch row (`terminal_ix == 0`)
 fail the matching test."""
 function _hold_device_row(data, row::ControlRow, ts::Int)::Bool
     regulated =
-        !iszero(row.regulated_ix) && _is_pinned_bus(data.bus_type[row.regulated_ix, ts])
+        !iszero(row.regulated_ix) &&
+        _reactive_power_is_state(data.bus_type[row.regulated_ix, ts])
     terminal =
-        !iszero(row.terminal_ix) && _is_pinned_bus(data.bus_type[row.terminal_ix, ts])
+        !iszero(row.terminal_ix) &&
+        _reactive_power_is_state(data.bus_type[row.terminal_ix, ts])
     return regulated || terminal
 end
 
@@ -882,7 +881,7 @@ function _row_coefficients(
 end
 
 """Fill the diagonal `X[j, j] = c_jᵀ z_j` with `z_j = A⁻¹ e_{t_j}`, one transpose-free solve per
-row. The κ computation reads only the diagonal."""
+row, `KLU_RHS_PER_PASS` rows at a time. The κ computation reads only the diagonal."""
 function _plain_adjoint!(
     X::Matrix{Float64},
     residual,
@@ -893,13 +892,19 @@ function _plain_adjoint!(
     ts::Int,
 )::Vector{Float64}
     d = _row_direct_terms(residual, data, set, rows, ts)
-    z = view(set.scratch, 1:length(residual.Rv), ts)
-    for (j, kj) in enumerate(rows)
-        fill!(z, 0.0)
-        z[set.tail_offset + set.tail_slot[kj]] = 1.0
-        solve!(cache, z)
-        _count_sensitivity_solve!(data, ts)
-        X[j, j] = _row_dydu(residual, data, set, kj, z, ts) - d[j]
+    buffer =
+        Matrix{Float64}(undef, length(residual.Rv), min(length(rows), KLU_RHS_PER_PASS))
+    for block in Iterators.partition(eachindex(rows), KLU_RHS_PER_PASS)
+        Z = view(buffer, :, eachindex(block))
+        fill!(Z, 0.0)
+        for (c, j) in enumerate(block)
+            Z[set.tail_offset + set.tail_slot[rows[j]], c] = 1.0
+        end
+        solve!(cache, Z)
+        for (c, j) in enumerate(block)
+            _count_sensitivity_solve!(data, ts)
+            X[j, j] = _row_dydu(residual, data, set, rows[j], view(Z, :, c), ts) - d[j]
+        end
     end
     return d
 end
@@ -1058,11 +1063,8 @@ end
 still held. Return `false` when the Jacobian is singular."""
 function _fresh_control_kappa!(pf, data, ts::Int; kwargs...)::Bool
     residual, J = _sensitivity_residual_jacobian(pf, data, ts)
-    cache = make_linear_solver_cache(resolve_linear_solver_backend("KLU"), J.Jv)
-    symbolic_factor!(cache, J.Jv)
-    _count_sensitivity_refactor!(data, ts)
-    try
-        numeric_refactor!(cache, J.Jv)
+    cache = try
+        _local_state_factor!(J.Jv, data, ts)
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
         set = data.inner_control

@@ -272,6 +272,9 @@ const FOLD_N_BORDERINGS = 2
 # so the samples never fall into a short cycle, whatever the state size.
 const FOLD_BORDER_STRIDE = 0.7390851332151607
 
+# Right-hand sides per solve of the control gains. `klu_solve` splits a wider block into passes of
+# 4 columns, so 4 is its natural width. The width changes the speed only, not the gains.
+const KLU_RHS_PER_PASS = 4
 # More solves after a wrong sign of the control-row gain κ at the solution.
 const CONTROL_GAIN_SIGN_RETRIES = 2
 # Floor on `|∂y/∂u|` in the control-row gain κ.
