@@ -568,7 +568,8 @@ end
             1e-8
         @test only(d.current for d in data.controlled_devices.facts) ≈ 0.2252536235 atol =
             1e-8
-        @test PF.get_control_numeric_refactor_count(data) <= 8
+        # The gain sign check adds one refactor.
+        @test PF.get_control_numeric_refactor_count(data) <= 9
         @test !isempty(PF._kkt_rows(data, 1))
         @test isempty(_control_root_violations(pf, data, 1))
     end

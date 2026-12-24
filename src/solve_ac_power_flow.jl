@@ -769,6 +769,16 @@ function _solve_with_q_limits!(
     time_step::Int64;
     kwargs...,
 )
+    return _run_q_limit_rounds!(pf, data, time_step; kwargs...) &&
+           _settle_gain_signs!(pf, data, time_step; kwargs...)
+end
+
+function _run_q_limit_rounds!(
+    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
+    data::ACPowerFlowData,
+    time_step::Int64;
+    kwargs...,
+)
     check_reactive_power_limits = get(
         kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
     converged = false
@@ -827,6 +837,8 @@ function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
         u_new = clamp(u_old + excess / data.bus_magnitude[ix, ts]^2, row.u_lo, row.u_hi)
         abs(u_new - u_old) <= BOUNDS_TOLERANCE && continue
         set.u[k, ts] = u_new
+        data.bus_reactive_power_injections[ix, ts] +=
+            (u_old - u_new) * data.bus_magnitude[ix, ts]^2
         moved = true
     end
     return moved

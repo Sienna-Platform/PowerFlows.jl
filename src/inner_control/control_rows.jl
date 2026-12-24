@@ -45,7 +45,11 @@ point `band_pin[row, ts]`, the generator setpoint. `u_hold[row, ts]` is the valu
 solution, and `refresh_start` saves it for the cold restart. `pv_held_start`,
 `no_authority_start`, `held_start` and `u_hold_start` save the row hold state for the cold
 restart. `f_prev[ts]` is the lowest residual norm of the solve, while the rows wait for release.
-`tail_slot`, `groups`, `row_group` and `tap_held` are fixed at build time."""
+`shared_buses` lists the units of each bus that more than one unit regulates, and
+`waiting[row, ts]` marks a row that waits for another unit of its bus (see `_find_shared_buses`).
+`ξ_hold[g, ts]` is the coordinator value that a held group keeps, and `ξ_hold_start` saves it for
+the cold restart. `resume[ts]` makes the next engine solve start at the settings of the last one.
+`tail_slot`, `groups`, `row_group`, `tap_held` and `shared_buses` are fixed at build time."""
 mutable struct InnerControlSet
     rows::Vector{ControlRow}
     offsets::GroupOffsets
@@ -89,6 +93,11 @@ mutable struct InnerControlSet
     no_authority_start::Matrix{Bool}
     held_start::Matrix{Bool}
     u_hold_start::Matrix{Float64}
+    shared_buses::Vector{Vector{Vector{Int}}}
+    waiting::Matrix{Bool}
+    resume::Vector{Bool}
+    ξ_hold::Matrix{Float64}
+    ξ_hold_start::Matrix{Float64}
 end
 
 """An empty set: the engine is off."""
@@ -135,6 +144,11 @@ function InnerControlSet()
         zeros(Bool, 0, 0),
         zeros(Bool, 0, 0),
         zeros(Bool, 0, 0),
+        zeros(0, 0),
+        Vector{Vector{Int}}[],
+        zeros(Bool, 0, 0),
+        Bool[],
+        zeros(0, 0),
         zeros(0, 0),
     )
 end
@@ -285,6 +299,10 @@ function _size_inner_control_set!(
     set.no_authority_start = zeros(Bool, n_rows, n_ts)
     set.held_start = zeros(Bool, n_rows, n_ts)
     set.u_hold_start = zeros(n_rows, n_ts)
+    set.waiting = zeros(Bool, n_rows, n_ts)
+    set.ξ_hold = zeros(0, n_ts)
+    set.ξ_hold_start = zeros(0, n_ts)
+    set.resume = zeros(Bool, n_ts)
     return
 end
 
@@ -385,7 +403,10 @@ function _set_control_groups!(set::InnerControlSet, data)
     end
     set.ξ = fill(0.5, length(set.groups), size(set.u0, 2))
     set.ξ_eval = fill(0.5, length(set.groups), size(set.u0, 2))
+    set.ξ_hold = fill(0.5, length(set.groups), size(set.u0, 2))
+    set.ξ_hold_start = fill(0.5, length(set.groups), size(set.u0, 2))
     _assign_tail_slots!(set)
+    set.shared_buses = _find_shared_buses(set)
     return
 end
 

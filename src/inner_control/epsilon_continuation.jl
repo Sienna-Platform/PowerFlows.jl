@@ -10,6 +10,7 @@ function _reset_control_start!(data, ts::Int, pre::ControlStateSnapshot)
     _restore_state!(data, ts, pre)
     set.u[:, ts] .= view(set.u_hold, :, ts)
     set.ξ[:, ts] .= 0.5
+    set.ξ_hold[:, ts] .= 0.5
     set.held[:, ts] .= true
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
