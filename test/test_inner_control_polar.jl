@@ -549,7 +549,8 @@ end
             1e-8
         @test only(d.current for d in data.controlled_devices.facts) ≈ 0.2252536235 atol =
             1e-8
-        @test PF.get_numeric_refactor_count(data) <= 8
+        # The gain sign check adds one refactor.
+        @test PF.get_numeric_refactor_count(data) <= 9
         @test !isempty(PF._kkt_rows(data, 1))
         @test isempty(_control_root_violations(pf, data, 1))
     end
@@ -931,7 +932,7 @@ end
         data = PF.PowerFlowData(_engine_pf(), sys)
         set = data.inner_control
         r_shunt = set.offsets.shunts + 1
-        @test set.tap_held[r_tap]
+        @test set.conflict_held[r_tap]
         @test set.tail_slot[r_tap] != set.tail_slot[r_shunt]
         @test PF.solve_power_flow!(data)
         @test abs(set.u[r_tap, 1] - set.u0[r_tap, 1]) <= 1e-10
@@ -1170,7 +1171,7 @@ end
         set = data.inner_control
         pre = PF._snapshot_state(data, 1)
         expected = [
-            PF._hold_device_row(data, set.rows[k], 1) || set.tap_held[k] for
+            PF._hold_device_row(data, set.rows[k], 1) || set.conflict_held[k] for
             k in eachindex(set.rows)
         ]
         set.pv_held[:, 1] .= .!expected

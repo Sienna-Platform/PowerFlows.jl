@@ -371,7 +371,7 @@ function _plan_at_solved!(
     set = data.inner_control
     saved_dr = copy(set.dr)
     for k in eachindex(set.rows)
-        if _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+        if _hold_device_row(data, set.rows[k], time_step) || set.conflict_held[k]
             set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
         end
     end
@@ -2077,10 +2077,10 @@ function _plan_rect_mixed_at_solved!(
     saved_dr = copy(set.dr)
     for k in eachindex(set.rows)
         set.held[k, time_step] =
-            _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+            _hold_device_row(data, set.rows[k], time_step) || set.conflict_held[k]
     end
     try
-        Jv = _solved_jacobian(pf, data, time_step).Jv
+        Jv = last(_sensitivity_residual_jacobian(pf, data, time_step)).Jv
         if _same_sparsity(cache, Jv)
             slot = LeanPlanSlot()
             slot.tried = true
@@ -2099,23 +2099,6 @@ function _plan_rect_mixed_at_solved!(
         set.held[:, time_step] .= saved_held
     end
     return
-end
-
-# The residual at the solved state fills the state that the Jacobian constructor reads.
-function _solved_jacobian(pf::ACRectangularPowerFlow, data::ACPowerFlowData, time_step::Int)
-    residual = ACRectangularCIResidual(data, time_step)
-    x = Vector{Float64}(undef, length(residual.Rv))
-    rect_initial_state!(x, data, residual.bus_state_offset, time_step)
-    residual(data, x, time_step)
-    return ACRectangularCIJacobian(data, residual, time_step)
-end
-
-function _solved_jacobian(pf::ACMixedPowerFlow, data::ACPowerFlowData, time_step::Int)
-    residual = ACMixedCPBResidual(data, time_step)
-    x = Vector{Float64}(undef, length(residual.Rv))
-    mixed_initial_state!(x, data, residual.bus_state_offset, time_step)
-    residual(data, x, time_step)
-    return ACMixedCPBJacobian(data, residual, time_step)
 end
 
 function _build_rect_mixed_cache!(

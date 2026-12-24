@@ -342,6 +342,24 @@ end
     @test count(data.q_limit_flipped[:, 1]) < length(flipped)
 end
 
+@testset "round-off at the setpoint does not return a flipped bus to PV" begin
+    pf = ACPolarPowerFlow(; check_reactive_power_limits = true)
+    data = PowerFlowData(pf, _make_ieee14_scaled_load_system(1.4))
+    @test solve_power_flow!(data)
+    ix = findfirst(data.q_limit_flipped[:, 1])
+    vset = data.bus_voltage_setpoint[ix, 1]
+    for (side, limit) in ((1, 2), (-1, 1))
+        data.bus_reactive_power_injections[ix, 1] =
+            data.bus_reactive_power_bounds[ix, 1][limit]
+        data.bus_magnitude[ix, 1] = vset + side * 1e-9
+        @test !PF._returns_to_pv(data, ix, 1)
+        data.bus_magnitude[ix, 1] = vset + side * 1e-4
+        @test PF._returns_to_pv(data, ix, 1)
+        data.bus_magnitude[ix, 1] = vset - side * 1e-4
+        @test !PF._returns_to_pv(data, ix, 1)
+    end
+end
+
 @testset "reactive limit policy" begin
     v = PF.QLimitViolation[
         (3, 0.6, -0.1, 0.5, "Q outside limits"),
@@ -463,13 +481,13 @@ end
     data.bus_reactive_power_injections[ix, 1] = Q_max
     data.bus_magnitude[ix, 1] = vset
     @test !PF._returns_to_pv(data, ix, 1)
-    data.bus_magnitude[ix, 1] = vset + 1e-6
+    data.bus_magnitude[ix, 1] = vset + 1e-5
     @test PF._returns_to_pv(data, ix, 1)
 
     data.bus_reactive_power_injections[ix, 1] = Q_min
     data.bus_magnitude[ix, 1] = vset
     @test !PF._returns_to_pv(data, ix, 1)
-    data.bus_magnitude[ix, 1] = vset - 1e-6
+    data.bus_magnitude[ix, 1] = vset - 1e-5
     @test PF._returns_to_pv(data, ix, 1)
 end
 

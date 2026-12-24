@@ -151,60 +151,6 @@ function _restore_tier!(data, ts::Int, st::TierState)
     return
 end
 
-# Every pinned solve goes through the generator-limit path, like the engine solve: a pin moves
-# generator Q, and a bus that flipped to PQ must be able to return to PV.
-function _tier_solve!(pf, data, ts::Int; kwargs...)::Bool
-    return _solve_with_q_limits!(pf, data, ts; kwargs...)
-end
-
-# Factor of `Jv`, the Jacobian at the pinned state. A pinned row is an identity row, so the last
-# Newton factor does not match. The Newton cache of a polar solve refactors in place.
-function _tier_factor!(residual::ACPowerFlowResidual, Jv, data, ts::Int)
-    return _tier_factor!(residual, Jv, data, ts, data.polar_nr_cache[])
-end
-
-function _tier_factor!(residual, Jv, data, ts::Int)
-    return _local_tier_factor!(Jv, data, ts)
-end
-
-function _tier_factor!(
-    ::ACPowerFlowResidual,
-    Jv,
-    data,
-    ts::Int,
-    entry::PolarNRCache{<:PNM.KLULinSolveCache},
-)
-    c = entry.linSolveCache
-    _resume_lean!(c)
-    _align_lean_plan!(c, entry.lean, view(data.bus_type, :, ts))
-    _count_numeric_refactor!(data, ts)
-    try
-        PNM.numeric_refactor!(c, Jv)
-        PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
-    catch e
-        e isa LinearAlgebra.SingularException || rethrow()
-        # The pivot order of the last Newton factor can put a zero on a pinned row.
-        _count_numeric_refactor!(data, ts)
-        _count_repivot!(data, ts)
-        _repivot!(c, Jv)
-        PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
-    end
-    return c
-end
-
-function _tier_factor!(residual::ACPowerFlowResidual, Jv, data, ts::Int, ::Any)
-    return _local_tier_factor!(Jv, data, ts)
-end
-
-function _local_tier_factor!(Jv, data, ts::Int)
-    c = make_linear_solver_cache(resolve_linear_solver_backend("KLU"), Jv)
-    symbolic_factor!(c, Jv)
-    _count_sensitivity_refactor!(data, ts)
-    numeric_refactor!(c, Jv)
-    PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
-    return c
-end
-
 """Fill `G[i, j] = dy_i/du_j` for the rows of `G` from one factor of `Jv`. Return `false` when
 the factor is singular."""
 function _discrete_sensitivities!(
@@ -222,7 +168,7 @@ function _discrete_sensitivities!(
     m = length(rows)
     X = Matrix{Float64}(undef, m, m)
     d = try
-        c = _tier_factor!(residual, Jv, data, ts)
+        c = _state_factor!(Jv, data, ts)
         _adjoint_rows!(
             X, residual, data, set, rows, c, _selected_cache(data, c), ts; full = true)
     catch e
@@ -355,7 +301,7 @@ function _failure_trials!(
             end
             _pin_row!(set, k, level, ts)
         end
-        if _tier_solve!(pf, data, ts; kwargs...)
+        if _solve_with_q_limits!(pf, data, ts; kwargs...)
             return true
         end
     end
@@ -381,20 +327,25 @@ function _record_visits!(set::InnerControlSet, rows, visited, data, ts::Int)
 end
 
 # The level that `cur` moves to: one level at a time toward the band, at most
-# `DISCRETE_TIER_MAX_MOVES` levels, with the gain `κ` of the engine solve. It stops at the first
-# level whose predicted `y` is in band. It returns `cur` for a row in band.
-function _corrected_level(set::InnerControlSet, d, k::Int, data, ts::Int)::Float64
+# `DISCRETE_TIER_MAX_MOVES` levels. `gain` is `∂y/∂u` at the pinned state, where the continuous
+# rows act. It stops at the first level whose predicted `y` is in band. It returns `cur` for a row
+# in band. The band is that of the device, also at a bus whose generator is at a Q limit: the
+# generator setpoint selects the first pin, but it never moves a device out of its own band.
+function _corrected_level(
+    set::InnerControlSet, d, k::Int, data, gain::Float64, ts::Int,
+)::Float64
     cur = set.pin_level[k, ts]
     y = _row_y(data, set, k, cur, ts)
     row = set.rows[k]
+    viol = _band_violation_at(y, row.y_lo, row.y_hi)
+    if viol <= DISCRETE_TIER_BAND_TOL
+        return cur
+    end
     edge = row.y_lo
     if y > row.y_hi
         edge = row.y_hi
-    elseif y >= row.y_lo
-        return cur
     end
-    κ = set.κ[k, ts]
-    step = Int(sign(κ * (edge - y)))
+    step = Int(sign(gain * (edge - y)))
     if iszero(step)
         return cur
     end
@@ -405,12 +356,11 @@ function _corrected_level(set::InnerControlSet, d, k::Int, data, ts::Int)::Float
         i = searchsortedlast(grid, cur - tol)
     end
     level = cur
-    viol = _band_violation_at(y, row.y_lo, row.y_hi)
     for _ in 1:DISCRETE_TIER_MAX_MOVES
         if !(1 <= i <= length(grid))
             break
         end
-        v = _band_violation_at(y + (grid[i] - cur) / κ, row.y_lo, row.y_hi)
+        v = _band_violation_at(y + gain * (grid[i] - cur), row.y_lo, row.y_hi)
         if v >= viol
             break
         end
@@ -426,10 +376,11 @@ end
 
 """Move each pinned device that is out of band toward the band, up to
 `DISCRETE_TIER_MAX_MOVES` levels per pass and `DISCRETE_TIER_MAX_PASSES` passes. A device whose
-move target was visited stays. A failed pass restores the last converged pins and state and
+move target was visited stays. `gains[i]` is `∂y/∂u` of `rows[i]` at the pinned state. A failed pass restores the last converged pins and state and
 returns `false`."""
 function _correct_pins!(
-    pf, set::InnerControlSet, rows::Vector{Int}, visited, data, ts::Int; kwargs...,
+    pf, set::InnerControlSet, rows::Vector{Int}, gains::Vector{Float64}, visited, data,
+    ts::Int; kwargs...,
 )::Bool
     cd = data.controlled_devices
     good = _save_tier(data, ts)
@@ -441,7 +392,8 @@ function _correct_pins!(
             if frozen[i]
                 continue
             end
-            level = _corrected_level(set, _row_device(cd, set.offsets, k), k, data, ts)
+            level = _corrected_level(
+                set, _row_device(cd, set.offsets, k), k, data, gains[i], ts)
             if level == set.pin_level[k, ts]
                 continue
             elseif haskey(visited[i], level)
@@ -454,7 +406,7 @@ function _correct_pins!(
         if !moved
             break
         end
-        if !_tier_solve!(pf, data, ts; kwargs...)
+        if !_solve_with_q_limits!(pf, data, ts; kwargs...)
             _restore_tier!(data, ts, good)
             return false
         end
@@ -501,7 +453,7 @@ function _settle_tier!(
     if before == Float64[set.pin_level[k, ts] for k in rows]
         return
     end
-    if !_tier_solve!(pf, data, ts; kwargs...) ||
+    if !_solve_with_q_limits!(pf, data, ts; kwargs...) ||
        sum(k -> _pin_violation(data, set, k, ts), scored; init = 0.0) > good_score
         _restore_tier!(data, ts, good)
     end
@@ -545,6 +497,7 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
         _pin_row!(set, k, _held_level(set, data, k, ts), ts)
     end
     _pin_members!(set, data, members, ts)
+    gains = zeros(length(rows))
     if !isempty(rows)
         residual, J = _sensitivity_residual_jacobian(pf, data, ts)
         G = Matrix{Float64}(undef, length(rows), length(rows))
@@ -556,18 +509,21 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
             )
             return false
         end
+        gains .= view(G, LinearAlgebra.diagind(G))
         _first_pin!(set, G, rows, data, ts)
     end
+    # Every pinned solve goes through the generator-limit path, like the engine solve: a pin moves
+    # generator Q, and a bus that flipped to PQ must be able to return to PV.
     first_levels = Float64[set.pin_level[k, ts] for k in rows]
     start = _save_tier(data, ts)
-    if !_tier_solve!(pf, data, ts; kwargs...) &&
+    if !_solve_with_q_limits!(pf, data, ts; kwargs...) &&
        !_failure_trials!(
         pf, data, rows, members, p, first_levels, start, pre, ts; kwargs...,
     )
         return false
     end
     visited = [Dict{Float64, Float64}() for _ in rows]
-    _correct_pins!(pf, set, rows, visited, data, ts; kwargs...) ||
+    _correct_pins!(pf, set, rows, gains, visited, data, ts; kwargs...) ||
         @debug "discrete tier: a correction pass failed; kept the last converged pins" ts
     _settle_tier!(pf, set, rows, members, visited, data, ts; kwargs...)
     _warn_unreached_bands(data, vcat(rows, members), ts)

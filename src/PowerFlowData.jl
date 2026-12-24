@@ -140,7 +140,7 @@ end
     get_numeric_refactor_count(data, ts)
 
 Number of numeric refactorization attempts of the main AC Newton path (`_set_Δx_nr!`, polar
-`_tier_factor!`). It excludes the singular-Jacobian fallback, Levenberg-Marquardt damped
+`_state_factor!`). It excludes the singular-Jacobian fallback, Levenberg-Marquardt damped
 factorizations, Fast Decoupled, Generalized Admittance, DC power flow, and diagnostics.
 
 `_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
