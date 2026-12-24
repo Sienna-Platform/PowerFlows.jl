@@ -121,7 +121,7 @@ function _control_epsilon_continuation!(
     set.epsilon_continuations[ts] += 1
     _reset_control_start!(data, ts, pre)
     # Only the first stage starts from the caller's `x0`; the next stages start from the last solution.
-    chained = Base.structdiff(NamedTuple(kwargs), NamedTuple{(:x0,)})
+    chained = _without_x0(kwargs)
     stage_kwargs = kwargs
     for ε in CONTROL_EPS_SCHEDULE
         set.ε[ts] = ε

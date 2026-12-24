@@ -5,7 +5,7 @@
     xv::Float64, xg::NTuple{4, Float64}, yv::Float64, yg::NTuple{4, Float64}, ε::Float64,
 )
     d = xv - yv
-    s = hypot(d, 2 * sqrt(ε))
+    s = sqrt(d * d + 4 * ε)
     w = 0.5
     delta = 0.0
     if !iszero(s)
@@ -19,7 +19,7 @@ end
     xv::Float64, xg::NTuple{4, Float64}, yv::Float64, yg::NTuple{4, Float64}, ε::Float64,
 )
     d = xv - yv
-    s = hypot(d, 2 * sqrt(ε))
+    s = sqrt(d * d + 4 * ε)
     w = 0.5
     delta = 0.0
     if !iszero(s)

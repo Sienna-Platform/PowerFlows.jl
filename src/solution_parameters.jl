@@ -109,7 +109,9 @@ take effect.
 - `validate_voltage_magnitudes::Bool`, `vm_validation_range::MinMax`.
 
 # Newton / trust region / Levenberg-Marquardt
-- `refinement_threshold`, `refinement_eps`, `iwamoto`, `stop_at_fold`.
+- `refinement_threshold`, `refinement_eps`, `iwamoto`.
+- `stop_at_fold`: stop at a fold signature of the Jacobian. With device control, a failed Newton
+  solve then also skips the continuation fallback, so an infeasible case fails early.
 - `factor`, `eta`, `autoscale`, `iwamoto_fallback`.
 - `λ_0`, `marquardt_scaling::Bool`: Marquardt diagonal column scaling. The formulation
   constructor (e.g. [`ACRectangularPowerFlow`](@ref)) resolves its own default
