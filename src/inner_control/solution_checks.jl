@@ -283,9 +283,18 @@ function _rows_with_wrong_gain_sign(pf, data, ts::Int)::Vector{Int}
     ]
 end
 
-function _newton_or_continuation!(pf, data, ts::Int, pre::ControlStateSnapshot; kwargs...)
-    return _newton_with_release!(pf, data, ts; kwargs...) ||
-           _control_epsilon_continuation!(pf, data, ts, pre; kwargs...)
+# `stop_at_fold` selects an early failure, so a failed Newton solve does not start the continuation.
+function _newton_or_continuation!(
+    pf, data, ts::Int, pre::ControlStateSnapshot; stop_at_fold::Bool = false, kwargs...,
+)::Bool
+    if _newton_with_release!(pf, data, ts; stop_at_fold = stop_at_fold, kwargs...)
+        return true
+    elseif stop_at_fold
+        _reset_control_start!(data, ts, pre)
+        return false
+    end
+    return _control_epsilon_continuation!(
+        pf, data, ts, pre; stop_at_fold = stop_at_fold, kwargs...)
 end
 
 _without_x0(kwargs) = Base.structdiff(NamedTuple(kwargs), NamedTuple{(:x0,)})

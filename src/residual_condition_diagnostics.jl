@@ -428,7 +428,10 @@ function run_solver_diagnostics!(
         numeric_refactor!(cache, J.Jv)
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
-        singular = true
+        # A control row that changes its branch can put a zero on a pivot of the last factor. `J` is
+        # singular only when a factor with new pivots fails too.
+        _repivot!(cache, J.Jv)
+        singular = !PNM.is_factored(cache)
     end
 
     if singular
