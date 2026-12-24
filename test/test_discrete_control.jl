@@ -2646,3 +2646,41 @@ end
         _check_flow_pv_solve(mode, (min = -1.0, max = 1.0), false, quantized)
     end
 end
+
+# A sensitivity context with a fixed gain matrix.
+struct _FixedGainContext <: PF.AbstractSensitivityContext
+    G::Matrix{Float64}
+end
+PF._continuous_sensitivity_matrix(
+    ctx::_FixedGainContext, ::Vector{PF.AbstractShuntControl}, data, ::Int) = ctx.G
+
+@testset "a batched pass that moves no device keeps an unsettled joint step" begin
+    sys = _make_ieee14_scaled_load_system(1.0)
+    _add_facts_shunt!(sys, 13)
+    _add_facts_shunt!(sys, 14)
+    pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
+    data = PowerFlowData(pf, sys)
+    set = data.controlled_devices
+    @test length(set.facts) == 2
+    # Device 1 is at its target. Device 2 is far from its target and its gain is close to zero,
+    # so the joint step moves neither and stops before its optimum.
+    set.facts[1].vset = PF.measured_value(set.facts[1], data, 1)
+    set.facts[2].vset = PF.measured_value(set.facts[2], data, 1) - 0.5
+    offs = PF.GroupOffsets(set)
+    n = length(set.facts)
+    pass(G) = PF._batched_pass!(
+        set, offs, data, 1, 1.0, pf, PF._snapshot_state(data, 1), fill(false, n),
+        zeros(n),
+        zeros(Int, n), zeros(Int, n), ones(Int, n), zeros(n), fill(false, n),
+        _FixedGainContext(G))
+    before = [d.current for d in set.facts]
+    settled, solved, _ = pass([10.0 0.0; 0.0 1.4e-8])
+    @test [d.current for d in set.facts] == before
+    @test solved
+    @test !settled
+    # With both devices at their targets, the pass is settled.
+    set.facts[2].vset = PF.measured_value(set.facts[2], data, 1)
+    settled, solved, _ = pass([10.0 0.0; 0.0 1.4e-8])
+    @test solved
+    @test settled
+end
