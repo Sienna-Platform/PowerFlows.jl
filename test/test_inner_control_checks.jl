@@ -137,6 +137,27 @@ end
     end
 end
 
+# The plan of the pivot order for the next steps is built with the waiting rows held.
+@testset "shared bus: later time steps give the same solution as a single step" begin
+    for F in _CHECK_FORMULATIONS
+        sys = _shared_bus_system(0.6)
+        _add_band_shunt!(sys, 2, "a", (0.98, 1.0); b_max = 0.1)
+        _add_band_shunt!(sys, 2, "b", (0.98, 1.05))
+        params = SolutionParameters(; linear_solver = "KLU")
+        one = PowerFlowData(_continuous_pf(F; solution_parameters = params), sys)
+        @test solve_power_flow!(one)
+        data = PowerFlowData(
+            _continuous_pf(F; time_steps = 4, solution_parameters = params), sys)
+        _replicate_col1_to_all_steps!(data, 4)
+        @test solve_power_flow!(data)
+        @test iszero(sum(data.inner_control.epsilon_continuations))
+        for t in 1:4
+            @test data.bus_magnitude[:, t] ≈ one.bus_magnitude[:, 1] atol = 1e-8
+            @test data.inner_control.u[:, t] ≈ one.inner_control.u[:, 1] atol = 1e-6
+        end
+    end
+end
+
 @testset "shared bus: bands without a common value end at one of the bands" begin
     _, v, u = _solve_shared_bus(
         ACPolarPowerFlow, 0.6, (("a", (0.93, 0.96), 1.0), ("b", (0.99, 1.02), 1.0)))
