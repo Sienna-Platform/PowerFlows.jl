@@ -111,7 +111,6 @@ function _sensitivity_residual_jacobian(::ACRectangularPowerFlow, data, ts::Int)
     x = _sensitivity_x0(residual, data, ts)
     residual(data, x, ts)
     J = ACRectangularCIJacobian(data, residual, ts)
-    J(data, ts)
     return residual, J
 end
 
@@ -120,6 +119,5 @@ function _sensitivity_residual_jacobian(::ACMixedPowerFlow, data, ts::Int)
     x = _sensitivity_x0(residual, data, ts)
     residual(data, x, ts)
     J = ACMixedCPBJacobian(data, residual, ts)
-    J(data, ts)
     return residual, J
 end

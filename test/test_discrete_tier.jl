@@ -163,7 +163,7 @@ end
             end
         end
         @test G ≈ G_ref rtol = 1e-8
-        c = PF._state_factor!(residual, J.Jv, data, 1)
+        c = PF._state_factor!(J.Jv, data, 1)
         @test PNM.KLUWrapper.lean_active(c)
         if PNM.KLUWrapper.lean_active(c)
             X_s = zeros(m, m)
@@ -411,7 +411,7 @@ end
         residual, J = PF._sensitivity_residual_jacobian(_klu_pf(), data, 1)
         entry = data.polar_nr_cache[]
         PF._pause_lean!(entry.linSolveCache)
-        c = PF._state_factor!(residual, J.Jv, data, 1)
+        c = PF._state_factor!(J.Jv, data, 1)
         @test PNM.KLUWrapper.lean_active(c)
     end
 end
@@ -762,7 +762,7 @@ end
         for l in PF._grid(only(data.controlled_devices.shunts))
             PF._pin_row!(set, k, l, 1)
             @test with_logger(NullLogger()) do
-                PF._tier_solve!(pf, data, 1)
+                PF._solve_with_q_limits!(pf, data, 1)
             end
             solved[l] = PF._pin_violation(data, set, k, 1)
             PF._restore_tier!(data, 1, saved)

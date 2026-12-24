@@ -99,6 +99,18 @@ end
     end
 end
 
+# Bands [0.95, 1.0] and [0.98, 1.05]: "a" leads and cannot reach 0.95 alone. When "b" then brings
+# the bus to 0.98, "a" is inside its band and must go back to its start value.
+@testset "shared bus: a clamped device in its band goes back to its start value" begin
+    for F in _CHECK_FORMULATIONS
+        _, v, u = _solve_shared_bus(
+            F, 0.6, (("a", (0.95, 1.0), 0.1), ("b", (0.98, 1.05), 1.0)))
+        @test v ≈ 0.98 atol = 1e-6
+        @test abs(u["a"]) <= 1e-10
+        @test 0.0 < u["b"] < 1.0
+    end
+end
+
 @testset "shared bus: a FACTS device leads a shunt" begin
     for F in _CHECK_FORMULATIONS
         sys = _shared_bus_system(0.6)
@@ -200,5 +212,31 @@ end
         data = PowerFlowData(_continuous_pf(F), sys)
         @test solve_power_flow!(data)
         @test isempty(controls_outside_limits(data, 1))
+    end
+end
+
+# One device more or less than a full block must not change a gain.
+@testset "the gains do not depend on the block of right-hand sides" begin
+    sys = deepcopy(PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys"))
+    for b in (4, 5, 7, 9, 10, 14)
+        _add_band_shunt!(sys, b, "cap$b", (1.03, 1.05))
+    end
+    for F in _CHECK_FORMULATIONS
+        pf = _continuous_pf(F)
+        data = PowerFlowData(pf, sys)
+        @test solve_power_flow!(data)
+        set = data.inner_control
+        residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
+        cache = PF._local_state_factor!(J.Jv, data, 1)
+        gain(rows) = begin
+            X = zeros(length(rows), length(rows))
+            PF._plain_adjoint!(X, residual, data, set, rows, cache, 1)
+            return diag(X)
+        end
+        one_by_one = [only(gain([k])) for k in eachindex(set.rows)]
+        @test all(!iszero, one_by_one)
+        for m in (PF.KLU_RHS_PER_PASS - 1):length(set.rows)
+            @test gain(collect(1:m)) ≈ one_by_one[1:m] rtol = 1e-12
+        end
     end
 end

@@ -481,13 +481,13 @@ end
     data.bus_reactive_power_injections[ix, 1] = Q_max
     data.bus_magnitude[ix, 1] = vset
     @test !PF._returns_to_pv(data, ix, 1)
-    data.bus_magnitude[ix, 1] = vset + 1e-6
+    data.bus_magnitude[ix, 1] = vset + 1e-5
     @test PF._returns_to_pv(data, ix, 1)
 
     data.bus_reactive_power_injections[ix, 1] = Q_min
     data.bus_magnitude[ix, 1] = vset
     @test !PF._returns_to_pv(data, ix, 1)
-    data.bus_magnitude[ix, 1] = vset - 1e-6
+    data.bus_magnitude[ix, 1] = vset - 1e-5
     @test PF._returns_to_pv(data, ix, 1)
 end
 

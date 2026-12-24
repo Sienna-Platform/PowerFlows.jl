@@ -99,9 +99,6 @@ function _has_fixed_rails(set::InnerControlSet, data, unit::Vector{Int}, ts::Int
     return true
 end
 
-_unit_at_rail(set::InnerControlSet, data, unit::Vector{Int}, ts::Int) =
-    _unit_at_rail(set, data, unit, 1.0, ts) || _unit_at_rail(set, data, unit, -1.0, ts)
-
 # `true` when a waiting unit is not at a solution of its row. A solution is `u0` with `y` in the
 # band, or the rail that the unit moves to for this `y`. The direction needs the gain `κ`, so a
 # unit that was never free in this solve must act when `y` is outside its band.
@@ -120,41 +117,35 @@ function _unit_must_act(
     return moved && !at_edge
 end
 
-# Bookkeeping of one `_solve_shared_buses!` call: the changes at each shared bus, and the rows
-# that were free.
-struct SharedBusProgress
-    moves::Vector{Int}
-    freed::Vector{Bool}
-end
-
 """Select the free unit of each shared bus for the next solve. A waiting unit that must act
 becomes the free unit. The present free unit is clamped when it is at fixed rails. Otherwise it
 goes back to `u0`, because the band of the other unit is the tighter one on this side. Bands
 without a common value can repeat the changes, so after `2n` changes for `n` units all units go
-free and the kernel selects the solution. Return `true` when a row changed."""
+free and the kernel selects the solution. `moves[i]` counts the changes at bus `i`. `freed` marks the
+rows that were free. Return `true` when a row changed."""
 function _update_waiting!(
-    set::InnerControlSet, data, progress::SharedBusProgress, ts::Int,
+    set::InnerControlSet, data, moves::Vector{Int}, freed::Vector{Bool}, ts::Int,
 )::Bool
     changed = false
     for (i, units) in enumerate(set.shared_buses)
         y = data.bus_magnitude[set.rows[first(first(units))].regulated_ix, ts]
         for unit in units
             if !_is_waiting(set, unit, ts)
-                progress.freed[unit] .= true
+                freed[unit] .= true
             end
         end
         next = findfirst(
             u ->
                 _is_waiting(set, u, ts) && !any(k -> set.pinned[k, ts], u) &&
-                    _unit_must_act(set, data, u, progress.freed, y, ts),
+                    _unit_must_act(set, data, u, freed, y, ts),
             units,
         )
         if isnothing(next)
             continue
         end
         changed = true
-        progress.moves[i] += 1
-        if progress.moves[i] > 2 * length(units)
+        moves[i] += 1
+        if moves[i] > 2 * length(units)
             for unit in units
                 set.waiting[unit, ts] .= false
             end
@@ -163,7 +154,8 @@ function _update_waiting!(
         for unit in units
             if _is_waiting(set, unit, ts)
                 continue
-            elseif _unit_at_rail(set, data, unit, ts)
+            elseif _unit_at_rail(set, data, unit, 1.0, ts) ||
+                   _unit_at_rail(set, data, unit, -1.0, ts)
                 set.waiting[unit, ts] .= _has_fixed_rails(set, data, unit, ts)
             else
                 _set_waiting!(set, unit, ts)
@@ -205,17 +197,8 @@ function _needs_gain_sign(set::InnerControlSet, k::Int, ts::Int)::Bool
 end
 
 # Residual and Jacobian at the solved state. A polar solve lends those of its Newton cache.
-function _state_residual_jacobian(pf::ACPolarPowerFlow, data, ts::Int)
-    return _state_residual_jacobian(pf, data, ts, data.polar_nr_cache[])
-end
-
-function _state_residual_jacobian(pf, data, ts::Int)
-    return _sensitivity_residual_jacobian(pf, data, ts)
-end
-
-function _state_residual_jacobian(pf, data, ts::Int, ::Nothing)
-    return _sensitivity_residual_jacobian(pf, data, ts)
-end
+_state_residual_jacobian(pf, data, ts::Int, ::Nothing) =
+    _sensitivity_residual_jacobian(pf, data, ts)
 
 function _state_residual_jacobian(pf, data, ts::Int, entry::PolarNRCache)
     entry.residual(data, _sensitivity_x0(entry.residual, data, ts), ts)
@@ -226,11 +209,7 @@ end
 """Factor of `Jv`, the Jacobian at the solved state with other control rows than the last Newton
 factor. The Newton cache of a polar KLU solve refactors in place. Throw `SingularException` when
 the factor is singular."""
-function _state_factor!(::ACPowerFlowResidual, Jv, data, ts::Int)
-    return _state_factor!(data.polar_nr_cache[], Jv, data, ts)
-end
-
-_state_factor!(residual, Jv, data, ts::Int) = _local_state_factor!(Jv, data, ts)
+_state_factor!(Jv, data, ts::Int) = _state_factor!(data.polar_nr_cache[], Jv, data, ts)
 
 _state_factor!(::Union{Nothing, PolarNRCache}, Jv, data, ts::Int) =
     _local_state_factor!(Jv, data, ts)
@@ -286,8 +265,8 @@ function _rows_with_wrong_gain_sign(pf, data, ts::Int)::Vector{Int}
     m = length(rows)
     X = Matrix{Float64}(undef, m, m)
     d = try
-        residual, J = _state_residual_jacobian(pf, data, ts)
-        cache = _state_factor!(residual, J.Jv, data, ts)
+        residual, J = _state_residual_jacobian(pf, data, ts, data.polar_nr_cache[])
+        cache = _state_factor!(J.Jv, data, ts)
         _adjoint_rows!(
             X, residual, data, set, rows, cache, _selected_cache(data, cache), ts)
     catch e
@@ -309,6 +288,8 @@ function _newton_or_continuation!(pf, data, ts::Int, pre::ControlStateSnapshot; 
            _control_epsilon_continuation!(pf, data, ts, pre; kwargs...)
 end
 
+_without_x0(kwargs) = Base.structdiff(NamedTuple(kwargs), NamedTuple{(:x0,)})
+
 """Solve, and solve again while a waiting unit of a shared bus must act. Return `false` when a
 solve fails."""
 function _solve_shared_buses!(
@@ -317,11 +298,11 @@ function _solve_shared_buses!(
     set = data.inner_control
     # A row that an earlier Q-limit round clamped has its gain already.
     freed = Bool[_is_clamped(set, k, ts) for k in eachindex(set.rows)]
-    progress = SharedBusProgress(zeros(Int, length(set.shared_buses)), freed)
+    moves = zeros(Int, length(set.shared_buses))
     # Only the first solve starts from the caller's `x0`.
-    chained = Base.structdiff(NamedTuple(kwargs), NamedTuple{(:x0,)})
+    chained = _without_x0(kwargs)
     ok = _newton_or_continuation!(pf, data, ts, pre; kwargs...)
-    while ok && _update_waiting!(set, data, progress, ts)
+    while ok && _update_waiting!(set, data, moves, freed, ts)
         _hold_at_solution!(set, data, ts)
         ok = _newton_or_continuation!(pf, data, ts, pre; chained...)
     end
@@ -336,7 +317,7 @@ function _settle_gain_signs!(pf, data, ts::Int; kwargs...)::Bool
         return true
     end
     set = data.inner_control
-    chained = Base.structdiff(NamedTuple(kwargs), NamedTuple{(:x0,)})
+    chained = _without_x0(kwargs)
     for retry in 0:CONTROL_GAIN_SIGN_RETRIES
         wrong = _rows_with_wrong_gain_sign(pf, data, ts)
         if isempty(wrong)

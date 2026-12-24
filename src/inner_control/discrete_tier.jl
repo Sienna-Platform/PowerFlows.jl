@@ -151,12 +151,6 @@ function _restore_tier!(data, ts::Int, st::TierState)
     return
 end
 
-# Every pinned solve goes through the generator-limit path, like the engine solve: a pin moves
-# generator Q, and a bus that flipped to PQ must be able to return to PV.
-function _tier_solve!(pf, data, ts::Int; kwargs...)::Bool
-    return _solve_with_q_limits!(pf, data, ts; kwargs...)
-end
-
 """Fill `G[i, j] = dy_i/du_j` for the rows of `G` from one factor of `Jv`. Return `false` when
 the factor is singular."""
 function _discrete_sensitivities!(
@@ -174,7 +168,7 @@ function _discrete_sensitivities!(
     m = length(rows)
     X = Matrix{Float64}(undef, m, m)
     d = try
-        c = _state_factor!(residual, Jv, data, ts)
+        c = _state_factor!(Jv, data, ts)
         _adjoint_rows!(
             X, residual, data, set, rows, c, _selected_cache(data, c), ts; full = true)
     catch e
@@ -307,7 +301,7 @@ function _failure_trials!(
             end
             _pin_row!(set, k, level, ts)
         end
-        if _tier_solve!(pf, data, ts; kwargs...)
+        if _solve_with_q_limits!(pf, data, ts; kwargs...)
             return true
         end
     end
@@ -412,7 +406,7 @@ function _correct_pins!(
         if !moved
             break
         end
-        if !_tier_solve!(pf, data, ts; kwargs...)
+        if !_solve_with_q_limits!(pf, data, ts; kwargs...)
             _restore_tier!(data, ts, good)
             return false
         end
@@ -459,7 +453,7 @@ function _settle_tier!(
     if before == Float64[set.pin_level[k, ts] for k in rows]
         return
     end
-    if !_tier_solve!(pf, data, ts; kwargs...) ||
+    if !_solve_with_q_limits!(pf, data, ts; kwargs...) ||
        sum(k -> _pin_violation(data, set, k, ts), scored; init = 0.0) > good_score
         _restore_tier!(data, ts, good)
     end
@@ -518,9 +512,11 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
         gains .= view(G, LinearAlgebra.diagind(G))
         _first_pin!(set, G, rows, data, ts)
     end
+    # Every pinned solve goes through the generator-limit path, like the engine solve: a pin moves
+    # generator Q, and a bus that flipped to PQ must be able to return to PV.
     first_levels = Float64[set.pin_level[k, ts] for k in rows]
     start = _save_tier(data, ts)
-    if !_tier_solve!(pf, data, ts; kwargs...) &&
+    if !_solve_with_q_limits!(pf, data, ts; kwargs...) &&
        !_failure_trials!(
         pf, data, rows, members, p, first_levels, start, pre, ts; kwargs...,
     )
