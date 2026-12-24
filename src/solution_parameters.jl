@@ -145,7 +145,7 @@ on every Q-limit retry, so a per-call override takes effect.
   only when it lowers the residual. Without the stored factor, the stage factors the ABA.
 - `device_control::DeviceControlMode`: how the solve treats controllable devices.
   [`LockedControl`](@ref) (the default) holds them at their data settings,
-  [`ContinuousControl`](@ref) treats all of them as continuous, and
+  [`ContinuousControl`](@ref) treats each one that regulates as continuous, and
   [`DiscreteControl`](@ref) solves continuously, then runs a discrete stage.
 - `band_target::BandTarget`: target of a device whose regulated value starts out of its
   deadband. [`BandEdge`](@ref) (the default) regulates to the nearest band edge.

@@ -4,7 +4,7 @@ abstract type DeviceControlMode end
 "Devices stay at their data settings."
 struct LockedControl <: DeviceControlMode end
 
-"All devices are continuous. No discrete stage runs."
+"Each device that regulates is continuous. No discrete stage runs."
 struct ContinuousControl <: DeviceControlMode end
 
 "A continuous solve runs first, then a discrete stage."

@@ -72,6 +72,11 @@ function _pin_members!(set::InnerControlSet, data, members::Vector{Int}, ts::Int
     for k in members
         d = _row_device(cd, set.offsets, k)
         u = set.u[k, ts]
+        if abs(u - set.u0[k, ts]) < _param_tol(d)
+            # As in `_first_pin!`: a device that barely moved keeps its data setting.
+            _pin_row!(set, k, set.u0[k, ts], ts)
+            continue
+        end
         lo, hi = _bracketing_levels(d, u)
         level = hi
         if abs(u - lo) <= abs(u - hi)
