@@ -415,6 +415,29 @@ function add_switched_admittance!(data::PowerFlowData, sa::PSY.SwitchedAdmittanc
     return
 end
 
+_check_shunt_range(::Nothing, ::PSY.SwitchedAdmittance, ::AbstractVector{Float64}) = nothing
+
+# A held controller keeps the seeded value, so a seed outside the range stays outside it.
+function _check_shunt_range(
+    set::ControlledDeviceSet,
+    sa::PSY.SwitchedAdmittance,
+    b::AbstractVector{Float64},
+)
+    name = PSY.get_name(sa)
+    for d in set.shunts
+        d.name == name || continue
+        t = findfirst(
+            x -> !(d.b_min - BOUNDS_TOLERANCE <= x <= d.b_max + BOUNDS_TOLERANCE), b)
+        isnothing(t) || throw(
+            ArgumentError(
+                "The susceptance $(b[t]) p.u. of SwitchedAdmittance \"$name\" at time step $t is \
+                outside its range [$(d.b_min), $(d.b_max)].",
+            ),
+        )
+    end
+    return
+end
+
 _seed_shunt_controller!(::Nothing, ::PSY.SwitchedAdmittance, ::AbstractVector{Float64}) =
     nothing
 
@@ -456,7 +479,9 @@ nearest realizable susceptance. The controller does not start from the susceptan
 `System`.
 
 The function throws `DimensionMismatch` when the length of `b` is not the number of time steps of
-`data`. The bus rule of [`add_active_power!`](@ref) applies. The function adds to the arrays.
+`data`. When the data holds a shunt controller for `sa`, the function throws `ArgumentError` for a
+`b[t]` outside the susceptance range of `sa`. The bus rule of [`add_active_power!`](@ref) applies.
+The function adds to the arrays.
 Call `clear_injection_data!` before the first call.
 """
 function add_switched_admittance!(
@@ -465,6 +490,7 @@ function add_switched_admittance!(
     b::AbstractVector{Float64},
 )
     _check_net_injection_length(data, b, "b")
+    _check_shunt_range(get_controlled_devices(data), sa, b)
     _with_bus_ix(data, sa) do bus_ix
         (p, _) = _switched_admittance_withdrawal(sa)
         @views _switched_admittance_active_withdrawals(data)[bus_ix, :] .+= p

@@ -762,7 +762,7 @@ end
         for l in PF._grid(only(data.controlled_devices.shunts))
             PF._pin_row!(set, k, l, 1)
             @test with_logger(NullLogger()) do
-                PF._solve_with_q_limits!(pf, data, 1)
+                PF._tier_solve!(pf, data, 1)
             end
             solved[l] = PF._pin_violation(data, set, k, 1)
             PF._restore_tier!(data, 1, saved)
