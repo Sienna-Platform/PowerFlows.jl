@@ -237,18 +237,8 @@ function _create_jacobian_matrix_structure_control_rect(data, residual)
     return rows, cols
 end
 
-function _in_y_pattern(Y::SparseMatrixCSC, i::Int, j::Int)::Bool
-    if i == j
-        return true
-    end
-    rv = SparseArrays.rowvals(Y)
-    for k in SparseArrays.nzrange(Y, j)
-        if rv[k] == i
-            return true
-        end
-    end
-    return false
-end
+_in_y_pattern(Y::SparseMatrixCSC, i::Int, j::Int) =
+    i == j || i in view(SparseArrays.rowvals(Y), SparseArrays.nzrange(Y, j))
 
 """`(nz, own)` of the control triplets. `nz[i]` is the `nonzeros(Jv)` index of entry `i`. An entry
 is owned when the Y-bus sweep never writes it: a tail row or column, or a bus entry outside the

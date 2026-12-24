@@ -1,0 +1,264 @@
+const _CHECK_FORMULATIONS = (ACPolarPowerFlow, ACRectangularPowerFlow, ACMixedPowerFlow)
+
+function _add_band_shunt!(sys, bus_number::Int, name::String, band; b_max::Float64 = 1.0)
+    add_component!(
+        sys,
+        SwitchedAdmittance(;
+            name = name,
+            available = true,
+            bus = get_bus(sys, bus_number),
+            number_engaged = [0],
+            number_of_steps = [1],
+            Y_increase = [b_max * im],
+            voltage_limits = (min = band[1], max = band[2]),
+            control_mode = PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE,
+        ),
+    )
+    return
+end
+
+# REF(1) feeds PQ bus 2 through a weak line. `q_load` pulls bus 2 below every band used here.
+function _shared_bus_system(q_load::Float64)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.2, 0.0)
+    _add_mp_load!(sys, b2, 0.5, q_load)
+    return sys
+end
+
+_continuous_pf(F; kwargs...) =
+    F{NewtonRaphsonACPowerFlow}(; device_control = PF.ContinuousControl(), kwargs...)
+
+# Solve with the shunts `(name, band, b_max)` on bus 2. Return the data, |V| at bus 2 and the
+# susceptance of each shunt by name.
+function _solve_shared_bus(F, q_load::Float64, shunts)
+    sys = _shared_bus_system(q_load)
+    for (name, band, b_max) in shunts
+        _add_band_shunt!(sys, 2, name, band; b_max = b_max)
+    end
+    data = PowerFlowData(_continuous_pf(F), sys)
+    @test solve_power_flow!(data)
+    @test isempty(controls_outside_limits(data, 1))
+    u = Dict(d.name => d.current for d in data.controlled_devices.shunts)
+    return data, data.bus_magnitude[PF.get_bus_lookup(data)[2], 1], u
+end
+
+@testset "shared bus: one device leads and the other stays at its start value" begin
+    # (bands of a and b, the device that must act, the band edge that it reaches)
+    cases = (
+        ("nested", (0.98, 1.02), (0.97, 1.03), "a", 0.98),
+        ("one common edge", (0.98, 1.0), (0.98, 1.05), "a", 0.98),
+        ("partial overlap", (0.95, 1.0), (0.98, 1.05), "b", 0.98),
+    )
+    for F in _CHECK_FORMULATIONS, (label, band_a, band_b, leader, edge) in cases
+        @testset "$label $(nameof(F))" begin
+            data, v, u = _solve_shared_bus(F, 0.6, (("a", band_a, 1.0), ("b", band_b, 1.0)))
+            bands = Dict("a" => band_a, "b" => band_b)
+            _, v_alone, u_alone =
+                _solve_shared_bus(F, 0.6, ((leader, bands[leader], 1.0),))
+            other = only(setdiff(("a", "b"), (leader,)))
+            @test v ≈ edge atol = 1e-6
+            @test v ≈ v_alone atol = 1e-8
+            @test u[leader] ≈ u_alone[leader] atol = 1e-6
+            @test abs(u[other]) <= 1e-10
+            @test iszero(data.inner_control.epsilon_continuations[1])
+        end
+    end
+end
+
+@testset "shared bus: the second device helps when the first is at its rail" begin
+    for F in _CHECK_FORMULATIONS
+        data, v, u = _solve_shared_bus(
+            F, 0.6, (("a", (0.98, 1.02), 0.1), ("b", (0.97, 1.03), 1.0)))
+        @test u["a"] ≈ 0.1 atol = 1e-6
+        @test v ≈ 0.97 atol = 1e-6
+        @test 0.0 < u["b"] < 1.0
+        @test iszero(data.inner_control.epsilon_continuations[1])
+    end
+end
+
+# Two shunts share the lower band edge, and one shunt cannot reach it. Before the clamp, trust
+# region failed on this case and a free pair met the edge with any split of the two shunts.
+@testset "shared bus: a device at its rail is clamped there" begin
+    for F in _CHECK_FORMULATIONS, S in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow)
+        sys = _shared_bus_system(1.2)
+        _add_band_shunt!(sys, 2, "a", (0.98, 1.0))
+        _add_band_shunt!(sys, 2, "b", (0.98, 1.05))
+        data = PowerFlowData(F{S}(; device_control = PF.ContinuousControl()), sys)
+        @test solve_power_flow!(data)
+        @test data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] ≈ 0.98 atol = 1e-6
+        u = Dict(d.name => d.current for d in data.controlled_devices.shunts)
+        @test u["a"] ≈ 1.0 atol = 1e-9
+        @test 0.0 < u["b"] < 1.0
+        set = data.inner_control
+        clamped = only(k for k in eachindex(set.rows) if PF._is_clamped(set, k, 1))
+        set.κ[clamped, 1] = -set.κ[clamped, 1]
+        @test clamped in PF._rows_with_wrong_gain_sign(PF.get_pf(data), data, 1)
+    end
+end
+
+# Bands [0.95, 1.0] and [0.98, 1.05]: "a" leads and cannot reach 0.95 alone. When "b" then brings
+# the bus to 0.98, "a" is inside its band and must go back to its start value.
+@testset "shared bus: a clamped device in its band goes back to its start value" begin
+    for F in _CHECK_FORMULATIONS
+        _, v, u = _solve_shared_bus(
+            F, 0.6, (("a", (0.95, 1.0), 0.1), ("b", (0.98, 1.05), 1.0)))
+        @test v ≈ 0.98 atol = 1e-6
+        @test abs(u["a"]) <= 1e-10
+        @test 0.0 < u["b"] < 1.0
+    end
+end
+
+@testset "shared bus: a FACTS device leads a shunt" begin
+    for F in _CHECK_FORMULATIONS
+        sys = _shared_bus_system(0.6)
+        _add_band_shunt!(sys, 2, "b", (0.97, 1.03))
+        _add_facts_shunt!(sys, 2; voltage_setpoint = 1.0)
+        data = PowerFlowData(_continuous_pf(F), sys)
+        @test solve_power_flow!(data)
+        @test data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] ≈ 1.0 atol = 1e-6
+        @test abs(only(data.controlled_devices.shunts).current) <= 1e-10
+        @test only(data.controlled_devices.facts).current > 0.1
+        @test iszero(data.inner_control.epsilon_continuations[1])
+    end
+end
+
+@testset "shared bus: a tap and a shunt with different bands" begin
+    for F in _CHECK_FORMULATIONS
+        sys = _make_multiperiod_tap_system()
+        _add_band_shunt!(sys, 2, "b", (0.97, 1.03))
+        data = PowerFlowData(_continuous_pf(F), sys)
+        @test solve_power_flow!(data)
+        @test data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] ≈ 1.0 atol = 1e-6
+        @test abs(only(data.controlled_devices.shunts).current) <= 1e-10
+        @test iszero(data.inner_control.epsilon_continuations[1])
+    end
+end
+
+# The plan of the pivot order for the next steps is built with the waiting rows held.
+@testset "shared bus: later time steps give the same solution as a single step" begin
+    for F in _CHECK_FORMULATIONS
+        sys = _shared_bus_system(0.6)
+        _add_band_shunt!(sys, 2, "a", (0.98, 1.0); b_max = 0.1)
+        _add_band_shunt!(sys, 2, "b", (0.98, 1.05))
+        params = SolutionParameters(; linear_solver = "KLU")
+        one = PowerFlowData(_continuous_pf(F; solution_parameters = params), sys)
+        @test solve_power_flow!(one)
+        data = PowerFlowData(
+            _continuous_pf(F; time_steps = 4, solution_parameters = params), sys)
+        _replicate_col1_to_all_steps!(data, 4)
+        @test solve_power_flow!(data)
+        @test iszero(sum(data.inner_control.epsilon_continuations))
+        for t in 1:4
+            @test data.bus_magnitude[:, t] ≈ one.bus_magnitude[:, 1] atol = 1e-8
+            @test data.inner_control.u[:, t] ≈ one.inner_control.u[:, 1] atol = 1e-6
+        end
+    end
+end
+
+@testset "shared bus: bands without a common value end at one of the bands" begin
+    _, v, u = _solve_shared_bus(
+        ACPolarPowerFlow, 0.6, (("a", (0.93, 0.96), 1.0), ("b", (0.99, 1.02), 1.0)))
+    @test v ≈ 0.99 atol = 1e-6
+    @test abs(u["a"]) <= 1e-10
+end
+
+@testset "gain sign check finds a gain with the wrong sign" begin
+    for F in _CHECK_FORMULATIONS
+        data, _, _ = _solve_shared_bus(F, 0.6, (("a", (0.98, 1.02), 1.0),))
+        pf = PF.get_pf(data)
+        set = data.inner_control
+        hold = copy(set.hold)
+        dr = copy(set.dr)
+        @test isempty(PF._rows_with_wrong_gain_sign(pf, data, 1))
+        set.κ[1, 1] = -set.κ[1, 1]
+        @test PF._rows_with_wrong_gain_sign(pf, data, 1) == [1]
+        @test set.hold == hold
+        @test !set.release_pending[1]
+        @test set.dr == dr
+    end
+end
+
+# Without the check, trust region ends here at 1.49 and 1.52 pu with both shunts at their upper
+# rail, because the gain at the release was negative. The band is [0.964, 0.985].
+@testset "a wrong gain sign does not give a solution on the wrong rail" begin
+    band = (0.9642332887430107, 0.9854215437901154)
+    sys = deepcopy(PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys"))
+    for b in (4, 5)
+        _add_band_shunt!(sys, b, "cap$b", band; b_max = 2.6260630148281336)
+    end
+    for (F, S) in (
+        (ACPolarPowerFlow, TrustRegionACPowerFlow),
+        (ACMixedPowerFlow, NewtonRaphsonACPowerFlow),
+    )
+        pf = F{S}(;
+            device_control = PF.ContinuousControl(),
+            check_reactive_power_limits = true, correct_bustypes = true,
+            solution_parameters = SolutionParameters(; linear_solver = "KLU"))
+        data = PowerFlowData(pf, sys)
+        data.bus_active_power_withdrawals .*= 2.354590086385108
+        data.bus_reactive_power_withdrawals .*= 2.354590086385108
+        @test solve_power_flow!(data)
+        for d in data.controlled_devices.shunts
+            @test band[1] - 1e-6 <= data.bus_magnitude[d.bus_ix, 1] <= band[2] + 1e-6
+        end
+    end
+end
+
+# The gain refresh held a group at its start value. The solve then left the solution at each
+# refresh and did not converge.
+@testset "two shunts with one band solve like one shunt of their total size" begin
+    band = (0.97, 0.98)
+    for F in _CHECK_FORMULATIONS, q_load in (0.4, 0.7, 1.0)
+        one, v_one, u_one = _solve_shared_bus(F, q_load, (("a", band, 1.0),))
+        two, v_two, u_two =
+            _solve_shared_bus(F, q_load, (("a", band, 0.5), ("b", band, 0.5)))
+        @test length(two.inner_control.groups) == 1
+        @test v_two ≈ v_one atol = 1e-8
+        @test u_two["a"] + u_two["b"] ≈ u_one["a"] atol = 1e-6
+        @test u_two["a"] ≈ u_two["b"] atol = 1e-8
+        @test iszero(two.inner_control.epsilon_continuations[1])
+        @test two.iterations[1] <= one.iterations[1] + 2
+    end
+end
+
+# The FACTS limit is a current, so its susceptance limit moves with the voltage. The shunt starts to
+# help after the FACTS device is at that limit, and both stay inside their limits.
+@testset "shared bus: no setting ends outside its limits" begin
+    for F in _CHECK_FORMULATIONS, svc_mva in (5.0, 20.0), q_load in (0.3, 0.6, 1.2, -0.3)
+        sys = _shared_bus_system(q_load)
+        _add_band_shunt!(sys, 2, "b", (0.97, 1.03))
+        _add_facts_shunt!(sys, 2; voltage_setpoint = 1.0, max_shunt_current = svc_mva)
+        data = PowerFlowData(_continuous_pf(F), sys)
+        @test solve_power_flow!(data)
+        @test isempty(controls_outside_limits(data, 1))
+    end
+end
+
+# One device more or less than a full block must not change a gain.
+@testset "the gains do not depend on the block of right-hand sides" begin
+    sys = deepcopy(PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys"))
+    for b in (4, 5, 7, 9, 10, 14)
+        _add_band_shunt!(sys, b, "cap$b", (1.03, 1.05))
+    end
+    for F in _CHECK_FORMULATIONS
+        pf = _continuous_pf(F)
+        data = PowerFlowData(pf, sys)
+        @test solve_power_flow!(data)
+        set = data.inner_control
+        residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
+        cache = PF._local_state_factor!(J.Jv, data, 1)
+        gain(rows) = begin
+            X = zeros(length(rows), length(rows))
+            PF._forward_rows!(X, residual, data, set, rows, cache, 1)
+            return diag(X)
+        end
+        one_by_one = [only(gain([k])) for k in eachindex(set.rows)]
+        @test all(!iszero, one_by_one)
+        for m in (PF.KLU_RHS_PER_PASS - 1):length(set.rows)
+            @test gain(collect(1:m)) ≈ one_by_one[1:m] rtol = 1e-12
+        end
+    end
+end

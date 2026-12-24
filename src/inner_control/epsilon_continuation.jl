@@ -88,6 +88,11 @@ function _reset_control_start!(data, ts::Int, pre::ControlStateSnapshot)
     end
     set.u[:, ts] .= view(set.u_fix, :, ts)
     set.ξ[:, ts] .= 0.5
+    for g in eachindex(set.groups)
+        if !set.group_pinned[g, ts]
+            set.ξ_fix[g, ts] = 0.5
+        end
+    end
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
     set.f_prev[ts] = Inf

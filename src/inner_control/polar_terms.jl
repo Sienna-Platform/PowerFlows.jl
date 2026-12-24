@@ -739,18 +739,17 @@ function _write_control_tail!(set::InnerControlSet, x::AbstractVector{Float64}, 
     return
 end
 
-_is_pinned_bus(bt::PSY.ACBusTypes.Value) =
-    bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF
-
 """`true` when the PV-bus rule holds the row at `u0`. At a PV or REF regulated bus `|V|` is
 pinned. At a PV or REF terminal bus the Q row solves for the generator Q, so the actuator has
 no effect on the voltage. A flow row (`regulated_ix == 0`) and a branch row (`terminal_ix == 0`)
 fail the matching test."""
 function _hold_device_row(data, row::ControlRow, ts::Int)::Bool
     regulated =
-        !iszero(row.regulated_ix) && _is_pinned_bus(data.bus_type[row.regulated_ix, ts])
+        !iszero(row.regulated_ix) &&
+        _reactive_power_is_state(data.bus_type[row.regulated_ix, ts])
     terminal =
-        !iszero(row.terminal_ix) && _is_pinned_bus(data.bus_type[row.terminal_ix, ts])
+        !iszero(row.terminal_ix) &&
+        _reactive_power_is_state(data.bus_type[row.terminal_ix, ts])
     return regulated || terminal
 end
 
@@ -893,8 +892,9 @@ function _row_coefficients(
     return sparse(I, J, V, n, length(rows))
 end
 
-"""Fill `X[j, i] = c_iᵀ z_j` with `z_j = A⁻¹ e_{t_j}`, one forward solve per row. With `full = false`
-fill only the diagonal, which is all the κ computation reads. The discrete tier uses `full = true`."""
+"""Fill `X[j, i] = c_iᵀ z_j` with `z_j = A⁻¹ e_{t_j}`, one forward solve per row,
+`KLU_RHS_PER_PASS` rows at a time. With `full = false` fill only the diagonal, which is all the κ
+computation reads. The discrete tier uses `full = true`."""
 function _forward_rows!(
     X::Matrix{Float64},
     residual,
@@ -906,18 +906,25 @@ function _forward_rows!(
     full::Bool = false,
 )::Vector{Float64}
     d = _row_direct_terms(residual, data, set, rows, ts)
-    z = zeros(length(residual.Rv))
-    for (j, kj) in enumerate(rows)
-        fill!(z, 0.0)
-        z[set.tail_offset + set.tail_slot[kj]] = 1.0
-        solve!(cache, z)
-        _count!(data, SENSITIVITY_SOLVES, ts)
-        if full
-            for (i, ki) in enumerate(rows)
-                X[j, i] = _row_dydu(residual, data, set, ki, z, ts) - d[i]
+    buffer =
+        Matrix{Float64}(undef, length(residual.Rv), min(length(rows), KLU_RHS_PER_PASS))
+    for block in Iterators.partition(eachindex(rows), KLU_RHS_PER_PASS)
+        Z = view(buffer, :, eachindex(block))
+        fill!(Z, 0.0)
+        for (c, j) in enumerate(block)
+            Z[set.tail_offset + set.tail_slot[rows[j]], c] = 1.0
+        end
+        solve!(cache, Z)
+        for (c, j) in enumerate(block)
+            _count!(data, SENSITIVITY_SOLVES, ts)
+            z = view(Z, :, c)
+            columns = j:j
+            if full
+                columns = 1:length(rows)
             end
-        else
-            X[j, j] = _row_dydu(residual, data, set, kj, z, ts) - d[j]
+            for i in columns
+                X[j, i] = _row_dydu(residual, data, set, rows[i], z, ts) - d[i]
+            end
         end
     end
     return d
@@ -1078,10 +1085,8 @@ end
 still held. Return `false` when the Jacobian is singular."""
 function _fresh_control_kappa!(pf, data, ts::Int; kwargs...)::Bool
     residual, J = _sensitivity_residual_jacobian(pf, data, ts)
-    cache = _fresh_klu_symbolic(J.Jv)
-    _count!(data, SENSITIVITY_REFACTORS, ts)
-    try
-        numeric_refactor!(cache, J.Jv)
+    cache = try
+        _local_state_factor!(J.Jv, data, ts)
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
         set = data.inner_control
@@ -1155,6 +1160,17 @@ function _try_release_rows!(
     return released
 end
 
+# Fix each unpinned group at its present coordinator. A group fixed at 0.5 would send its members
+# back to `u0`, far from the solution, and each release from there asks for another refresh.
+function _fix_groups_at_state!(set::InnerControlSet, ts::Int)
+    for g in eachindex(set.groups)
+        if !set.group_pinned[g, ts]
+            set.ξ_fix[g, ts] = set.ξ[g, ts]
+        end
+    end
+    return
+end
+
 # The first gain comes from a far state and can have the wrong sign. Hold every row at its
 # present value, so that the next accepted step computes the gain again on a factor with held
 # rows. A row without authority gets another check.
@@ -1175,6 +1191,7 @@ function _try_refresh_kappa!(
             set.u_fix[k, ts] = set.u[k, ts]
         end
     end
+    _fix_groups_at_state!(set, ts)
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
     return true
@@ -1219,6 +1236,7 @@ function _save_inner_control_start!(data, ts::Int)
     set.refresh_start[ts] = set.kappa_refresh[ts]
     set.hold_start[:, ts] .= view(set.hold, :, ts)
     set.u_fix_start[:, ts] .= view(set.u_fix, :, ts)
+    set.ξ_fix_start[:, ts] .= view(set.ξ_fix, :, ts)
     return
 end
 
@@ -1232,6 +1250,11 @@ function _rearm_inner_control!(data, ts::Int)
     for k in eachindex(set.rows)
         if !set.pinned[k, ts]
             set.u_fix[k, ts] = set.u_fix_start[k, ts]
+        end
+    end
+    for g in eachindex(set.groups)
+        if !set.group_pinned[g, ts]
+            set.ξ_fix[g, ts] = set.ξ_fix_start[g, ts]
         end
     end
     set.release_pending[ts] = set.release_start[ts]
@@ -1314,7 +1337,9 @@ function _classify_facts_saturation!(
 end
 
 """Pin the band of row `k` to the generator setpoint when the Q-limit loop flipped its regulated
-bus. The generator keeps `|V|` there and the shunt backs off."""
+bus. This applies to each row that regulates the bus: a shunt at the bus, a remote shunt, a FACTS
+device or a voltage tap. The generator setpoint has priority over the band of the device, so the
+device moves to bring the generator back inside its limits."""
 function _pin_band!(set::InnerControlSet, data, k::Int, ts::Int)
     ix = set.rows[k].regulated_ix
     pinned = !iszero(ix) && data.q_limit_flipped[ix, ts]
@@ -1403,12 +1428,16 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     set = data.inner_control
     cd = data.controlled_devices
     _refresh_u0!(set, cd, ts)
-    carry = !iszero(data.q_limit_rounds[ts])
+    carry = !iszero(data.q_limit_rounds[ts]) || set.resume[ts]
+    set.resume[ts] = false
+    if !carry
+        _start_waiting!(set, ts)
+    end
     _hold_rows_at_start!(get_device_control(pf), set, data, cd, ts, carry)
     set.ξ[:, ts] .= 0.5
     for g in eachindex(set.groups)
         if !set.group_pinned[g, ts]
-            IS.@assert_op set.ξ_fix[g, ts] == 0.5
+            set.ξ_fix[g, ts] = 0.5
         end
         _refresh_group_pin!(set, g, ts)
         set.ξ[g, ts] = set.ξ_fix[g, ts]
@@ -1420,16 +1449,13 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     set.ε[ts] = 0.0
     pre = _snapshot_state(data, ts)
     # The κ refresh rewrites `u_fix` in the Newton loop. The continuation starts from the
-    # rewritten holds. A failed continuation restores `hold_start`.
+    # rewritten holds. A failed solve restores `hold_start`.
     hold_start = set.u_fix[:, ts]
-    ok = _newton_with_release!(pf, data, ts; kwargs...)
+    ok = _solve_shared_buses!(pf, data, ts, pre; kwargs...)
     if !ok
-        ok = _control_epsilon_continuation!(pf, data, ts, pre; kwargs...)
-        if !ok
-            # A κ refresh in the continuation rewrote `u_fix` with mid-iterate values.
-            set.u_fix[:, ts] .= hold_start
-            set.u[:, ts] .= hold_start
-        end
+        # A κ refresh in the continuation rewrote `u_fix` with mid-iterate values.
+        set.u_fix[:, ts] .= hold_start
+        set.u[:, ts] .= hold_start
     end
     _write_device_actuators!(cd, get_device_control(pf), data, ts)
     return ok

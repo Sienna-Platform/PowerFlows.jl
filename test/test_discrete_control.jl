@@ -1758,8 +1758,11 @@ end
               q_max + PF.BOUNDS_TOLERANCE
         @test 0.95 <= data.bus_magnitude[ix, 1] <= 1.10
     end
-    cap6 = only(d for d in data.controlled_devices.shunts if d.name == "cap6")
-    @test iszero(cap6.current)
+    # Largest level of the 0.3 grid that keeps each generator inside its Q limits.
+    expected = Dict("cap2" => 0.6, "cap3" => 0.0, "cap6" => 0.0)
+    for d in data.controlled_devices.shunts
+        @test d.current ≈ expected[d.name] atol = 1e-9
+    end
 end
 
 @testset "a one-block shunt moves for a continuous step below half its block" begin

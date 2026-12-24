@@ -163,7 +163,7 @@ end
             end
         end
         @test G ≈ G_ref rtol = 1e-8
-        c = PF._tier_factor!(residual, J.Jv, data, 1)
+        c = PF._state_factor!(J.Jv, data, 1)
         @test PNM.KLUWrapper.lean_active(c)
         if PNM.KLUWrapper.lean_active(c)
             X_s = zeros(m, m)
@@ -333,14 +333,13 @@ end
         r = set.rows[k]
         function _level(cur, s, lo_frac, hi_frac)
             PF._pin_row!(set, k, cur, 1)
-            set.κ[k, 1] = 1.0
             y = PF._row_y(data, set, k, cur, 1)
             set.rows[k] = PF.ControlRow(
                 r.device_index, r.terminal_ix, r.regulated_ix,
                 y + min(lo_frac * s, hi_frac * s), y + max(lo_frac * s, hi_frac * s),
                 r.u_lo, r.u_hi,
             )
-            return PF._corrected_level(set, d, k, data, 1)
+            return PF._corrected_level(set, d, k, data, 1.0, 1)
         end
         # The target is within half a level of `cur`; the next level is in band.
         @test _level(grid[2], grid[3] - grid[2], 0.3, 1.5) == grid[3]
@@ -423,7 +422,7 @@ end
         residual, J = PF._sensitivity_residual_jacobian(_klu_pf(), data, 1)
         entry = data.polar_nr_cache[]
         PF._pause_lean!(entry.linSolveCache)
-        c = PF._tier_factor!(residual, J.Jv, data, 1)
+        c = PF._state_factor!(J.Jv, data, 1)
         @test PNM.KLUWrapper.lean_active(c)
     end
 end
@@ -542,44 +541,36 @@ end
         @test_logs (:warn, Regex(name)) PF._warn_unreached_bands(data, members, 1)
     end
 
-    @testset "_failure_trials! retries a group of only discrete shunts" begin
-        sys = _make_ieee14_scaled_load_system(1.4)
-        # Levels are 0 and 10 p.u.: the 10 p.u. level has no power flow solution.
-        for name in ("shunt_13_a", "shunt_13_b")
-            _add_switched_shunt!(
-                sys, 13; deadband = 0.0, n_steps = 1, mvar_per_step = 1000.0, name = name,
-            )
+    @testset "one of two discrete shunts at a bus regulates" begin
+        for (step_a, step_b, free, held) in (
+            (5.0, 10.0, "shunt_b", "shunt_a"),
+            (10.0, 5.0, "shunt_a", "shunt_b"),
+            (5.0, 5.0, "shunt_a", "shunt_b"),
+        )
+            sys = _make_ieee14_scaled_load_system(1.4)
+            for (name, step, deadband) in
+                (("shunt_a", step_a, 0.01), ("shunt_b", step_b, 0.02))
+                _add_switched_shunt!(
+                    sys, 13; voltage_setpoint = 1.08, deadband = deadband, n_steps = 6,
+                    mvar_per_step = step,
+                    name = name,
+                )
+            end
+            data =
+                @test_logs (:warn, Regex("$free regulates.*$held", "s")) match_mode = :any begin
+                    PF.PowerFlowData(_tier_pf(), sys)
+                end
+            @test isempty(data.inner_control.groups)
+            @test isempty(data.inner_control.shared_buses)
+            @test with_logger(NullLogger()) do
+                solve_power_flow!(data)
+            end
+            d = Dict(x.name => x for x in data.controlled_devices.shunts)
+            @test d[held].current == d[held].initial
+            @test d[free].current > d[free].initial
+            @test any(l -> isapprox(l, d[free].current; atol = 1e-9), PF._grid(d[free]))
+            @test isempty(controls_outside_limits(data, 1))
         end
-        pf = _tier_pf()
-        data = PF.PowerFlowData(pf, sys)
-        @test with_logger(NullLogger()) do
-            solve_power_flow!(data)
-        end
-        set = data.inner_control
-        set.hold[:, 1] .= PF.ROW_FREE
-        members = PF._discrete_members(set, data, 1)
-        @test length(members) == 2
-        @test isempty(PF._discrete_rows(set, data, 1))
-        k1, k2 = members
-        set.u[k1, 1] = 9.0
-        set.u[k2, 1] = 0.1
-        PF._clear_pins!(data, 1)
-        PF._pin_members!(set, data, members, 1)
-        @test set.group_pinned[1, 1]
-        @test isapprox(set.u_fix[k1, 1], 10.0; atol = 1e-9)
-        pre = PF._save_tier(data, 1)
-        @test !with_logger(NullLogger()) do
-            PF._tier_solve!(pf, data, 1)
-        end
-        PF._restore_tier!(data, 1, pre)
-        ok = with_logger(NullLogger()) do
-            PF._failure_trials!(
-                pf, data, Int[], members, Float64[], Float64[], pre, pre, 1,
-            )
-        end
-        @test ok
-        @test iszero(set.u_fix[k1, 1])
-        @test iszero(set.u_fix[k2, 1])
     end
 
     @testset "_failure_trials! restarts every trial from the saved pin levels" begin
@@ -738,7 +729,7 @@ end
         data.bus_active_power_withdrawals .*= 100.0
         visited = [Dict{Float64, Float64}() for _ in rows]
         ok = with_logger(NullLogger()) do
-            PF._correct_pins!(pf, set, rows, visited, data, 1)
+            PF._correct_pins!(pf, set, rows, [0.1], visited, data, 1)
         end
         @test !ok
         @test set.u_fix[k, 1] == level0

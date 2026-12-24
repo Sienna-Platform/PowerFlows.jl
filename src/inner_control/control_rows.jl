@@ -20,8 +20,8 @@ struct ControlGroup
     tiers::Vector{Int}
 end
 
-"""Hold state of a control row at one time step. `ROW_HELD`: the PV-bus rule or a tap conflict
-holds the row at `u_fix`. `ROW_NO_AUTHORITY`: the gain check holds the row at `u_fix` because
+"""Hold state of a control row at one time step. `ROW_HELD`: the PV-bus rule, a device
+conflict or a waiting unit holds the row at `u_fix`. `ROW_NO_AUTHORITY`: the gain check holds the row at `u_fix` because
 `∂y/∂u` is zero; the κ refresh checks it again."""
 @enum ControlRowHold::Int8 ROW_FREE = 0 ROW_HELD = 1 ROW_NO_AUTHORITY = 2
 
@@ -57,7 +57,8 @@ Fixed at build time:
 - `rows`, `offsets`: the control rows, and the row offset of each device group.
 - `groups`, `row_group`: the groups, and the group of each row (0 for none).
 - `tail_offset`, `tail_slot`: the state and the residual of `row` are at `tail_offset + tail_slot[row]`.
-- `tap_held`: a voltage tap that a tap conflict holds.
+- `conflict_held`: a voltage tap or a discrete shunt that a device conflict holds.
+- `shared_buses`: the units of each bus that more than one unit regulates (see `_find_shared_buses`).
 - `band_midpoint`: true for the `BandMidpoint` target.
 
 Actuator and row evaluation, `[row, ts]`:
@@ -69,7 +70,8 @@ Actuator and row evaluation, `[row, ts]`:
   `[:, row, ts]`.
 
 Fixed rows, `[row, ts]`:
-- `hold`, `hold_start`: the PV-bus rule, a tap conflict, or the gain check.
+- `hold`, `hold_start`: the PV-bus rule, a device conflict, a waiting row, or the gain check.
+- `waiting`: a row that waits for another unit of its bus, at `u0` or at a rail.
 - `pinned`: a pin of the discrete tier. It persists across solves.
 - `u_fix`, `u_fix_start`: the value of a fixed row: `u0`, the value of the last Q-limit round in a
   later round, or the pin level. The κ refresh rewrites it for the free, unpinned rows.
@@ -79,13 +81,16 @@ Fixed rows, `[row, ts]`:
 
 Groups, `[group, ts]`:
 - `ξ`, `ξ_eval`: the group state, and its value at the last residual evaluation.
-- `group_pinned`, `ξ_fix`: a pinned group, and its value (0.5 for an unpinned group).
+- `group_pinned`: a pinned group.
+- `ξ_fix`, `ξ_fix_start`: the value of a fixed group: the pin value, or 0.5 at the start of a solve.
+  The κ refresh rewrites it for the unpinned groups.
 
 Progress of the solve, `[ts]`:
 - `ε`: the smoothing of the rows.
 - `f_prev`: the lowest residual norm of the solve, while the rows wait for release.
 - `release_pending`, `release_start`: true until the engine releases the rows.
 - `kappa_refresh`, `refresh_start`: true from the release until the second `κ` computation.
+- `resume`: the next engine solve starts at the settings of the last one.
 - `epsilon_continuations`: the number of ε-continuation fallbacks of the solve.
 
 The inner constructor leaves every field undefined. `_size_inner_control_set!` assigns each
@@ -98,7 +103,8 @@ mutable struct InnerControlSet
     row_group::Vector{Int}
     tail_slot::Vector{Int}
     tail_offset::Int
-    tap_held::Vector{Bool}
+    conflict_held::Vector{Bool}
+    shared_buses::Vector{Vector{Vector{Int}}}
     band_midpoint::Bool
     # Indexed [row, ts].
     u0::Matrix{Float64}
@@ -111,6 +117,7 @@ mutable struct InnerControlSet
     member_rails::Array{Float64, 3}
     hold::Matrix{ControlRowHold}
     hold_start::Matrix{ControlRowHold}
+    waiting::Matrix{Bool}
     pinned::Matrix{Bool}
     u_fix::Matrix{Float64}
     u_fix_start::Matrix{Float64}
@@ -123,6 +130,7 @@ mutable struct InnerControlSet
     ξ_eval::Matrix{Float64}
     group_pinned::Matrix{Bool}
     ξ_fix::Matrix{Float64}
+    ξ_fix_start::Matrix{Float64}
     # Indexed [ts].
     ε::Vector{Float64}
     f_prev::Vector{Float64}
@@ -130,6 +138,7 @@ mutable struct InnerControlSet
     release_start::Vector{Bool}
     kappa_refresh::Vector{Bool}
     refresh_start::Vector{Bool}
+    resume::Vector{Bool}
     epsilon_continuations::Vector{Int}
 
     # An empty set: the engine is off.
@@ -244,7 +253,7 @@ end
 # tap gives way: it is held when any other row conflicts with it, and among taps only the tap
 # with the first name stays free.
 function _resolve_conflict!(
-    groups, tap_held, offs::GroupOffsets, cd, cluster::Vector{Int},
+    groups, conflict_held, offs::GroupOffsets, cd, cluster::Vector{Int},
 )
     taps = Int[k for k in cluster if k <= offs.flow_taps]
     devs = Int[k for k in cluster if k > offs.shunts]
@@ -256,17 +265,41 @@ function _resolve_conflict!(
         free = taps[argmin([cd.voltage_taps[k].name for k in taps])]
     end
     for k in taps
-        tap_held[k] = k != free
+        conflict_held[k] = k != free
     end
     return
 end
 
+# One discrete shunt per regulated bus. The shunt with the largest range regulates, then the first
+# name. The others keep their data setting. Return the rows of `ks` that stay.
+function _hold_extra_discrete_shunts!(
+    conflict_held::Vector{Bool}, offs::GroupOffsets, cd, ks::Vector{Int}, bus_number::Int,
+)
+    shunts = Int[
+        k for k in ks if
+        offs.shunts < k <= offs.facts && !_is_continuous(cd.shunts[k - offs.shunts])
+    ]
+    if length(shunts) < 2
+        return ks
+    end
+    shunt(k) = cd.shunts[k - offs.shunts]
+    free =
+        shunts[argmin([(shunt(k).b_min - shunt(k).b_max, shunt(k).name) for k in shunts])]
+    held = filter(!=(free), shunts)
+    conflict_held[held] .= true
+    @warn "Bus $bus_number has more than one discrete switched shunt that regulates it. \
+        $(shunt(free).name) regulates; the others keep their data setting: \
+        $(join((shunt(k).name for k in held), ", "))."
+    return setdiff(ks, held)
+end
+
 """Find the groups of co-located rows. Two rows conflict when they regulate the same bus with
-the same band. Flow rows never conflict. Return the groups and `tap_held`."""
+the same band. Two discrete shunts at one regulated bus always conflict, and only one regulates.
+Flow rows never conflict. Return the groups and `conflict_held`."""
 function _find_control_groups(
-    rows::Vector{ControlRow}, offsets::GroupOffsets, cd,
+    rows::Vector{ControlRow}, offsets::GroupOffsets, cd, bus_axis,
 )::Tuple{Vector{ControlGroup}, Vector{Bool}}
-    tap_held = zeros(Bool, length(rows))
+    conflict_held = zeros(Bool, length(rows))
     by_bus = Dict{Int, Vector{Int}}()
     for (k, row) in enumerate(rows)
         if !iszero(row.regulated_ix)
@@ -275,7 +308,8 @@ function _find_control_groups(
     end
     groups = ControlGroup[]
     for b in sort!(collect(keys(by_bus)))
-        ks = by_bus[b]
+        ks = _hold_extra_discrete_shunts!(
+            conflict_held, offsets, cd, by_bus[b], bus_axis[b])
         taken = zeros(Bool, length(ks))
         for i in eachindex(ks)
             if taken[i]
@@ -290,12 +324,12 @@ function _find_control_groups(
                 end
             end
             if length(cluster) >= 2
-                _resolve_conflict!(groups, tap_held, offsets, cd, cluster)
+                _resolve_conflict!(groups, conflict_held, offsets, cd, cluster)
             end
         end
     end
     sort!(groups; by = g -> first(g.members))
-    return groups, tap_held
+    return groups, conflict_held
 end
 
 # `row_group` and `tail_slot`. Number the tail slots in row order: one per row outside a group,
@@ -332,7 +366,7 @@ function _size_inner_control_set!(
     rows::Vector{ControlRow},
     offsets::GroupOffsets,
     groups::Vector{ControlGroup},
-    tap_held::Vector{Bool},
+    conflict_held::Vector{Bool},
     tail_offset::Int,
     n_ts::Int,
     band_midpoint::Bool,
@@ -352,7 +386,8 @@ function _size_inner_control_set!(
     set.row_group = row_group
     set.tail_slot = tail_slot
     set.tail_offset = tail_offset
-    set.tap_held = tap_held
+    set.conflict_held = conflict_held
+    set.shared_buses = _find_shared_buses(set)
     set.band_midpoint = band_midpoint
     # [row, ts]
     set.u0 = zeros(n_rows, n_ts)
@@ -365,6 +400,7 @@ function _size_inner_control_set!(
     set.member_rails = member_rails
     set.hold = fill(ROW_FREE, n_rows, n_ts)
     set.hold_start = fill(ROW_FREE, n_rows, n_ts)
+    set.waiting = zeros(Bool, n_rows, n_ts)
     set.pinned = zeros(Bool, n_rows, n_ts)
     set.u_fix = zeros(n_rows, n_ts)
     set.u_fix_start = zeros(n_rows, n_ts)
@@ -377,6 +413,7 @@ function _size_inner_control_set!(
     set.ξ_eval = fill(0.5, n_groups, n_ts)
     set.group_pinned = zeros(Bool, n_groups, n_ts)
     set.ξ_fix = fill(0.5, n_groups, n_ts)
+    set.ξ_fix_start = fill(0.5, n_groups, n_ts)
     # [ts]
     set.ε = zeros(n_ts)
     set.f_prev = fill(Inf, n_ts)
@@ -384,6 +421,7 @@ function _size_inner_control_set!(
     set.release_start = zeros(Bool, n_ts)
     set.kappa_refresh = zeros(Bool, n_ts)
     set.refresh_start = zeros(Bool, n_ts)
+    set.resume = zeros(Bool, n_ts)
     set.epsilon_continuations = zeros(Int, n_ts)
     return
 end
@@ -400,11 +438,11 @@ function _fill_inner_control_set!(
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.shunts)))
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.facts)))
     offsets = GroupOffsets(cd)
-    groups, tap_held = _find_control_groups(rows, offsets, cd)
+    groups, conflict_held = _find_control_groups(rows, offsets, cd, get_bus_axis(data))
     dcn = get_dc_network(data)
     n_ts = size(data.bus_type, 2)
     _size_inner_control_set!(
-        set, rows, offsets, groups, tap_held, control_tail_offset(data, dcn),
+        set, rows, offsets, groups, conflict_held, control_tail_offset(data, dcn),
         n_ts, band_midpoint,
     )
     for ts in 1:n_ts
@@ -434,9 +472,11 @@ end
 _is_band_midpoint(::BandEdge) = false
 _is_band_midpoint(::BandMidpoint) = true
 
-# A row that the PV-bus rule or a tap conflict holds, from the bus types of column `ts`.
+# A row that the PV-bus rule, a device conflict or another free unit of its bus holds, from the bus
+# types of column `ts`.
 function _structural_hold(data, set::InnerControlSet, k::Int, ts::Int)::ControlRowHold
-    if _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
+    if _hold_device_row(data, set.rows[k], ts) || set.conflict_held[k] ||
+       set.waiting[k, ts]
         return ROW_HELD
     end
     return ROW_FREE
