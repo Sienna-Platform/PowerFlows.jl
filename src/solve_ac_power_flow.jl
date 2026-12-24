@@ -770,6 +770,16 @@ function _solve_with_q_limits!(
     time_step::Int64;
     kwargs...,
 )
+    return _run_q_limit_rounds!(pf, data, time_step; kwargs...) &&
+           _settle_gain_signs!(pf, data, time_step; kwargs...)
+end
+
+function _run_q_limit_rounds!(
+    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
+    data::ACPowerFlowData,
+    time_step::Int64;
+    kwargs...,
+)
     check_reactive_power_limits = get(
         kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
     converged = false
@@ -834,6 +844,7 @@ function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
         # A pinned row that the PV-bus rule holds can back off on its grid. The next check keeps
         # only a shunt at its own PV bus.
         set.pinned[k, ts] && !set.pv_held[k, ts] && continue
+        set.conflict_held[k] && continue
         row = set.rows[k]
         ix = row.terminal_ix
         (ix == row.regulated_ix &&
@@ -1133,8 +1144,9 @@ function _check_q_limit_bounds!(
 end
 
 """Whether bus `ix`, held PQ at a Q limit, sits on the side of its setpoint that the generator Q
-can correct: at Qmax with |V| above the setpoint, or at Qmin with |V| below it. A zero Q band
-never returns: the generator has no Q to move, so the bus would flip back each round."""
+can correct: at Qmax with |V| above the setpoint, or at Qmin with |V| below it, by more than
+`BOUNDS_TOLERANCE`. A zero Q band never returns: the generator has no Q to move, so the bus would
+flip back each round."""
 function _returns_to_pv(data::ACPowerFlowData, ix::Int, ts::Int)
     (data.bus_type[ix, ts] == PSY.ACBusTypes.PQ && data.q_limit_flipped[ix, ts]) ||
         return false
@@ -1143,8 +1155,8 @@ function _returns_to_pv(data::ACPowerFlowData, ix::Int, ts::Int)
     Q_max - Q_min > 2 * BOUNDS_TOLERANCE || return false
     vm = data.bus_magnitude[ix, ts]
     vset = data.q_limit_vset[ix, ts]
-    at_max = Q_gen >= Q_max - BOUNDS_TOLERANCE && vm > vset
-    at_min = Q_gen <= Q_min + BOUNDS_TOLERANCE && vm < vset
+    at_max = Q_gen >= Q_max - BOUNDS_TOLERANCE && vm > vset + BOUNDS_TOLERANCE
+    at_min = Q_gen <= Q_min + BOUNDS_TOLERANCE && vm < vset - BOUNDS_TOLERANCE
     return at_max || at_min
 end
 

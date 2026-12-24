@@ -371,7 +371,7 @@ function _plan_at_solved!(
     set = data.inner_control
     saved_dr = copy(set.dr)
     for k in eachindex(set.rows)
-        if _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+        if _hold_device_row(data, set.rows[k], time_step) || set.conflict_held[k]
             set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
         end
     end
@@ -2077,7 +2077,7 @@ function _plan_rect_mixed_at_solved!(
     saved_dr = copy(set.dr)
     for k in eachindex(set.rows)
         set.held[k, time_step] =
-            _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+            _hold_device_row(data, set.rows[k], time_step) || set.conflict_held[k]
     end
     try
         Jv = _solved_jacobian(pf, data, time_step).Jv

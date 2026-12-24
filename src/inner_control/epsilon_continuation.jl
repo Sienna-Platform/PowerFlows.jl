@@ -92,11 +92,12 @@ function _reset_control_start!(data, ts::Int, pre::ControlStateSnapshot)
     set = data.inner_control
     _restore_state!(data, ts, pre)
     for k in eachindex(set.rows)
-        set.pv_held[k, ts] = _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
+        set.pv_held[k, ts] = _rule_holds_row(set, data, k, ts)
     end
     set.no_authority[:, ts] .= false
     set.u[:, ts] .= view(set.u_hold, :, ts)
     set.ξ[:, ts] .= 0.5
+    set.ξ_hold[:, ts] .= 0.5
     set.held[:, ts] .= true
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false

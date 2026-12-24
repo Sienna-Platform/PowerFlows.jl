@@ -2084,3 +2084,20 @@ function _q_limited_shunt_system()
     _add_switched_shunt!(sys, 3; n_steps = 10, mvar_per_step = 20.0, deadband = 0.02)
     return sys
 end
+
+"""Names of the controlled devices whose solved setting is more than `tol` outside its limits at
+the final state."""
+function controls_outside_limits(data, ts::Int; tol::Float64 = 1e-6)
+    set = data.inner_control
+    Vm = view(data.bus_magnitude, :, ts)
+    out = String[]
+    for k in eachindex(set.rows)
+        d = PF._row_device(data.controlled_devices, set.offsets, k)
+        row = set.rows[k]
+        u_lo, u_hi, _, _ = PF._effective_rails(d, row, PF._terminal_vm(d, row, Vm))
+        if !(u_lo - tol <= set.u[k, ts] <= u_hi + tol)
+            push!(out, d.name)
+        end
+    end
+    return out
+end

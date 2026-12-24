@@ -393,7 +393,7 @@ function _add_member_row!(F, bs, set, x, ts, kernel, ε, d, k::Int, g::Int)
         set.dr[1, k, ts] = 1.0
         set.dr[2, k, ts] = 0.0
     elseif _group_held(set, grp, ts)
-        F[slot] = ξ - 0.5
+        F[slot] = ξ - set.ξ_hold[g, ts]
         set.dr[1, k, ts] = 1.0
         set.dr[2, k, ts] = 0.0
     else
@@ -1174,14 +1174,16 @@ function _try_refresh_kappa!(
     _write_control_tail!(set, x, ts)
     for k in eachindex(set.rows)
         if set.no_authority[k, ts]
-            set.pv_held[k, ts] =
-                _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
+            set.pv_held[k, ts] = _rule_holds_row(set, data, k, ts)
             set.no_authority[k, ts] = false
         end
         if !set.pv_held[k, ts]
             set.u_hold[k, ts] = set.u[k, ts]
         end
     end
+    # A group held at 0.5 would send its members back to `u0`, far from the solution, and each
+    # release from there asks for another refresh.
+    set.ξ_hold[:, ts] .= view(set.ξ, :, ts)
     set.held[:, ts] .= true
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
@@ -1240,6 +1242,7 @@ function _save_inner_control_start!(data, ts::Int)
     set.no_authority_start[:, ts] .= view(set.no_authority, :, ts)
     set.held_start[:, ts] .= view(set.held, :, ts)
     set.u_hold_start[:, ts] .= view(set.u_hold, :, ts)
+    set.ξ_hold_start[:, ts] .= view(set.ξ_hold, :, ts)
     return
 end
 
@@ -1253,6 +1256,7 @@ function _rearm_inner_control!(data, ts::Int)
     set.no_authority[:, ts] .= view(set.no_authority_start, :, ts)
     set.held[:, ts] .= view(set.held_start, :, ts)
     set.u_hold[:, ts] .= view(set.u_hold_start, :, ts)
+    set.ξ_hold[:, ts] .= view(set.ξ_hold_start, :, ts)
     set.release_pending[ts] = set.release_start[ts]
     set.kappa_refresh[ts] = set.refresh_start[ts]
     set.f_prev[ts] = Inf
@@ -1334,7 +1338,9 @@ function _classify_facts_saturation!(
 end
 
 """Pin the band of row `k` to the generator setpoint when the Q-limit loop flipped its regulated
-bus. The generator keeps `|V|` there and the shunt backs off."""
+bus. This applies to each row that regulates the bus: a shunt at the bus, a remote shunt, a FACTS
+device or a voltage tap. The generator setpoint has priority over the band of the device, so the
+device moves to bring the generator back inside its limits."""
 function _pin_band!(set::InnerControlSet, data, k::Int, ts::Int)
     ix = set.rows[k].regulated_ix
     pinned = !iszero(ix) && data.q_limit_flipped[ix, ts]
@@ -1398,9 +1404,13 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     set = data.inner_control
     cd = data.controlled_devices
     _refresh_u0!(set, cd, ts)
-    carry = !iszero(data.q_limit_rounds[ts])
+    carry = !iszero(data.q_limit_rounds[ts]) || set.resume[ts]
+    set.resume[ts] = false
+    if !carry
+        _start_waiting!(set, ts)
+    end
     for k in eachindex(set.rows)
-        set.pv_held[k, ts] = _hold_device_row(data, set.rows[k], ts) || set.tap_held[k]
+        set.pv_held[k, ts] = _rule_holds_row(set, data, k, ts)
         # A later Q-limit round starts every row at the value of the last round. The row
         # equation keeps `u0`, so the solution set does not change.
         if carry
@@ -1421,6 +1431,7 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
         _pin_band!(set, data, k, ts)
     end
     set.ξ[:, ts] .= 0.5
+    set.ξ_hold[:, ts] .= 0.5
     for g in eachindex(set.groups)
         _refresh_group_pin!(set, g, ts)
         if set.group_pinned[g, ts]
@@ -1435,16 +1446,13 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     set.ε[ts] = _initial_eps(set.kernel)
     pre = _snapshot_state(data, ts)
     # The κ refresh rewrites `u_hold` in the Newton loop. The continuation starts from the
-    # rewritten holds. A failed continuation restores `hold_start`.
+    # rewritten holds. A failed solve restores `hold_start`.
     hold_start = set.u_hold[:, ts]
-    ok = _newton_with_release!(pf, data, ts; kwargs...)
+    ok = _solve_shared_buses!(pf, data, ts, pre; kwargs...)
     if !ok
-        ok = _control_epsilon_continuation!(pf, data, ts, pre; kwargs...)
-        if !ok
-            # A κ refresh in the continuation rewrote `u_hold` with mid-iterate values.
-            set.u_hold[:, ts] .= hold_start
-            set.u[:, ts] .= hold_start
-        end
+        # A κ refresh in the continuation rewrote `u_hold` with mid-iterate values.
+        set.u_hold[:, ts] .= hold_start
+        set.u[:, ts] .= hold_start
     end
     _write_device_actuators!(cd, get_device_control(pf), data, ts)
     return ok
