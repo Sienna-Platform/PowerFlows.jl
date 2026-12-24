@@ -262,3 +262,37 @@ end
         end
     end
 end
+
+# A row that leaves the held branch puts a zero on a pivot of the last factor. The fold monitor must
+# not read that as a singular Jacobian.
+@testset "a control row that changes its branch is not a fold" begin
+    data, _, _ = _solve_shared_bus(ACPolarPowerFlow, 0.6, (("a", (0.98, 1.02), 1.0),))
+    pf = PF.get_pf(data)
+    set = data.inner_control
+    set.held[:, 1] .= true
+    residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
+    cache = PF._local_state_factor!(J.Jv, data, 1)
+    set.held[:, 1] .= false
+    residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
+    slot = set.tail_offset + set.tail_slot[1]
+    @test iszero(J.Jv[slot, slot])
+    @test abs(det(Matrix(J.Jv))) > 1e-6
+    @test_throws LinearAlgebra.SingularException PF.numeric_refactor!(cache, J.Jv)
+    state = PF.SolverDiagnosticsState(size(J.Jv, 1))
+    set.held[:, 1] .= true
+    _, J_held = PF._sensitivity_residual_jacobian(pf, data, 1)
+    cache = PF._local_state_factor!(J_held.Jv, data, 1)
+    @test !PF.run_solver_diagnostics!(
+        state, "test", residual, J, data, 1, cache, false, true)
+end
+
+@testset "stop_at_fold skips the continuation of a case without a solution" begin
+    sys = _shared_bus_system(5.0)
+    _add_band_shunt!(sys, 2, "a", (0.98, 1.02); b_max = 0.1)
+    for F in _CHECK_FORMULATIONS, stop in (false, true)
+        params = SolutionParameters(; linear_solver = "KLU", stop_at_fold = stop)
+        data = PowerFlowData(_continuous_pf(F; solution_parameters = params), sys)
+        @test !with_logger(() -> solve_power_flow!(data), NullLogger())
+        @test data.inner_control.epsilon_continuations[1] == Int(!stop)
+    end
+end
