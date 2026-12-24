@@ -309,34 +309,44 @@ function _solve_shared_buses!(
 end
 
 """Check the gain signs of the solution of the Q-limit loop. While one is wrong, run the loop
-again from the solved settings, which computes `κ` there. Return `false` when a loop fails, or when
-a sign is still wrong after `CONTROL_GAIN_SIGN_RETRIES` loops."""
+again from the solved settings, which computes `κ` there. A device whose sign is still wrong after
+`CONTROL_GAIN_SIGN_RETRIES` loops has no consistent effect on its regulated value: it goes back to
+its data setting and the loop runs again. Return `false` when a loop fails."""
 function _settle_gain_signs!(pf, data, ts::Int; kwargs...)::Bool
     if !_engine_active(pf) || !_has_control_rows(data)
         return true
     end
     set = data.inner_control
     chained = _without_x0(kwargs)
-    for retry in 0:CONTROL_GAIN_SIGN_RETRIES
+    for retry in 0:(2 * CONTROL_GAIN_SIGN_RETRIES)
         wrong = _rows_with_wrong_gain_sign(pf, data, ts)
         if isempty(wrong)
             return true
         end
         names = [_control_device_name(data.controlled_devices, set, k) for k in wrong]
-        if retry == CONTROL_GAIN_SIGN_RETRIES
-            @error "engine: the gain of a device changes its sign near the solution; the \
-                control solution is not valid:\n$(_control_table(data, ts))" ts devices =
-                names
-            break
-        end
-        @debug "engine: wrong gain sign at the solution; solve again" ts devices = names
-        if any(k -> set.waiting[k, ts], wrong)
-            _start_waiting!(set, ts)
+        if retry >= CONTROL_GAIN_SIGN_RETRIES
+            @warn "engine: the gain of a device changes its sign near the solution; the device \
+                stays at its data setting" ts devices = names
+            for k in wrong
+                g = set.row_group[k]
+                if iszero(g)
+                    _set_waiting!(set, [k], ts)
+                else
+                    _set_waiting!(set, set.groups[g].members, ts)
+                end
+            end
+        else
+            @debug "engine: wrong gain sign at the solution; solve again" ts devices = names
+            if any(k -> set.waiting[k, ts], wrong)
+                _start_waiting!(set, ts)
+            end
         end
         set.resume[ts] = true
         if !_run_q_limit_rounds!(pf, data, ts; chained...)
-            break
+            return false
         end
     end
+    @error "engine: the gain of a device still changes its sign; the control solution is not \
+        valid:\n$(_control_table(data, ts))" ts
     return false
 end

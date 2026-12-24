@@ -294,6 +294,15 @@ end
     @test !data.q_limit_flipped[ix, 1]
     @test data.bus_magnitude[ix, 1] == 1.02
 
+    # A bus that used all its returns stays at the limit.
+    returns = zeros(Int, size(data.bus_type, 1))
+    returns[ix] = PF.MAX_Q_LIMIT_RETURNS
+    data.bus_type[ix, 1] = ACBusTypes.PQ
+    data.q_limit_flipped[ix, 1] = true
+    data.bus_magnitude[ix, 1] = 1.03
+    PF._check_q_limit_bounds!(data, 1, true, returns)
+    @test data.bus_type[ix, 1] == ACBusTypes.PQ
+
     data.q_limit_rounds[1] = 3
     data.bus_type[ix, 1] = ACBusTypes.PQ
     data.q_limit_flipped[ix, 1] = true

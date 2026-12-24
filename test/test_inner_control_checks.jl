@@ -180,6 +180,37 @@ end
     end
 end
 
+# Two banks that are fully engaged below their band: the shared state has no room to move up.
+@testset "a group at its rail does not make the Jacobian singular" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    for name in ("a", "b")
+        sa = _add_switched_shunt!(
+            sys, 14; voltage_setpoint = 1.1, deadband = 0.0, n_steps = 1, name = name)
+        PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+        PSY.set_number_engaged!(sa, [1])
+    end
+    for F in _CHECK_FORMULATIONS
+        data = PowerFlowData(F(; device_control = PF.ContinuousControl()), sys)
+        set = data.inner_control
+        @test only(set.groups).members == [1, 2]
+        @test_logs min_level = Logging.Warn @test solve_power_flow!(data)
+        @test set.y[1, 1] < set.rows[1].y_lo
+        @test set.u[:, 1] ≈ [row.u_hi for row in set.rows]
+        @test set.ξ[1, 1] ≈ 0.5
+    end
+end
+
+@testset "a device without a consistent gain stays at its data setting" begin
+    data, _, _ = _solve_shared_bus(ACPolarPowerFlow, 0.6, (("a", (0.98, 1.02), 1.0),))
+    set = data.inner_control
+    @test abs(set.u[1, 1] - set.u0[1, 1]) > 1e-3
+    PF._set_waiting!(set, [1], 1)
+    set.resume[1] = true
+    @test PF._run_q_limit_rounds!(PF.get_pf(data), data, 1)
+    @test set.u[1, 1] == set.u0[1, 1]
+    @test isempty(PF._rows_with_wrong_gain_sign(PF.get_pf(data), data, 1))
+end
+
 # Without the check, trust region ends here at 1.49 and 1.52 pu with both shunts at their upper
 # rail, because the gain at the release was negative. The band is [0.964, 0.985].
 @testset "a wrong gain sign does not give a solution on the wrong rail" begin

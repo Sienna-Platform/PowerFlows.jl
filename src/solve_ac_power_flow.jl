@@ -873,6 +873,7 @@ function _run_q_limit_rounds!(
     check_reactive_power_limits = get(
         kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
     converged = false
+    returns = zeros(Int, size(data.bus_type, 1))
 
     for round in 1:MAX_REACTIVE_POWER_ITERATIONS
         converged = _inner_solve!(pf, data, time_step; kwargs...)
@@ -883,7 +884,7 @@ function _run_q_limit_rounds!(
         # The last round only flips, so a bus that chatters ends PQ at a limit, not PV outside it.
         allow_return = round < MAX_REACTIVE_POWER_ITERATIONS
         if !converged || !check_reactive_power_limits ||
-           _check_q_limit_bounds!(data, time_step, allow_return)
+           _check_q_limit_bounds!(data, time_step, allow_return, returns)
             _log_q_limit_flips(data, time_step)
             return converged
         end
@@ -1222,12 +1223,15 @@ end
 
 """Two-sided Q-limit check. A PV bus outside its Q range flips to PQ with Q clamped, and the flip is
 recorded in `q_limit_flipped`. A flipped PQ bus returns to PV when its voltage moved past the
-setpoint in the direction that its binding limit cannot hold, unless `allow_return` is false.
+setpoint in the direction that its binding limit cannot hold, unless `allow_return` is false or
+the bus returned `MAX_Q_LIMIT_RETURNS` times (`returns` counts them): buses that are close to each
+other can return together and break their limits together in each round.
 Returns `true` when no bus changed type."""
 function _check_q_limit_bounds!(
     data::ACPowerFlowData,
     time_step::Int64,
     allow_return::Bool = true,
+    returns::Vector{Int} = zeros(Int, size(data.bus_type, 1)),
 )
     within_limits = true
     for ix in axes(data.bus_type, 1)
@@ -1242,8 +1246,10 @@ function _check_q_limit_bounds!(
                 data.bus_reactive_power_injections[ix, time_step] =
                     clamp(Q_gen, Q_min, Q_max)
             end
-        elseif allow_return && _returns_to_pv(data, ix, time_step)
+        elseif allow_return && returns[ix] < MAX_Q_LIMIT_RETURNS &&
+               _returns_to_pv(data, ix, time_step)
             within_limits = false
+            returns[ix] += 1
             _return_to_pv!(data, ix, time_step)
         end
     end

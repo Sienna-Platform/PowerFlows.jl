@@ -142,19 +142,40 @@ function _refresh_member_rails!(set::InnerControlSet, cd::ControlledDeviceSet, V
     return
 end
 
-# `ξ` above 0.5 raises the members; at exactly 0.5 the curve starts up when any member can rise.
-function _group_moves_up(g::ControlGroup, ξ::Float64, set::InnerControlSet, ts::Int)::Bool
-    if ξ > 0.5
-        return true
-    elseif ξ < 0.5
-        return false
-    end
+# `true` when a free member of `g` can move above (`up`) or below its setting `u0`.
+function _group_can_move(g::ControlGroup, set::InnerControlSet, ts::Int, up::Bool)::Bool
     for m in g.members
-        if !_is_held(set, m, ts) && _member_range(set, m, ts, true) > 0.0
+        if !_is_held(set, m, ts) && _member_range(set, m, ts, up) > 0.0
             return true
         end
     end
     return false
+end
+
+# Rails of `ξ`. A direction in which no member can move ends at 0.5: past it `ξ` moves nothing, so
+# a regulating row there gives the Jacobian a zero column.
+function _group_rails(
+    g::ControlGroup,
+    set::InnerControlSet,
+    ts::Int,
+)::Tuple{Float64, Float64}
+    ξ_lo = 0.5
+    ξ_hi = 0.5
+    if _group_can_move(g, set, ts, false)
+        ξ_lo = 0.0
+    end
+    if _group_can_move(g, set, ts, true)
+        ξ_hi = 1.0
+    end
+    return ξ_lo, ξ_hi
+end
+
+# `ξ` above 0.5 raises the members; at exactly 0.5 the curve starts up when any member can rise.
+function _group_moves_up(g::ControlGroup, ξ::Float64, set::InnerControlSet, ts::Int)::Bool
+    if ξ == 0.5
+        return _group_can_move(g, set, ts, true)
+    end
+    return ξ > 0.5
 end
 
 """Actuator `u(ξ)` of member row `m` of group `g` and its slope `∂u/∂ξ`. At `ξ = 0.5` every member
@@ -312,8 +333,9 @@ function _add_member_row!(F, bs, set, x, ts, ε, d, k::Int, g::Int)
         set.dr[1, k, ts] = 1.0
         set.dr[2, k, ts] = 0.0
     else
+        ξ_lo, ξ_hi = _group_rails(grp, set, ts)
         r, dr_du, dr_dy, _, _ = eval_control_row(
-            ξ, y, y_lo, y_hi, 0.0, 1.0, 0.5,
+            ξ, y, y_lo, y_hi, ξ_lo, ξ_hi, 0.5,
             set.κ[k, ts], ε,
         )
         F[slot] = r
