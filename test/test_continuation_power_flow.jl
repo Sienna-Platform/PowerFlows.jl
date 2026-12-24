@@ -144,6 +144,56 @@ end
     @test !_cpf_plain_solve(pf, sys, nose + 0.001)
 end
 
+"""Data of `c_sys14` with more PV buses and given injections, for one of the two cases of a step that
+can reach another branch of the curve. Returns the data and the direction."""
+function _cpf_two_branch_case(case::Symbol)
+    if case == :high
+        pv = [2, 3, 4, 5, 6, 8, 9, 11]
+        v = [1.026, 1.015, 1.037, 0.992, 1.019, 0.93, 1.006, 0.982]
+        p_load = [0, 305, 1326, 673, 107, 158, 0, 0, 415, 127, 49, 86, 190, 210]
+        q_load = [0, 179, 267, -55, 23, 106, 0, 0, 234, 82, 25, 23, 82, 70]
+        direction = (
+            p_gen = [0, 0, 0, 371, 0, 0, 662, 13, 0, 570, 0, 0, 0, 190],
+            p_load = [0, 132, 160, 235, 0, 0, 0, 222, 364, 0, 0, 0, 153, 0],
+            q_load = [0, 16, 0, 0, 80, 0, 0, 0, 207, -4, 176, 0, 0, 0],
+        )
+    else
+        pv = [2, 3, 6, 8, 9, 11, 14]
+        v = [1.042, 0.982, 0.978, 0.983, 1.018, 0.988, 0.989]
+        p_load = [0, 118, 513, 260, 41, 61, 0, 0, 161, 49, 19, 33, 74, 81]
+        q_load = [0, 69, 103, -21, 9, 41, 0, 0, 90, 32, 10, 9, 32, 27]
+        direction = (
+            p_gen = [0, 792, 0, 0, 0, 0, 102, 774, 84, 0, 0, 0, 388, 0],
+            p_load = [0, 32, 41, 156, 204, 0, 324, 0, 143, 326, 0, 202, 0, 0],
+            q_load = [0, -61, 46, 0, 0, 203, 136, 56, 0, 0, 0, 0, 0, 169],
+        )
+    end
+    sys = build_system(PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(_cpf_model(), sys)
+    data.start_bus_type[pv] .= ACBusTypes.PV
+    PF.get_bus_type(data)[pv, 1] .= ACBusTypes.PV
+    PF.get_bus_magnitude(data)[pv, 1] .= v
+    PF.get_bus_voltage_setpoint(data)[pv, 1] .= v
+    PF.get_bus_active_power_withdrawals(data)[:, 1] .= p_load ./ 1000
+    PF.get_bus_reactive_power_withdrawals(data)[:, 1] .= q_load ./ 1000
+    return data, map(values -> values ./ 1000, direction)
+end
+
+@testset "continuation: a long step stays on its branch" begin
+    # A path with other equations and very small steps gives these values within 1e-4.
+    for (case, loading) in ((:high, 13.050408), (:low, 4.975918))
+        for (step, max_step) in
+            ((0.1, 0.5), (0.02, 0.02), (0.3, 0.5), (0.5, 0.5), (1.0, 1.0))
+            data, direction = _cpf_two_branch_case(case)
+            path = solve_continuation_power_flow!(
+                data; direction, step, max_step, max_points = 1000)
+            @test path.stop_reason == :nose
+            @test isapprox(path.nose.loading, loading; atol = 1e-6)
+            @test path.nose.loading == maximum(p.loading for p in path.points)
+        end
+    end
+end
+
 @testset "continuation: direction chosen by the caller" begin
     sys = _cpf_two_bus_system(0.0)
     # The load grows by 2 pu for a unit of λ, so the nose at 2.5 pu is at λ = 0.75.

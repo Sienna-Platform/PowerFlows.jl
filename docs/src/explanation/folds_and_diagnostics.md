@@ -136,6 +136,15 @@ The corrector solves the power flow equations together with one more equation, w
 This matrix stays regular at the fold, where $J$ is singular.
 So the path goes through the nose, and the nose is located where the $\lambda$ part of the tangent changes sign.
 
+A long step can end on another solution of the same equations.
+So a step is refused, and tried again with half the length, when the corrector changes a voltage by more than a quarter of the largest voltage change that the tangent predicts.
+This makes such a change of solution unlikely, but it is not a proof.
+
+The keywords `step` and `max_step` set the distance between the points.
+The nose is located inside its step, so in general its loading does not depend on that distance.
+It does in two cases: when a step ends on another solution, and when the loading has more than one maximum along the path and a step passes over the first one.
+Use a smaller `step` and `max_step` to check a result.
+
 ```julia
 using PowerFlows, PowerSystemCaseBuilder
 sys = build_system(PSITestSystems, "c_sys14"; add_forecasts = false)
@@ -144,7 +153,7 @@ data, path = solve_continuation_power_flow(ACPolarPowerFlow(), sys)
 ```
 
 All loads of this system have constant power, so the load at a point is $1 + \lambda$ times the base.
-The path has 11 points; these are six of them:
+The path has 12 points; these are six of them:
 
 | Load, times the base | Voltage of bus 14 |           |
 |:-------------------- |:----------------- |:--------- |
@@ -152,7 +161,7 @@ The path has 11 points; these are six of them:
 | 1.4606               | 0.9943            |           |
 | 2.2670               | 0.9390            |           |
 | 3.2078               | 0.8526            |           |
-| 4.0066               | 0.7044            |           |
+| 4.0010               | 0.7074            |           |
 | 4.0331               | 0.6760            | nose      |
 
 `data` holds the base case after the call.

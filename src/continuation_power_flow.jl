@@ -3,6 +3,9 @@
 # stays regular at the nose, where the power flow Jacobian is singular.
 
 const CONTINUATION_MAX_CORRECTIONS = 10
+# Largest correction of a step, as a part of the change that the tangent predicts. The correction
+# is of second order in the step, so a large one can end on another curve of solutions.
+const CONTINUATION_MAX_CORRECTION_RATIO = 0.25
 # A step that converges in this many iterations or fewer makes the next one longer.
 const CONTINUATION_FAST_ITERATIONS = 2
 # A step that needs this many iterations or more makes the next one shorter.
@@ -38,10 +41,10 @@ The path of a continuation power flow.
 
 # Fields
 - `points::Vector{ContinuationPoint}`: the solutions in path order. The first is the base case.
-- `nose::Union{Nothing, ContinuationPoint}`: the point of largest loading, or `nothing` when the
+- `nose::Union{Nothing, ContinuationPoint}`: the first maximum of the loading, or `nothing` when the
   path stopped before it.
 - `stop_reason::Symbol`: why the path ends.
-    - `:nose`: the largest loading, where the Jacobian is singular.
+    - `:nose`: the first maximum of the loading, where the Jacobian is singular.
     - `:target`: the loading `target`.
     - `:full`: the base loading on the low-voltage branch, with `full_curve = true`.
     - `:step_too_small`: a step shorter than `min_step` failed.
@@ -263,6 +266,20 @@ function _tangent(
     return z ./ sqrt(sum(problem.weights .* abs2.(z)))
 end
 
+# Whether the corrected step `change` stays near its prediction, for the angles and magnitudes.
+# Their ratio has no unit and does not depend on the number of buses.
+function _follows_tangent(
+    problem::ContinuationProblem, change::Vector{Float64}, prediction::Vector{Float64},
+)
+    predicted = corrected = 0.0
+    for i in 1:(length(change) - 1)
+        iszero(problem.weights[i]) && continue
+        predicted = max(predicted, abs(prediction[i]))
+        corrected = max(corrected, abs(change[i] - prediction[i]))
+    end
+    return corrected <= CONTINUATION_MAX_CORRECTION_RATIO * predicted + problem.tol
+end
+
 # Go from `u0` along the tangent `z0`, and correct in the plane normal to `z0` with Newton.
 # Returns the new point `u` and its tangent `z`, or `nothing` when the step fails.
 function _take_step(
@@ -275,6 +292,9 @@ function _take_step(
         rhs = [.-_evaluate!(problem, u); distance - dot(row, u .- u0)]
         mismatch = norm(rhs, Inf)
         if mismatch < problem.tol
+            # The base case has no distance, so it has no prediction.
+            iszero(distance) || _follows_tangent(problem, u .- u0, distance .* z0) ||
+                return nothing
             z = _tangent(problem, u, z0)
             isnothing(z) && return nothing
             return (; u, z, distance, iterations)
@@ -413,7 +433,7 @@ _continuation_columns(data::ACPowerFlowData, time_step::Int) = map(
     solve_continuation_power_flow!(data::ACPowerFlowData; kwargs...) -> ContinuationResults
 
 Solve the base case of `data` at one time step, then follow its solution as the injections grow
-as `base + λ * direction`, from `λ = 0` to the largest loading that has a solution (the nose).
+as `base + λ * direction`, from `λ = 0` to the first maximum of `λ` on the path (the nose).
 The nose is located on the path, not taken as the last point that converged.
 
 `data` holds the solved base case on return, and also when the path throws an error. When the base
@@ -427,7 +447,8 @@ case itself does not converge, the function throws and `data` keeps its inputs.
 - `target::Real = Inf`: stop at this loading `λ` when the path gets there before the nose.
 - `full_curve::Bool = false`: go past the nose, down to `λ = 0` on the low-voltage branch.
 - `step::Real = 0.1`, `min_step::Real = 1e-5`, `max_step::Real = 0.5`: first, smallest and
-  largest length of a step.
+  largest length of a step. A step with a large correction is refused and becomes shorter. When
+  the loading has more than one maximum along the path, a long step can pass over the first one.
 - `max_points::Int = 500`: largest number of points.
 - `tol::Real = 1e-9`: tolerance on the largest mismatch of a point, in per unit. A smaller `tol`
   of the model wins.
@@ -486,7 +507,7 @@ end
 """
     solve_continuation_power_flow(pf::AbstractACPowerFlow, sys::PSY.System; kwargs...)
 
-Follow the power flow solution of `sys` to its largest loading. Return the `PowerFlowData`, which
+Follow the power flow solution of `sys` to its nose. Return the `PowerFlowData`, which
 holds the solved base case, and the [`ContinuationResults`](@ref). The function does not change
 `sys`. The keyword arguments are those of [`solve_continuation_power_flow!`](@ref).
 
