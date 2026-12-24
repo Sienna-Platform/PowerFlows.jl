@@ -500,7 +500,10 @@ end
     sys = _make_tap_shunt_system()
     sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
     data =
-        PowerFlowData(ACPowerFlow(; control_discrete_devices = true, time_steps = 2), sys)
+        PowerFlowData(
+            ACPowerFlow(; device_control = PF.DiscreteControl(), time_steps = 2),
+            sys,
+        )
     d = only(PF.get_controlled_devices(data).shunts)
     PF.clear_injection_data!(data)
     before = copy(data.bus_reactive_power_constant_impedance_withdrawals)
