@@ -496,6 +496,23 @@ end
     @test set.shunt_current[1, :] == [0.1, 0.2]
 end
 
+@testset "the susceptance writer rejects a value outside the range of the controller" begin
+    sys = _make_tap_shunt_system()
+    sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
+    data =
+        PowerFlowData(ACPowerFlow(; control_discrete_devices = true, time_steps = 2), sys)
+    d = only(PF.get_controlled_devices(data).shunts)
+    PF.clear_injection_data!(data)
+    before = copy(data.bus_reactive_power_constant_impedance_withdrawals)
+    for b in (d.b_max + 0.1, d.b_min - 0.1, NaN)
+        @test_throws r"time step 2 is.*outside its range"s PF.add_switched_admittance!(
+            data, sa, [0.1, b])
+    end
+    @test data.bus_reactive_power_constant_impedance_withdrawals == before
+    PF.add_switched_admittance!(data, sa, [d.b_min, d.b_max])
+    @test PF.get_controlled_devices(data).shunt_current[1, :] == [d.b_min, d.b_max]
+end
+
 @testset "the one-argument writer keeps the shunt controller in step after a solve" begin
     function tap_shunt_data()
         sys = _make_tap_shunt_system()
