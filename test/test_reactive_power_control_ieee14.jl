@@ -296,7 +296,8 @@ end
     data.q_limit_rounds[1] = 3
     data.bus_type[ix, 1] = ACBusTypes.PQ
     data.q_limit_flipped[ix, 1] = true
-    data.q_limit_vset[ix, 1] = 1.02
+    data.q_limit_vset[ix, 1] = 1.01
+    data.bus_voltage_setpoint[ix, 1] = 1.02
     PF._reset_q_limit_state!(data, 1)
     @test !any(view(data.q_limit_flipped, :, 1))
     @test data.bus_type[ix, 1] == ACBusTypes.PV
@@ -447,4 +448,24 @@ end
     d_override = make(PF.WarnViolation())
     @test_throws Regex(first(names)) solve_power_flow!(
         d_override; q_limit_violation = PF.StrictViolation())
+end
+
+@testset "a new setpoint applies to a bus that a Q limit switched ($(nameof(F)))" for F in (
+    ACPolarPowerFlow, ACRectangularPowerFlow, ACMixedPowerFlow,
+)
+    pf = F(; check_reactive_power_limits = true)
+    data = PowerFlowData(pf, _make_ieee14_scaled_load_system(1.4))
+    @test solve_power_flow!(data)
+    ix = PF.get_bus_lookup(data)[2]
+    @test data.q_limit_flipped[ix, 1]
+    fresh = PowerFlowData(pf, _make_ieee14_scaled_load_system(1.4))
+    for d in (data, fresh)
+        d.bus_voltage_setpoint[ix, 1] = 0.975
+        d.bus_magnitude[ix, 1] = 0.975
+        @test solve_power_flow!(d)
+    end
+    @test data.bus_type[:, 1] == fresh.bus_type[:, 1]
+    @test data.bus_type[ix, 1] == ACBusTypes.PV
+    @test isapprox(data.bus_magnitude[ix, 1], 0.975; atol = 1e-8)
+    @test isapprox(data.bus_magnitude, fresh.bus_magnitude; rtol = 0, atol = 1e-7)
 end

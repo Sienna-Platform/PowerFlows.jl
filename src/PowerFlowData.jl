@@ -453,10 +453,6 @@ function mark_scheduled!(data::PowerFlowData, bus_number::Int)
         )
     end
     view(get_bus_magnitude(data), row, :) .= target
-    # A Q limit can hold the bus at PQ: it returns to PV at the new target.
-    for t in findall(view(data.q_limit_flipped, row, :))
-        data.q_limit_vset[row, t] = target[t]
-    end
     push!(data.filled_buses, bus_number)
     return
 end

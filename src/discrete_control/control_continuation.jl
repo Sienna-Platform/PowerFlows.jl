@@ -160,7 +160,7 @@ end
 # but only 1e-6 relative for a 10 p.u. shunt; a relative floor lets wide-range devices
 # settle in comparable pass counts. Sub-grid precision is wasted anyway — final values
 # snap to discrete grids.
-@inline function _param_tol(d)
+@inline function _param_tol(d::AbstractControlledDevice)
     lo, hi = parameter_limits(d)
     return max(CONTROL_PARAM_TOL, CONTROL_PARAM_RTOL * (hi - lo))
 end
@@ -170,7 +170,7 @@ end
 # `_param_tol`: a half-step tolerance for taps stops the loop one tap step from the setpoint.
 # Only the settle test uses it. A move applies down to `_param_tol`, so a small continuous move
 # can still lead the snap to the next level.
-_settle_tol(d) = _param_tol(d)
+_settle_tol(d::AbstractControlledDevice) = _param_tol(d)
 function _settle_tol(d::ControlledSwitchedShunt)
     if d.continuous
         return _param_tol(d)
@@ -921,7 +921,9 @@ function _batched_pass!(
     m, u = _apply_continuous_joint!(set, offs, data, ts, frozen, ctx, p_prev, did_move)
     moved |= m
     unsettled |= u
-    moved || return true, true, ctx       # nothing wanted to move ⇒ settled, no solve needed
+    # No device moved, so no solve is needed. The joint step can still report that it stopped
+    # before its optimum.
+    moved || return !unsettled, true, ctx
     if _ctrl_trial_solve!(pf, data, ts; kwargs...)
         refreshed = _refresh_or_rebuild_context(ctx, pf, data, ts; kwargs...)
         if _accept_refreshed_context!(
