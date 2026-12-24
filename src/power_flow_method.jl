@@ -390,7 +390,7 @@ function _plan_at_solved!(
     set = data.inner_control
     saved_dr = copy(set.dr)
     for k in eachindex(set.rows)
-        if _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+        if _rule_holds_row(set, data, k, time_step)
             set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
         end
     end
@@ -2118,8 +2118,7 @@ function _plan_rect_mixed_at_solved!(
     saved_held = copy(view(set.held, :, time_step))
     saved_dr = copy(set.dr)
     for k in eachindex(set.rows)
-        set.held[k, time_step] =
-            _hold_device_row(data, set.rows[k], time_step) || set.tap_held[k]
+        set.held[k, time_step] = _rule_holds_row(set, data, k, time_step)
     end
     try
         Jv = last(_sensitivity_residual_jacobian(pf, data, time_step)).Jv
