@@ -170,7 +170,7 @@ end
             X_p = zeros(m, m)
             PF._selected_adjoint!(
                 X_s, residual, data, set, rows, c, PF._selected_cache(data, c), 1)
-            PF._plain_adjoint!(X_p, residual, data, set, rows, c, 1; full = true)
+            PF._forward_rows!(X_p, residual, data, set, rows, c, 1; full = true)
             @test X_s ≈ X_p rtol = 1e-8
             f = PNM.KLUWrapper.extract_lu_factors!(
                 data.polar_nr_cache[].selected.extractor,

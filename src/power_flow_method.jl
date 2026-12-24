@@ -24,6 +24,7 @@ struct StateVectorCache
     Δx_nr::Vector{Float64} # Newton-Raphson step
     d::Vector{Float64}
     r_scratch::Vector{Float64} # residual-length scratch for `_dogleg!`'s `Jv * g`
+    x_factor::Vector{Float64} # state of the last Newton factor, see `_save_factor_state!`
     # Persistent regularized singular-Jacobian fallback `-(JᵀJ + λI)`, reused across repeated
     # fallbacks: `fallback_matrix` keeps a fixed pattern so values are refreshed in place and
     # `fallback_cache`'s symbolic factorization is reused; both are rebuilt only on a pattern shift.
@@ -47,6 +48,7 @@ function StateVectorCache(x0::Vector{Float64}, f0::Vector{Float64})
     Δx_nr = copy(x0)
     return StateVectorCache(
         x, r, r_predict, Δx_proposed, Δx_cauchy, Δx_nr, ones(size(x0)), copy(f0),
+        copy(x0),
         Base.RefValue{Union{Nothing, PNM.KLULinSolveCache{Float64, J_INDEX_TYPE}}}(nothing),
         Base.RefValue{Union{Nothing, SparseMatrixCSC{Float64, J_INDEX_TYPE}}}(nothing),
         Base.RefValue(false),
@@ -752,7 +754,7 @@ function _set_Δx_nr!(time_step::Int, stateVector::StateVectorCache,
     solver::ACPowerFlowSolverType,
     refinement_threshold::Float64,
     refinement_eps::Float64)
-    _save_factor_state!(data, stateVector.x, stateVector.r, time_step)
+    _save_factor_state!(data, stateVector, time_step)
     _count!(data, NUMERIC_REFACTORS, time_step)
     ok = _factor_solve_ok!(
         numeric_refactor!, stateVector, J, linSolveCache,

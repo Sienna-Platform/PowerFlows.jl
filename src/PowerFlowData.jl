@@ -81,9 +81,7 @@ Number of inner Newton, TR, and LM solves inside `_solve_with_inner_control!` an
 `_control_epsilon_continuation!`, including the discrete-tier solves. 0 when the inner control engine
 does not run.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_inner_solve_count(data)` sums each step's latest solve. `get_inner_solve_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
 get_inner_solve_count(data) = _solve_count(data, INNER_SOLVES)
 get_inner_solve_count(data, ts::Int) = _solve_count(data, INNER_SOLVES, ts)
@@ -96,9 +94,7 @@ Number of symbolic factorizations of the AC Newton cache (polar, rectangular, mi
 the discrete-tier and gain factors. It excludes the singular-Jacobian fallback, Levenberg-Marquardt damped
 factorizations, Fast Decoupled, Generalized Admittance, DC power flow, and diagnostics.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_symbolic_factor_count(data)` sums each step's latest solve. `get_symbolic_factor_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
 get_symbolic_factor_count(data) = _solve_count(data, SYMBOLIC_FACTORS)
 get_symbolic_factor_count(data, ts::Int) = _solve_count(data, SYMBOLIC_FACTORS, ts)
@@ -111,9 +107,7 @@ Number of numeric refactorization attempts of the main AC Newton path (`_set_Δx
 `_tier_factor!`). It excludes the singular-Jacobian fallback, Levenberg-Marquardt damped
 factorizations, Fast Decoupled, Generalized Admittance, DC power flow, and diagnostics.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_numeric_refactor_count(data)` sums each step's latest solve. `get_numeric_refactor_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
 get_numeric_refactor_count(data) = _solve_count(data, NUMERIC_REFACTORS)
 get_numeric_refactor_count(data, ts::Int) = _solve_count(data, NUMERIC_REFACTORS, ts)
@@ -124,9 +118,7 @@ get_numeric_refactor_count(data, ts::Int) = _solve_count(data, NUMERIC_REFACTORS
 
 Number of discrete-tier and gain factorizations.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_sensitivity_refactor_count(data)` sums each step's latest solve. `get_sensitivity_refactor_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
 get_sensitivity_refactor_count(data) = _solve_count(data, SENSITIVITY_REFACTORS)
 get_sensitivity_refactor_count(data, ts::Int) =
@@ -138,9 +130,7 @@ get_sensitivity_refactor_count(data, ts::Int) =
 
 Number of discrete-tier and gain `solve!` calls.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_sensitivity_solve_count(data)` sums each step's latest solve. `get_sensitivity_solve_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
 get_sensitivity_solve_count(data) = _solve_count(data, SENSITIVITY_SOLVES)
 get_sensitivity_solve_count(data, ts::Int) = _solve_count(data, SENSITIVITY_SOLVES, ts)
@@ -151,9 +141,7 @@ get_sensitivity_solve_count(data, ts::Int) = _solve_count(data, SENSITIVITY_SOLV
 
 Number of re-pivot attempts in `_set_Δx_nr!`. Each attempt also counts in the numeric refactor count.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_repivot_count(data)` sums each step's latest solve. `get_repivot_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
 get_repivot_count(data) = _solve_count(data, REPIVOTS)
 get_repivot_count(data, ts::Int) = _solve_count(data, REPIVOTS, ts)

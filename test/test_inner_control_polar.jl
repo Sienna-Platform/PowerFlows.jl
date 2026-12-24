@@ -341,7 +341,7 @@ end
         rows = Int[k for k in eachindex(set.rows) if !PF._is_held(set, k, 1)]
         m = length(rows)
         X_p = Matrix{Float64}(undef, m, m)
-        PF._plain_adjoint!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
+        PF._forward_rows!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
         @test PNM.KLUWrapper.lean_active(c.linSolveCache)
         X_s = Matrix{Float64}(undef, m, m)
         PF._selected_adjoint!(
@@ -365,7 +365,7 @@ end
         rows = Int[k for k in eachindex(set.rows) if !PF._is_held(set, k, 1)]
         m = length(rows)
         X_p = Matrix{Float64}(undef, m, m)
-        PF._plain_adjoint!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
+        PF._forward_rows!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
         X_s = Matrix{Float64}(undef, m, m)
         PF._selected_adjoint!(
             X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
@@ -458,8 +458,6 @@ end
         @test PF.control_tail_length(data) == 1
         @test !PF._is_held(data.inner_control, 1, 1)
         @test data.inner_control.κ[1, 1] != 1.0
-        @test length(data.inner_control.scratch[:, 1]) >=
-              2 * size(data.bus_type, 1) + PF.control_tail_length(data)
     end
 end
 
@@ -1161,8 +1159,6 @@ end
     set = data.inner_control
     @test all(f -> isdefined(set, f), fieldnames(PF.InnerControlSet))
     @test set.tail_offset == PF.control_tail_offset(data, PF.get_dc_network(data))
-    @test size(set.scratch, 1) ==
-          2 * size(data.bus_type, 1) + PF.state_tail_length(data, PF.get_dc_network(data))
     @test all(==(PF.ROW_FREE), set.hold)
     @test all(==(0.5), set.ξ_fix)
 end

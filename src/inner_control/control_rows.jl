@@ -25,38 +25,68 @@ holds the row at `u_fix`. `ROW_NO_AUTHORITY`: the gain check holds the row at `u
 `∂y/∂u` is zero; the κ refresh checks it again."""
 @enum ControlRowHold::Int8 ROW_FREE = 0 ROW_HELD = 1 ROW_NO_AUTHORITY = 2
 
-"""State of the inner control engine. The tail state and tail residual row of row `row` are at
-`tail_offset + tail_slot[row]`. All `[row, ts]` and `[bus, ts]` fields are shared by the
-parallel time-step workers, so every write must name its `ts` column. `rows`, `offsets`,
-`groups`, `row_group`, `tail_slot`, `tail_offset`, `tap_held` and `band_midpoint` are fixed at
-build time. `band_midpoint` is true for the `BandMidpoint` target.
+"""State of the inner control engine.
+
+**Goal.** For each controlled device, find the actuator value `u` (tap ratio, phase angle or
+susceptance) that keeps its regulated value `y` (bus voltage or branch flow) in the band
+`[y_lo, y_hi]`. `u` moves from its start `u0` only as far as necessary, and stays in its rails
+`[u_lo, u_hi]`.
+
+**Method.** Each `u` is a state of the Newton solve, and each device adds one residual row:
+
+    r = u - clamp(clamp(u0, min(a, b), max(a, b)), u_lo, u_hi)
+    a = u + κ (y_lo - y),  b = u + κ (y_hi - y)
+
+`κ` is the inverse of the gain `∂y/∂u`. At `r = 0`, `y` is in the band, or `u` is at a rail. See
+[`eval_control_row`](@ref) for the smoothed row (`ε > 0`). Devices that regulate one bus to one band
+form a [`ControlGroup`](@ref): they share one state `ξ` in [0, 1], and `ξ = 0.5` puts each
+member at `u0`.
+
+**Sequence of a solve.** A row starts fixed: it is the identity row `r = u - u_fix`. When the Newton
+loop is near a solution, the engine computes `κ` from the Newton factor and releases the rows. It
+computes `κ` a second time near the final solution.
 
 A row is fixed (`_row_fixed`) when it is pinned, when `release_pending[ts]` is true, or when
-`hold[row, ts]` is not `ROW_FREE`. A fixed row is an identity row `r = u - u_fix[row, ts]`.
-`hold` is the PV-bus rule, a tap conflict (`tap_held[row]` marks a voltage tap that a conflict
-holds), or the gain check. `pinned[row, ts]` pins a row for the discrete tier and persists across
-solves. `u_fix[row, ts]` is the value of a fixed row: `u0`, the value of the last Q-limit round
-in a later round, or the pin level. The κ refresh rewrites it for the free,
-unpinned rows. `group_pinned[g, ts]` pins the coordinator of a group at `ξ_fix[g, ts]`, which is
-0.5 for an unpinned group.
+`hold[row, ts]` is not `ROW_FREE`.
 
-`dr` and `u_eval` hold the partials and the actuator value of the last residual evaluation, which
-the Jacobian reads. `ε[ts]` is the smoothing of the rows. `scratch` is the solve column of the κ
-computation. `x_factor[ts]` is the state at which the last Newton factor was built; κ is
-evaluated there. `release_pending[ts]` is true until the hook releases the rows. `release_start`
-saves it at the start of a Newton call, for the cold restart. `groups[g]` is a set of co-located
-rows (see `ControlGroup`) and `ξ[g, ts]` is its coordinator. `row_group[row]` is the group of
-`row`, or 0. `u_slope[row, ts]` is `∂u/∂ξ` of a group member at the last residual evaluation.
-`member_rails[:, row, ts]` holds `(u_lo, u_hi, ∂u_lo/∂Vt, ∂u_hi/∂Vt)` of a group member at that
-evaluation, and `ξ_eval[g, ts]` holds the `ξ` of that evaluation. `epsilon_continuations[ts]`
-counts the ε-continuation fallbacks of the solve. `latched[row, ts]` marks a row that
-`BandMidpoint` moved to the band midpoint, and `latched_start` saves it for the cold restart.
-`band_pinned[row, ts]` marks a row whose regulated bus the Q-limit loop flipped. Its band is the
-point `band_pin[row, ts]`, the generator setpoint. `kappa_refresh[ts]` is true from the release
-of the rows until the hook computes κ again near the solution, and `refresh_start` saves it for
-the cold restart. `hold_start` and `u_fix_start` save the row hold state and the fixed values for
-the cold restart. `f_prev[ts]` is the lowest residual norm of the solve, while the rows wait for
-release.
+**Shared data.** The parallel time-step workers share all `[row, ts]`, `[group, ts]` and `[ts]`
+fields, so every write must name its `ts` column. A `*_start` field holds the value at the start of
+a Newton call, for the cold restart.
+
+Fixed at build time:
+- `rows`, `offsets`: the control rows, and the row offset of each device group.
+- `groups`, `row_group`: the groups, and the group of each row (0 for none).
+- `tail_offset`, `tail_slot`: the state and the residual of `row` are at `tail_offset + tail_slot[row]`.
+- `tap_held`: a voltage tap that a tap conflict holds.
+- `band_midpoint`: true for the `BandMidpoint` target.
+
+Actuator and row evaluation, `[row, ts]`:
+- `u0`, `u`, `y`, `κ`: the start value, actuator, regulated value and inverse gain.
+- `dr`, `u_eval`: the partials and the actuator of the last residual evaluation. The Jacobian reads
+  them.
+- `u_slope`: `∂u/∂ξ` of a group member at that evaluation.
+- `member_rails`: `(u_lo, u_hi, ∂u_lo/∂Vt, ∂u_hi/∂Vt)` of a group member at that evaluation, indexed
+  `[:, row, ts]`.
+
+Fixed rows, `[row, ts]`:
+- `hold`, `hold_start`: the PV-bus rule, a tap conflict, or the gain check.
+- `pinned`: a pin of the discrete tier. It persists across solves.
+- `u_fix`, `u_fix_start`: the value of a fixed row: `u0`, the value of the last Q-limit round in a
+  later round, or the pin level. The κ refresh rewrites it for the free, unpinned rows.
+- `latched`, `latched_start`: a row that `BandMidpoint` moved to the band midpoint.
+- `band_pinned`, `band_pin`: a row whose regulated bus the Q-limit loop flipped. Its band is the
+  point `band_pin`, the generator setpoint.
+
+Groups, `[group, ts]`:
+- `ξ`, `ξ_eval`: the group state, and its value at the last residual evaluation.
+- `group_pinned`, `ξ_fix`: a pinned group, and its value (0.5 for an unpinned group).
+
+Progress of the solve, `[ts]`:
+- `ε`: the smoothing of the rows.
+- `f_prev`: the lowest residual norm of the solve, while the rows wait for release.
+- `release_pending`, `release_start`: true until the engine releases the rows.
+- `kappa_refresh`, `refresh_start`: true from the release until the second `κ` computation.
+- `epsilon_continuations`: the number of ε-continuation fallbacks of the solve.
 
 The inner constructor leaves every field undefined. `_size_inner_control_set!` assigns each
 field once."""
@@ -101,14 +131,12 @@ mutable struct InnerControlSet
     kappa_refresh::Vector{Bool}
     refresh_start::Vector{Bool}
     epsilon_continuations::Vector{Int}
-    scratch::Matrix{Float64}
-    x_factor::Vector{Vector{Float64}}
 
     # An empty set: the engine is off.
     function InnerControlSet()
         set = new()
         _size_inner_control_set!(
-            set, ControlRow[], GroupOffsets(0, 0, 0, 0, 0), ControlGroup[], Bool[], 0, 0, 0,
+            set, ControlRow[], GroupOffsets(0, 0, 0, 0, 0), ControlGroup[], Bool[], 0, 0,
             false,
         )
         return set
@@ -298,7 +326,7 @@ function _tail_slots(
     return row_group, tail_slot
 end
 
-"""Assign every field of `set`, once, by name. `n_x` is the length of the state vector."""
+"""Assign every field of `set`, once, by name."""
 function _size_inner_control_set!(
     set::InnerControlSet,
     rows::Vector{ControlRow},
@@ -306,7 +334,6 @@ function _size_inner_control_set!(
     groups::Vector{ControlGroup},
     tap_held::Vector{Bool},
     tail_offset::Int,
-    n_x::Int,
     n_ts::Int,
     band_midpoint::Bool,
 )
@@ -358,8 +385,6 @@ function _size_inner_control_set!(
     set.kappa_refresh = zeros(Bool, n_ts)
     set.refresh_start = zeros(Bool, n_ts)
     set.epsilon_continuations = zeros(Int, n_ts)
-    set.scratch = zeros(n_x, n_ts)
-    set.x_factor = [zeros(n_x) for _ in 1:n_ts]
     return
 end
 
@@ -376,12 +401,11 @@ function _fill_inner_control_set!(
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.facts)))
     offsets = GroupOffsets(cd)
     groups, tap_held = _find_control_groups(rows, offsets, cd)
-    n_control = maximum(last(_tail_slots(length(rows), groups)); init = 0)
     dcn = get_dc_network(data)
-    n_buses, n_ts = size(data.bus_type)
+    n_ts = size(data.bus_type, 2)
     _size_inner_control_set!(
         set, rows, offsets, groups, tap_held, control_tail_offset(data, dcn),
-        2 * n_buses + _state_tail_length(data, dcn, n_control), n_ts, band_midpoint,
+        n_ts, band_midpoint,
     )
     for ts in 1:n_ts
         _refresh_u0!(set, cd, ts)

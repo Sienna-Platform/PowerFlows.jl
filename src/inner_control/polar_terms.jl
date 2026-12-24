@@ -861,8 +861,7 @@ end
 
 # Direct terms `d_i` of `_row_dydu`: its value at `z = 0`.
 function _row_direct_terms(residual, data, set::InnerControlSet, rows::Vector{Int}, ts::Int)
-    z = view(set.scratch, 1:length(residual.Rv), ts)
-    fill!(z, 0.0)
+    z = zeros(length(residual.Rv))
     d = Vector{Float64}(undef, length(rows))
     for (i, k) in enumerate(rows)
         d[i] = _row_dydu(residual, data, set, k, z, ts)
@@ -875,8 +874,7 @@ function _row_coefficients(
     residual, data, set::InnerControlSet, rows::Vector{Int}, d::Vector{Float64}, ts::Int,
 )
     n = length(residual.Rv)
-    z = view(set.scratch, 1:n, ts)
-    fill!(z, 0.0)
+    z = zeros(n)
     I = Int[]
     J = Int[]
     V = Float64[]
@@ -895,9 +893,9 @@ function _row_coefficients(
     return sparse(I, J, V, n, length(rows))
 end
 
-"""Fill `X[j, i] = c_iᵀ z_j` with `z_j = A⁻¹ e_{t_j}`, one solve per row. With `full = false` fill
-only the diagonal, which is all the κ computation reads. The discrete tier uses `full = true`."""
-function _plain_adjoint!(
+"""Fill `X[j, i] = c_iᵀ z_j` with `z_j = A⁻¹ e_{t_j}`, one forward solve per row. With `full = false`
+fill only the diagonal, which is all the κ computation reads. The discrete tier uses `full = true`."""
+function _forward_rows!(
     X::Matrix{Float64},
     residual,
     data,
@@ -908,7 +906,7 @@ function _plain_adjoint!(
     full::Bool = false,
 )::Vector{Float64}
     d = _row_direct_terms(residual, data, set, rows, ts)
-    z = view(set.scratch, 1:length(residual.Rv), ts)
+    z = zeros(length(residual.Rv))
     for (j, kj) in enumerate(rows)
         fill!(z, 0.0)
         z[set.tail_offset + set.tail_slot[kj]] = 1.0
@@ -926,7 +924,7 @@ function _plain_adjoint!(
 end
 
 """Fill all of `X` from one selected-rows transpose solve on the lean LU factors. Its diagonal
-equals that of `_plain_adjoint!`. The factors are extracted, not recomputed."""
+equals that of `_forward_rows!`. The factors are extracted, not recomputed."""
 function _selected_adjoint!(
     X::Matrix{Float64},
     residual,
@@ -970,14 +968,14 @@ function _adjoint_rows!(
     if length(rows) >= SELECTED_SOLVE_MIN_ROWS && PNM.KLUWrapper.lean_active(cache)
         return _selected_adjoint!(X, residual, data, set, rows, cache, sel, ts)
     end
-    return _plain_adjoint!(X, residual, data, set, rows, cache, ts; full = full)
+    return _forward_rows!(X, residual, data, set, rows, cache, ts; full = full)
 end
 
 function _adjoint_rows!(
     X::Matrix{Float64}, residual, data, set::InnerControlSet, rows::Vector{Int},
     cache, ::SelectedSolveCache, ts::Int; full::Bool = false,
 )::Vector{Float64}
-    return _plain_adjoint!(X, residual, data, set, rows, cache, ts; full = full)
+    return _forward_rows!(X, residual, data, set, rows, cache, ts; full = full)
 end
 
 # Rows that need a gain: each free row outside a group, and the first member of each group
@@ -1098,28 +1096,28 @@ function _fresh_control_kappa!(pf, data, ts::Int; kwargs...)::Bool
     return _compute_control_kappa!(residual, data, cache, true, ts)
 end
 
-"""Save the state `x` at which a Newton factor is built, and the residual norm there, while the
-rows wait for release or for the gain refresh. `r` is the residual at `x`."""
-function _save_factor_state!(data, x::Vector{Float64}, r::Vector{Float64}, ts::Int)
+"""Save the state `stateVector.x` at which a Newton factor is built, and the norm of its residual
+`stateVector.r`, while the rows wait for release or for the gain refresh."""
+function _save_factor_state!(data, stateVector, ts::Int)
     if _has_control_rows(data)
         set = data.inner_control
         if set.release_pending[ts] || set.kappa_refresh[ts]
-            copyto!(set.x_factor[ts], x)
-            set.f_prev[ts] = min(set.f_prev[ts], norm(r, Inf))
+            copyto!(stateVector.x_factor, stateVector.x)
+            set.f_prev[ts] = min(set.f_prev[ts], norm(stateVector.r, Inf))
         end
     end
     return
 end
 
 # The factor is of J(x_factor); the residual state must be at the same point. `x` is restored
-# afterwards.
+# afterwards. `stateVector` has no type annotation: LM passes its workspace with `step_ok = false`.
 function _kappa_at_factor!(
-    residual, data, linSolveCache, x::Vector{Float64}, step_ok::Bool, ts::Int,
+    residual, data, linSolveCache, stateVector, x::Vector{Float64}, step_ok::Bool, ts::Int,
 )::Bool
     set = data.inner_control
     if step_ok
-        _write_control_tail!(set, set.x_factor[ts], ts)
-        residual(data, set.x_factor[ts], ts)
+        _write_control_tail!(set, stateVector.x_factor, ts)
+        residual(data, stateVector.x_factor, ts)
     end
     done = _compute_control_kappa!(residual, data, linSolveCache, step_ok, ts)
     if step_ok
@@ -1144,7 +1142,8 @@ function _try_release_rows!(
     step_ok =
         _control_step_ok(stateVector, linSolveCache) &&
         f <= CONTROL_RELEASE_GROWTH * set.f_prev[ts]
-    released = _kappa_at_factor!(residual, data, linSolveCache, x, step_ok, ts)
+    released = _kappa_at_factor!(
+        residual, data, linSolveCache, stateVector, x, step_ok, ts)
     if isfinite(f)
         set.f_prev[ts] = min(set.f_prev[ts], f)
     end

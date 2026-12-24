@@ -428,7 +428,7 @@ function _form_release_kappa(F, make_sys)
     set = data.inner_control
     fresh = PF.PowerFlowData(pf, make_sys())
     residual, _ = PF._sensitivity_residual_jacobian(pf, fresh, 1)
-    x0 = set.x_factor[1]
+    x0 = data.solver_cache[].stateVector.x_factor
     for i in axes(fresh.bus_type, 1)
         if fresh.bus_type[i, 1] != PSY.ACBusTypes.REF
             off = PF._state_offset(residual, i)
