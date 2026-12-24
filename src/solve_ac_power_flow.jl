@@ -1163,7 +1163,8 @@ end
 """Return each Q-limit-flipped bus of column `ts` to PV at its setpoint, then clear the
 flip state. Leaves `q_limit_rounds` alone."""
 function _reset_q_limit_state!(data::ACPowerFlowData, ts::Int)
-    for ix in findall(view(data.q_limit_flipped, :, ts))
+    for ix in axes(data.q_limit_flipped, 1)
+        data.q_limit_flipped[ix, ts] || continue
         data.bus_type[ix, ts] = PSY.ACBusTypes.PV
         data.bus_magnitude[ix, ts] = data.bus_voltage_setpoint[ix, ts]
         data.q_limit_flipped[ix, ts] = false
