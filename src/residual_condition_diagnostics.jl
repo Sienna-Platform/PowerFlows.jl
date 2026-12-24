@@ -403,6 +403,17 @@ function setup_solver_diagnostics(
     return monitor, diag_state
 end
 
+# `true` when a factor of `A` with a new pivot order exists. KLU throws for a singular `A`.
+function _factors_with_new_pivots!(cache::PNM.LinearSolverCache, A)::Bool
+    try
+        _repivot!(cache, A)
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return false
+    end
+    return PNM.is_factored(cache)
+end
+
 """Run one iteration's diagnostics against the current `J`/residual. Does the
 *single* per-iteration refactor of `cache` on `J.Jv` (NR/TR pass `linSolveCache`, LM
 its own KLU `diag_cache`), then the bordered `sign(det J)` monitor (one back-solve
@@ -430,8 +441,7 @@ function run_solver_diagnostics!(
         e isa LinearAlgebra.SingularException || rethrow()
         # A control row that changes its branch can put a zero on a pivot of the last factor. `J` is
         # singular only when a factor with new pivots fails too.
-        _repivot!(cache, J.Jv)
-        singular = !PNM.is_factored(cache)
+        singular = !_factors_with_new_pivots!(cache, J.Jv)
     end
 
     if singular

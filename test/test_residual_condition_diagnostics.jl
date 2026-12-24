@@ -488,3 +488,23 @@ end
     @test occursin("area", first(warns).message)
     @test !occursin("Largest residual at bus", first(warns).message)
 end
+
+@testset "a singular Jacobian stops the search under stop_at_fold and does not throw" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPolarPowerFlow()
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
+    cache = PF.make_linear_solver_cache(PNM.KLUSolver(), J.Jv)
+    PF.full_factor!(cache, J.Jv)
+    # A zero column makes J exactly singular on the kept pattern.
+    SparseArrays.nonzeros(J.Jv)[SparseArrays.nzrange(J.Jv, 7)] .= 0.0
+    for bail in (true, false)
+        state = PF.SolverDiagnosticsState(size(J.Jv, 1))
+        stopped = with_logger(NullLogger()) do
+            PF.run_solver_diagnostics!(
+                state, "test", residual, J, data, 1, cache, false, bail)
+        end
+        @test stopped == bail
+    end
+end

@@ -850,7 +850,7 @@ function _reactive_power_redistribution_pv(
 end
 
 """
-    _solve_series_interior_voltages(segment_sequence, equivalent_arc, V_endpoints)
+    _solve_series_interior_voltages(segment_sequence, equivalent_arc, V_endpoints, nrd)
 
 Solve for the complex voltages at the interior nodes of a series chain by constructing and
 solving the tridiagonal system. Returns a `Vector{ComplexF64}` of length `n-1` where `n`

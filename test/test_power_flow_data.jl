@@ -271,7 +271,8 @@ function _pv_without_source_system(; zero_impedance::Bool = true)
 end
 
 @testset "a PV bus without a source throws unless the zero-impedance merge reaches a source" begin
-    @test PF.PowerFlowData(ACPowerFlow(), _pv_without_source_system()) isa Any
+    data = PF.PowerFlowData(ACPowerFlow(), _pv_without_source_system())
+    @test data.bus_type[:, 1] == [PSY.ACBusTypes.REF, PSY.ACBusTypes.PV]
     @test_throws ArgumentError PF.PowerFlowData(
         ACPowerFlow(), _pv_without_source_system(; zero_impedance = false))
 end
