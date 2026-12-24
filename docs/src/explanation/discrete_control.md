@@ -41,9 +41,8 @@ Four rules complete the picture:
   - **PV buses.** A device that regulates a PV or REF bus, or sits on one, has no authority over
     the voltage. The PV-bus rule holds its row at `u0`.
   - **Groups.** Shunts and FACTS devices that regulate one bus to one band share one coordinator
-    state `ξ`. The members move in priority order (FACTS devices first, then shunts), and each
-    tier moves in proportion to its range. Of several voltage taps on one bus, only the tap with
-    the first name stays free.
+    state `ξ`. The members move together, each in proportion to its own range. Of several voltage
+    taps on one bus, only the tap with the first name stays free.
   - **Generator limits.** Generator reactive power limits stay in the outer loop
     (`check_reactive_power_limits`). The engine runs inside each round of that loop.
     After the last round, the `q_limit_violation` keyword selects what happens if a generator

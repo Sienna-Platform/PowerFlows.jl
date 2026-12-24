@@ -163,18 +163,10 @@ function _structure_device_control_rect!(rows, cols, residual, set, k::Int)
         push!(cols, c)
         _push_control_pair!(rows, cols, c, og)
         _push_control_pair!(rows, cols, c, ot)
-    else
-        grp = set.groups[g]
-        for mj in grp.members
-            _push_control_pair!(
-                rows, cols, ot + 1, _state_offset(residual, set.rows[mj].terminal_ix),
-            )
-        end
-        if k == first(grp.members)
-            push!(rows, c)
-            push!(cols, c)
-            _push_control_pair!(rows, cols, c, og)
-        end
+    elseif k == first(set.groups[g].members)
+        push!(rows, c)
+        push!(cols, c)
+        _push_control_pair!(rows, cols, c, og)
     end
     return
 end
@@ -355,14 +347,8 @@ function _set_device_control_rect!(
     end
     grp = set.groups[g]
     n = _bump!(Jvnz, nz, n, -qw * sc * set.u_slope[k, ts])
-    n = _bump_vm!(Jvnz, nz, n, bus_types[t], et, ft, -qw * Δu * dsc)
-    kp = _member_position(grp, k)
-    sums = _group_slope_sums(grp, kp, set.ξ_eval[g, ts], set, ts)
-    for (j, mj) in enumerate(grp.members)
-        tj = set.rows[mj].terminal_ix
-        slope = _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts, sums)
-        n = _bump_vm!(Jvnz, nz, n, bus_types[tj], e[tj], f[tj], -qw * sc * slope)
-    end
+    du_dVt = _group_member_voltage_slope(grp, k, set.ξ_eval[g, ts], set, ts)
+    n = _bump_vm!(Jvnz, nz, n, bus_types[t], et, ft, -qw * (Δu * dsc + sc * du_dVt))
     if k == first(grp.members)
         n = _bump!(Jvnz, nz, n, set.dr[1, k, ts])
         n = _bump_vm!(Jvnz, nz, n, bus_types[reg], e[reg], f[reg], set.dr[2, k, ts])
@@ -662,18 +648,10 @@ function _structure_device_control_mixed!(rows, cols, residual, set, k::Int)
         push!(cols, c)
         _push_control_pair!(rows, cols, c, og)
         _push_control_pair!(rows, cols, c, ot)
-    else
-        grp = set.groups[g]
-        for mj in grp.members
-            _push_control_block!(
-                rows, cols, ot, _state_offset(residual, set.rows[mj].terminal_ix),
-            )
-        end
-        if k == first(grp.members)
-            push!(rows, c)
-            push!(cols, c)
-            _push_control_pair!(rows, cols, c, og)
-        end
+    elseif k == first(set.groups[g].members)
+        push!(rows, c)
+        push!(cols, c)
+        _push_control_pair!(rows, cols, c, og)
     end
     return
 end
@@ -832,18 +810,12 @@ function _set_device_control_mixed!(
     end
     grp = set.groups[g]
     n = _bump_dI_col!(Jvnz, nz, n, bt, V, dI, g_u * set.u_slope[k, ts])
-    n = _bump_dI_block!(Jvnz, nz, n, bt, bt, true, V, dI, cIe, cIf)
-    kp = _member_position(grp, k)
-    sums = _group_slope_sums(grp, kp, set.ξ_eval[g, ts], set, ts)
-    for (j, mj) in enumerate(grp.members)
-        tj = set.rows[mj].terminal_ix
-        slope = _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts, sums)
-        w = slope * _inv_vm(e[tj], f[tj])
-        n = _bump_dI_block!(
-            Jvnz, nz, n, bt, bus_types[tj], false, V, dI,
-            ComplexF64(g_u * w * e[tj]), ComplexF64(g_u * w * f[tj]),
-        )
-    end
+    du_dVt = _group_member_voltage_slope(grp, k, set.ξ_eval[g, ts], set, ts)
+    w = du_dVt * _inv_vm(e[t], f[t])
+    n = _bump_dI_block!(
+        Jvnz, nz, n, bt, bt, true, V, dI,
+        ComplexF64(cIe + g_u * w * e[t]), ComplexF64(cIf + g_u * w * f[t]),
+    )
     if k == first(grp.members)
         n = _bump!(Jvnz, nz, n, set.dr[1, k, ts])
         n = _bump_vm!(Jvnz, nz, n, bus_types[reg], e[reg], f[reg], set.dr[2, k, ts])

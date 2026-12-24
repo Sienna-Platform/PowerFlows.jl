@@ -13,11 +13,10 @@ struct ControlRow
 end
 
 """Rows that regulate one bus to one band. They share one coordinator state `ξ`. `members` are
-row indices into `rows`, in ascending order. `tiers[j]` is the priority tier of `members[j]`: 2 for
-a FACTS device, 3 for a continuous shunt (a lower tier moves first)."""
+row indices into `rows`, in ascending order. The members move together, each in proportion to its
+own range."""
 struct ControlGroup
     members::Vector{Int}
-    tiers::Vector{Int}
 end
 
 """Hold state of a control row at one time step. `ROW_HELD`: the PV-bus rule, a device
@@ -236,14 +235,6 @@ function _update_latches!(set::InnerControlSet, ts::Int)::Bool
     return changed
 end
 
-# Priority tier of a group member row: FACTS 2, continuous shunt 3.
-function _row_tier(offs::GroupOffsets, k::Int)
-    if k > offs.facts
-        return 2
-    end
-    return 3
-end
-
 function _same_band(a::ControlRow, b::ControlRow)
     return abs(a.y_lo - b.y_lo) <= CONTROL_GROUP_BAND_TOL &&
            abs(a.y_hi - b.y_hi) <= CONTROL_GROUP_BAND_TOL
@@ -258,7 +249,7 @@ function _resolve_conflict!(
     taps = Int[k for k in cluster if k <= offs.flow_taps]
     devs = Int[k for k in cluster if k > offs.shunts]
     if length(devs) >= 2
-        push!(groups, ControlGroup(devs, Int[_row_tier(offs, k) for k in devs]))
+        push!(groups, ControlGroup(devs))
     end
     free = 0
     if isempty(devs)

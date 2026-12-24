@@ -836,7 +836,7 @@ end
         end
     end
 
-    @testset "engine: _group_member_actuator tiers and held members" begin
+    @testset "engine: group members move in proportion to their range" begin
         sys = _make_ieee14_scaled_load_system(1.4)
         _add_facts_shunt!(sys, 13)
         _add_switched_shunt!(sys, 13; voltage_setpoint = 1.0, deadband = 0.0)
@@ -847,58 +847,23 @@ end
         rs, rf = set.offsets.shunts + 1, set.offsets.facts + 1
         grp = only(set.groups)
         @test grp.members == [rs, rf]
-        @test grp.tiers == [3, 2]
-        ks, kf = 1, 2
-        up_f = set.rows[rf].u_hi - set.u0[rf, 1]
-        up_s = set.rows[rs].u_hi - set.u0[rs, 1]
-        w_f = 0.5 * up_f / (up_f + up_s)
-        @test PF._group_member_actuator(grp, ks, 1.0, set, 1)[1] ≈ set.rows[rs].u_hi
-        @test PF._group_member_actuator(grp, kf, 1.0, set, 1)[1] ≈ set.rows[rf].u_hi
-        @test PF._group_member_actuator(grp, kf, 0.5 + w_f, set, 1)[1] ≈ set.rows[rf].u_hi
-        @test PF._group_member_actuator(grp, ks, 0.5 + w_f, set, 1)[1] ≈ set.u0[rs, 1]
-        for k in (ks, kf)
-            @test PF._group_member_actuator(grp, k, 0.5, set, 1)[1] ≈
-                  set.u0[grp.members[k], 1]
+        actuator(m, ξ) = PF._group_member_actuator(grp, m, ξ, set, 1)
+        for m in (rs, rf)
+            u0, lo, hi = set.u0[m, 1], set.rows[m].u_lo, set.rows[m].u_hi
+            @test hi > u0
+            # The line has one slope on each side of ξ = 0.5 and continues past ξ = 0 and ξ = 1.
+            for ξ in (0.5, 0.7, 1.0, 1.05)
+                @test all(actuator(m, ξ) .≈ (u0 + 2 * (ξ - 0.5) * (hi - u0), 2 * (hi - u0)))
+            end
+            for ξ in (-0.05, 0.0, 0.3)
+                @test all(actuator(m, ξ) .≈ (u0 - 2 * (0.5 - ξ) * (u0 - lo), 2 * (u0 - lo)))
+            end
         end
         set.hold[rf, 1] = PF.ROW_HELD
         for ξ in (0.0, 0.3, 0.5, 0.9, 1.0)
-            @test PF._group_member_actuator(grp, kf, ξ, set, 1) == (set.u0[rf, 1], 0.0)
+            @test actuator(rf, ξ) == (set.u0[rf, 1], 0.0)
         end
-        @test PF._group_member_actuator(grp, ks, 1.0, set, 1)[1] ≈ set.rows[rs].u_hi
-    end
-
-    @testset "engine: the last tier continues past the ends of ξ" begin
-        sys = _make_ieee14_scaled_load_system(1.4)
-        _add_facts_shunt!(sys, 13)
-        _add_switched_shunt!(sys, 13; voltage_setpoint = 1.0, deadband = 0.0)
-        sa = PSY.get_component(PSY.SwitchedAdmittance, sys, "shunt_13")
-        PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
-        data = PF.PowerFlowData(_engine_pf(), sys)
-        set = data.inner_control
-        rs, rf = set.offsets.shunts + 1, set.offsets.facts + 1
-        grp = only(set.groups)
-        ks, kf = 1, 2
-        up_f = set.rows[rf].u_hi - set.u0[rf, 1]
-        up_s = set.rows[rs].u_hi - set.u0[rs, 1]
-        # The shunt tier moves last: its segment ends at ξ = 1 and continues with its slope.
-        slope_s = up_s / (0.5 * up_s / (up_f + up_s))
-        u_s, du_s = PF._group_member_actuator(grp, ks, 1.0, set, 1)
-        @test u_s ≈ set.rows[rs].u_hi
-        @test du_s ≈ slope_s
-        u_s, du_s = PF._group_member_actuator(grp, ks, 1.05, set, 1)
-        @test u_s ≈ set.rows[rs].u_hi + 0.05 * slope_s
-        @test du_s ≈ slope_s
-        # The FACTS tier ends before ξ = 1, so it stays at its rail.
-        u_f, du_f = PF._group_member_actuator(grp, kf, 1.05, set, 1)
-        @test u_f ≈ set.rows[rf].u_hi
-        @test iszero(du_f)
-        for k in (ks, kf)
-            u_end, du_end = PF._group_member_actuator(grp, k, 0.0, set, 1)
-            u_past, du_past = PF._group_member_actuator(grp, k, -0.05, set, 1)
-            @test du_past ≈ du_end
-            @test u_past ≈ u_end - 0.05 * du_end
-        end
-        @test any(k -> !iszero(PF._group_member_actuator(grp, k, 0.0, set, 1)[2]), (ks, kf))
+        @test first(actuator(rs, 1.0)) ≈ set.rows[rs].u_hi
     end
 
     @testset "engine: a tap that shares a band with a shunt is held" begin

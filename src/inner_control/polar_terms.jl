@@ -142,30 +142,6 @@ function _refresh_member_rails!(set::InnerControlSet, cd::ControlledDeviceSet, V
     return
 end
 
-# Summed range of the free members: all, the higher tiers of member `k`, its own tier, and the
-# lower tiers.
-function _group_range_sums(g::ControlGroup, k::Int, set::InnerControlSet, ts::Int, up::Bool)
-    total = 0.0
-    before = 0.0
-    in_tier = 0.0
-    after = 0.0
-    for j in eachindex(g.members)
-        mj = g.members[j]
-        if !_is_held(set, mj, ts)
-            r = _member_range(set, mj, ts, up)
-            total += r
-            if g.tiers[j] < g.tiers[k]
-                before += r
-            elseif g.tiers[j] == g.tiers[k]
-                in_tier += r
-            else
-                after += r
-            end
-        end
-    end
-    return total, before, in_tier, after
-end
-
 # `ξ` above 0.5 raises the members; at exactly 0.5 the curve starts up when any member can rise.
 function _group_moves_up(g::ControlGroup, ξ::Float64, set::InnerControlSet, ts::Int)::Bool
     if ξ > 0.5
@@ -181,106 +157,42 @@ function _group_moves_up(g::ControlGroup, ξ::Float64, set::InnerControlSet, ts:
     return false
 end
 
-"""Actuator `u_k(ξ)` of member `k` of group `g` and its slope `∂u_k/∂ξ`. At `ξ = 0.5` every
-member is at `u0`. Moving away from 0.5, the tiers move in priority order, and each tier takes a
-segment of width proportional to its summed range. Inside a tier the members move in proportion
-to their range. A pinned member or a member that `_is_held` holds stays at `u_fix`. The slope
-at a segment end belongs to the next segment.
+"""Actuator `u(ξ)` of member row `m` of group `g` and its slope `∂u/∂ξ`. At `ξ = 0.5` every member
+is at `u0`. At `ξ = 0` and `ξ = 1` every member is at its rail, so each member moves in
+proportion to its own range. A pinned member or a member that `_is_held` holds stays at `u_fix`.
 
-The last tier that has range in the direction of motion continues with its slope past `ξ = 0`
-and `ξ = 1`. The group row holds `ξ` in [0, 1] at a solution, so the members end inside their
-rails. A clamp here would give the `ξ` column of the Jacobian no entry when a saturated group
-must back off."""
+The line continues past `ξ = 0` and `ξ = 1`. The group row holds `ξ` in [0, 1] at a solution, so
+the members end inside their rails. A clamp here would give the `ξ` column of the Jacobian no
+entry when a saturated group must back off."""
 function _group_member_actuator(
-    g::ControlGroup, k::Int, ξ::Float64, set::InnerControlSet, ts::Int,
+    g::ControlGroup, m::Int, ξ::Float64, set::InnerControlSet, ts::Int,
 )::Tuple{Float64, Float64}
-    m = g.members[k]
     if set.pinned[m, ts] || _is_held(set, m, ts)
         return set.u_fix[m, ts], 0.0
     end
-    u0 = _member_u0(set, m, ts)
     up = _group_moves_up(g, ξ, set, ts)
-    total, before, in_tier, after = _group_range_sums(g, k, set, ts, up)
-    range_k = _member_range(set, m, ts, up)
-    if iszero(range_k)
-        return u0, 0.0
-    end
-    start = 0.5 * before / total
-    width = 0.5 * in_tier / total
-    p = abs(ξ - 0.5)
-    last_tier = iszero(after)
-    f = max((p - start) / width, 0.0)
-    if !last_tier
-        f = min(f, 1.0)
-    end
-    slope = 0.0
-    if start <= p && (last_tier || p < start + width)
-        slope = range_k / width
-    end
+    slope = 2 * _member_range(set, m, ts, up)
+    Δu = abs(ξ - 0.5) * slope
     if up
-        return u0 + f * range_k, slope
+        return _member_u0(set, m, ts) + Δu, slope
     end
-    return u0 - f * range_k, slope
+    return _member_u0(set, m, ts) - Δu, slope
 end
 
-_member_position(g::ControlGroup, k::Int) = searchsortedfirst(g.members, k)
-
-"""Direction and range sums of member `k` at `ξ`: `(up, total, before, in_tier, after)`. They do
-not depend on the member `j` of `_group_member_voltage_slope`, so the caller computes them once
-per member `k`."""
-function _group_slope_sums(
-    g::ControlGroup, k::Int, ξ::Float64, set::InnerControlSet, ts::Int,
-)::Tuple{Bool, Float64, Float64, Float64, Float64}
-    up = _group_moves_up(g, ξ, set, ts)
-    total, before, in_tier, after = _group_range_sums(g, k, set, ts, up)
-    return up, total, before, in_tier, after
-end
-
-"""`∂u_k/∂Vt_j`: slope of the actuator of member `k` with respect to the terminal voltage of
-member `j`, through the voltage-dependent rail of `j`. Same segment rule as
-`_group_member_actuator`. `sums` is `_group_slope_sums(g, k, ξ, set, ts)`."""
+"""`∂u/∂Vt`: slope of the actuator of member row `m` with respect to its terminal voltage,
+through its voltage-dependent rails."""
 function _group_member_voltage_slope(
-    g::ControlGroup, k::Int, j::Int, ξ::Float64, set::InnerControlSet, ts::Int,
-    sums::Tuple{Bool, Float64, Float64, Float64, Float64},
+    g::ControlGroup, m::Int, ξ::Float64, set::InnerControlSet, ts::Int,
 )::Float64
-    m = g.members[k]
-    mj = g.members[j]
-    if _is_held(set, m, ts) || _is_held(set, mj, ts)
+    if set.pinned[m, ts] || _is_held(set, m, ts)
         return 0.0
     end
-    up, total, before, in_tier, after = sums
-    range_k = _member_range(set, m, ts, up)
-    base = 0.0
-    if j == k
-        base = _member_u0_slope(set, m, ts)
-    end
-    if iszero(range_k)
-        return base
-    end
-    p = abs(ξ - 0.5)
-    a = 2 * p * total - before
-    last_tier = iszero(after)
-    dc = 0.0
-    if j == k
-        dc = max(a / in_tier, 0.0)
-        if !last_tier
-            dc = min(dc, 1.0)
-        end
-    end
-    if 0.0 <= a && (last_tier || a < in_tier)
-        dbefore = 0.0
-        din = 0.0
-        if g.tiers[j] < g.tiers[k]
-            dbefore = 1.0
-        elseif g.tiers[j] == g.tiers[k]
-            din = 1.0
-        end
-        dc += range_k * ((2 * p - dbefore) * in_tier - a * din) / (in_tier * in_tier)
-    end
+    up = _group_moves_up(g, ξ, set, ts)
+    du = 2 * abs(ξ - 0.5) * _member_range_slope(set, m, ts, up)
     if up
-        return base + dc * _member_range_slope(set, mj, ts, up)
+        return _member_u0_slope(set, m, ts) + du
     end
-    return base - dc * _member_range_slope(set, mj, ts, up)
+    return _member_u0_slope(set, m, ts) - du
 end
 
 # Actuator of row `k` at the state `x`: the tail state, or the member value of its group.
@@ -290,8 +202,7 @@ function _row_actuator(set::InnerControlSet, k::Int, x, ts::Int)::Float64
     if iszero(g)
         return ξ
     end
-    grp = set.groups[g]
-    return first(_group_member_actuator(grp, _member_position(grp, k), ξ, set, ts))
+    return first(_group_member_actuator(set.groups[g], k, ξ, set, ts))
 end
 
 # Not `_row_fixed`: a member pin does not fix the coordinator, `group_pinned` does.
@@ -387,7 +298,7 @@ function _add_member_row!(F, bs, set, x, ts, ε, d, k::Int, g::Int)
     slot = set.tail_offset + set.tail_slot[k]
     ξ = x[slot]
     set.ξ_eval[g, ts] = ξ
-    u, du = _group_member_actuator(grp, _member_position(grp, k), ξ, set, ts)
+    u, du = _group_member_actuator(grp, k, ξ, set, ts)
     y = _control_y(d, bs, row, u)
     set.y[k, ts] = y
     set.u_eval[k, ts] = u
@@ -493,13 +404,10 @@ function _create_jacobian_matrix_structure_control(data)
             append!(rows, (2 * t, c, c, c))
             append!(cols, (c, c, 2 * row.regulated_ix - 1, 2 * t - 1))
         else
-            # the group row has constant rails; the member rails of the group move the Q row
+            # The group row has constant rails. The member rails move the Q row through the
+            # terminal voltage, which the Y-bus pattern holds.
             push!(rows, 2 * t)
             push!(cols, c)
-            for mj in set.groups[g].members
-                push!(rows, 2 * t)
-                push!(cols, 2 * set.rows[mj].terminal_ix - 1)
-            end
             if k == first(set.groups[g].members)
                 append!(rows, (c, c))
                 append!(cols, (c, 2 * row.regulated_ix - 1))
@@ -557,38 +465,19 @@ function _set_member_jacobian!(Jv, Vm, set, data, ts, d, k::Int, g::Int)
     end
     Jv[2 * t, c] += -_injection_scale(d, Vt) * set.u_slope[k, ts]
     if _has_vm_state(data, t, ts)
+        du_dVt = _group_member_voltage_slope(grp, k, set.ξ_eval[g, ts], set, ts)
         Jv[2 * t, 2 * t - 1] +=
-            -(set.u_eval[k, ts] - set.u0[k, ts]) * _injection_dscale(d, Vt)
-    end
-    kp = _member_position(grp, k)
-    sums = _group_slope_sums(grp, kp, set.ξ_eval[g, ts], set, ts)
-    for (j, mj) in enumerate(grp.members)
-        tj = set.rows[mj].terminal_ix
-        if _has_vm_state(data, tj, ts)
-            Jv[2 * t, 2 * tj - 1] +=
-                -_injection_scale(d, Vt) *
-                _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts, sums)
-        end
+            -(set.u_eval[k, ts] - set.u0[k, ts]) * _injection_dscale(d, Vt) -
+            _injection_scale(d, Vt) * du_dVt
     end
     return
 end
 
-# Clear the member column entries and the member voltage slots outside the Y-bus pattern, which
-# the bus sweep does not rewrite. All groups clear before any group adds, because two groups can
-# share a terminal bus.
-function _zero_group_slots!(Jv, set::InnerControlSet, data)
-    for grp in set.groups
-        c = set.tail_offset + set.tail_slot[first(grp.members)]
-        for m in grp.members
-            tm = set.rows[m].terminal_ix
-            Jv[2 * tm, c] = 0.0
-            for mj in grp.members
-                tj = set.rows[mj].terminal_ix
-                if !(tj in data.neighbors[tm])
-                    Jv[2 * tm, 2 * tj - 1] = 0.0
-                end
-            end
-        end
+# Clear the member column entries, which the bus sweep does not rewrite. All groups clear before
+# any group adds, because two members can share a terminal bus.
+function _zero_group_slots!(Jv, set::InnerControlSet)
+    for grp in set.groups, m in grp.members
+        Jv[2 * set.rows[m].terminal_ix, set.tail_offset + set.tail_slot[m]] = 0.0
     end
     return
 end
@@ -717,7 +606,7 @@ function _set_entries_for_control(data, J::ACPowerFlowJacobian, ts::Int)
     cd = data.controlled_devices
     Vm = J.bus_state.Vm
     offs = set.offsets
-    _zero_group_slots!(J.Jv, set, data)
+    _zero_group_slots!(J.Jv, set)
     _set_branch_group_jacobian!(J, set, data, ts, cd.voltage_taps, 0)
     _set_branch_group_jacobian!(J, set, data, ts, cd.flow_taps, offs.flow_taps)
     _set_branch_group_jacobian!(J, set, data, ts, cd.phase_shifters, offs.phase_shifters)
