@@ -111,6 +111,10 @@
             x0 .+= 1e-3 .* randn(length(x0))
             @testset "$label, ε = $ε" begin
                 @test _fd_jacobian_error(data, x0, 1) <= 1e-6
+                # A band edge near y gives ∂r/∂y ≈ 1, so the flow terms of the row have weight.
+                set.band_pinned[:, 1] .= true
+                set.band_pin[:, 1] .= set.y[:, 1] .+ 0.03
+                @test _fd_jacobian_error(data, x0, 1) <= 1e-6
                 set.release_pending[1] = true
                 @test _fd_jacobian_error(data, x0, 1) <= 1e-6
             end

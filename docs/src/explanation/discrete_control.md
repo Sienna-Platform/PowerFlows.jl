@@ -46,6 +46,11 @@ Four rules complete the picture:
     the first name stays free.
   - **Generator limits.** Generator reactive power limits stay in the outer loop
     (`check_reactive_power_limits`). The engine runs inside each round of that loop.
+    After the last round, the `q_limit_violation` keyword selects what happens if a generator
+    still breaks its limits: no message ([`IgnoreViolation`](@ref PowerFlows.IgnoreViolation)),
+    a warning ([`WarnViolation`](@ref PowerFlows.WarnViolation), the default), or an error
+    ([`StrictViolation`](@ref PowerFlows.StrictViolation)).
+    [`get_exit_status`](@ref PowerFlows.get_exit_status) then returns `CONVERGED_OUT_OF_BOUNDS`.
 
 If the Newton solve fails, the engine falls back to an ε-continuation: it solves with the
 smoothed rows (`ε > 0`) at a fixed `ε` that falls from `1e-2` to `1e-8`, then once at

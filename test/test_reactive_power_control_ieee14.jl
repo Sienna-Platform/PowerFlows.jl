@@ -365,12 +365,13 @@ end
         (3, 0.6, -0.1, 0.5, "Q outside limits"),
         (4, 0.5, -0.1, 0.5, "held at a limit on the wrong side of its setpoint"),
     ]
-    @test_logs @test isempty(PF._on_limit_violation(PF.IgnoreViolation(), v))
-    @test_logs (:warn, r"bus 3") PF._on_limit_violation(PF.WarnViolation(), v)
-    @test isempty(PF._on_limit_violation(PF.WarnViolation(), PF.QLimitViolation[]))
-    @test PF._on_limit_violation(PF.StrictViolation(), v) === v
+    @test_logs @test isempty(PF._on_limit_violation(PF.IgnoreViolation(), v, 1))
+    @test_logs (:warn, r"time step 1: bus 3") PF._on_limit_violation(
+        PF.WarnViolation(), v, 1)
+    @test isempty(PF._on_limit_violation(PF.WarnViolation(), PF.QLimitViolation[], 1))
+    @test PF._on_limit_violation(PF.StrictViolation(), v, 1) === v
     for policy in (PF.IgnoreViolation(), PF.WarnViolation(), PF.StrictViolation())
-        @test_logs @test isempty(PF._on_limit_violation(policy, PF.QLimitViolation[]))
+        @test_logs @test isempty(PF._on_limit_violation(policy, PF.QLimitViolation[], 1))
     end
 end
 

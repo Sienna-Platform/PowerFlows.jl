@@ -1052,6 +1052,9 @@ end
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
     PowerFlows.write_device_settings!(sys, data)
+    d = only(data.controlled_devices.voltage_taps)
+    @test d.current != d.initial
+    @test PSY.get_tap(PSY.get_circuit(tx)) == d.current
 end
 
 @testset "write-back round-trips the API shunt convention" begin
@@ -1088,6 +1091,10 @@ end
     res = PowerFlows.get_controlled_device_results(data)
     row = only(eachrow(res[res.family .== "SwitchedAdmittance", :]))
     @test row.final ≈ d.current atol = 1e-9
+    PowerFlows.write_device_settings!(sys, data)
+    sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
+    @test PSY.get_number_engaged(sa) == d.block_n
+    @test isnothing(PSY.get_admittance_setting(sa))
 end
 
 @testset "discrete control: sensitivities add no symbolic factorization" begin

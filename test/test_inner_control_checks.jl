@@ -41,6 +41,7 @@ function _solve_shared_bus(F, q_load::Float64, shunts)
     data = PowerFlowData(_continuous_pf(F), sys)
     @test solve_power_flow!(data)
     @test isempty(controls_outside_limits(data, 1))
+    @test iszero(data.inner_control.epsilon_continuations[1])
     u = Dict(d.name => d.current for d in data.controlled_devices.shunts)
     return data, data.bus_magnitude[PF.get_bus_lookup(data)[2], 1], u
 end
@@ -63,7 +64,6 @@ end
             @test v ≈ v_alone atol = 1e-8
             @test u[leader] ≈ u_alone[leader] atol = 1e-6
             @test abs(u[other]) <= 1e-10
-            @test iszero(data.inner_control.epsilon_continuations[1])
         end
     end
 end
@@ -75,7 +75,6 @@ end
         @test u["a"] ≈ 0.1 atol = 1e-6
         @test v ≈ 0.97 atol = 1e-6
         @test 0.0 < u["b"] < 1.0
-        @test iszero(data.inner_control.epsilon_continuations[1])
     end
 end
 
@@ -144,16 +143,16 @@ end
         _add_band_shunt!(sys, 2, "a", (0.98, 1.0); b_max = 0.1)
         _add_band_shunt!(sys, 2, "b", (0.98, 1.05))
         params = SolutionParameters(; linear_solver = "KLU")
-        one = PowerFlowData(_continuous_pf(F; solution_parameters = params), sys)
-        @test solve_power_flow!(one)
+        single = PowerFlowData(_continuous_pf(F; solution_parameters = params), sys)
+        @test solve_power_flow!(single)
         data = PowerFlowData(
             _continuous_pf(F; time_steps = 4, solution_parameters = params), sys)
         _replicate_col1_to_all_steps!(data, 4)
         @test solve_power_flow!(data)
         @test iszero(sum(data.inner_control.epsilon_continuations))
         for t in 1:4
-            @test data.bus_magnitude[:, t] ≈ one.bus_magnitude[:, 1] atol = 1e-8
-            @test data.inner_control.u[:, t] ≈ one.inner_control.u[:, 1] atol = 1e-6
+            @test data.bus_magnitude[:, t] ≈ single.bus_magnitude[:, 1] atol = 1e-8
+            @test data.inner_control.u[:, t] ≈ single.inner_control.u[:, 1] atol = 1e-6
         end
     end
 end
@@ -212,15 +211,14 @@ end
 @testset "two shunts with one band solve like one shunt of their total size" begin
     band = (0.97, 0.98)
     for F in _CHECK_FORMULATIONS, q_load in (0.4, 0.7, 1.0)
-        one, v_one, u_one = _solve_shared_bus(F, q_load, (("a", band, 1.0),))
+        single, v_one, u_one = _solve_shared_bus(F, q_load, (("a", band, 1.0),))
         two, v_two, u_two =
             _solve_shared_bus(F, q_load, (("a", band, 0.5), ("b", band, 0.5)))
         @test length(two.inner_control.groups) == 1
         @test v_two ≈ v_one atol = 1e-8
         @test u_two["a"] + u_two["b"] ≈ u_one["a"] atol = 1e-6
         @test u_two["a"] ≈ u_two["b"] atol = 1e-8
-        @test iszero(two.inner_control.epsilon_continuations[1])
-        @test two.iterations[1] <= one.iterations[1] + 2
+        @test two.iterations[1] <= single.iterations[1] + 2
     end
 end
 
@@ -250,7 +248,7 @@ end
         set = data.inner_control
         residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
         cache = PF._local_state_factor!(J.Jv, data, 1)
-        gain(rows) = begin
+        function gain(rows)
             X = zeros(length(rows), length(rows))
             PF._forward_rows!(X, residual, data, set, rows, cache, 1)
             return diag(X)

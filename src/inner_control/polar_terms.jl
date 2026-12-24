@@ -1436,9 +1436,6 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     _hold_rows_at_start!(get_device_control(pf), set, data, cd, ts, carry)
     set.ξ[:, ts] .= 0.5
     for g in eachindex(set.groups)
-        if !set.group_pinned[g, ts]
-            set.ξ_fix[g, ts] = 0.5
-        end
         _refresh_group_pin!(set, g, ts)
         set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
