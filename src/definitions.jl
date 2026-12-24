@@ -243,7 +243,8 @@ IS.@scoped_enum(
 
   Values
   - ARC_FLOWS = 0: Report total flows corresponding to arcs.
-  - BRANCH_FLOWS = 1: Report flows for individual branches.
+  - BRANCH_FLOWS = 1: Report flows for individual branches. The bus results of an AC power flow
+    also list the buses that a degree-two reduction removed.
  " FlowReporting
 
 # Bordered fold monitor (`stop_at_fold`, see `residual_condition_diagnostics.jl`).
