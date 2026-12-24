@@ -52,6 +52,17 @@ Pages = [
 ]
 ```
 
+## Continuation Power Flow
+
+```@autodocs
+Modules = [PowerFlows]
+Public = true
+Private = false
+Pages = [
+    "continuation_power_flow.jl",
+]
+```
+
 ## PSSE Export
 
 ```@autodocs
