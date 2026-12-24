@@ -269,17 +269,17 @@ end
     data, _, _ = _solve_shared_bus(ACPolarPowerFlow, 0.6, (("a", (0.98, 1.02), 1.0),))
     pf = PF.get_pf(data)
     set = data.inner_control
-    set.held[:, 1] .= true
+    set.release_pending[1] = true
     residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
     cache = PF._local_state_factor!(J.Jv, data, 1)
-    set.held[:, 1] .= false
+    set.release_pending[1] = false
     residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
     slot = set.tail_offset + set.tail_slot[1]
     @test iszero(J.Jv[slot, slot])
     @test abs(det(Matrix(J.Jv))) > 1e-6
     @test_throws LinearAlgebra.SingularException PF.numeric_refactor!(cache, J.Jv)
     state = PF.SolverDiagnosticsState(size(J.Jv, 1))
-    set.held[:, 1] .= true
+    set.release_pending[1] = true
     _, J_held = PF._sensitivity_residual_jacobian(pf, data, 1)
     cache = PF._local_state_factor!(J_held.Jv, data, 1)
     @test !PF.run_solver_diagnostics!(
