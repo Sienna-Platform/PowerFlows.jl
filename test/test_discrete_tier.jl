@@ -128,7 +128,7 @@ end
                 solve_power_flow!(data)
             end
             settings = sort([
-                (d.initial, d.current) for d in data.controlled_devices.shunts
+                (d.b_max, d.initial, d.current) for d in data.controlled_devices.shunts
             ])
             (ok, settings)
         end
@@ -543,10 +543,12 @@ end
 
     @testset "one of two discrete shunts at a bus regulates" begin
         for (step_a, step_b, free, held) in (
-            (5.0, 10.0, "shunt_b", "shunt_a"),
-            (10.0, 5.0, "shunt_a", "shunt_b"),
-            (5.0, 5.0, "shunt_a", "shunt_b"),
-        )
+                (5.0, 10.0, "shunt_b", "shunt_a"),
+                (10.0, 5.0, "shunt_a", "shunt_b"),
+                (5.0, 5.0, "shunt_a", "shunt_b"),
+            ),
+            mode in (PF.DiscreteControl(), PF.ContinuousControl())
+
             sys = _make_ieee14_scaled_load_system(1.4)
             for (name, step, deadband) in
                 (("shunt_a", step_a, 0.01), ("shunt_b", step_b, 0.02))
@@ -558,7 +560,7 @@ end
             end
             data =
                 @test_logs (:warn, Regex("$free regulates.*$held", "s")) match_mode = :any begin
-                    PF.PowerFlowData(_tier_pf(), sys)
+                    PF.PowerFlowData(_tier_pf(; device_control = mode), sys)
                 end
             @test isempty(data.inner_control.groups)
             @test isempty(data.inner_control.shared_buses)
@@ -568,7 +570,8 @@ end
             d = Dict(x.name => x for x in data.controlled_devices.shunts)
             @test d[held].current == d[held].initial
             @test d[free].current > d[free].initial
-            @test any(l -> isapprox(l, d[free].current; atol = 1e-9), PF._grid(d[free]))
+            on_grid = any(l -> isapprox(l, d[free].current; atol = 1e-9), PF._grid(d[free]))
+            @test on_grid || mode == PF.ContinuousControl()
             @test isempty(controls_outside_limits(data, 1))
         end
     end

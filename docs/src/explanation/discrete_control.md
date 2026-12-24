@@ -16,7 +16,7 @@ the solved voltages can differ materially from what a commercial tool reports.
 `device_control` selects the treatment:
 
   - `LockedControl()` keeps every device at its data setting. This is the default.
-  - `ContinuousControl()` treats every device as continuous. No discrete stage runs.
+  - `ContinuousControl()` treats every device that regulates as continuous. No discrete stage runs.
   - `DiscreteControl()` runs the continuous solve first, then the discrete tier.
 
 Both control modes use the same engine. The engine is formulation-agnostic: it works for
@@ -33,7 +33,7 @@ So the Newton iteration solves for the actuators and the bus voltages together. 
 never written during a solve: a branch device adds its change from the base Y-bus to the power
 balance of its two buses.
 
-Four rules complete the picture:
+Five rules complete the picture:
 
   - **Held rows.** A row starts held at its data setting `u0`. The Newton hook releases the rows
     after the first accepted step that gives a usable factor. The factor gives the gain `κ` of
@@ -43,6 +43,10 @@ Four rules complete the picture:
   - **Groups.** Shunts and FACTS devices that regulate one bus to one band share one coordinator
     state `ξ`. The members move together, each in proportion to its own range. Of several voltage
     taps on one bus, only the tap with the first name stays free.
+  - **Discrete shunts on one bus.** When two or more discrete shunts regulate one bus, only the
+    shunt with the largest range regulates. The others keep their data setting, and a warning names
+    them. This rule is the same in `ContinuousControl` and `DiscreteControl`. It is a modeling
+    choice: how commercial tools treat this case is not known.
   - **Generator limits.** Generator reactive power limits stay in the outer loop
     (`check_reactive_power_limits`). The engine runs inside each round of that loop.
     After the last round, the `q_limit_violation` keyword selects what happens if a generator
@@ -100,7 +104,8 @@ engine solve. The steps are:
  3. **First pin.** Take the devices in order of the gap to the nearest level, largest first, and
     break ties by name. Each device takes one of the two grid levels around its solved value. The
     prediction `y_now + Σ_j G[i, j](level_j − p_j)` picks the level: a level in the band wins, then
-    the nearer level, then the smaller violation. Then one engine solve runs.
+    the nearer level, then the smaller violation. A device that barely moved from its data setting
+    keeps that setting, also when it is off the grid. Then one engine solve runs.
  4. **Correct.** A device that is out of band moves up to three grid steps toward the band, for up
     to ten passes. A device does not move to a level that it already visited.
  5. **Settle.** A device that visited two levels is pinned at the visited level with the smaller
@@ -113,7 +118,8 @@ their level, largest first. Trial `j` moves the first `j` devices to their other
 for at most `CONTROL_SNAP_MAX_TRIALS` trials. The first trial that converges stays. If none
 converges, or if the pinned Jacobian is singular, the tier restores the state from before the
 tier, logs one `@error` with the device names and the continuous values, and returns `false`.
-A solve is never reported converged on an off-grid state.
+A solve is never reported converged with a device off the grid, except a device that keeps its data
+setting (step 3).
 
 ## The KKT check
 

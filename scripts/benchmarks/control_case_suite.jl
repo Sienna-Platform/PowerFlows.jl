@@ -441,7 +441,8 @@ function kkt_violations(data, ts::Int, tol::Float64)
     for r in PF._kkt_rows(data, ts)
         res = PF.eval_control_row(r.u, r.y, r.y_lo,
             r.y_hi, r.u_lo, r.u_hi, r.u0, r.κ, 0.0)[1]
-        n += Int(abs(res) > tol * max(1.0, abs(r.κ)))
+        # A failed solve leaves NaN, which must count.
+        n += Int(!(abs(res) <= tol * max(1.0, abs(r.κ))) || isnan(r.y))
     end
     return n
 end

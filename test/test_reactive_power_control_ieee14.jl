@@ -551,11 +551,13 @@ end
 @testset "clear_injection_data! clears Q-limit flips and keeps PV/REF setpoints" begin
     pf = ACPolarPowerFlow(; check_reactive_power_limits = true)
     data = PowerFlowData(pf, PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    start_types = copy(data.bus_type)
     @test solve_power_flow!(data)
     @test any(data.q_limit_flipped[:, 1])
     data.bus_magnitude[:, 1] .= NaN
     PF.clear_injection_data!(data)
     @test !any(data.q_limit_flipped)
+    @test data.bus_type == start_types
     for ix in axes(data.bus_type, 1)
         if data.bus_type[ix, 1] == ACBusTypes.PQ
             @test data.bus_magnitude[ix, 1] == 1.0

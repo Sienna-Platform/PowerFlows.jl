@@ -2015,9 +2015,13 @@ end
     excess = q - clamp(q, q_min, q_max)
     u_before = sum(set.u[rows, 1])
     @test PF._back_off_engine_shunts!(pf, data, 1)
-    # The total move covers the excess once, not once per shunt.
-    @test abs(sum(set.u[rows, 1]) - u_before) <=
-          abs(excess) / data.bus_magnitude[ix, 1]^2 + PF.BOUNDS_TOLERANCE
+    # The total move covers the excess once, not once per shunt, and no less: neither shunt
+    # reaches a rail.
+    @test abs(excess) > PF.BOUNDS_TOLERANCE
+    @test sum(set.u[rows, 1]) - u_before ≈ excess / data.bus_magnitude[ix, 1]^2 atol =
+        PF.BOUNDS_TOLERANCE
+    @test q_min - PF.BOUNDS_TOLERANCE <= data.bus_reactive_power_injections[ix, 1] <=
+          q_max + PF.BOUNDS_TOLERANCE
 end
 
 @testset "write_results: Q_load includes the solved FACTS susceptance" begin

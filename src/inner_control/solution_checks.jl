@@ -79,20 +79,13 @@ function _unit_at_rail(
     return true
 end
 
-# The rail of a FACTS device moves with the terminal voltage. A clamp at the present rail could
-# leave the device outside its limit after the next solve, so such a unit stays free at its rail.
-function _has_fixed_rails(set::InnerControlSet, data, unit::Vector{Int}, ts::Int)::Bool
-    Vm = view(data.bus_magnitude, :, ts)
-    for k in unit
-        d = _row_device(data.controlled_devices, set.offsets, k)
-        row = set.rows[k]
-        _, _, dlo, dhi = _effective_rails(d, row, _terminal_vm(d, row, Vm))
-        if !iszero(dlo) || !iszero(dhi)
-            return false
-        end
-    end
-    return true
-end
+# The rail of a FACTS device with a reactive power limit moves with the terminal voltage, also when
+# the current rating binds now. A clamp at the present rail could leave the device outside its limit
+# after the next solve, so such a unit stays free at its rail.
+_has_fixed_rails(::Union{ControlledSwitchedShunt, ControlledBranch}) = true
+_has_fixed_rails(d::ControlledFACTS) = !isfinite(d.q_cap)
+_has_fixed_rails(set::InnerControlSet, cd::ControlledDeviceSet, unit::Vector{Int}) =
+    all(k -> _has_fixed_rails(_row_device(cd, set.offsets, k)), unit)
 
 # `true` when a waiting unit is not at a solution of its row. A solution is `u0` with `y` in the
 # band, or the rail that the unit moves to for this `y`. The direction needs the gain `κ`, so a
@@ -131,7 +124,7 @@ function _update_waiting!(
         end
         next = findfirst(
             u ->
-                _is_waiting(set, u, ts) && !any(k -> set.pinned[k, ts], u) &&
+                _is_waiting(set, u, ts) && !all(k -> set.pinned[k, ts], u) &&
                     _unit_must_act(set, data, u, freed, y, ts),
             units,
         )
@@ -151,7 +144,8 @@ function _update_waiting!(
                 continue
             elseif _unit_at_rail(set, data, unit, 1.0, ts) ||
                    _unit_at_rail(set, data, unit, -1.0, ts)
-                set.waiting[unit, ts] .= _has_fixed_rails(set, data, unit, ts)
+                set.waiting[unit, ts] .=
+                    _has_fixed_rails(set, data.controlled_devices, unit)
             else
                 _set_waiting!(set, unit, ts)
             end
