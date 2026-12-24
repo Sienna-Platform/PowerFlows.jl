@@ -319,6 +319,8 @@ struct PowerFlowData{
     arc_bus_incidence::Union{SparseMatrixCSC{Int8, Int}, Nothing}
     neighbors::Vector{Set{Int}}
     converged::BitVector
+    # Written after the solves, from the results of the workers.
+    exit_status::Vector{ExitStatus.Value}
     iterations::Vector{Int}
     solve_counters::SolveCounters
     # `[bus, ts]`: PV buses flipped to PQ by the Q-limit check.
@@ -571,6 +573,18 @@ get_aux_network_matrix(pfd::PowerFlowData) = pfd.aux_network_matrix
 get_neighbor(pfd::PowerFlowData) = pfd.neighbors
 supports_multi_period(::PowerFlowData) = true
 get_converged(pfd::PowerFlowData) = pfd.converged
+"""
+    get_exit_status(data::PowerFlowData)
+
+Return the [`ExitStatus`](@ref) of each time step of `data`.
+
+The AC solve checks the VSC converter limits, and the generator reactive power limits when
+`check_reactive_power_limits` is true. A violation gives `CONVERGED_OUT_OF_BOUNDS`, and
+`data.converged` stays true. Under [`StrictViolation`](@ref) a generator violation gives the same
+status, `data.converged` is false, and the solve throws. The DC solve checks no limits. A controlled
+device that does not reach its band does not change the status.
+"""
+get_exit_status(pfd::PowerFlowData) = pfd.exit_status
 """Iterations per time step of the latest AC solve, summed over every iterative solve that step
 ran (cold retry, Q-limit and area-interchange passes). 0 for a start already within tolerance and
 for DC power flows."""
@@ -769,6 +783,7 @@ function PowerFlowData(
         arc_bus_incidence,
         neighbors,
         falses(n_time_steps), # converged
+        fill(ExitStatus.NOT_SOLVED, n_time_steps), # exit_status
         zeros(Int, n_time_steps), # iterations
         SolveCounters(n_time_steps), # solve_counters
         _make_q_limit_flipped(pf, n_buses, n_time_steps), # q_limit_flipped

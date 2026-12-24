@@ -16,6 +16,7 @@
             solve_power_flow!(data)
         end
         @test converged
+        @test get_exit_status(data) == [ExitStatus.CONVERGED_OUT_OF_BOUNDS]
         # the ControlPQ converter pins its (violating) setpoint
         dcn = PF.get_dc_network(data)
         @test isapprox(dcn.q_c[2, 1], 0.4; atol = 1e-7)

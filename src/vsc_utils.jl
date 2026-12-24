@@ -200,11 +200,12 @@ function _validate_ic_ac_buses(sys::PSY.System, removed_buses::Set{Int})
 end
 
 # Capability limits are lowered onto `DCNetwork` but not enforced by the solver: a converged
-# solve can sit outside them, so surface one consolidated post-solve warning per time step.
-function _warn_vsc_limit_violations(data::ACPowerFlowData, time_step::Int64)
+# solve can sit outside them, so surface one consolidated post-solve warning per time step. Return
+# `true` when a limit is violated.
+function _warn_vsc_limit_violations(data::ACPowerFlowData, time_step::Int64)::Bool
     dcn = get_dc_network(data)
     if !has_dc_network(dcn)
-        return
+        return false
     end
     violations = String[]
     for c in 1:n_vsc_converters(dcn)
@@ -228,7 +229,7 @@ function _warn_vsc_limit_violations(data::ACPowerFlowData, time_step::Int64)
             join(violations, "\n")
         )
     end
-    return
+    return !isempty(violations)
 end
 
 function _push_vsc_range_violation!(

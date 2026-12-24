@@ -20,7 +20,7 @@ Subtypes: [`IgnoreViolation`](@ref), [`WarnViolation`](@ref), [`StrictViolation`
 """
 abstract type QLimitViolationPolicy end
 
-"""Return the result with no check."""
+"""Return the result with no warning. [`get_exit_status`](@ref) reports the violation."""
 struct IgnoreViolation <: QLimitViolationPolicy end
 
 """Return the result and log one `@warn` that names the buses. The check runs once per time

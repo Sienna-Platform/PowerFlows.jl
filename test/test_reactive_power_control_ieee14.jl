@@ -416,6 +416,27 @@ end
     @test all(!=(ACBusTypes.PV), data.bus_type[:, 1])
 end
 
+@testset "the exit status of each time step" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    for n_threads in (1, 2)
+        params = SolutionParameters(; linear_solver = "KLU", n_threads = n_threads)
+        pf = ACPolarPowerFlow(; time_steps = 3, solution_parameters = params)
+        data = PowerFlowData(pf, sys)
+        @test all(==(ExitStatus.NOT_SOLVED), get_exit_status(data))
+        _replicate_col1_to_all_steps!(data, 3)
+        # No solution exists at this load.
+        data.bus_active_power_withdrawals[:, 2] .*= 100.0
+        with_logger(() -> solve_power_flow!(data; time_steps = [1, 2]), NullLogger())
+        @test get_exit_status(data) ==
+              [ExitStatus.CONVERGED, ExitStatus.FAILED, ExitStatus.NOT_SOLVED]
+        @test data.converged == [true, false, false]
+    end
+    dc = PowerFlowData(DCPowerFlow(), sys)
+    @test get_exit_status(dc) == [ExitStatus.NOT_SOLVED]
+    solve_power_flow!(dc)
+    @test get_exit_status(dc) == [ExitStatus.CONVERGED]
+end
+
 @testset "q-limit violation after the round cap (#557)" begin
     sys = _make_qlimit_cascade_system()
     make(policy) = PowerFlowData(
@@ -429,6 +450,8 @@ end
     logs, ok = Test.collect_test_logs(() -> solve_power_flow!(d_ignore))
     @test ok
     @test PF.get_q_limit_round_count(d_ignore, 1) == PF.MAX_REACTIVE_POWER_ITERATIONS + 1
+    @test get_exit_status(d_ignore) == [ExitStatus.CONVERGED_OUT_OF_BOUNDS]
+    @test all(d_ignore.converged)
     @test any(
         l -> l.level == Logging.Warn && occursin("still oscillating", l.message),
         logs,
@@ -444,6 +467,7 @@ end
     names = [string(v[1]) for v in PF._q_limit_violations(d_warn, 1)]
     @test !isempty(names)
     @test any(l -> l.level == Logging.Warn && occursin(first(names), l.message), logs)
+    @test get_exit_status(d_warn) == [ExitStatus.CONVERGED_OUT_OF_BOUNDS]
 
     d_strict = make(PF.StrictViolation())
     d_strict.converged[1] = true
@@ -451,6 +475,7 @@ end
     # does not fill the column with NaN.
     @test_throws Regex("time step 1: bus $(first(names))") solve_power_flow!(d_strict)
     @test !d_strict.converged[1]
+    @test get_exit_status(d_strict) == [ExitStatus.CONVERGED_OUT_OF_BOUNDS]
     @test !any(isnan, d_strict.bus_magnitude)
 
     # Only the violating steps lose `converged`; the other steps keep their state.
@@ -460,7 +485,10 @@ end
     d_steps.converged .= true
     @test_throws Regex("time step 2: bus 3") PF._raise_strict_violations!(
         d_steps, [1, 2],
-        [PF.ColumnResult(true, PF.QLimitViolation[]), PF.ColumnResult(true, v)])
+        [
+            PF.ColumnResult(PF.ExitStatus.CONVERGED, PF.QLimitViolation[]),
+            PF.ColumnResult(PF.ExitStatus.CONVERGED_OUT_OF_BOUNDS, v),
+        ])
     @test d_steps.converged == [true, false]
 
     # A per-call policy overrides the stored one.

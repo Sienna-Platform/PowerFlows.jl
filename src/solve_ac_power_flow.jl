@@ -272,10 +272,11 @@ It preallocates memory for the results and iterates over the sorted time steps.
     A failed time step is invalid as a whole.
     The function sets the whole column of injections, voltage magnitudes and angles to `NaN`, inputs included (REF magnitude and angle, PV magnitude, P at PV and PQ buses, Q at PQ buses).
     The function does not set the withdrawals to `NaN`. Shunt and FACTS control can leave their last applied susceptance in the constant-impedance reactive withdrawal.
-    After a failed time step, only `data.converged` and `data.iterations` are reliable.
+    After a failed time step, only `data.converged`, `data.exit_status` and `data.iterations` are reliable.
     Every other field of that time step is undefined: flows, LCC, VSC and area-interchange state, and the controlled-device store.
     To re-solve, reset the start point and load the inputs again (for example, `clear_injection_data!`, then fill the injections and withdrawals).
     This does not reset the controlled-device store. A time step with controlled shunts or FACTS cannot be re-solved this way.
+    [`get_exit_status`](@ref) tells a time step that converged inside its limits from one that converged with a limit violation.
     Under `StrictViolation`, a time step with a violation keeps its solved values and has `converged = false`. The call throws after all time steps finish.
 
 # Notes
@@ -317,7 +318,10 @@ function solve_power_flow!(
         )
     end
     # preallocate results
-    results = [ColumnResult(false, QLimitViolation[]) for _ in sorted_time_steps]
+    results = [
+        ColumnResult(ExitStatus.NOT_SOLVED, QLimitViolation[]) for _ in sorted_time_steps
+    ]
+    data.exit_status[sorted_time_steps] .= ExitStatus.NOT_SOLVED
     validate_device_store_width(get_controlled_devices(data), get_time_steps(data))
     _check_no_lcc_vsc_power(data)
     n_work = min(get_n_threads(pf), length(sorted_time_steps))
@@ -330,10 +334,11 @@ function solve_power_flow!(
             results, data, pf, sorted_time_steps,
             1:length(sorted_time_steps), backend, merged_kwargs; build_plan = true)
     end
-    ts_converged = [r.converged for r in results]
+    ts_converged = [_is_converged(r.status) for r in results]
 
     # Written after the solves: `improve_x0` reads `converged` as of entry.
     data.converged[sorted_time_steps] .= ts_converged
+    data.exit_status[sorted_time_steps] .= [r.status for r in results]
     _raise_strict_violations!(data, sorted_time_steps, results)
 
     if !all(ts_converged)
@@ -344,10 +349,10 @@ function solve_power_flow!(
     return all(ts_converged)
 end
 
-"""Result of one time step solve: whether it converged, and the Q-limit violations that
+"""Result of one time step solve: how it ended, and the Q-limit violations that
 `StrictViolation` leaves for the caller to raise."""
 struct ColumnResult
-    converged::Bool
+    status::ExitStatus.Value
     violations::Vector{QLimitViolation}
 end
 
@@ -402,7 +407,7 @@ function _solve_columns!(
             end
             results[pos] = _solve_column!(data, pf, t, flows, cd, merged_kwargs)
             build_plan && _settle_lean_plan!(
-                pf, backend, data, t, results[pos].converged, start_types)
+                pf, backend, data, t, _is_converged(results[pos].status), start_types)
         end
     catch
         data.polar_nr_cache[] = nothing
@@ -553,16 +558,25 @@ function _solve_column!(
     newton_converged =
         _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)
     converged = newton_converged && _voltages_in_band(pf, data, time_step, merged_kwargs)
+    status = ExitStatus.FAILED
+    if converged
+        status = ExitStatus.CONVERGED
+    end
     violations = QLimitViolation[]
     if converged &&
        get(merged_kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
+        violations = _q_limit_violations(data, time_step)
+        if !isempty(violations)
+            status = ExitStatus.CONVERGED_OUT_OF_BOUNDS
+        end
         violations = _on_limit_violation(
             get(merged_kwargs, :q_limit_violation, get_q_limit_violation(pf)),
-            _q_limit_violations(data, time_step),
-        )
+            violations)
     end
     save_device_state!(cd, data, time_step)
-    converged && _warn_vsc_limit_violations(data, time_step)
+    if converged && _warn_vsc_limit_violations(data, time_step)
+        status = ExitStatus.CONVERGED_OUT_OF_BOUNDS
+    end
 
     newton_converged || _warn_voltage_collapse!(pf, data, time_step)
 
@@ -614,7 +628,7 @@ function _solve_column!(
         data.arc_reactive_power_flow_to_from[k, time_step] = imag(s_tf)
         data.arc_angle_differences[k, time_step] = θ[f] - θ[t]
     end
-    return ColumnResult(converged, violations)
+    return ColumnResult(status, violations)
 end
 
 """Solve `steps` on `n_work` tasks. Each task gets a `_column_worker` view of `data`, so its

@@ -1092,6 +1092,7 @@ function load_outputs!(
     end
     if !isempty(loaded)
         fill!(get_converged(data), false)
+        fill!(get_exit_status(data), ExitStatus.NOT_SOLVED)
         fill!(get_iterations(data), 0)
     end
     if !isempty(targets)

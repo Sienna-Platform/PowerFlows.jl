@@ -47,6 +47,8 @@ export update_exporter!
 export write_export
 export get_psse_export_paths
 export FlowReporting
+export ExitStatus
+export get_exit_status
 export ControlledDeviceSet
 export get_controlled_device_results
 export get_hvdc_results
