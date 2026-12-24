@@ -203,6 +203,7 @@ function mixed_finalize_bus_injections!(
             P_net_set_polar_k =
                 data.bus_active_power_injections[bus_k, time_step] -
                 get_bus_active_power_total_withdrawals(data, bus_k, time_step) +
+                first(_load_cut_at(data, bus_k, time_step)) +
                 get_bus_total_hvdc_power(data, bus_k, time_step)
             P_net_set_polar[idx] = P_net_set_polar_k
             # Multi-swing island: this swing's deviation from its own set-point is
@@ -238,10 +239,12 @@ function mixed_finalize_bus_injections!(
             data.bus_active_power_injections[bus_k, time_step] =
                 P_net +
                 get_bus_active_power_total_withdrawals(data, bus_k, time_step) -
+                first(_load_cut_at(data, bus_k, time_step)) -
                 get_bus_total_hvdc_power(data, bus_k, time_step)
             data.bus_reactive_power_injections[bus_k, time_step] =
                 Q_net +
-                get_bus_reactive_power_total_withdrawals(data, bus_k, time_step)
+                get_bus_reactive_power_total_withdrawals(data, bus_k, time_step) -
+                last(_load_cut_at(data, bus_k, time_step))
         end
     end
     return

@@ -86,23 +86,34 @@ function _dc_tie_metered_active_power(
 end
 
 """
-    _off_area_load_active_power(load, Vm, time_step) -> Float64
+    _off_area_load_active_power(model, load, Vm, time_step) -> Float64
 
 Signed `NI_a` term of one off-area load at the current voltage of its bus:
-`sign * (P_P + P_I * |V| + P_Z * |V|^2)`. The one kernel every NI evaluation uses, so the
+`sign * (P_P + P_I * |V| + P_Z * |V|^2)`, less the load cut of `model`. The one kernel every NI evaluation uses, so the
 residual, the results table and the diagnostics always agree.
 """
 function _off_area_load_active_power(
+    model::LowVoltageLoadModel,
     load::OffAreaLoad,
     Vm::AbstractVector{Float64},
     time_step::Int,
 )
     V = Vm[load.bus_ix]
+    a, _, b, _ = _load_cut_factors(model, V)
     return load.sign * (
-        load.p_constant_power[time_step] +
-        load.p_constant_current[time_step] * V +
+        load.p_constant_power[time_step] * (1 - a) +
+        load.p_constant_current[time_step] * (V - b) +
         load.p_constant_impedance[time_step] * V^2
     )
+end
+
+# Function barrier: the type of `model` is not known at the call.
+function _add_off_area_loads!(model, ni, loads, bus_magnitude, time_step::Int)
+    Vm = view(bus_magnitude, :, time_step)
+    @inbounds for load in loads
+        ni[load.area_tail] += _off_area_load_active_power(model, load, Vm, time_step)
+    end
+    return
 end
 
 """
@@ -157,9 +168,10 @@ function _set_area_tail_residuals!(
             iszero(other_tail) || (ni[other_tail] -= P_conv)
         end
     end
-    @inbounds for load in aid.off_area_loads
-        ni[load.area_tail] += _off_area_load_active_power(load, Vm, time_step)
-    end
+    _add_off_area_loads!(
+        get_low_voltage_load_model(get_pf(data)), ni, aid.off_area_loads,
+        data.bus_magnitude,
+        time_step)
     @inbounds for area in aid.areas
         F[area_off + area.tail_ix] = ni[area.tail_ix] - area.pdes[time_step]
     end
@@ -238,7 +250,8 @@ function _area_net_interchange(
     end
     @inbounds for load in off_area_loads
         load.area_tail == tail_ix || continue
-        ni += _off_area_load_active_power(load, Vm, time_step)
+        ni += _off_area_load_active_power(
+            get_low_voltage_load_model(get_pf(data)), load, Vm, time_step)::Float64
     end
     return ni
 end

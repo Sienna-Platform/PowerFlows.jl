@@ -286,6 +286,10 @@ function _update_rect_ci_residual_values!(
         end
     end
 
+    _subtract_load_cut_rect!(
+        get_low_voltage_load_model(get_pf(data)), F, bus_state_offset, data.bus_type,
+        e_state, f_state, _load_arrays(data)..., time_step)
+
     # 5) LCC tail residuals with |V_state| from (e, f).
     if n_lccs > 0
         _set_lcc_tail_residuals!(

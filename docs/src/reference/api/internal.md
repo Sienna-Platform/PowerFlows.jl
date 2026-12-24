@@ -16,6 +16,7 @@ Private = true
 Pages = [
     "power_flow_types.jl",
     "solution_parameters.jl",
+    "low_voltage_loads.jl",
 ]
 ```
 

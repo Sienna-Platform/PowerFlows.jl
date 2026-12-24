@@ -2234,6 +2234,8 @@ function write_results(
     flow_reporting::FlowReporting.Value,
 )
     @info("Voltages are exported in pu. Powers are exported in MW/MVAr.")
+    # Before the fixed admittances join the withdrawals: they are not loads.
+    load_cuts = [_load_cut_at(data, ix, time_step) for ix in axes(data.bus_magnitude, 1)]
     busIxToFAPower = _calculate_fixed_admittance_powers(sys, data, time_step)
     for (bus_ix, fa_power) in busIxToFAPower
         data.bus_active_power_withdrawals[bus_ix, time_step] += fa_power[1]
@@ -2273,12 +2275,12 @@ function write_results(
     # StandardLoad's constant-current/impedance terms live in the ZIP withdrawal buckets and
     # are otherwise left out of P_load/Q_load, though they are in the solved injections.
     P_load_total = [
-        get_bus_active_power_total_withdrawals(data, ix, time_step) for
-        ix in eachindex(bus_numbers)
+        get_bus_active_power_total_withdrawals(data, ix, time_step) -
+        first(load_cuts[ix]) for ix in eachindex(bus_numbers)
     ]
     Q_load_total = [
-        get_bus_reactive_power_total_withdrawals(data, ix, time_step) for
-        ix in eachindex(bus_numbers)
+        get_bus_reactive_power_total_withdrawals(data, ix, time_step) -
+        last(load_cuts[ix]) for ix in eachindex(bus_numbers)
     ]
 
     _add_solved_shunt_withdrawals!(Q_load_total, data, time_step)

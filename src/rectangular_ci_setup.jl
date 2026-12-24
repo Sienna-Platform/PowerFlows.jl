@@ -263,7 +263,12 @@ function rect_finalize_bus_injections!(
                     e_state[bus_k] * residual.Ii_acc[bus_k]
                 data.bus_reactive_power_injections[bus_k, time_step] =
                     Q_net +
-                    get_bus_reactive_power_non_impedance_withdrawals(data, bus_k, time_step)
+                    get_bus_reactive_power_non_impedance_withdrawals(
+                        data,
+                        bus_k,
+                        time_step,
+                    ) -
+                    last(_load_cut_at(data, bus_k, time_step))
             end
         end
     end

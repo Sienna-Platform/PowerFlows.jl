@@ -173,6 +173,7 @@ const GA_CONSISTENCY_FACTOR = 10.0 # no-handoff case: gap ≤ tol but residual >
 # voltage validation
 const DEFAULT_VALIDATE_VOLTAGES = true
 const MinMax = NamedTuple{(:min, :max), Tuple{Float64, Float64}}
+const DEFAULT_LOAD_BREAK_VOLTAGE = 0.7 # pu; PSS/E default of PQBRAK
 const DEFAULT_VALIDATION_RANGE = (min = 0.5, max = 1.5)
 # The DVLIM guard can leave |V| at 0.01·|V|. The floor is the validation minimum, above that.
 const DEFAULT_FD_VM_ABORT = DEFAULT_VALIDATION_RANGE.min
@@ -245,7 +246,7 @@ IS.@scoped_enum(
   - CONVERGED = 1: The solve converged and the check found no limit violation.
   - CONVERGED_OUT_OF_BOUNDS = 2: The solve converged, and a generator reactive power limit or a VSC
     converter limit is violated.
-  - FAILED = 3: The solve did not converge.
+  - FAILED = 3: The solve did not converge, or a voltage magnitude is not positive.
  " ExitStatus
 
 _is_converged(status::ExitStatus.Value) =

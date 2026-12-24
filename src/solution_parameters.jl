@@ -32,6 +32,54 @@ struct WarnViolation <: QLimitViolationPolicy end
 converges."""
 struct StrictViolation <: QLimitViolationPolicy end
 
+"""
+What a load does when the voltage of its bus falls below a threshold.
+Subtypes: [`StrictConstantPower`](@ref), [`EllipticalLoadModel`](@ref),
+[`ConstantImpedanceLoadModel`](@ref).
+"""
+abstract type LowVoltageLoadModel end
+
+"""A low-voltage load model that changes the load below its threshold voltage `v_break`."""
+abstract type ThresholdLoadModel <: LowVoltageLoadModel end
+
+"""A load keeps its nominal power at any voltage. This is the default."""
+struct StrictConstantPower <: LowVoltageLoadModel end
+
+function _check_v_break(v_break::Float64)
+    0.0 < v_break <= 1.0 || throw(
+        ArgumentError("v_break must be above 0 and at most 1 pu, got $v_break."),
+    )
+    return v_break
+end
+
+"""
+    EllipticalLoadModel(; v_break = 0.7)
+
+The low-voltage load of PSS/E; `v_break` is the `PQBRAK` of a case file. Below `v_break`, the
+current of a constant-power load follows an ellipse that is zero at `V = 0`:
+`P = P0·u·√(4u − 3u²)` with `u = V/v_break`, and the same factor on `Q`. Below 0.5 pu, a
+constant-current load does the same: `I = I0·√(2u − u²)` with `u = V/0.5`. The power and its slope
+are continuous at both thresholds. The PSS/E manual gives the shape and not the equations.
+"""
+struct EllipticalLoadModel <: ThresholdLoadModel
+    v_break::Float64
+    EllipticalLoadModel(; v_break::Real = DEFAULT_LOAD_BREAK_VOLTAGE) =
+        new(_check_v_break(Float64(v_break)))
+end
+
+"""
+    ConstantImpedanceLoadModel(; v_break = 0.7)
+
+Below `v_break`, a constant-power load becomes a constant-impedance load: `P = P0·(V/v_break)²`,
+and the same factor on `Q`. The power is continuous at `v_break` and its slope is not. A
+constant-current load does not change.
+"""
+struct ConstantImpedanceLoadModel <: ThresholdLoadModel
+    v_break::Float64
+    ConstantImpedanceLoadModel(; v_break::Real = DEFAULT_LOAD_BREAK_VOLTAGE) =
+        new(_check_v_break(Float64(v_break)))
+end
+
 """Default [`SolutionParameters`](@ref) `handoff_solver`: the staged solver (fast decoupled or
 generalized admittance) runs without a handoff. A singleton type, not `nothing`, keeps the
 field concrete."""
@@ -61,7 +109,7 @@ accepts, so a parameter may also be overridden per call — `solve_power_flow!(d
 1e-8)` wins over the stored value for that solve only. The network-control fields
 (`dc_warm_start`, `device_control`, `band_target`,
 `net_interchange_control`, `interchange_tolerance`, `tie_definition`,
-`model_dc_network`, `n_threads`) are read from the stored parameters. Most of them shape
+`low_voltage_load_model`, `model_dc_network`, `n_threads`) are read from the stored parameters. Most of them shape
 `PowerFlowData` at construction time, so `solve_power_flow!` throws `ArgumentError` when a
 call passes one of them. `check_reactive_power_limits` and `q_limit_violation` are re-read
 on every Q-limit retry, so a per-call override takes effect.
@@ -100,6 +148,11 @@ on every Q-limit retry, so a per-call override takes effect.
 - `tie_definition::TieDefinition`: how area ties are identified. [`LinesOnly`](@ref) counts
   tie flows; [`LinesAndLoads`](@ref) also counts each area's `out_of_area_loads`
   (PSS/E control code 2).
+- `low_voltage_load_model::LowVoltageLoadModel`: what a load does below a threshold voltage.
+  [`StrictConstantPower`](@ref) (the default) keeps the nominal load.
+  [`EllipticalLoadModel`](@ref) reduces it as PSS/E does. [`ConstantImpedanceLoadModel`](@ref)
+  makes it a constant impedance. The bus results give the load that the bus draws, and a solve
+  that reduces a load logs a warning. A reduced load can hide a voltage collapse.
 - `model_dc_network::Bool`: lower VSC/DC network equations into the joint AC–DC solve.
 
 # Voltage validation
@@ -159,6 +212,7 @@ Base.@kwdef struct SolutionParameters
     net_interchange_control::Bool = false
     interchange_tolerance::Float64 = DEFAULT_INTERCHANGE_TOLERANCE
     tie_definition::TieDefinition = LinesOnly()
+    low_voltage_load_model::LowVoltageLoadModel = StrictConstantPower()
     model_dc_network::Bool = true
 
     validate_voltage_magnitudes::Bool = DEFAULT_VALIDATE_VOLTAGES
@@ -215,6 +269,7 @@ const _SOLUTION_PARAMETER_CONTROL_FIELDS = (
     :net_interchange_control,
     :interchange_tolerance,
     :tie_definition,
+    :low_voltage_load_model,
     :model_dc_network,
     :n_threads,
 )

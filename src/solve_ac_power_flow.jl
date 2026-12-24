@@ -427,6 +427,17 @@ function _column_arc_flows!(slot::Base.RefValue, data::ACPowerFlowData)
     return slot[]
 end
 
+"""Whether every |V| of the step is above zero. The polar equations have a second root at `(−V, θ + π)`,
+which meets `tol` and is not a valid solution. No setting turns this check off."""
+function _voltages_are_positive(data::ACPowerFlowData, time_step::Int)::Bool
+    negative = findall(<=(0.0), view(data.bus_magnitude, :, time_step))
+    isempty(negative) && return true
+    buses = get_bus_axis(data)[first(negative, PF_MAX_LOG)]
+    @error "Time step $time_step met the tolerance at a voltage magnitude that is not positive and " *
+           "is reported not converged: $(length(negative)) bus(es), starting with $buses."
+    return false
+end
+
 """
     _voltages_in_band(pf, data, time_step, merged_kwargs) -> Bool
 
@@ -556,7 +567,9 @@ function _solve_column!(
     data.q_limit_rounds[time_step] = 0
     newton_converged =
         _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)
-    converged = newton_converged && _voltages_in_band(pf, data, time_step, merged_kwargs)
+    converged =
+        newton_converged && _voltages_are_positive(data, time_step) &&
+        _voltages_in_band(pf, data, time_step, merged_kwargs)
     status = ExitStatus.FAILED
     if converged
         status = ExitStatus.CONVERGED
@@ -578,6 +591,7 @@ function _solve_column!(
     end
 
     newton_converged || _warn_voltage_collapse!(pf, data, time_step)
+    converged && _warn_load_cut(get_low_voltage_load_model(pf), data, time_step)
 
     if OVERWRITE_NON_CONVERGED && !converged
         # A failed solve is invalid as a whole; see the `solve_power_flow!` docstring.

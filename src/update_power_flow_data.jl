@@ -349,7 +349,8 @@ Add the locked reactive power of a FACTS device to `data` for every time step.
 function subtracts `q` from `bus_reactive_power_withdrawals`. The `FACTSControlDevice` has no
 reactive power field, so this is the only path that gives a locked FACTS a reactive power. It does
 this in every control mode, for a device that the control set does not hold. When the control set holds `fd`, the function checks the length of `q` and adds
-nothing. The control set owns the FACTS device then.
+nothing. The control set owns the FACTS device then. A nonzero `q` throws an `ArgumentError` with a
+[`ThresholdLoadModel`](@ref), which would reduce it as a load.
 """
 function add_reactive_power!(
     data::PowerFlowData,
@@ -359,6 +360,7 @@ function add_reactive_power!(
     _check_net_injection_length(data, q)
     if considers_reactive_power(get_pf(data)) &&
        _is_locked_facts(get_device_control(get_pf(data)), get_controlled_devices(data), fd)
+        _check_locked_facts_power(get_low_voltage_load_model(get_pf(data)), fd, q)
         _with_bus_ix(data, fd) do bus_ix
             @views get_bus_reactive_power_withdrawals(data)[bus_ix, :] .-= q
         end

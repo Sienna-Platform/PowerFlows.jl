@@ -197,6 +197,9 @@ function _update_mixed_cpb_residual_values!(
         P_eff_cache[i] = P_net_const[i] - const_I_P[i] * Vm
         Q_eff_cache[i] = Q_net_const[i] - const_I_Q[i] * Vm
     end
+    _add_load_cut_mixed!(
+        get_low_voltage_load_model(get_pf(data)), P_eff_cache, Q_eff_cache,
+        e_state, f_state, _load_arrays(data)..., time_step)
     for (ref_bus, subnetwork_buses) in subnetworks
         # Multi-swing island: each swing self-balances at its own P-slot (handled in the
         # REF branch below); there is no single distributed scalar to share with the rest
@@ -287,6 +290,10 @@ function _update_mixed_cpb_residual_values!(
             F[off + 1] = (P_i * e_i + Q_i * f_i) / D - Ir_acc[i]  # real → slot 1
         end
     end
+
+    _add_ref_load_cut_mixed!(
+        get_low_voltage_load_model(get_pf(data)), F, bus_state_offset, data.bus_type,
+        e_state, f_state, _load_arrays(data)..., time_step)
 
     # 6) LCC tail residuals — shared rect helper, unchanged.
     if n_lccs > 0
