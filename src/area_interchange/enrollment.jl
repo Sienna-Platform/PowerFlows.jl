@@ -752,9 +752,9 @@ function _controlled_branch_on_tie(ties::Vector{AreaTie}, devs)::Bool
     return false
 end
 
-_reject_controlled_area_ties(::DeviceControlMode, ::ACPowerFlowData) = nothing
+_reject_controlled_area_ties(::LockedControl, ::ACPowerFlowData) = nothing
 
-function _reject_controlled_area_ties(mode::ContinuousControl, data::ACPowerFlowData)
+function _reject_controlled_area_ties(mode::DeviceControlMode, data::ACPowerFlowData)
     cd = get_controlled_devices(data)
     isnothing(cd) && return
     ties = data.area_interchange.ties
@@ -765,7 +765,7 @@ function _reject_controlled_area_ties(mode::ContinuousControl, data::ACPowerFlow
             ArgumentError(
                 "net_interchange_control=true cannot combine with $(nameof(typeof(mode))): " *
                 "a controlled branch is an enrolled area tie, and the area residual does " *
-                "not include the controlled-branch change. Use DiscreteControl or LockedControl, or turn " *
+                "not include the controlled-branch change. Use LockedControl, or turn " *
                 "net_interchange_control off.",
             ),
         )

@@ -16,12 +16,13 @@ function _find_shared_buses(set::InnerControlSet)::Vector{Vector{Vector{Int}}}
         if iszero(row.regulated_ix) || set.conflict_held[k]
             continue
         end
+        unit = [k]
         g = set.row_group[k]
-        if iszero(g)
-            push!(get!(Vector{Vector{Int}}, by_bus, row.regulated_ix), [k])
-        elseif k == first(set.groups[g].members)
-            push!(
-                get!(Vector{Vector{Int}}, by_bus, row.regulated_ix), set.groups[g].members)
+        if !iszero(g)
+            unit = set.groups[g].members
+        end
+        if k == first(unit)
+            push!(get!(Vector{Vector{Int}}, by_bus, row.regulated_ix), unit)
         end
     end
     width(unit) = set.rows[first(unit)].y_hi - set.rows[first(unit)].y_lo
@@ -107,14 +108,14 @@ function _unit_must_act(
 )::Bool
     y_lo, y_hi = _row_band(set, first(unit), ts)
     κ = set.κ[first(unit), ts]
-    moved = maximum(k -> abs(set.u[k, ts] - set.u0[k, ts]), unit) > BOUNDS_TOLERANCE
     if y < y_lo - BOUNDS_TOLERANCE
         return !freed[first(unit)] || !_unit_at_rail(set, data, unit, κ, ts)
     elseif y > y_hi + BOUNDS_TOLERANCE
         return !freed[first(unit)] || !_unit_at_rail(set, data, unit, -κ, ts)
     end
     at_edge = y < y_lo + BOUNDS_TOLERANCE || y > y_hi - BOUNDS_TOLERANCE
-    return moved && !at_edge
+    return !at_edge &&
+           any(k -> abs(set.u[k, ts] - set.u0[k, ts]) > BOUNDS_TOLERANCE, unit)
 end
 
 """Select the free unit of each shared bus for the next solve. A waiting unit that must act
@@ -234,7 +235,7 @@ function _state_factor!(entry::PolarNRCache{<:PNM.KLULinSolveCache}, Jv, data, t
 end
 
 function _local_state_factor!(Jv, data, ts::Int)
-    c = make_linear_solver_cache(resolve_linear_solver_backend("KLU"), Jv)
+    c = make_linear_solver_cache(PNM.KLUSolver(), Jv)
     symbolic_factor!(c, Jv)
     _count_sensitivity_refactor!(data, ts)
     numeric_refactor!(c, Jv)
@@ -294,7 +295,7 @@ function _newton_or_continuation!(
         return false
     end
     return _control_epsilon_continuation!(
-        pf, data, ts, pre; stop_at_fold = stop_at_fold, kwargs...)
+        pf, data, ts, pre; kwargs...)
 end
 
 _without_x0(kwargs) = Base.structdiff(NamedTuple(kwargs), NamedTuple{(:x0,)})

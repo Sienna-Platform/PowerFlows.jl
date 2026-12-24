@@ -805,17 +805,15 @@ end
 @testset "area interchange rejects a controlled branch on a tie" begin
     TCO = PSY.TransformerControlObjective
     sys = _controlled_tie_fixture(; tie = TCO.REACTIVE_POWER_FLOW)
+    for mode in (PF.ContinuousControl(), PF.DiscreteControl())
+        pf = ACPolarPowerFlow(; net_interchange_control = true, device_control = mode)
+        err = @test_throws ArgumentError PowerFlowData(pf, sys)
+        @test occursin("net_interchange_control", err.value.msg)
+        @test occursin(string(nameof(typeof(mode))), err.value.msg)
+    end
     pf = ACPolarPowerFlow(;
         net_interchange_control = true,
-        device_control = PF.ContinuousControl(),
-    )
-    err = @test_throws ArgumentError PowerFlowData(pf, sys)
-    @test occursin("net_interchange_control", err.value.msg)
-    @test occursin("ContinuousControl", err.value.msg)
-    # DiscreteControl moves the live Y-bus, which the tie residual reads.
-    pf = ACPolarPowerFlow(;
-        net_interchange_control = true,
-        device_control = PF.DiscreteControl(),
+        device_control = PF.LockedControl(),
     )
     data = PowerFlowData(pf, sys)
     @test !isempty(data.area_interchange.ties)
