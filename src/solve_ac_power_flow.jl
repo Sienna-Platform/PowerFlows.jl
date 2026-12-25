@@ -339,6 +339,7 @@ function solve_power_flow!(
     # Written after the solves: `improve_x0` reads `converged` as of entry.
     data.converged[sorted_time_steps] .= ts_converged
     data.exit_status[sorted_time_steps] .= [r.status for r in results]
+    _warn_load_cut(data, sorted_time_steps[ts_converged])
     if !all(ts_converged)
         failed = sorted_time_steps[.!ts_converged]
         @error "AC power flow did not converge in $(length(failed)) of $(length(ts_converged)) time step(s): $failed"
@@ -427,14 +428,57 @@ function _column_arc_flows!(slot::Base.RefValue, data::ACPowerFlowData)
     return slot[]
 end
 
-"""Whether every |V| of the step is above zero. The polar equations have a second root at `(−V, θ + π)`,
-which meets `tol` and is not a valid solution. No setting turns this check off."""
-function _voltages_are_positive(data::ACPowerFlowData, time_step::Int)::Bool
-    negative = findall(<=(0.0), view(data.bus_magnitude, :, time_step))
-    isempty(negative) && return true
-    buses = get_bus_axis(data)[first(negative, PF_MAX_LOG)]
-    @error "Time step $time_step met the tolerance at a voltage magnitude that is not positive and " *
-           "is reported not converged: $(length(negative)) bus(es), starting with $buses."
+"""
+    _mirror_negative_voltages!(pf, data, time_step, tol)
+
+A polar iterate with `V < 0` at `θ` is the phasor `|V|` at `θ − π`. Write each such bus in that
+form and evaluate the residual again. A load that is not even in `V` makes the mirror a different
+state: then its inf norm is above `tol`, and the function restores the negative values, which
+[`_voltages_above_floor`](@ref) rejects. Call it after a converged solve, before any check that
+reads `|V|`.
+"""
+_mirror_negative_voltages!(::AbstractACPowerFlow, ::ACPowerFlowData, ::Int, ::Float64) =
+    nothing
+
+function _mirror_negative_voltages!(
+    ::ACPolarPowerFlow,
+    data::ACPowerFlowData,
+    time_step::Int,
+    tol::Float64,
+)::Nothing
+    Vm = view(data.bus_magnitude, :, time_step)
+    θ = view(data.bus_angles, :, time_step)
+    negative = findall(<(0.0), Vm)
+    isempty(negative) && return
+    Vm_raw, θ_raw = Vm[negative], θ[negative]
+    Vm[negative] .= .-Vm_raw
+    θ[negative] .= rem2pi.(θ_raw .- pi, RoundNearest)
+    residual = ACPowerFlowResidual(data, time_step)
+    x = calculate_x0(data, time_step)
+    # The REF P slot of `calculate_x0` has no HVDC power. Use the set point: the slack is zero.
+    for ix in axes(data.bus_type, 1)
+        if data.bus_type[ix, time_step] == PSY.ACBusTypes.REF
+            x[2 * ix - 1] = residual.P_net_set[ix]
+        end
+    end
+    residual(data, x, time_step)
+    if !(norm(residual.Rv, Inf) <= tol)
+        Vm[negative] .= Vm_raw
+        θ[negative] .= θ_raw
+    end
+    return
+end
+
+"""Whether every |V| of the step is at least `MIN_VOLTAGE_MAGNITUDE`. A negative value here is a
+root that [`_mirror_negative_voltages!`](@ref) could not write as a solution. No setting turns this
+check off."""
+function _voltages_above_floor(data::ACPowerFlowData, time_step::Int)::Bool
+    low = findall(<(MIN_VOLTAGE_MAGNITUDE), view(data.bus_magnitude, :, time_step))
+    isempty(low) && return true
+    buses = get_bus_axis(data)[first(low, PF_MAX_LOG)]
+    @error "Time step $time_step met the tolerance with a voltage magnitude below the floor of " *
+           "$MIN_VOLTAGE_MAGNITUDE pu and is reported not converged: $(length(low)) bus(es), " *
+           "starting with $buses."
     return false
 end
 
@@ -568,7 +612,7 @@ function _solve_column!(
     newton_converged =
         _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)
     converged =
-        newton_converged && _voltages_are_positive(data, time_step) &&
+        newton_converged && _voltages_above_floor(data, time_step) &&
         _voltages_in_band(pf, data, time_step, merged_kwargs)
     status = ExitStatus.FAILED
     if converged
@@ -591,7 +635,6 @@ function _solve_column!(
     end
 
     newton_converged || _warn_voltage_collapse!(pf, data, time_step)
-    converged && _warn_load_cut(data, time_step)
 
     if OVERWRITE_NON_CONVERGED && !converged
         # A failed solve is invalid as a whole; see the `solve_power_flow!` docstring.

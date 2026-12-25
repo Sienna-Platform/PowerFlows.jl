@@ -31,9 +31,10 @@ function _load_cut_factors(cut::LoadCut, V::Float64)::NTuple{4, Float64}
             da = -sign(V) * 2 * u / cut.v_power
         end
     end
-    if abs(V) < cut.v_current
+    if cut.v_current > 0 && V < cut.v_current
         # I/I0 = √(2u − u²): zero at u = 0, and it meets I0 at u = 1 with zero slope.
-        u = abs(V) / cut.v_current
+        # u = 1 below −v_current keeps the draw k·|V|.
+        u = min(abs(V) / cut.v_current, 1.0)
         s = sqrt(u)
         r = sqrt(2 - u)
         b = V - abs(V) * s * r
@@ -197,27 +198,40 @@ function _add_load_cut_slope_mixed!(
     return
 end
 
-"""Log the total load cut of a solved time step and its largest buses. A solution with a load cut
+_load_cuts(data::ACPowerFlowData, ts::Int) =
+    [_load_cut_at(data, ix, ts) for ix in axes(data.bus_magnitude, 1)]
+
+"""Log one summary of the load cuts of the solved time steps `steps`. A solution with a load cut
 can hide a voltage collapse, so the message is a warning."""
-function _warn_load_cut(data::ACPowerFlowData, ts::Int)
+function _warn_load_cut(data::ACPowerFlowData, steps::AbstractVector{Int})
     iszero(_threshold(data.load_cut)) && return
-    cuts = [_load_cut_at(data, ix, ts) for ix in axes(data.bus_magnitude, 1)]
-    cut_buses = findall(c -> c != (0.0, 0.0), cuts)
-    isempty(cut_buses) && return
+    n_cut, worst_ts, worst_size = 0, 0, 0.0
+    for ts in steps
+        cuts = _load_cuts(data, ts)
+        all(==((0.0, 0.0)), cuts) && continue
+        n_cut += 1
+        total = hypot(sum(first, cuts), sum(last, cuts))
+        if total >= worst_size
+            worst_ts, worst_size = ts, total
+        end
+    end
+    iszero(n_cut) && return
+    cuts = _load_cuts(data, worst_ts)
+    cut_buses = findall(!=((0.0, 0.0)), cuts)
     sort!(cut_buses; by = ix -> hypot(cuts[ix]...), rev = true)
     bus_numbers = get_bus_axis(data)
     shown = join(
         (
-            "bus $(bus_numbers[ix]) (V = $(round(data.bus_magnitude[ix, ts]; digits = 3)))"
+            "bus $(bus_numbers[ix]) (V = $(round(data.bus_magnitude[ix, worst_ts]; digits = 3)))"
             for
             ix in first(cut_buses, PF_MAX_LOG)
         ),
         ", ",
     )
     P_cut, Q_cut = sum(first, cuts), sum(last, cuts)
-    @warn "Time step $ts: $(nameof(typeof(get_low_voltage_load_model(get_pf(data))))) reduced the load of $(length(cut_buses)) bus(es) \
-        below its threshold voltage by P = $(round(P_cut; digits = 4)) pu and \
-        Q = $(round(Q_cut; digits = 4)) pu. Largest: $shown." maxlog = PF_MAX_LOG
+    @warn "$(nameof(typeof(get_low_voltage_load_model(get_pf(data))))) reduced the load in $n_cut of $(length(steps)) time step(s). \
+        The largest reduction is in time step $worst_ts: $(length(cut_buses)) bus(es) below the threshold voltage, \
+        P = $(round(P_cut; digits = 4)) pu and Q = $(round(Q_cut; digits = 4)) pu. Largest: $shown."
     return
 end
 

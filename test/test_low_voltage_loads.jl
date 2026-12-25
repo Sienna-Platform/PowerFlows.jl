@@ -189,21 +189,33 @@ end
     end
 end
 
-@testset "a root with a negative voltage magnitude is not a solution" begin
+@testset "a root with a negative voltage magnitude is written as its mirror" begin
     sys = _low_voltage_system(; scale = 0.2)
     for m in (PF.StrictConstantPower(), LOW_VOLTAGE_MODELS...)
         pf = ACPolarPowerFlow(; solution_parameters = _low_voltage_params(m))
         data = PowerFlowData(pf, sys)
-        # Constant power and constant impedance only: a constant-current load has no mirror root.
+        # Constant power and constant impedance only: (−V, θ + π) is then the same state.
         data.bus_active_power_constant_current_withdrawals .= 0.0
         data.bus_reactive_power_constant_current_withdrawals .= 0.0
-        ok = solve_power_flow!(data)
-        @test ok
-        x0 = PF.calculate_x0(data, 1)
+        @test solve_power_flow!(data)
         ix = PF.get_bus_lookup(data)[2]
+        V, θ = data.bus_magnitude[ix, 1], data.bus_angles[ix, 1]
+        x0 = PF.calculate_x0(data, 1)
         x0[2 * ix - 1] *= -1
         x0[2 * ix] += pi
-        ok = @test_logs (:error, r"not positive") match_mode = :any solve_power_flow!(
+        @test solve_power_flow!(data; x0 = x0)
+        @test data.bus_magnitude[ix, 1] ≈ V
+        @test data.bus_angles[ix, 1] ≈ θ
+    end
+    # With a constant-current load that keeps its sign, the mirror is not a solution.
+    for m in (PF.StrictConstantPower(), PF.ConstantImpedanceLoadModel(; v_break = 0.75))
+        pf = ACPolarPowerFlow(; solution_parameters = _low_voltage_params(m))
+        data = PowerFlowData(pf, _low_voltage_system())
+        ix = PF.get_bus_lookup(data)[2]
+        x0 = PF.calculate_x0(data, 1)
+        x0[2 * ix - 1] = -0.95
+        x0[2 * ix] = pi
+        ok = @test_logs (:error, r"floor") match_mode = :any solve_power_flow!(
             data; x0 = x0)
         @test !ok
         @test PF.get_exit_status(data) == [PF.ExitStatus.FAILED]
@@ -280,19 +292,221 @@ end
     data = PowerFlowData(ACPolarPowerFlow(; solution_parameters = ellipse), sys)
     @test_throws ArgumentError PF.add_reactive_power!(data, fd, [0.1])
     PF.add_reactive_power!(data, fd, [0.0])
-    # PQBRAK of a case file selects the ellipse, and the export writes it back.
-    for (m, pqbrak) in (
-        (PF.StrictConstantPower(), 0.7),
-        (PF.EllipticalLoadModel(; v_break = 0.6), 0.6),
-        (PF.ConstantImpedanceLoadModel(; v_break = 0.8), 0.8),
+    # A PQBRAK above zero selects the ellipse, and zero selects the constant power.
+    for (m, pqbrak, read_back) in (
+        (PF.StrictConstantPower(), 0.0, PF.StrictConstantPower()),
+        (
+            PF.EllipticalLoadModel(; v_break = 0.6),
+            0.6,
+            PF.EllipticalLoadModel(; v_break = 0.6),
+        ),
+        (
+            PF.ConstantImpedanceLoadModel(; v_break = 0.8),
+            0.8,
+            PF.EllipticalLoadModel(; v_break = 0.8),
+        ),
     )
         values =
             PF.solution_record_values(ACPolarPowerFlow(), _low_voltage_params(m), 100.0)
         @test values.pqbrak == pqbrak
-        @test PF.solution_parameters(values, 100.0).low_voltage_load_model ==
-              PF.EllipticalLoadModel(; v_break = pqbrak)
+        @test PF.solution_parameters(values, 100.0).low_voltage_load_model == read_back
     end
-    @test PF.solution_parameters(
-        PF.SolutionRecordValues(; pqbrak = 0.0), 100.0).low_voltage_load_model ==
-          PF.StrictConstantPower()
+end
+
+@testset "review fixes: solver" begin
+    @testset "two buses with a negative voltage magnitude" begin
+        sys = _low_voltage_system(; scale = 0.2)
+        bus_3 = PSY.get_component(ACBus, sys, "bus_3")
+        bus_4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_line!(sys, bus_3, bus_4, 0.02, 0.2, 0.0)
+        _add_simple_load!(sys, bus_4, 0.2, 0.1)
+        data = PowerFlowData(ACPolarPowerFlow(), sys)
+        data.bus_active_power_constant_current_withdrawals .= 0.0
+        data.bus_reactive_power_constant_current_withdrawals .= 0.0
+        @test solve_power_flow!(data)
+        ixs = [PF.get_bus_lookup(data)[b] for b in (2, 4)]
+        V = data.bus_magnitude[ixs, 1]
+        x0 = PF.calculate_x0(data, 1)
+        for ix in ixs
+            x0[2 * ix - 1] *= -1
+            x0[2 * ix] += pi
+        end
+        @test solve_power_flow!(data; x0 = x0)
+        @test data.bus_magnitude[ixs, 1] ≈ V
+    end
+
+    @testset "a zero voltage magnitude is not a solution" begin
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_line!(sys, b1, b2, 0.02, 0.4, 0.0)
+        _add_simple_source!(sys, b1, 0.0, 0.0)
+        _add_simple_zip_load!(sys, b2;
+            constant_power_active_power = 1.0, constant_power_reactive_power = 0.5)
+        params = _low_voltage_params(PF.EllipticalLoadModel())
+        for (F, x_b2) in (
+            (ACPolarPowerFlow, [0.02]),
+            (ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}, [0.02, 0.0]),
+        )
+            data = PowerFlowData(F(; solution_parameters = params), sys)
+            x0 = PF.calculate_x0(data, 1)
+            x0[3:(2 + length(x_b2))] .= x_b2
+            ok =
+                @test_logs (:error, r"floor of 0.0001 pu") match_mode = :any solve_power_flow!(
+                    data; x0 = x0)
+            @test !ok
+        end
+    end
+
+    @testset "the constant-current draw depends on |V| below zero" begin
+        cut = PF.LoadCut(PF.EllipticalLoadModel())
+        drawn(V) = V - PF._load_cut_factors(cut, V)[3]
+        for V in (0.5, -0.5)
+            @test drawn(V - 1e-9) ≈ drawn(V + 1e-9) atol = 1e-6
+        end
+        for V in (-0.9, -0.3)
+            @test drawn(V) ≈ drawn(-V)
+            h = 1e-7
+            db = PF._load_cut_factors(cut, V)[4]
+            @test db ≈
+                  (
+                PF._load_cut_factors(cut, V + h)[3] -
+                PF._load_cut_factors(cut, V - h)[3]
+            ) / 2h atol = 1e-5
+        end
+    end
+
+    @testset "one load-cut warning for each solve" begin
+        for n_threads in (1, 2)
+            params = _low_voltage_params(PF.EllipticalLoadModel(); n_threads)
+            data = PowerFlowData(
+                ACPolarPowerFlow(; time_steps = 12, solution_parameters = params),
+                _low_voltage_system(; scale = 1.6))
+            logs, _ = Test.collect_test_logs() do
+                @test solve_power_flow!(data)
+                @test solve_power_flow!(data)
+            end
+            cut_logs = [l.message for l in logs if occursin("reduced the load", l.message)]
+            @test length(cut_logs) == 2
+            @test occursin("12 of 12 time step(s)", first(cut_logs))
+        end
+    end
+
+    @testset "a locked FACTS device on a removed bus is skipped" begin
+        sys = _low_voltage_system(; scale = 0.1)
+        _add_simple_bus!(sys, 4, ACBusTypes.ISOLATED, 230)
+        fd = _add_facts_shunt!(sys, 4)
+        params = _low_voltage_params(PF.EllipticalLoadModel())
+        data = PowerFlowData(ACPolarPowerFlow(; solution_parameters = params), sys)
+        @test isnothing(PF.add_reactive_power!(data, fd, [0.1]))
+    end
+
+    @testset "the generalized admittance message names the setting" begin
+        @test_throws "SolutionParameters(; low_voltage_load_model = StrictConstantPower())" ACPolarPowerFlow{
+            GeneralizedAdmittanceACPowerFlow,
+        }(;
+            solution_parameters = _low_voltage_params(PF.EllipticalLoadModel()))
+    end
+end
+
+# The load records of a raw file: `(PL, QL)` summed by bus number.
+function _raw_nominal_loads(raw_path)
+    lines = readlines(raw_path)
+    first_line = findfirst(l -> occursin("Begin Load Data", l), lines)
+    last_line = findfirst(l -> occursin("End of Load Data", l), lines)
+    loads = Dict{Int, Tuple{Float64, Float64}}()
+    for line in lines[(first_line + 1):(last_line - 1)]
+        startswith(line, "@!") && continue
+        fields = strip.(split(line, ','))
+        bus = parse(Int, fields[1])
+        P, Q = get(loads, bus, (0.0, 0.0))
+        loads[bus] = (P + parse(Float64, fields[6]), Q + parse(Float64, fields[7]))
+    end
+    return loads
+end
+
+# REF 1 ── PQ 2 with only a constant-current load, which solves below 0.5 pu.
+function _constant_current_system()
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_line!(sys, b1, b2, 0.02, 0.25, 0.02)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_zip_load!(sys, b2;
+        constant_current_active_power = 30.0, constant_current_reactive_power = 15.0)
+    return sys
+end
+
+# Solve, export, and give the PSS/E load model warnings with the exported raw path.
+_export_solved(m, scale) = _export_solved_system(m, _low_voltage_system(; scale = scale))
+
+function _export_solved_system(m, sys)
+    pf = ACPolarPowerFlow(; solution_parameters = _low_voltage_params(m))
+    data = PowerFlowData(pf, sys)
+    @test_logs min_level = Logging.Error solve_power_flow!(data)
+    exporter = PSSEExporter(sys, :v35, mktempdir(); write_comments = true)
+    PF.update_exporter!(exporter, data)
+    logs, _ = Test.collect_test_logs(; min_level = Logging.Warn) do
+        write_export(exporter, "case")
+    end
+    warnings = [l.message for l in logs if occursin("PQBRAK", l.message)]
+    raw_path, _ = PF.get_psse_export_paths(joinpath(exporter.export_dir, "case"))
+    return sys, warnings, raw_path
+end
+
+@testset "review fixes: outputs and export" begin
+    for (m, scale, n_buses) in (
+        (PF.StrictConstantPower(), 1.6, 0),
+        (PF.ConstantImpedanceLoadModel(), 1.6, 1),
+        (PF.ConstantImpedanceLoadModel(), 1.0, 0),
+        (PF.EllipticalLoadModel(), 1.6, 0),
+    )
+        @testset "$(nameof(typeof(m))), scale = $scale" begin
+            sys, warnings, raw_path = _export_solved(m, scale)
+            if iszero(n_buses)
+                @test isempty(warnings)
+            else
+                @test length(warnings) == 1
+                @test occursin("$n_buses bus", only(warnings))
+                @test occursin(string(nameof(typeof(m))), only(warnings))
+            end
+            loads = _raw_nominal_loads(raw_path)
+            for load in PSY.get_components(PSY.StandardLoad, sys)
+                bus = PSY.get_number(PSY.get_bus(load))
+                @test loads[bus][1] ≈ PSY.get_constant_active_power(load, u"NU") rtol = 1e-6
+                @test loads[bus][2] ≈ PSY.get_constant_reactive_power(load, u"NU") rtol =
+                    1e-6
+            end
+        end
+    end
+    @testset "StrictConstantPower, a constant-current load below 0.5 pu" begin
+        _, warnings, raw_path = _export_solved_system(
+            PF.StrictConstantPower(), _constant_current_system())
+        @test length(warnings) == 1
+        @test occursin("1 bus", only(warnings))
+        @test occursin("0.5 pu", only(warnings))
+        @test occursin("PQBRAK=0.0,", read(raw_path, String))
+    end
+    for pqbrak in (-0.1, 1.1, NaN)
+        values = PF.SolutionRecordValues(; pqbrak = pqbrak)
+        @test_throws ArgumentError PF.solution_parameters(values, 100.0)
+        @test_throws "GENERAL record field PQBRAK is $pqbrak" PF.solution_parameters(
+            values, 100.0)
+        @test_throws "0 to 1" PF.solution_parameters(values, 100.0)
+    end
+end
+
+@testset "the default model exports PQBRAK = 0 and reads back" begin
+    sys, warnings, raw_path = _export_solved(PF.StrictConstantPower(), 1.6)
+    @test isempty(warnings)
+    @test occursin("PQBRAK=0.0,", read(raw_path, String))
+    params = PF.read_solution_parameters(raw_path)
+    @test params.low_voltage_load_model == PF.StrictConstantPower()
+    V2 = map((SolutionParameters(), params)) do p
+        data = PowerFlowData(ACPolarPowerFlow(; solution_parameters = p), sys)
+        @test solve_power_flow!(data)
+        return data.bus_magnitude[PF.get_bus_lookup(data)[2], 1]
+    end
+    @test V2[1] < 0.7
+    @test V2[2] ≈ V2[1]
 end

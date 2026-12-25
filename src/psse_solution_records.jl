@@ -106,11 +106,16 @@ _is_fast_decoupled(::Type{<:ACPowerFlowSolverType}) = false
 _solver_code(::Type{<:FastDecoupledACPowerFlow}) = SOLUTION_RECORD_SOLVER_DECOUPLED
 _solver_code(::Type{<:ACPowerFlowSolverType}) = SOLUTION_RECORD_SOLVER_FULL_NEWTON
 
-# The format cannot express a constant load at any voltage: the default stays in the file.
-_pqbrak(::StrictConstantPower) = SOLUTION_RECORD_DEFAULT_PQBRAK
+# A PQBRAK of zero means that the reader never reduces a constant-power load.
+_pqbrak(::StrictConstantPower) = 0.0
 _pqbrak(m::ThresholdLoadModel) = m.v_break
 
 function _load_model_from_pqbrak(pqbrak::Float64)
+    0.0 <= pqbrak <= 1.0 || throw(
+        ArgumentError(
+            "GENERAL record field PQBRAK is $pqbrak. The allowed range is 0 to 1 pu.",
+        ),
+    )
     if pqbrak > 0.0
         return EllipticalLoadModel(; v_break = pqbrak)
     end
@@ -543,8 +548,12 @@ in that case can write `something(read_solution_parameters(path), SolutionParame
 `base_power` is the system base in MVA, used to convert the file's MW/MVAr mismatch target
 into a per-unit tolerance. It is read from the case identification record when not given.
 
-A file with a `PQBRAK` above zero selects [`EllipticalLoadModel`](@ref). The export writes the default
-`PQBRAK` for [`StrictConstantPower`](@ref), so that model does not survive a round trip.
+A file with a `PQBRAK` above zero selects [`EllipticalLoadModel`](@ref). A `PQBRAK` of zero selects
+[`StrictConstantPower`](@ref). A `PQBRAK` below 0 or above 1 throws an `ArgumentError`.
+
+The export after an AC solve writes `PQBRAK = 0` for [`StrictConstantPower`](@ref) and `v_break`
+for the other models. The reader selects [`EllipticalLoadModel`](@ref) for the `v_break` of
+[`ConstantImpedanceLoadModel`](@ref), so that model does not survive a round trip.
 
 Parameters the format cannot express — the formulation, the linear-solver backend, slack
 distribution, refinement settings — keep their defaults.

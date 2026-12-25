@@ -1385,8 +1385,17 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     return ok
 end
 
-"""Run one Newton solve: through the engine when it is active and has rows, else plain."""
+"""Run one Newton solve: through the engine when it is active and has rows, else plain.
+The Q-limit checks read `|V|`, so a converged solve mirrors its negative magnitudes here."""
 function _inner_solve!(pf, data, ts::Int; kwargs...)::Bool
+    ok = _solve_engine_or_plain!(pf, data, ts; kwargs...)
+    if ok
+        _mirror_negative_voltages!(pf, data, ts, get(kwargs, :tol, DEFAULT_NR_TOL))
+    end
+    return ok
+end
+
+function _solve_engine_or_plain!(pf, data, ts::Int; kwargs...)::Bool
     if _engine_active(pf) && control_tail_length(data) > 0
         return _solve_with_inner_control!(pf, data, ts; kwargs...)
     end

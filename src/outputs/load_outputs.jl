@@ -1150,6 +1150,9 @@ See [Setpoints and the Outputs Artifact](@ref) for the rules of each dataset.
   - `allow_unconverged::Bool`: skip the convergence check of the `solver_stats` table. The call checks the table of a `"power_flow"` model, which a model that PowerFlows wrote must hold. It does not check a model of another type, such as a POM artifact.
 
 The call finds each dataset by its entry type and its component axis, not by its name, and reads only a dataset without qualifiers.
+It does not read the load datasets (`PowerFlowLoadActivePower`, `PowerFlowLoadReactivePower`,
+`PowerFlowLoadActivePowerReduction`, `PowerFlowLoadReactivePowerReduction`): a drawn load and its
+reduction are results, not inputs. An artifact with or without them loads.
 It does not change bus types, the withdrawals of `data`, or `sys`.
 When it loads voltages or LCC state, or changes injections, it sets `get_converged(data)` to false and `get_iterations(data)` to 0 for all steps.
 Return `data`.

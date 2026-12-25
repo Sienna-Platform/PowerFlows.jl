@@ -45,6 +45,8 @@ const BUILT_INJECTION_TOLERANCE = 1e-6
 
 # Lower bound on |V|² (e² + f²) where a term divides by |V|²
 const V_FLOOR2 = 1e-16
+# A zero voltage solves the bus equations of a load that is zero there.
+const MIN_VOLTAGE_MAGNITUDE = 1e-4
 
 # FIXME really belongs in PowerFlowFileParser
 const PSSE_EXPORT_METADATA_EXTENSION = "_export_metadata.json"

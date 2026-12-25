@@ -360,8 +360,8 @@ function add_reactive_power!(
     _check_net_injection_length(data, q)
     if considers_reactive_power(get_pf(data)) &&
        _is_locked_facts(get_device_control(get_pf(data)), get_controlled_devices(data), fd)
-        _check_locked_facts_power(get_low_voltage_load_model(get_pf(data)), fd, q)
         _with_bus_ix(data, fd) do bus_ix
+            _check_locked_facts_power(get_low_voltage_load_model(get_pf(data)), fd, q)
             @views get_bus_reactive_power_withdrawals(data)[bus_ix, :] .-= q
         end
     end

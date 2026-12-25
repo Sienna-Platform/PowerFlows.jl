@@ -439,7 +439,8 @@ _reject_low_voltage_loads(::StrictConstantPower) = nothing
 _reject_low_voltage_loads(m::ThresholdLoadModel) = throw(
     ArgumentError(
         "GeneralizedAdmittanceACPowerFlow does not support $(nameof(typeof(m))): its fixed point " *
-        "reads the nominal loads. Use another solver, or StrictConstantPower().",
+        "reads the nominal loads. Use another solver, or set " *
+        "SolutionParameters(; low_voltage_load_model = StrictConstantPower()).",
     ),
 )
 
