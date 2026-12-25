@@ -521,7 +521,9 @@ end
         weakest = get_bus_axis(data)[pq[argmax(abs.(right))]]
         @warn "Time step $time_step did not converge ($solver_name). Smallest singular " *
               "value sigma of the reduced Jacobian at the final voltages: $σ. Weakest bus: " *
-              "$weakest. A sigma near zero indicates voltage collapse." maxlog = PF_MAX_LOG
+              "$weakest. A sigma near zero indicates voltage collapse. A large sigma does not " *
+              "exclude it, because the final voltages can be far from a solution." maxlog =
+            PF_MAX_LOG
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
         @warn "Time step $time_step did not converge ($solver_name). The Jacobian is " *

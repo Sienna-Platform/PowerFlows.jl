@@ -1027,7 +1027,10 @@ end
 
         pf = formulation{solver}()
         data = _collapsing_14_bus_data(pf)
-        @test_logs (:warn, r"sigma.*Weakest bus: \d+.*voltage collapse") match_mode = :any min_level =
+        @test_logs (
+            :warn,
+            r"sigma.*Weakest bus: \d+.*voltage collapse.*does not exclude it",
+        ) match_mode = :any min_level =
             Logging.Warn @test !solve_power_flow!(data; maxIterations = 30)
     end
 
@@ -1081,4 +1084,21 @@ end
     @test !last(converged)
     @test !data.converged[1]
     @test data.converged[2]
+end
+
+@testset "a rejected trust region step restores the voltages in the data" begin
+    pf = ACRectangularPowerFlow{TrustRegionACPowerFlow}()
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    magnitudes = map(1:15) do maxIterations
+        data = PowerFlowData(pf, sys)
+        data.bus_active_power_withdrawals .*= 4.0
+        data.bus_reactive_power_withdrawals .*= 4.0
+        kwargs =
+            (; PF.get_solver_kwargs(pf)..., maxIterations, iwamoto_fallback = false)
+        @test !PF._newton_power_flow(pf, data, 1; kwargs...)
+        return data.bus_magnitude[:, 1]
+    end
+    # A run that ends on a rejected step has the voltages of the run with one iteration less.
+    # This occurs 6 times here, and once if a rejected step leaves its trial voltages.
+    @test count(magnitudes[i] ≈ magnitudes[i - 1] for i in 2:15) >= 3
 end
