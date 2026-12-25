@@ -151,7 +151,7 @@ function _level_column!(
     set.u_fix[k, ts] = level
     residual(data, x, ts)
     solve!(cache, z)
-    _count_sensitivity_solve!(data, ts)
+    _count!(data, SENSITIVITY_SOLVES, ts)
     for i in eachindex(rows)
         G[i, j] = _row_dydu(residual, data, set, rows[i], vec(z), ts)
         if i != j
