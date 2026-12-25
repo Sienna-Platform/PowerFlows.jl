@@ -1,28 +1,16 @@
 _grid(d::ControlledBranch) = sort(d.levels)
 _grid(d::ControlledSwitchedShunt) = sort!(unique(_grid_levels(d)))
 
-"""Rows of `G`: the discrete devices outside a group that the PV-bus rule does not hold."""
+"""Rows of `G`: the discrete devices that the PV-bus rule does not hold."""
 function _discrete_rows(set::InnerControlSet, data, ts::Int)::Vector{Int}
     rows = Int[]
     for k in eachindex(set.rows)
         d = _row_device(data.controlled_devices, set.offsets, k)
-        if !_is_continuous(d) && iszero(set.row_group[k]) && !_is_held(set, k, ts)
+        if !_is_continuous(d) && !_is_held(set, k, ts)
             push!(rows, k)
         end
     end
     return rows
-end
-
-# Discrete devices that share a tail slot with a group.
-function _discrete_members(set::InnerControlSet, data, ts::Int)::Vector{Int}
-    members = Int[]
-    for k in eachindex(set.rows)
-        d = _row_device(data.controlled_devices, set.offsets, k)
-        if !_is_continuous(d) && !iszero(set.row_group[k]) && !_is_held(set, k, ts)
-            push!(members, k)
-        end
-    end
-    return members
 end
 
 """Pin row `row` at `level`: rails `u_lo = u_hi = level`, so `r = u - level`."""
@@ -63,35 +51,6 @@ function _held_level(set::InnerControlSet, data, k::Int, ts::Int)::Float64
         set.u[k, ts],
         set.u0[k, ts],
     )
-end
-
-# Pin each discrete group member at the nearer level. A group whose free members are all
-# pinned gets its coordinator pinned at the solved `ξ`.
-function _pin_members!(set::InnerControlSet, data, members::Vector{Int}, ts::Int)
-    cd = data.controlled_devices
-    for k in members
-        d = _row_device(cd, set.offsets, k)
-        u = set.u[k, ts]
-        if abs(u - set.u0[k, ts]) < _param_tol(d)
-            # As in `_first_pin!`: a device that barely moved keeps its data setting.
-            _pin_row!(set, k, set.u0[k, ts], ts)
-            continue
-        end
-        lo, hi = _bracketing_levels(d, u)
-        level = hi
-        if abs(u - lo) <= abs(u - hi)
-            level = lo
-        end
-        _pin_row!(set, k, level, ts)
-    end
-    for (g, grp) in enumerate(set.groups)
-        free = Int[m for m in grp.members if !_is_held(set, m, ts)]
-        if !isempty(free) && all(m -> set.pinned[m, ts], free)
-            set.group_pinned[g, ts] = true
-            set.ξ_fix[g, ts] = set.ξ[g, ts]
-        end
-    end
-    return
 end
 
 # State that a failed tier or a failed pinned solve restores.
@@ -168,6 +127,53 @@ function _tier_solve!(pf, data, ts::Int; kwargs...)::Bool
     return _solve_with_q_limits!(pf, data, ts; kwargs...)
 end
 
+# The tail slot of a grouped row holds `ξ`, not the level of the row. So its column of `G` solves
+# for the derivative of the residual in the pin level. The residual is linear in that level.
+function _level_column!(
+    G::Matrix{Float64},
+    residual,
+    data,
+    set::InnerControlSet,
+    rows::Vector{Int},
+    j::Int,
+    cache,
+    d::Vector{Float64},
+    ts::Int,
+)::Nothing
+    k = rows[j]
+    level = set.u_fix[k, ts]
+    x = _sensitivity_x0(residual, data, ts)
+    residual(data, x, ts)
+    z = reshape(copy(residual.Rv), :, 1)
+    set.u_fix[k, ts] = level + 1.0
+    residual(data, x, ts)
+    z .-= residual.Rv
+    set.u_fix[k, ts] = level
+    residual(data, x, ts)
+    solve!(cache, z)
+    _count_sensitivity_solve!(data, ts)
+    for i in eachindex(rows)
+        G[i, j] = _row_dydu(residual, data, set, rows[i], vec(z), ts)
+        if i != j
+            G[i, j] -= d[i]
+        end
+    end
+    return
+end
+
+# Hold the coordinator of each group of `rows` at its solved value, so that `G` holds the gain of a
+# discrete device alone, without the response of the continuous members.
+function _freeze_groups!(set::InnerControlSet, rows::Vector{Int}, ts::Int)::Nothing
+    for k in rows
+        g = set.row_group[k]
+        if !iszero(g)
+            set.group_pinned[g, ts] = true
+            set.ξ_fix[g, ts] = set.ξ[g, ts]
+        end
+    end
+    return
+end
+
 """Fill `G[i, j] = dy_i/du_j` for the rows of `G` from one factor of `Jv`. Return `false` when
 the factor is singular."""
 function _discrete_sensitivities!(
@@ -184,17 +190,22 @@ function _discrete_sensitivities!(
     end
     m = length(rows)
     X = Matrix{Float64}(undef, m, m)
-    d = try
+    try
         c = _state_factor!(Jv, data, ts)
-        _adjoint_rows!(
+        d = _adjoint_rows!(
             X, residual, data, set, rows, c, _selected_cache(data, c), ts; full = true)
+        G .= transpose(X)
+        for i in 1:m
+            G[i, i] += d[i]
+        end
+        for (j, k) in enumerate(rows)
+            if !iszero(set.row_group[k])
+                _level_column!(G, residual, data, set, rows, j, c, d, ts)
+            end
+        end
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
         return false
-    end
-    G .= transpose(X)
-    for i in 1:m
-        G[i, i] += d[i]
     end
     return true
 end
@@ -294,27 +305,24 @@ end
 # the first trial that converges. Each trial starts from `start`, the state before the first tier
 # solve. Return `false` with the pre-tier state `pre` restored when none does.
 function _failure_trials!(
-    pf, data, rows::Vector{Int}, members::Vector{Int}, p::Vector{Float64},
+    pf, data, rows::Vector{Int}, p::Vector{Float64},
     first_levels::Vector{Float64}, start::TierState, pre::TierState, ts::Int; kwargs...,
 )::Bool
     set = data.inner_control
     cd = data.controlled_devices
-    trial_rows = vcat(rows, members)
-    trial_p = vcat(p, start.u[members])
-    trial_levels = vcat(first_levels, start.u_fix[members])
     moved = Int[
-        i for (i, k) in enumerate(trial_rows) if
-        _other_level(_row_device(cd, set.offsets, k), trial_p[i], trial_levels[i]) !=
-        trial_levels[i]
+        i for (i, k) in enumerate(rows) if
+        _other_level(_row_device(cd, set.offsets, k), p[i], first_levels[i]) !=
+        first_levels[i]
     ]
-    gap = abs.(trial_p .- trial_levels)
-    order = Int[i for i in _tier_order(set, data, trial_rows, gap) if i in moved]
+    gap = abs.(p .- first_levels)
+    order = Int[i for i in _tier_order(set, data, rows, gap) if i in moved]
     for j in 1:min(length(order), CONTROL_SNAP_MAX_TRIALS)
         _restore_tier!(data, ts, start)
-        for (i, k) in enumerate(trial_rows)
-            level = trial_levels[i]
+        for (i, k) in enumerate(rows)
+            level = first_levels[i]
             if i in view(order, 1:j)
-                level = _other_level(_row_device(cd, set.offsets, k), trial_p[i], level)
+                level = _other_level(_row_device(cd, set.offsets, k), p[i], level)
             end
             _pin_row!(set, k, level, ts)
         end
@@ -323,10 +331,7 @@ function _failure_trials!(
         end
     end
     _restore_tier!(data, ts, pre)
-    _log_tier_failure(
-        data, trial_rows, vcat(p, pre.u[members]),
-        "no on-grid level set converges", ts,
-    )
+    _log_tier_failure(data, rows, p, "no on-grid level set converges", ts)
     return false
 end
 
@@ -456,22 +461,20 @@ function _settle_brackets!(
 end
 
 """Settle the brackets and solve. Keep the settled pins only when the solve converges and the
-band violation of the rows and members is not larger than before. Otherwise restore the saved
+band violation of the rows is not larger than before. Otherwise restore the saved
 state."""
 function _settle_tier!(
-    pf, set::InnerControlSet, rows::Vector{Int}, members::Vector{Int}, visited, data,
-    ts::Int; kwargs...,
+    pf, set::InnerControlSet, rows::Vector{Int}, visited, data, ts::Int; kwargs...,
 )::Nothing
-    scored = vcat(rows, members)
     good = _save_tier(data, ts)
-    good_score = sum(k -> _pin_violation(data, set, k, ts), scored; init = 0.0)
+    good_score = sum(k -> _pin_violation(data, set, k, ts), rows; init = 0.0)
     before = Float64[set.u_fix[k, ts] for k in rows]
     _settle_brackets!(set, rows, visited, data, ts)
     if before == Float64[set.u_fix[k, ts] for k in rows]
         return
     end
     if !_tier_solve!(pf, data, ts; kwargs...) ||
-       sum(k -> _pin_violation(data, set, k, ts), scored; init = 0.0) > good_score
+       sum(k -> _pin_violation(data, set, k, ts), rows; init = 0.0) > good_score
         _restore_tier!(data, ts, good)
     end
     return
@@ -499,10 +502,8 @@ converges."""
 function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
     set = data.inner_control
     rows = _discrete_rows(set, data, ts)
-    members = _discrete_members(set, data, ts)
     held = _discrete_held(set, data, ts)
-    if isempty(rows) && isempty(members) &&
-       all(k -> _held_level(set, data, k, ts) == set.u[k, ts], held)
+    if isempty(rows) && all(k -> _held_level(set, data, k, ts) == set.u[k, ts], held)
         return true
     end
     pre = _save_tier(data, ts)
@@ -513,35 +514,31 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
     for k in held
         _pin_row!(set, k, _held_level(set, data, k, ts), ts)
     end
-    _pin_members!(set, data, members, ts)
     gains = zeros(length(rows))
     if !isempty(rows)
+        _freeze_groups!(set, rows, ts)
         residual, J = _sensitivity_residual_jacobian(pf, data, ts)
         G = Matrix{Float64}(undef, length(rows), length(rows))
         if !_discrete_sensitivities!(G, residual, J.Jv, data, set, rows, ts)
             _restore_tier!(data, ts, pre)
-            _log_tier_failure(
-                data, vcat(rows, members), vcat(p, pre.u[members]),
-                "singular Jacobian at the pinned state", ts,
-            )
+            _log_tier_failure(data, rows, p, "singular Jacobian at the pinned state", ts)
             return false
         end
+        foreach(g -> _refresh_group_pin!(set, g, ts), eachindex(set.groups))
         gains .= view(G, LinearAlgebra.diagind(G))
         _first_pin!(set, G, rows, data, ts)
     end
     first_levels = Float64[set.u_fix[k, ts] for k in rows]
     start = _save_tier(data, ts)
     if !_tier_solve!(pf, data, ts; kwargs...) &&
-       !_failure_trials!(
-        pf, data, rows, members, p, first_levels, start, pre, ts; kwargs...,
-    )
+       !_failure_trials!(pf, data, rows, p, first_levels, start, pre, ts; kwargs...)
         return false
     end
     visited = [Dict{Float64, Float64}() for _ in rows]
     _correct_pins!(pf, set, rows, gains, visited, data, ts; kwargs...) ||
         @debug "discrete tier: a correction pass failed; kept the last converged pins" ts
-    _settle_tier!(pf, set, rows, members, visited, data, ts; kwargs...)
-    _warn_unreached_bands(data, vcat(rows, members), ts)
+    _settle_tier!(pf, set, rows, visited, data, ts; kwargs...)
+    _warn_unreached_bands(data, rows, ts)
     return true
 end
 

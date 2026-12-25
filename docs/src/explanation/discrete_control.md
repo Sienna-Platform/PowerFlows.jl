@@ -96,11 +96,12 @@ rows stay free throughout. Every solve of the tier goes through the generator-li
 engine solve. The steps are:
 
  1. **Pin.** Each discrete row is pinned at its solved value: the row becomes `r = u − level`.
-    A discrete member of a group is pinned at the nearer grid level with its group.
+    A discrete member of a group is pinned in the same way, and the continuous members stay free.
  2. **Sensitivities.** One factorization of the Jacobian at the pinned state gives the matrix
     `G[i, j] = ∂y_i/∂u_j` of the discrete rows. On a polar solve with a lean KLU factor, one
     selected-rows transpose solve on the extracted `L` and `U` factors gives all of `G`. Rectangular
-    and mixed solves, and every other backend, use one plain solve per row.
+    and mixed solves, and every other backend, use one plain solve per row. For a discrete member of
+    a group, one more solve gives its column, with the group coordinator frozen.
  3. **First pin.** Take the devices in order of the gap to the nearest level, largest first, and
     break ties by name. Each device takes one of the two grid levels around its solved value. The
     prediction `y_now + Σ_j G[i, j](level_j − p_j)` picks the level: a level in the band wins, then
@@ -148,7 +149,8 @@ lock* posture that PSS/E takes for bad control data.
 A device that lacks a field its control law requires (a target or actuator band, or the
 `regulated_bus` of a voltage-controlled circuit) is an error.
 
-`ControlledFACTS` is enrolled unconditionally (no flag). Its metadata sourcing caveats are in
+`ControlledFACTS` needs no flag: it enrolls unless `device_control` is `LockedControl()`. Its
+metadata sourcing caveats are in
 [Metadata sourcing](@ref discrete-control-metadata).
 
 ## [Multiperiod solves](@id discrete-control-multiperiod)
@@ -315,10 +317,11 @@ outside it.
 
 ### `FACTSControlDevice` → `ControlledFACTS`
 
-A `FACTSControlDevice` in a non-out-of-service control mode enrolls
-unconditionally (no flag) as a *continuous* shunt: it varies a symmetric
+A `FACTSControlDevice` in a non-out-of-service control mode enrolls, unless `device_control` is
+`LockedControl()`, as a *continuous* shunt: it varies a symmetric
 susceptance `b` to hold its regulated bus at that bus's `voltage_setpoint`, injecting
-`Q = b·|V|²`.
+`Q = b·|V|²`. Under `LockedControl()` the device does not enroll. It is a constant reactive power:
+the value that `add_reactive_power!` gives, else zero.
 
 | Parameter          | First-class field                            |
 |:------------------ |:-------------------------------------------- |
@@ -334,17 +337,16 @@ modeled and are out of scope.
 The component has no field for the delivered `Q`; [`get_controlled_device_results`](@ref) reports it.
 
 **Voltage-dependent limit.** The effective susceptance bound `b ∈ [−b_lim, b_lim]`
-is refreshed each outer iteration from the measured regulated-bus voltage `V`,
+depends on the terminal voltage `V` of the device. The Newton iteration evaluates it at each
+residual and carries its derivative in the Jacobian,
 with `rating = SHMX/S_base` and `q_cap = max_reactive_power/S_base`:
 
   - **SVC** (susceptance-limited): `b_lim = min(rating, q_cap/V²)`
   - **STATCOM** (current-limited): `b_lim = min(rating/V, q_cap/V²)`
 
 so a STATCOM's reactive capability falls off linearly with voltage (`Q ≈ V·SHMX`
-at the current limit) while an SVC's falls off as `V²`. At the bound the clamp
-holds `b` there — the homotopy analogue of the PV→PQ Q-limit release. To keep the
-refreshing bound from chattering, a device that has been oscillation-frozen holds
-its last `b_lim` instead of continuing to track voltage.
+at the current limit) while an SVC's falls off as `V²`. At the bound the control row
+holds `b` there, the analogue of the PV→PQ Q-limit release.
 
 **Saturation reporting.** After the solve each FACTS device is classified: one
 pinned at `b_lim` while its regulated bus remains off its `voltage_setpoint` is
