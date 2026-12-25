@@ -47,7 +47,7 @@ The path of a continuation power flow.
     - `:nose`: the first maximum of the loading, where the Jacobian is singular.
     - `:target`: the loading `target`.
     - `:full`: the base loading on the low-voltage branch, with `full_curve = true`.
-    - `:step_too_small`: a step shorter than `min_step` failed.
+    - `:step_too_small`: the path needs a step shorter than `min_step`.
     - `:max_points`: the path has `max_points` points.
 - `base::NamedTuple`, `direction::NamedTuple`: the injections at `λ = 0` and their change for a
   unit of `λ`, as `(; p_gen, p_load, q_load)`.
@@ -446,9 +446,11 @@ case itself does not converge, the function throws and `data` keeps its inputs.
   generator outside the reference bus, grows by its base value.
 - `target::Real = Inf`: stop at this loading `λ` when the path gets there before the nose.
 - `full_curve::Bool = false`: go past the nose, down to `λ = 0` on the low-voltage branch.
-- `step::Real = 0.1`, `min_step::Real = 1e-5`, `max_step::Real = 0.5`: first, smallest and
-  largest length of a step. A step with a large correction is refused and becomes shorter. When
-  the loading has more than one maximum along the path, a long step can pass over the first one.
+- `step::Real = 0.1`, `min_step::Real = 1e-7`, `max_step::Real = 0.5`: first, smallest and
+  largest length of a step. A step that fails, or that has a large correction, is refused and
+  becomes shorter, but not shorter than `min_step`. When that is not enough, the path ends with
+  `:step_too_small`, and `nose` is `nothing` when the path did not get there. When the loading has
+  more than one maximum along the path, a long step can pass over the first one.
 - `max_points::Int = 500`: largest number of points.
 - `tol::Real = 1e-9`: tolerance on the largest mismatch of a point, in per unit. A smaller `tol`
   of the model wins.
@@ -470,7 +472,7 @@ function solve_continuation_power_flow!(
     target::Real = Inf,
     full_curve::Bool = false,
     step::Real = 0.1,
-    min_step::Real = 1e-5,
+    min_step::Real = 1e-7,
     max_step::Real = 0.5,
     max_points::Int = 500,
     tol::Real = 1e-9,
