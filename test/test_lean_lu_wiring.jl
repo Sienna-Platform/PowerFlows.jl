@@ -48,9 +48,7 @@ function _lean_cache_data(; kwargs...)
 end
 _lean_ar(data) = (PF._lean_counts(data).attempts, PF._lean_counts(data).rejects)
 
-function _lean_plan_hash(plan)
-    return hash((plan.p, plan.q, plan.cp, plan.dpos, plan.row, plan.a_row, plan.rcond0))
-end
+_lean_plan_hash(plan) = hash(Tuple(getfield(plan, f) for f in fieldnames(typeof(plan))))
 
 @testset "lean LU: polar NR on KLU matches plain KLU" begin
     for kw in (
