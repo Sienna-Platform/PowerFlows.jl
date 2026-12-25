@@ -1012,3 +1012,13 @@ end
     @test x[2 * bus_lookup[3] - 1] ≈ (1.02 + 1.04) / 2
     @test x[2 * bus_lookup[5] - 1] ≈ 1.06
 end
+
+@testset "a failed time step is not the start of the next time step" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(ACPolarPowerFlow(; time_steps = 4), sys)
+    @test solve_power_flow!(data)
+    data.bus_active_power_withdrawals[:, 2] .*= 20.0
+    @test_logs (:error, r"did not converge in 1 of 4 time step") match_mode = :any @test !solve_power_flow!(
+        data)
+    @test data.converged == [true, false, true, true]
+end

@@ -494,6 +494,8 @@ function _solve_column!(
         data.bus_reactive_power_injections[:, time_step] .= NaN
         data.bus_magnitude[:, time_step] .= NaN
         data.bus_angles[:, time_step] .= NaN
+        # A flag of an earlier solve would make this column the start of the next time step.
+        data.converged[time_step] = false
     elseif get_lcc_count(data) > 0 && converged
         # calculate branch flows for LCCs: their self-admittances may change.
         V =
