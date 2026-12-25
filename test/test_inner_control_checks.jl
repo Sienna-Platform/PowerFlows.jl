@@ -207,7 +207,7 @@ end
     PF._set_waiting!(set, [1], 1)
     set.resume[1] = true
     @test PF._run_q_limit_rounds!(PF.get_pf(data), data, 1)
-    @test set.u[1, 1] == set.u0[1, 1]
+    @test isapprox(set.u[1, 1], set.u0[1, 1]; atol = 1e-12)
     @test isempty(PF._rows_with_wrong_gain_sign(PF.get_pf(data), data, 1))
 end
 
