@@ -611,3 +611,13 @@ end
     )
     @test_throws DimensionMismatch PF.set_bus_voltage_setpoint!(data, bus, [1.0, 1.0])
 end
+
+@testset "a solve that throws leaves the status and the converged flag in agreement" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(ACPolarPowerFlow(), sys)
+    @test solve_power_flow!(data)
+    @test_throws Exception solve_power_flow!(data; linear_solver = "NotASolver")
+    @test get_exit_status(data) == [ExitStatus.NOT_SOLVED]
+    @test PF.get_converged(data) == [false]
+    @test solve_power_flow!(data)
+end

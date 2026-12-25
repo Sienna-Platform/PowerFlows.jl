@@ -409,22 +409,81 @@ end
     set = data.inner_control
     tap = only(data.controlled_devices.voltage_taps)
     # The regulated bus is on the other side: a higher ratio must lower its voltage.
-    @test !tap.regulates_from_side
+    @test tap.tap_direction == -1.0
     @test PF._against_tap_direction(data, set, 1, 0.1)
     @test !PF._against_tap_direction(data, set, 1, -0.1)
     # The rule applies to voltage taps only.
     @test !PF._against_tap_direction(data, set, set.offsets.shunts + 1, -0.1)
-    tap.regulates_from_side = true
+    tap.tap_direction = 1.0
     @test PF._against_tap_direction(data, set, 1, -0.1)
+    tap.tap_direction = 0.0
+    @test !PF._against_tap_direction(data, set, 1, 0.1)
+    @test !PF._against_tap_direction(data, set, 1, -0.1)
 
     # A bus that is not an end of the arc is on the side that the circuit states.
     circuit = PSY.get_circuit(
         only(get_components(PSY.TwoWindingTransformer, _make_solvable_tap_shunt_system())),
     )
-    for (side, from) in (("FROM", true), ("TO", false))
+    for (side, direction) in (("FROM", 1.0), ("TO", -1.0), ("UNDEFINED", 0.0))
         PSY.set_regulated_bus_orientation!(
             circuit, getproperty(PSY.TransformerRegulationOrientation, Symbol(side)))
-        @test PF._regulates_from_side(circuit, 1, 3) == from
-        @test PF._regulates_from_side(circuit, 1, 1)
+        @test PF._tap_direction(circuit, 1, 2, 3) == direction
+        @test PF._tap_direction(circuit, 1, 2, 1) == 1.0
+        @test PF._tap_direction(circuit, 1, 2, 2) == -1.0
     end
+end
+
+@testset "tap 2-3 regulates bus $regulated, orientation $side" for (
+    regulated,
+    side,
+    regulates,
+) in (
+    (4, "UNDEFINED", true),
+    (4, "FROM", true),
+    (4, "TO", false),
+    (3, "UNDEFINED", true),
+    (3, "FROM", true),
+)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2, b3, b4 = [_add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0) for i in 2:4]
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b3, 30.0, 10.0)
+    _add_simple_load!(sys, b4, 30.0, 15.0)
+    for (from, to) in ((b1, b2), (b1, b3), (b2, b4))
+        _add_simple_line!(sys, from, to, 0.01, 0.1, 0.0)
+    end
+    target = 0.97
+    if regulated == 3
+        target = 0.985
+    end
+    circuit = PSY.TransformerCircuit(;
+        available = true,
+        arc = PSY.Arc(; from = b2, to = b3),
+        r = 0.01,
+        x = 0.1,
+        tap = 1.0,
+        rating = 1.0,
+        base_power = 100.0,
+        control_objective = PSY.TransformerControlObjective.VOLTAGE,
+        regulated_bus = get_bus(sys, regulated),
+        regulated_bus_orientation = getproperty(
+            PSY.TransformerRegulationOrientation, Symbol(side)),
+        tap_ratio_limits = (min = 0.9, max = 1.1),
+        controlled_voltage_limits = (min = target, max = target),
+        input_basis = u"CU",
+    )
+    add_component!(
+        sys, PSY.TwoWindingTransformer(; name = "tap", circuit, input_basis = u"CU"))
+    data = PowerFlowData(ACPolarPowerFlow(; device_control = PF.ContinuousControl()), sys)
+    logs, converged = Test.collect_test_logs(; min_level = Logging.Warn) do
+        solve_power_flow!(data)
+    end
+    @test converged
+    V = data.bus_magnitude[PF.get_bus_lookup(data)[regulated], 1]
+    tap = only(data.controlled_devices.voltage_taps)
+    @test isapprox(V, target; atol = 1e-6) == regulates
+    @test (tap.current == 1.0) == !regulates
+    @test any(l -> occursin("against the tap direction", string(l.message)), logs) ==
+          !regulates
 end

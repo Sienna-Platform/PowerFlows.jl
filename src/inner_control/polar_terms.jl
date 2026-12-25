@@ -930,8 +930,9 @@ function _hold_without_authority!(
     data, set::InnerControlSet, k::Int, dydu::Float64, ts::Int,
 )
     y_lo, y_hi = _row_band(set, k, ts)
-    @warn "engine: $(_control_device_name(data.controlled_devices, set, k)) has no authority \
-        over its regulated value; it stays at its hold value" ts dydu y = set.y[k, ts] y_lo y_hi maxlog =
+    @warn "engine: $(_control_device_name(data.controlled_devices, set, k)) \
+        $(_no_authority_reason(data, set, k, dydu)); it stays at its hold value" ts dydu y =
+        set.y[k, ts] y_lo y_hi maxlog =
         PF_MAX_LOG
     IS.@assert_op set.release_pending[ts] == true
     g = set.row_group[k]
@@ -945,15 +946,20 @@ function _hold_without_authority!(
     return
 end
 
-# The side of the regulated bus fixes the direction of a voltage tap: a higher ratio raises the
-# voltage on its own side, the from side, and lowers it on the other side. PSS/E moves the tap in
-# this direction also where the network responds the other way. There the tap ends at a limit, so it
-# does not regulate.
-_tap_direction(d::ControlledVoltageTap) = ifelse(d.regulates_from_side, 1.0, -1.0)
-
+# PSS/E moves a voltage tap in the direction that the side of its regulated bus gives, also where
+# the network responds the other way. There the tap ends at a limit, so it does not regulate. A
+# direction of 0 is not known, and the sign of the gain then applies.
 function _against_tap_direction(data, set::InnerControlSet, k::Int, dydu::Float64)
     return k <= set.offsets.flow_taps &&
-           _tap_direction(data.controlled_devices.voltage_taps[k]) * dydu < 0.0
+           data.controlled_devices.voltage_taps[k].tap_direction * dydu < 0.0
+end
+
+function _no_authority_reason(data, set::InnerControlSet, k::Int, dydu::Float64)::String
+    if _against_tap_direction(data, set, k, dydu)
+        return "regulates a voltage that responds against the tap direction, which the arc end \
+                or `regulated_bus_orientation` gives"
+    end
+    return "has no authority over its regulated value"
 end
 
 """Write the gain `κ` of every released row from the factor in `linSolveCache`. Return `true`

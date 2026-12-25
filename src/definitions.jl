@@ -3,7 +3,7 @@ const BOUNDS_TOLERANCE = 1e-6
 const INFINITE_BOUND = 1e6 # used as default when a branch has rating 0.0, as implied by the PSSE Manual
 const MAX_REACTIVE_POWER_ITERATIONS = 10
 # Returns to PV of one bus in one Q-limit loop. After them the bus stays at its limit.
-const MAX_Q_LIMIT_RETURNS = 2
+const MAX_Q_LIMIT_RETURNS = 3
 
 # (bus number, Q, Qmin, Qmax, reason)
 const QLimitViolation = Tuple{Int, Float64, Float64, Float64, String}

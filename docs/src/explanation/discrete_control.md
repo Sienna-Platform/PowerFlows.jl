@@ -247,7 +247,7 @@ with a warning.
 
 The direction of a voltage tap is fixed: a higher ratio raises the voltage on the `from` side of the
 circuit and lowers it on the other side. `regulated_bus_orientation` gives the side of a regulated bus
-that is not an end of the arc. A tap whose bus responds in the opposite direction does not regulate and
+that is not an end of the arc. If it is `UNDEFINED`, the response of the network gives the direction. A tap whose bus responds in the opposite direction does not regulate and
 stays at its setting, with a warning.
 
 Results follow the same circuit-level shape for both arities — see

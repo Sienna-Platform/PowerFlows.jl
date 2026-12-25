@@ -321,18 +321,25 @@ function solve_power_flow!(
     results = [
         ColumnResult(ExitStatus.NOT_SOLVED, QLimitViolation[]) for _ in sorted_time_steps
     ]
-    data.exit_status[sorted_time_steps] .= ExitStatus.NOT_SOLVED
     validate_device_store_width(get_controlled_devices(data), get_time_steps(data))
     _check_no_lcc_vsc_power(data)
+    data.exit_status[sorted_time_steps] .= ExitStatus.NOT_SOLVED
     n_work = min(get_n_threads(pf), length(sorted_time_steps))
-    if n_work > 1
-        _solve_columns_threaded!(
-            results, data, pf, sorted_time_steps, n_work, merged_kwargs)
-    else
-        backend = resolve_linear_solver_backend(get(merged_kwargs, :linear_solver, nothing))
-        _solve_columns!(
-            results, data, pf, sorted_time_steps,
-            1:length(sorted_time_steps), backend, merged_kwargs; build_plan = true)
+    try
+        if n_work > 1
+            _solve_columns_threaded!(
+                results, data, pf, sorted_time_steps, n_work, merged_kwargs)
+        else
+            backend =
+                resolve_linear_solver_backend(get(merged_kwargs, :linear_solver, nothing))
+            _solve_columns!(
+                results, data, pf, sorted_time_steps,
+                1:length(sorted_time_steps), backend, merged_kwargs; build_plan = true)
+        end
+    catch
+        # The status of these steps is `NOT_SOLVED`: a flag of an earlier solve does not apply.
+        data.converged[sorted_time_steps] .= false
+        rethrow()
     end
     ts_converged = [_is_converged(r.status) for r in results]
 

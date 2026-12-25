@@ -50,8 +50,8 @@ mutable struct ControlledBranch{A <: BranchActuator, Q <: ControlledQuantity} <:
     device_name::String
     circuit_index::Int
     transformer_type::DataType       # concrete PSY type of the parent; names are unique per type
-    # The adjustment treats the regulated bus as on the from (tap) side.
-    regulates_from_side::Bool
+    # Sign of `∂V/∂tap` that the side of the regulated bus gives; 0 when the side is not known.
+    tap_direction::Float64
 end
 
 """Voltage-controlling tap transformer."""
