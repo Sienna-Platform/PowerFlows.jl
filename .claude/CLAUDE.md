@@ -88,7 +88,6 @@ Exported solver-model types and functions (see `src/PowerFlows.jl`):
 **Benchmark measurement trap.** Repeated `_ac_power_flow`/`solve_power_flow!` on the same `data` warm-starts to 0-iteration convergence (lazy early-return). Perturb injections per rep or you measure nothing. Use iteration count (not wall-clock) as the robust metric; the wall-clock timer is noisy. Background heavy compute (10k benchmark, full perf suite) — never block synchronously in a subagent.
 
 **Known unfixed issues (flag before touching the results layer).**
-- `write_results` is non-idempotent (it `+=` withdrawals).
 - **NaN poisoning on non-convergence** (`solve_ac_power_flow.jl`, `OVERWRITE_NON_CONVERGED` path): a failed solve overwrites `PowerFlowData` with NaNs, so retries are non-idempotent and downstream consumers see poisoned state instead of an error. This is one of the platform's named silent-failure patterns — never extend it; new failure paths must error loudly with context.
 - `PowerFlowData` is bare-field accessed across many files — prefer getters when touching these sites; don't add new direct reaches.
 - No REF-bus-per-island pre-check before post-processing (`post_processing.jl`) — islanding surfaces late.
