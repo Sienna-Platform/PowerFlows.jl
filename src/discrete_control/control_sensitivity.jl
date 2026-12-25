@@ -1,6 +1,6 @@
 # Per-formulation residual/Jacobian pairs and ∂S/∂p terms for the inner-control rows.
 
-function _sensitivity_residual_jacobian(::ACPolarPowerFlow, data, ts::Int)
+function _sensitivity_residual_jacobian(::ACPolarPowerFlow, data::ACPowerFlowData, ts::Int)
     residual = ACPowerFlowResidual(data, ts)
     # Not `initialize_power_flow_variables`: `improve_x0` would move x off the converged base.
     x = _sensitivity_x0(residual, data, ts)
@@ -10,7 +10,8 @@ function _sensitivity_residual_jacobian(::ACPolarPowerFlow, data, ts::Int)
     return residual, J
 end
 
-_sensitivity_x0(::ACPowerFlowResidual, data, ts::Int) = calculate_x0(data, ts)
+_sensitivity_x0(::ACPowerFlowResidual, data::ACPowerFlowData, ts::Int) =
+    calculate_x0(data, ts)
 
 # ∂Y/∂p of the from-side terms (t = p·cis(α)); Y_tt = yt is p-independent (see `_branch_terms`).
 function _branch_dY(d::ControlledBranch{TapRatio}, p::Float64)
@@ -43,8 +44,6 @@ _dVm_from_sol(
     ::ACPowerFlowResidual,
     sol::AbstractVector{Float64},
     cbus::Int,
-    data,
-    ts::Int,
 ) =
     -sol[2 * cbus - 1]
 
@@ -75,7 +74,7 @@ end
 
 const _RectOrMixedResidual = Union{ACRectangularCIResidual, ACMixedCPBResidual}
 
-function _sensitivity_x0(r::ACRectangularCIResidual, data, ts::Int)
+function _sensitivity_x0(r::ACRectangularCIResidual, data::ACPowerFlowData, ts::Int)
     x = zeros(length(r.Rv))
     rect_initial_state!(x, data, r.bus_state_offset, ts)
     return x
@@ -98,8 +97,6 @@ function _dVm_from_sol(
     r::_RectOrMixedResidual,
     sol::AbstractVector{Float64},
     cbus::Int,
-    data,
-    ts::Int,
 )
     off = _state_offset(r, cbus)
     e, f = r.e_state[cbus], r.f_state[cbus]
@@ -107,7 +104,11 @@ function _dVm_from_sol(
     return -(e * sol[off] + f * sol[off + 1]) / Vm
 end
 
-function _sensitivity_residual_jacobian(::ACRectangularPowerFlow, data, ts::Int)
+function _sensitivity_residual_jacobian(
+    ::ACRectangularPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int,
+)
     residual = ACRectangularCIResidual(data, ts)
     x = _sensitivity_x0(residual, data, ts)
     residual(data, x, ts)

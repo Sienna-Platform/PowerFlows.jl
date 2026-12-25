@@ -868,3 +868,32 @@ end
         data, odd, [-0.1, -0.1],
     )
 end
+
+@testset "set_bus_voltage_setpoint! rejects a bus that a VSC regulates" begin
+    sys = _build_mtdc_system()
+    ic = PSY.get_component(PSY.InterconnectingConverter, sys, "ic2")
+    PSY.set_ac_control!(ic, PSY.VSCACControlModes.AC_VOLTAGE)
+    bus = PSY.get_bus(ic)
+    PSY.set_voltage_setpoint!(bus, 1.0)
+    data = PowerFlowData(ACPolarPowerFlow(), sys)
+    before = copy(data.bus_voltage_setpoint)
+    @test_throws r"regulated by VSC converter ic2" PF.set_bus_voltage_setpoint!(
+        data, bus, [1.03])
+    @test data.bus_voltage_setpoint == before
+    # A converter that controls reactive power does not hold the voltage of its bus.
+    other = PSY.get_bus(PSY.get_component(PSY.InterconnectingConverter, sys, "ic1"))
+    PF.set_bus_voltage_setpoint!(data, other, [1.03])
+    @test data.bus_voltage_setpoint[PF.get_bus_lookup(data)[PSY.get_number(other)], 1] ==
+          1.03
+end
+
+@testset "set_bus_voltage_setpoint! rejects the value $value" for value in
+                                                                  (0.0, -1.0, NaN, Inf)
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    bus = first(PSY.get_components(b -> PSY.get_number(b) == 2, ACBus, sys))
+    for pf in (ACPolarPowerFlow(), DCPowerFlow())
+        data = PowerFlowData(pf, sys)
+        @test_throws r"bus 2 at time step 1 is not finite and positive" PF.set_bus_voltage_setpoint!(
+            data, bus, [value])
+    end
+end

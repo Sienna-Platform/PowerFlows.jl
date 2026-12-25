@@ -1069,11 +1069,10 @@ function _trust_region_step(time_step::Int,
             copyto!(residual.Rv, oldResidual)
             @debug "Step rejected: ρ = $(siground(rho)) ≤ η = $(siground(eta))"
         end
-        # x is back at the old iterate; the fused trial evaluation left J at the trial point.
-        if J_filled
-            _residual_at_step!(residual, J, data, stateVector.x, time_step)
-            copyto!(residual.Rv, oldResidual)
-        end
+        # x is back at the old iterate; the trial evaluation left `data` (and a fused J) at the
+        # trial point.
+        _residual_at_step!(residual, J, data, stateVector.x, time_step)
+        copyto!(residual.Rv, oldResidual)
     end
 
     # Update size of trust region based on rho (only reached when the full step

@@ -288,11 +288,14 @@ function _shunt_susceptance_model(
     current = imag(_switched_admittance(solved, engaged, y_increase))
     b_min = sum(min.(steps .* dB, 0.0); init = 0.0)
     b_max = sum(max.(steps .* dB, 0.0); init = 0.0)
-    if !(b_min - BOUNDS_TOLERANCE <= current <= b_max + BOUNDS_TOLERANCE)
+    # A shunt without a block range stays locked: `_validate_shunt` rejects it.
+    if b_min < b_max &&
+       !(b_min - BOUNDS_TOLERANCE <= current <= b_max + BOUNDS_TOLERANCE)
         @warn "ControlledSwitchedShunt \"$name\": initial susceptance $current p.u. lies \
-            outside the block-reachable range [$b_min, $b_max]; clamping the control \
-            baseline into the range."
-        current = clamp(current, b_min, b_max)
+            outside the block-reachable range [$b_min, $b_max]; the range now includes it."
+        # The network holds this value. A clamp here makes the reported setting differ from it.
+        b_min = min(b_min, current)
+        b_max = max(b_max, current)
     end
     return current, b_min, b_max
 end
@@ -489,21 +492,32 @@ function _enroll_circuit!(
             device_name,
             circuit_index,
             _transformer_type(branch),
-            _regulates_from_side(circuit, fix, cix),
+            _tap_direction(circuit, fix, tix, cix),
         ),
     )
     return
 end
 
-# An end of the arc gives the side. For another bus the circuit states it.
-function _regulates_from_side(
+# The sign of `∂V/∂tap` that the side of the regulated bus gives: a higher ratio raises the voltage
+# on the from side (1) and lowers it on the to side (-1). An end of the arc gives the side. For
+# another bus the circuit states it, and 0 means that it does not.
+function _tap_direction(
     circuit::PSY.TransformerCircuit,
     from_ix::Int,
+    to_ix::Int,
     controlled_ix::Int,
-)
-    return controlled_ix == from_ix ||
-           PSY.get_regulated_bus_orientation(circuit) ==
-           PSY.TransformerRegulationOrientation.FROM
+)::Float64
+    orientation = PSY.get_regulated_bus_orientation(circuit)
+    if controlled_ix == from_ix
+        return 1.0
+    elseif controlled_ix == to_ix
+        return -1.0
+    elseif orientation == PSY.TransformerRegulationOrientation.FROM
+        return 1.0
+    elseif orientation == PSY.TransformerRegulationOrientation.TO
+        return -1.0
+    end
+    return 0.0
 end
 
 # Continuous shunt FACTS (SVC/STATCOM) voltage control. `rating` (SHMX) bounds the SVC

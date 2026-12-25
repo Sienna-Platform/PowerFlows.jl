@@ -89,9 +89,11 @@ struct PowerFlowBranchActivePowerLoss <: PowerFlowBranchOutputType end
 struct PowerFlowBranchReactivePowerFromTo <: PowerFlowBranchOutputType end
 struct PowerFlowBranchReactivePowerToFrom <: PowerFlowBranchOutputType end
 
-"Rectifier transformer tap of each LCC (`get_lcc_rectifier_tap`), dimensionless."
+"Internal ratio `tap_base / TAP` of the rectifier transformer of each LCC (`get_lcc_rectifier_tap`).
+The results tables give the tap setting `TAP`."
 struct PowerFlowLCCRectifierTap <: PowerFlowLCCOutputType end
-"Inverter transformer tap of each LCC (`get_lcc_inverter_tap`), dimensionless."
+"Internal ratio `tap_base / TAP` of the inverter transformer of each LCC (`get_lcc_inverter_tap`).
+The results tables give the tap setting `TAP`."
 struct PowerFlowLCCInverterTap <: PowerFlowLCCOutputType end
 "Rectifier thyristor angle of each LCC (`get_lcc_rectifier_thyristor_angle`), in radians."
 struct PowerFlowLCCRectifierThyristorAngle <: PowerFlowLCCOutputType end

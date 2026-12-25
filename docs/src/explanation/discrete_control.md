@@ -247,7 +247,7 @@ with a warning.
 
 The direction of a voltage tap is fixed: a higher ratio raises the voltage on the `from` side of the
 circuit and lowers it on the other side. `regulated_bus_orientation` gives the side of a regulated bus
-that is not an end of the arc. A tap whose bus responds in the opposite direction does not regulate and
+that is not an end of the arc. If it is `UNDEFINED`, the response of the network gives the direction. A tap whose bus responds in the opposite direction does not regulate and
 stays at its setting, with a warning.
 
 Results follow the same circuit-level shape for both arities — see
@@ -311,9 +311,9 @@ For a single-time-step solve, [`update_exporter!`](@ref) writes it to the privat
 
 `SwitchedAdmittance` has no fixed base admittance. The current baseline is
 `get_admittance_setting` when set (PSS/E `BINIT`, a case read in as solved);
-otherwise `Σ number_engaged · Y_increase`. Either way the baseline is clamped
-into the block-reachable range, with a warning if the source value falls
-outside it.
+otherwise `Σ number_engaged · Y_increase`. If the baseline is outside the
+range of the blocks, the build gives a warning and extends the range to include it.
+The controller then starts from the susceptance that the network holds.
 
 ### `FACTSControlDevice` → `ControlledFACTS`
 
