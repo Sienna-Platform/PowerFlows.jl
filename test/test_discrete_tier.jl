@@ -29,6 +29,25 @@ function _solved_lean_data()
     return data
 end
 
+# First levels one grid step from the solved settings, and a continuous value `p` between the two,
+# nearer to the solved setting. So each row has another bracket level that a trial can move to.
+function _neighbour_trial(data, rows)
+    set = data.inner_control
+    p = Float64[]
+    first_levels = Float64[]
+    for k in rows
+        grid = PF._grid(PF._row_device(data.controlled_devices, set.offsets, k))
+        g = argmin(abs.(grid .- set.u[k, 1]))
+        other = grid[min(g + 1, length(grid))]
+        if g == length(grid)
+            other = grid[g - 1]
+        end
+        push!(p, set.u[k, 1] + 0.4 * (other - set.u[k, 1]))
+        push!(first_levels, other)
+    end
+    return p, first_levels
+end
+
 # Pin every row of `G` at its solved value, as tier Step 1 does.
 function _pinned_tier_state(data)
     set = data.inner_control
@@ -388,7 +407,7 @@ end
             solve_power_flow!(data)
         end
         set = data.inner_control
-        ks = vcat(PF._discrete_rows(set, data, 1), PF._discrete_members(set, data, 1))
+        ks = PF._discrete_rows(set, data, 1)
         for j in ks
             set.pv_held[j, 1] = true
             set.no_authority[j, 1] = true
@@ -398,7 +417,6 @@ end
         set.u0[k, 1] = grid[1]
         set.u[k, 1] = (grid[1] + grid[2]) / 2 + 0.1 * (grid[2] - grid[1])
         @test isempty(PF._discrete_rows(set, data, 1))
-        @test isempty(PF._discrete_members(set, data, 1))
         @test with_logger(NullLogger()) do
             PF._discrete_tier!(pf, data, 1)
         end
@@ -416,8 +434,94 @@ end
     end
 end
 
+# Bank of 5 x 0.1 pu and a continuous shunt of 0.02 pu at bus 2, with one common band.
+function _grouped_bank_system(vmin::Float64, vmax::Float64)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.2, 0.0)
+    _add_simple_load!(sys, b2, 50.0, 17.0)
+    setpoint = (vmin + vmax) / 2
+    deadband = (vmax - vmin) / 2
+    bank = _add_switched_shunt!(
+        sys, 2; voltage_setpoint = setpoint, deadband = deadband, n_steps = 5,
+        mvar_per_step = 10.0, name = "bank",
+    )
+    cont = _add_switched_shunt!(
+        sys, 2; voltage_setpoint = setpoint, deadband = deadband, n_steps = 1,
+        mvar_per_step = 2.0, name = "cont",
+    )
+    PSY.set_control_mode!(cont, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+    return sys, bank
+end
+
+@testset "discrete tier: grouped discrete shunt" begin
+    function solve_bank(vmin, vmax; initial = 0.0, formulation = PF.ACPolarPowerFlow)
+        sys, bank = _grouped_bank_system(vmin, vmax)
+        PSY.set_admittance_setting!(bank, initial)
+        data = PF.PowerFlowData(
+            formulation(; device_control = PF.DiscreteControl()), sys)
+        @test length(data.inner_control.groups) == 1
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        d = only(x for x in data.controlled_devices.shunts if x.name == "bank")
+        return d.current, data.bus_magnitude[PF.get_bus_lookup(data)[2], 1]
+    end
+
+    @testset "the tier moves the bank until the voltage is in band" begin
+        for formulation in
+            (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
+            u, v = solve_bank(0.985, 1.00; formulation = formulation)
+            @test u ≈ 0.2 atol = 1e-9
+            @test 0.985 <= v <= 1.00
+        end
+    end
+
+    @testset "the gain of a grouped bank does not include the continuous member" begin
+        for cont_mvar in (2.0, 60.0)
+            sys, _ = _grouped_bank_system(0.985, 1.00)
+            cont = PSY.get_component(PSY.SwitchedAdmittance, sys, "cont")
+            PSY.set_Y_increase!(cont, [cont_mvar / 100 * im])
+            pf = PF.ACPolarPowerFlow(; device_control = PF.ContinuousControl())
+            data = PF.PowerFlowData(pf, sys)
+            @test with_logger(NullLogger()) do
+                solve_power_flow!(data)
+            end
+            set, rows = _pinned_tier_state(data)
+            PF._freeze_groups!(set, rows, 1)
+            residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
+            G = zeros(1, 1)
+            @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+            # dV/db of this bus, independent of the range of the continuous shunt.
+            @test G[1, 1] ≈ 0.213 atol = 1e-3
+        end
+    end
+
+    @testset "the continuous member moves while the bank is pinned" begin
+        sys, _ = _grouped_bank_system(0.985, 1.00)
+        cont = PSY.get_component(PSY.SwitchedAdmittance, sys, "cont")
+        PSY.set_Y_increase!(cont, [0.2im])
+        data = PF.PowerFlowData(_tier_pf(), sys)
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        d = Dict(x.name => x.current for x in data.controlled_devices.shunts)
+        @test d["bank"] ≈ 0.1 atol = 1e-9
+        @test 0.0 < d["cont"] < 0.2
+        @test data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] ≈ 0.985 atol = 1e-6
+    end
+
+    @testset "an off-grid bank in band keeps its data setting" begin
+        u, v = solve_bank(0.9, 1.1; initial = 0.14)
+        @test u ≈ 0.14 atol = 1e-9
+        @test 0.9 <= v <= 1.1
+    end
+end
+
 @testset "discrete tier: member pinning and failure trials" begin
-    @testset "_pin_members! pins a discrete group member at its nearest bracket level" begin
+    @testset "the tier pins a discrete group member on its grid" begin
         sys = _make_ieee14_scaled_load_system(1.4)
         _add_facts_shunt!(sys, 13)
         _add_switched_shunt!(sys, 13; voltage_setpoint = 1.0, deadband = 0.0)
@@ -426,20 +530,12 @@ end
             solve_power_flow!(data)
         end
         set = data.inner_control
-        members = PF._discrete_members(set, data, 1)
+        members = filter(k -> !iszero(set.row_group[k]), PF._discrete_rows(set, data, 1))
         @test !isempty(members)
         for k in members
-            set.pinned[k, 1] = false
-            set.u[k, 1] = 0.3
-        end
-        PF._pin_members!(set, data, members, 1)
-        for k in members
             d = PF._row_device(data.controlled_devices, set.offsets, k)
-            lo, hi = PF._bracketing_levels(d, set.u[k, 1])
             @test set.pinned[k, 1]
-            @test set.pin_level[k, 1] in (lo, hi)
-            @test abs(set.pin_level[k, 1] - set.u[k, 1]) <=
-                  min(abs(set.u[k, 1] - lo), abs(set.u[k, 1] - hi)) + 1e-12
+            @test _tier_on_grid(d)
         end
         @test !set.group_pinned[1, 1]
     end
@@ -472,28 +568,17 @@ end
             solve_power_flow!(data)
         end
         set = data.inner_control
-        cd = data.controlled_devices
         rows = PF._discrete_rows(set, data, 1)
         pre = PF._save_tier(data, 1)
         nearest = Float64[set.u[k, 1] for k in rows]
-        p = copy(nearest)
-        first_levels = Float64[]
-        for (i, k) in enumerate(rows)
-            grid = PF._grid(PF._row_device(cd, set.offsets, k))
-            g = argmin(abs.(grid .- nearest[i]))
-            other = grid[min(g + 1, length(grid))]
-            if g == length(grid)
-                other = grid[g - 1]
-            end
-            p[i] = nearest[i] + 0.4 * (other - nearest[i])
-            push!(first_levels, other)
-        end
+        p, first_levels = _neighbour_trial(data, rows)
         @test first_levels != nearest
         ok = with_logger(NullLogger()) do
-            PF._failure_trials!(pf, data, rows, Int[], p, first_levels, pre, pre, 1)
+            PF._failure_trials!(pf, data, rows, p, first_levels, pre, pre, 1)
         end
         @test ok
-        @test any(set.pin_level[k, 1] != first_levels[i] for (i, k) in enumerate(rows))
+        @test count(set.pin_level[k, 1] != first_levels[i] for (i, k) in enumerate(rows)) ==
+              1
         @test all(
             set.pin_level[k, 1] in (nearest[i], first_levels[i]) for
             (i, k) in enumerate(rows)
@@ -509,13 +594,13 @@ end
             solve_power_flow!(data)
         end
         set = data.inner_control
-        members = PF._discrete_members(set, data, 1)
+        members = filter(k -> !iszero(set.row_group[k]), PF._discrete_rows(set, data, 1))
         @test !isempty(members)
         name = PF._row_device(data.controlled_devices, set.offsets, first(members)).name
         pre = PF._save_tier(data, 1)
         p = Float64[set.u[k, 1] for k in members]
         ok = @test_logs (:error, Regex(name)) PF._failure_trials!(
-            _tier_pf(), data, Int[], members, Float64[], Float64[], pre, pre, 1,
+            _tier_pf(), data, members, p, set.pin_level[members, 1], pre, pre, 1,
         )
         @test !ok
         k = first(members)
@@ -568,22 +653,24 @@ end
             solve_power_flow!(data)
         end
         set = data.inner_control
-        cd = data.controlled_devices
         all_rows = PF._discrete_rows(set, data, 1)
         held, rows = first(all_rows), all_rows[2:end]
         level0 = set.u[held, 1]
+        pre = PF._save_tier(data, 1)
         PF._pin_row!(set, held, level0, 1)
-        first_levels = Float64[set.u[k, 1] for k in rows]
-        p = copy(first_levels)
+        p, first_levels = _neighbour_trial(data, rows)
         for (i, k) in enumerate(rows)
             PF._pin_row!(set, k, first_levels[i], 1)
         end
         start = PF._save_tier(data, 1)
         # A failed first solve left a moved level on the held row.
         set.pin_level[held, 1] = level0 + 0.5
+        solves = PF.get_control_inner_solve_count(data)
         ok = with_logger(NullLogger()) do
-            PF._failure_trials!(pf, data, rows, Int[], p, first_levels, start, start, 1)
+            PF._failure_trials!(pf, data, rows, p, first_levels, start, pre, 1)
         end
+        @test ok
+        @test PF.get_control_inner_solve_count(data) > solves
         @test set.pin_level[held, 1] == level0
     end
 
@@ -594,23 +681,18 @@ end
             solve_power_flow!(data)
         end
         set = data.inner_control
-        cd = data.controlled_devices
         rows = PF._discrete_rows(set, data, 1)
         pre = PF._save_tier(data, 1)
         u0 = copy(set.u[:, 1])
         vm0 = copy(data.bus_magnitude[:, 1])
-        p = Float64[set.u[k, 1] for k in rows]
-        first_levels = Float64[]
-        for (i, k) in enumerate(rows)
-            lo, hi = PF._bracketing_levels(PF._row_device(cd, set.offsets, k), p[i])
-            push!(first_levels, lo)
-            p[i] = (lo + hi) / 2
-        end
+        p, first_levels = _neighbour_trial(data, rows)
         data.bus_active_power_withdrawals .*= 100.0
+        solves = PF.get_control_inner_solve_count(data)
         ok = with_logger(NullLogger()) do
-            PF._failure_trials!(pf, data, rows, Int[], p, first_levels, pre, pre, 1)
+            PF._failure_trials!(pf, data, rows, p, first_levels, pre, pre, 1)
         end
         @test !ok
+        @test PF.get_control_inner_solve_count(data) > solves
         @test set.u[:, 1] == u0
         @test data.bus_magnitude[:, 1] == vm0
     end
@@ -776,7 +858,6 @@ end
                 pf,
                 set,
                 rows,
-                Int[],
                 [Dict(cur => 0.2, other => 0.0)],
                 data,
                 1,
