@@ -207,18 +207,20 @@ end
         @test data.bus_magnitude[ix, 1] ≈ V
         @test data.bus_angles[ix, 1] ≈ θ
     end
-    # With a constant-current load that keeps its sign, the mirror is not a solution.
+    # With a constant-current load that keeps its sign, the mirror is only a start point: the second
+    # solve goes on to the solution.
     for m in (PF.StrictConstantPower(), PF.ConstantImpedanceLoadModel(; v_break = 0.75))
         pf = ACPolarPowerFlow(; solution_parameters = _low_voltage_params(m))
         data = PowerFlowData(pf, _low_voltage_system())
+        @test solve_power_flow!(data)
         ix = PF.get_bus_lookup(data)[2]
+        V, θ = data.bus_magnitude[ix, 1], data.bus_angles[ix, 1]
         x0 = PF.calculate_x0(data, 1)
         x0[2 * ix - 1] = -0.95
         x0[2 * ix] = pi
-        ok = @test_logs (:error, r"floor") match_mode = :any solve_power_flow!(
-            data; x0 = x0)
-        @test !ok
-        @test PF.get_exit_status(data) == [PF.ExitStatus.FAILED]
+        @test solve_power_flow!(data; x0 = x0)
+        @test data.bus_magnitude[ix, 1] ≈ V
+        @test data.bus_angles[ix, 1] ≈ θ
     end
 end
 
@@ -333,6 +335,87 @@ end
         end
         @test solve_power_flow!(data; x0 = x0)
         @test data.bus_magnitude[ixs, 1] ≈ V
+    end
+
+    @testset "the factors of a mirrored solution" begin
+        sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
+        for kwargs in ((;), (; check_reactive_power_limits = true))
+            data = PowerFlowData(
+                ACPolarPowerFlow(; correct_bustypes = true,
+                    calculate_loss_factors = true,
+                    calculate_voltage_stability_factors = true, kwargs...), sys)
+            @test solve_power_flow!(data)
+            V, θ = copy(data.bus_magnitude), copy(data.bus_angles)
+            loss = copy(data.loss_factors)
+            stability = copy(data.voltage_stability_factors)
+            x0 = PF.calculate_x0(data, 1)
+            for ix in findall(==(ACBusTypes.PQ), data.bus_type[:, 1])[1:3]
+                x0[2 * ix - 1] *= -1
+                x0[2 * ix] += pi
+            end
+            @test solve_power_flow!(data; x0 = x0)
+            @test data.bus_magnitude ≈ V
+            @test data.bus_angles ≈ θ
+            @test data.loss_factors ≈ loss
+            @test data.voltage_stability_factors ≈ stability
+        end
+    end
+
+    @testset "a mirrored bus past π keeps the angle of its neighbors" begin
+        # Five lines at about 50 degrees each, then two PQ buses.
+        sys = System(100.0)
+        buses = [_add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)]
+        _add_simple_source!(sys, first(buses), 0.0, 0.0)
+        for n in 2:6
+            push!(buses, _add_simple_bus!(sys, n, ACBusTypes.PV, 230, 1.0))
+            _add_simple_source!(sys, last(buses), 0.0, 0.0)
+        end
+        for n in 7:8
+            push!(buses, _add_simple_bus!(sys, n, ACBusTypes.PQ, 230, 1.0))
+        end
+        for (from, to) in zip(buses[1:(end - 1)], buses[2:end])
+            _add_simple_line!(sys, from, to, 0.0, 0.4, 0.0)
+        end
+        _add_simple_load!(sys, buses[6], 180.0, 0.0)
+        _add_simple_load!(sys, buses[8], 10.0, 0.0)
+        data = PowerFlowData(ACPolarPowerFlow(), sys)
+        x0 = PF.calculate_x0(data, 1)
+        ixs = [PF.get_bus_lookup(data)[n] for n in 1:8]
+        for (n, ix) in enumerate(ixs[2:end])
+            x0[2 * ix] = -0.86 * min(n, 5)
+        end
+        @test solve_power_flow!(data; x0 = x0)
+        V, θ = copy(data.bus_magnitude), copy(data.bus_angles)
+        differences = copy(data.arc_angle_differences)
+        @test minimum(θ) < -pi
+        x0 = PF.calculate_x0(data, 1)
+        for ix in ixs[7:8]
+            x0[2 * ix - 1] *= -1
+            x0[2 * ix] += pi
+        end
+        @test solve_power_flow!(data; x0 = x0)
+        @test data.bus_magnitude ≈ V
+        @test data.bus_angles ≈ θ
+        @test data.arc_angle_differences ≈ differences
+    end
+
+    @testset "an output rejects a negative voltage magnitude" begin
+        sys = _low_voltage_system(; scale = 0.2)
+        pf = ACPolarPowerFlow()
+        data = PowerFlowData(pf, sys)
+        @test solve_power_flow!(data)
+        ix = PF.get_bus_lookup(data)[2]
+        for (field, value) in ((data.bus_magnitude, -0.9), (data.bus_angles, NaN))
+            saved = field[ix, 1]
+            field[ix, 1] = value
+            @test_throws "Bus 2 holds the voltage" PF.write_outputs(mktempdir(), data, sys)
+            @test_throws "Bus 2 holds the voltage" PF.write_results(
+                pf, sys, data, 1, PF.FlowReporting.ARC_FLOWS)
+            exporter = PF.PSSEExporter(sys, :v35, mktempdir())
+            @test_throws "Bus 2 holds the voltage" PF.update_exporter!(exporter, data)
+            field[ix, 1] = saved
+        end
+        @test PF.write_outputs(mktempdir(), data, sys) isa AbstractString
     end
 
     @testset "a zero voltage magnitude is not a solution" begin

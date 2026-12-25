@@ -241,6 +241,7 @@ Throw an `ArgumentError` when `dir` already holds an artifact or the bundle dire
 and when the injections of `data` differ from those of the data build from `sys` at a row where
 the machine rows hold setpoints. Throw an error when a network reduction removed an available
 circuit of a three-winding transformer and another circuit of it kept its row.
+Throw an error when a converged time step holds a voltage magnitude that is not positive.
 """
 function write_outputs(dir::AbstractString, data::PowerFlowData, sys::PSY.System)
     return _write_outputs(dir, data, sys, time_axis(data))
@@ -262,6 +263,7 @@ function _write_outputs(
     sys::PSY.System,
     time_ax::IS.OutputAxis,
 )
+    foreach(t -> _check_solved_voltages(data, t), axes(get_bus_magnitude(data), 2))
     model_axes = IS.OutputAxis[time_ax]
     axis_data = Dict{Tuple{String, String}, IS.AxisData}()
     datasets = IS.OutputDataset[]

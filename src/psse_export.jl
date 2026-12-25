@@ -347,6 +347,7 @@ end
 # the only bus without an entry is an ISOLATED one, which PNM records as removed; its record
 # falls back to its setpoint.
 function _store_solved_voltages!(exporter::PSSEExporter, data::PowerFlowData)
+    _check_solved_voltages(data, 1)
     empty!(exporter.solved_angles)
     empty!(exporter.solved_magnitudes)
     _store_load_voltages!(exporter, data)

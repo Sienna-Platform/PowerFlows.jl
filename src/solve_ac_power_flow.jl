@@ -428,50 +428,58 @@ function _column_arc_flows!(slot::Base.RefValue, data::ACPowerFlowData)
     return slot[]
 end
 
-"""
-    _mirror_negative_voltages!(pf, data, time_step, tol)
-
-A polar iterate with `V < 0` at `θ` is the phasor `|V|` at `θ − π`. Write each such bus in that
-form and evaluate the residual again. A load that is not even in `V` makes the mirror a different
-state: then its inf norm is above `tol`, and the function restores the negative values, which
-[`_voltages_above_floor`](@ref) rejects. Call it after a converged solve, before any check that
-reads `|V|`.
-"""
-_mirror_negative_voltages!(::AbstractACPowerFlow, ::ACPowerFlowData, ::Int, ::Float64) =
-    nothing
-
-function _mirror_negative_voltages!(
-    ::ACPolarPowerFlow,
-    data::ACPowerFlowData,
-    time_step::Int,
-    tol::Float64,
-)::Nothing
+"""Write each bus with `V < 0` as `|V|` at `θ − π`, the same phasor. Return whether there was one.
+The result is a start point and not yet a solution: a constant-current load is not even in `V`."""
+function _mirror_negative_voltages!(data::ACPowerFlowData, time_step::Int)::Bool
     Vm = view(data.bus_magnitude, :, time_step)
+    negative = Vm .< 0.0
+    any(negative) || return false
     θ = view(data.bus_angles, :, time_step)
-    negative = findall(<(0.0), Vm)
-    isempty(negative) && return
-    Vm_raw, θ_raw = Vm[negative], θ[negative]
-    Vm[negative] .= .-Vm_raw
-    θ[negative] .= rem2pi.(θ_raw .- pi, RoundNearest)
-    residual = ACPowerFlowResidual(data, time_step)
-    x = calculate_x0(data, time_step)
-    # The REF P slot of `calculate_x0` has no HVDC power. Use the set point: the slack is zero.
-    for ix in axes(data.bus_type, 1)
-        if data.bus_type[ix, time_step] == PSY.ACBusTypes.REF
-            x[2 * ix - 1] = residual.P_net_set[ix]
+    Vm[negative] .*= -1
+    θ[negative] .= rem2pi.(θ[negative] .- pi, RoundNearest)
+    _align_angles_to_neighbors!(θ, negative, data)
+    return true
+end
+
+# An angle can be past ±π in a large system. Take the turn of 2π that puts each bus of `pending`
+# within π of a neighbor, so the angle difference of each arc stays right.
+function _align_angles_to_neighbors!(θ, pending::BitVector, data::ACPowerFlowData)
+    lookup = get_bus_lookup(data)
+    ends = [(lookup[from], lookup[to]) for (from, to) in get_arc_axis(data)]
+    aligned = true
+    while aligned
+        aligned = false
+        for (f, t) in ends
+            pending[f] == pending[t] && continue
+            ix, neighbor = f, t
+            if pending[t]
+                ix, neighbor = t, f
+            end
+            θ[ix] = θ[neighbor] + rem2pi(θ[ix] - θ[neighbor], RoundNearest)
+            pending[ix] = false
+            aligned = true
         end
-    end
-    residual(data, x, time_step)
-    if !(norm(residual.Rv, Inf) <= tol)
-        Vm[negative] .= Vm_raw
-        θ[negative] .= θ_raw
     end
     return
 end
 
-"""Whether every |V| of the step is at least `MIN_VOLTAGE_MAGNITUDE`. A negative value here is a
-root that [`_mirror_negative_voltages!`](@ref) could not write as a solution. No setting turns this
-check off."""
+"""Throw when a converged step of `data` holds a voltage magnitude that is not positive, or an angle
+that is not finite. The solve rejects both, so `data` then changed after the solve."""
+function _check_solved_voltages(data::ACPowerFlowData, time_step::Int)
+    get_converged(data)[time_step] || return
+    for (ix, bus) in enumerate(get_bus_axis(data))
+        V, θ = data.bus_magnitude[ix, time_step], data.bus_angles[ix, time_step]
+        V > 0.0 && isfinite(V) && isfinite(θ) || error(
+            "Bus $bus holds the voltage $V pu at $θ rad in the converged time step $time_step. " *
+            "An output needs a positive magnitude and a finite angle.",
+        )
+    end
+    return
+end
+_check_solved_voltages(::PowerFlowData, ::Int) = nothing
+
+"""Whether every |V| of the step is at least `MIN_VOLTAGE_MAGNITUDE`. No setting turns
+this check off."""
 function _voltages_above_floor(data::ACPowerFlowData, time_step::Int)::Bool
     low = findall(<(MIN_VOLTAGE_MAGNITUDE), view(data.bus_magnitude, :, time_step))
     isempty(low) && return true

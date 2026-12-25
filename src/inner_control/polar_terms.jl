@@ -1386,11 +1386,12 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
 end
 
 """Run one Newton solve: through the engine when it is active and has rows, else plain.
-The Q-limit checks read `|V|`, so a converged solve mirrors its negative magnitudes here."""
+A polar solve can end at a voltage `V < 0` at `θ`, which is the phasor `|V|` at `θ − π`. Then solve
+once more from that form. The Q-limit checks, the factors and the outputs read `|V|`."""
 function _inner_solve!(pf, data, ts::Int; kwargs...)::Bool
     ok = _solve_engine_or_plain!(pf, data, ts; kwargs...)
-    if ok
-        _mirror_negative_voltages!(pf, data, ts, get(kwargs, :tol, DEFAULT_NR_TOL))
+    if ok && _mirror_negative_voltages!(data, ts)
+        return _solve_engine_or_plain!(pf, data, ts; _without_x0(kwargs)...)
     end
     return ok
 end

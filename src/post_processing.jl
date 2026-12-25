@@ -2251,6 +2251,7 @@ function write_results(
     time_step::Int64,
     flow_reporting::FlowReporting.Value,
 )
+    _check_solved_voltages(data, time_step)
     @info("Voltages are exported in pu. Powers are exported in MW/MVAr.")
     load_cuts = [_load_cut_at(data, ix, time_step) for ix in axes(data.bus_magnitude, 1)]
     # NOTE: this may be different than get_bus_numbers(sys) if there's a network reduction!
