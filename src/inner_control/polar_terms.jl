@@ -924,8 +924,8 @@ function _group_all_held(set::InnerControlSet, g::Int, ts::Int)::Bool
 end
 
 """Hold row `k`, and the group it belongs to, at its hold value for the rest of the solve: the
-regulated value does not respond to the actuator, so no gain `κ` is usable. The refresh checks the
-row again."""
+regulated value does not respond to the actuator, or responds against the direction of a tap, so no
+gain `κ` is usable. The refresh checks the row again."""
 function _hold_without_authority!(
     data, set::InnerControlSet, k::Int, dydu::Float64, ts::Int,
 )
@@ -943,6 +943,17 @@ function _hold_without_authority!(
         set.hold[m, ts] = ROW_NO_AUTHORITY
     end
     return
+end
+
+# The side of the regulated bus fixes the direction of a voltage tap: a higher ratio raises the
+# voltage on its own side, the from side, and lowers it on the other side. PSS/E moves the tap in
+# this direction also where the network responds the other way. There the tap ends at a limit, so it
+# does not regulate.
+_tap_direction(d::ControlledVoltageTap) = ifelse(d.regulates_from_side, 1.0, -1.0)
+
+function _against_tap_direction(data, set::InnerControlSet, k::Int, dydu::Float64)
+    return k <= set.offsets.flow_taps &&
+           _tap_direction(data.controlled_devices.voltage_taps[k]) * dydu < 0.0
 end
 
 """Write the gain `κ` of every released row from the factor in `linSolveCache`. Return `true`
@@ -974,7 +985,8 @@ function _compute_control_kappa!(
     )
     for i in 1:m
         dydu = X[i, i] + d[i]
-        if abs(dydu) < CONTROL_KAPPA_FLOOR
+        if abs(dydu) < CONTROL_KAPPA_FLOOR ||
+           _against_tap_direction(data, set, rows[i], dydu)
             _hold_without_authority!(data, set, rows[i], dydu, ts)
         else
             set.κ[rows[i], ts] = 1 / dydu
@@ -1345,9 +1357,13 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
         _start_waiting!(set, ts)
     end
     _hold_rows_at_start!(get_device_control(pf), set, data, cd, ts, carry)
-    set.ξ[:, ts] .= 0.5
     for g in eachindex(set.groups)
+        ξ = set.ξ[g, ts]
         _refresh_group_pin!(set, g, ts)
+        # A later round starts a group where the last one left it, like the other rows.
+        if carry && !set.group_pinned[g, ts]
+            set.ξ_fix[g, ts] = ξ
+        end
         set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
     set.latched[:, ts] .= false

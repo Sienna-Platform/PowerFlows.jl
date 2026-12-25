@@ -506,10 +506,10 @@ inverter α-limit) into `F`.
     end
     F[offset_lcc + 3] =
         data.lcc.rectifier.thyristor_angle[i, time_step] -
-        data.lcc.rectifier.min_thyristor_angle[i]
+        data.lcc.rectifier.thyristor_angle_setpoint[i, time_step]
     F[offset_lcc + 4] =
         data.lcc.inverter.thyristor_angle[i, time_step] -
-        data.lcc.inverter.min_thyristor_angle[i]
+        data.lcc.inverter.thyristor_angle_setpoint[i, time_step]
     return
 end
 
@@ -853,9 +853,75 @@ where the quadratic formula gives `I = 0/0 = NaN` instead of `I = p`.
 _lcc_i_dc_from_p_set(r::Float64, p::Float64) =
     iszero(r) ? p : (-1.0 + sqrt(1.0 + 4.0 * r * p)) / (2.0 * r)
 
-# PowerSystems stores the LCC impedances in ohms. The solver works per unit on the bases
-# PowerSystems used before: the DC line on `scheduled_dc_voltage^2 / base`, each converter on
-# its own commutating `base_voltage^2 / base`.
+# The solver has one bridge equation per converter, per unit on the scheduled DC voltage:
+# `Vd = V·t·(√6/π)·cos α - (√3/π)·x·I`. The equation of `N` series bridges in volts is
+# `Vd = N·((3√2/π)·E·cos α - (3/π)·Xc·I)` with `E = V·base_voltage·ratio/TAP`. The two factors
+# below make them equal.
+_lcc_tap_base(bridges::Int, base_kv::Float64, ratio::Float64, vdc_kv::Float64) =
+    sqrt(3) * bridges * base_kv * ratio / vdc_kv
+
+_lcc_commutation_reactance(
+    xc_ohm::Float64, bridges::Int, vdc_kv::Float64, base_mva::Float64,
+) = sqrt(3) * bridges * _lcc_ohm_to_pu(xc_ohm, vdc_kv, base_mva)
+
+"""Hold each LCC at its tap setting in time step `ts`: compute the thyristor angles that transfer the
+scheduled power at the present terminal voltages, inside the angle limits. The solve holds these
+angles, so it starts at the taps of the System."""
+function _set_lcc_angles_from_taps!(data::ACPowerFlowData, ts::Int)
+    for i in axes(data.lcc.i_dc, 1)
+        i_dc = data.lcc.i_dc[i, ts]
+        if iszero(i_dc)
+            continue
+        end
+        P_r, P_i = _ga_lcc_powers(
+            data.lcc.setpoint_at_rectifier[i], data.lcc.p_set[i, ts],
+            data.lcc.dc_line_resistance[i], i_dc,
+        )
+        for (converter, p) in ((data.lcc.rectifier, P_r), (data.lcc.inverter, -P_i))
+            vt = data.bus_magnitude[converter.bus[i], ts] * converter.tap_setpoint[i]
+            x = converter.transformer_reactance[i]
+            cos_α = (p / (SQRT6_DIV_PI * i_dc) + x * i_dc / sqrt(2)) / vt
+            α = clamp(
+                acos(clamp(cos_α, -1.0, 1.0)),
+                converter.min_thyristor_angle[i], converter.max_thyristor_angle[i],
+            )
+            converter.thyristor_angle_setpoint[i, ts] = α
+            converter.thyristor_angle[i, ts] = α
+            # At an angle limit the tap transfers the scheduled power.
+            converter.tap[i, ts] = converter.tap_setpoint[i] * max(cos_α, 0.0) / cos(α)
+        end
+    end
+    return
+end
+
+# Start each converter with DC current at the tap that transfers the scheduled power at its angle
+# setpoint and at the start voltages.
+function _start_lcc_taps!(data::ACPowerFlowData, ts::Int)
+    for i in axes(data.lcc.i_dc, 1)
+        i_dc = data.lcc.i_dc[i, ts]
+        if iszero(i_dc)
+            continue
+        end
+        P_r, P_i = _ga_lcc_powers(
+            data.lcc.setpoint_at_rectifier[i], data.lcc.p_set[i, ts],
+            data.lcc.dc_line_resistance[i], i_dc,
+        )
+        for (converter, p) in ((data.lcc.rectifier, P_r), (data.lcc.inverter, -P_i))
+            vt =
+                p / (SQRT6_DIV_PI * i_dc) +
+                converter.transformer_reactance[i] * i_dc / sqrt(2)
+            converter.tap[i, ts] =
+                vt / (
+                    data.bus_magnitude[converter.bus[i], ts] *
+                    cos(converter.thyristor_angle_setpoint[i, ts])
+                )
+        end
+    end
+    return
+end
+
+# PowerSystems stores the LCC impedances in ohms. The DC line is per unit on
+# `scheduled_dc_voltage^2 / base`.
 _lcc_ohm_to_pu(z_ohm::Float64, base_kv::Float64, base_mva::Float64) =
     z_ohm * base_mva / base_kv^2
 
@@ -900,11 +966,24 @@ function initialize_LCCParameters!(
     schedules = _lcc_schedule.(lccs, base_power)
     lcc_setpoint_at_rectifier .= first.(schedules)
     lcc_p_set .= last.(schedules) # only one direction is supported, no reverse flow possible
-    lcc_rectifier_tap .= PSY.get_rectifier_tap_setting.(lccs)
-    lcc_inverter_tap .= PSY.get_inverter_tap_setting.(lccs)
+    vdc = PSY.get_scheduled_dc_voltage.(lccs)
+    data.lcc.rectifier.tap_base .=
+        _lcc_tap_base.(
+            PSY.get_rectifier_bridges.(lccs), PSY.get_rectifier_base_voltage.(lccs),
+            PSY.get_rectifier_transformer_ratio.(lccs), vdc,
+        )
+    data.lcc.inverter.tap_base .=
+        _lcc_tap_base.(
+            PSY.get_inverter_bridges.(lccs), PSY.get_inverter_base_voltage.(lccs),
+            PSY.get_inverter_transformer_ratio.(lccs), vdc,
+        )
     # Fixed tap targets used to pin the tap state for 0-current (0-MW) converters.
-    data.lcc.rectifier.tap_setpoint .= PSY.get_rectifier_tap_setting.(lccs)
-    data.lcc.inverter.tap_setpoint .= PSY.get_inverter_tap_setting.(lccs)
+    data.lcc.rectifier.tap_setpoint .=
+        data.lcc.rectifier.tap_base ./ PSY.get_rectifier_tap_setting.(lccs)
+    data.lcc.inverter.tap_setpoint .=
+        data.lcc.inverter.tap_base ./ PSY.get_inverter_tap_setting.(lccs)
+    lcc_rectifier_tap .= data.lcc.rectifier.tap_setpoint
+    lcc_inverter_tap .= data.lcc.inverter.tap_setpoint
     lcc_dc_line_resistance .= _lcc_dc_resistance.(lccs, base_power)
     lcc_i_dc .= _lcc_i_dc_from_p_set.(lcc_dc_line_resistance, lcc_p_set)
     lcc_rectifier_bus .= [
@@ -916,22 +995,26 @@ function initialize_LCCParameters!(
         x in PSY.get_number.(PSY.get_to.(lcc_arcs))
     ]
     lcc_rectifier_transformer_reactance .=
-        _lcc_ohm_to_pu.(
-            PSY.get_rectifier_xc.(lccs), PSY.get_rectifier_base_voltage.(lccs), base_power,
+        _lcc_commutation_reactance.(
+            PSY.get_rectifier_xc.(lccs), PSY.get_rectifier_bridges.(lccs), vdc, base_power,
         )
     lcc_inverter_transformer_reactance .=
-        _lcc_ohm_to_pu.(
-            PSY.get_inverter_xc.(lccs), PSY.get_inverter_base_voltage.(lccs), base_power,
+        _lcc_commutation_reactance.(
+            PSY.get_inverter_xc.(lccs), PSY.get_inverter_bridges.(lccs), vdc, base_power,
         )
     lcc_rectifier_min_alpha .=
         [x.min for x in PSY.get_rectifier_delay_angle_limits.(lccs)]
     lcc_inverter_min_gamma .=
         [x.min for x in PSY.get_inverter_extinction_angle_limits.(lccs)]
-    # The System stores no firing angles; start at the middle of each limit band.
-    lcc_rectifier_delay_angle .=
-        [(x.min + x.max) / 2 for x in PSY.get_rectifier_delay_angle_limits.(lccs)]
-    lcc_inverter_extinction_angle .=
-        [(x.min + x.max) / 2 for x in PSY.get_inverter_extinction_angle_limits.(lccs)]
+    data.lcc.rectifier.max_thyristor_angle .=
+        [x.max for x in PSY.get_rectifier_delay_angle_limits.(lccs)]
+    data.lcc.inverter.max_thyristor_angle .=
+        [x.max for x in PSY.get_inverter_extinction_angle_limits.(lccs)]
+    data.lcc.rectifier.thyristor_angle_setpoint .= lcc_rectifier_min_alpha
+    data.lcc.inverter.thyristor_angle_setpoint .= lcc_inverter_min_gamma
+    lcc_rectifier_delay_angle .= lcc_rectifier_min_alpha
+    lcc_inverter_extinction_angle .= lcc_inverter_min_gamma
+    foreach(ts -> _start_lcc_taps!(data, ts), axes(lcc_i_dc, 2))
     return
 end
 

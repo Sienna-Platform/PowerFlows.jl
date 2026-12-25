@@ -489,9 +489,21 @@ function _enroll_circuit!(
             device_name,
             circuit_index,
             _transformer_type(branch),
+            _regulates_from_side(circuit, fix, cix),
         ),
     )
     return
+end
+
+# An end of the arc gives the side. For another bus the circuit states it.
+function _regulates_from_side(
+    circuit::PSY.TransformerCircuit,
+    from_ix::Int,
+    controlled_ix::Int,
+)
+    return controlled_ix == from_ix ||
+           PSY.get_regulated_bus_orientation(circuit) ==
+           PSY.TransformerRegulationOrientation.FROM
 end
 
 # Continuous shunt FACTS (SVC/STATCOM) voltage control. `rating` (SHMX) bounds the SVC

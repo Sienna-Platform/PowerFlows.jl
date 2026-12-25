@@ -1047,6 +1047,9 @@ function _ac_power_flow(
 )
     _reset_q_limit_state!(data, time_step)
     _sync_fixed_magnitudes!(pf, data, time_step)
+    if get(kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
+        _start_at_q_limits!(data, time_step)
+    end
     return _ac_power_flow(data.controlled_devices, data, pf, time_step; kwargs...)
 end
 
@@ -1190,6 +1193,31 @@ function _reset_q_limit_state!(data::ACPowerFlowData, ts::Int)
     for ix in axes(data.q_limit_flipped, 1)
         data.q_limit_flipped[ix, ts] || continue
         _return_to_pv!(data, ix, ts)
+    end
+    return
+end
+
+# Start the buses that a loaded solution leaves at a Q limit as PQ there. The Q-limit check returns
+# them to PV when their voltage passes the setpoint. The start applies to one solve.
+function _start_at_q_limits!(data::ACPowerFlowData, ts::Int)
+    for ix in axes(data.q_limit_start, 1)
+        vm = data.q_limit_start[ix, ts]
+        if iszero(vm)
+            continue
+        end
+        data.q_limit_start[ix, ts] = 0.0
+        if data.bus_type[ix, ts] == PSY.ACBusTypes.PV
+            q_min, q_max = data.bus_reactive_power_bounds[ix, ts]
+            data.bus_type[ix, ts] = PSY.ACBusTypes.PQ
+            data.q_limit_flipped[ix, ts] = true
+            data.bus_magnitude[ix, ts] = vm
+            q = data.bus_reactive_power_injections[ix, ts]
+            if abs(q - q_max) < abs(q - q_min)
+                data.bus_reactive_power_injections[ix, ts] = q_max
+            else
+                data.bus_reactive_power_injections[ix, ts] = q_min
+            end
+        end
     end
     return
 end

@@ -141,6 +141,13 @@ A power that [`add_active_power!`](@ref) supplied for a null `active_power_setpo
 | PG of a machine               | start P of a machine without an `active_power_setpoint` at a REF bus                 |
 | LCC taps and thyristor angles | start state of each LCC                                                              |
 
+An artifact of a case file does not hold every state. The loader derives these start values from the loaded voltages:
+
+  - A PV bus whose machines have their reactive power at a limit starts PQ at that limit, when the solve enforces reactive limits. The Q-limit check returns it to PV when its voltage passes the setpoint.
+  - An LCC starts at its tap settings, with the thyristor angles that transfer the scheduled power (see [Line-Commutated Converter (LCC) Implementations](@ref)). This applies when the artifact holds no LCC state.
+  - A FACTS device that the device control moves starts at the reactive power that balances its bus, inside its rating.
+  - A bus with one neighbor and no device starts at the voltage that makes its current zero. The star point of a transformer with one winding in service is such a bus.
+
 A value in the `System` takes precedence over the artifact.
 A PV or REF bus with a voltage setpoint keeps it, and a machine with a setpoint keeps it.
 Only the representative bus of a row that a network reduction merged gives the voltage of that row, and the loader skips a bus that the power flow network does not include.

@@ -59,6 +59,7 @@ function initialize_power_flow_data!(
         data.bus_voltage_setpoint[bus_lookup[bus], :] .= NaN
     end
     fill!(data.q_limit_flipped, false)
+    fill!(data.q_limit_start, 0.0)
 
     # active, reactive power injections, withdrawals
     bus_active_power_injections = zeros(Float64, n_buses)

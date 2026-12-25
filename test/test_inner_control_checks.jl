@@ -400,3 +400,31 @@ end
     d = only(d for d in data.controlled_devices.shunts if d.name == "discrete")
     @test d.current == d.initial
 end
+
+@testset "a tap that responds against its direction stays at its setting" begin
+    data = PowerFlowData(
+        ACPolarPowerFlow(; device_control = PF.ContinuousControl()),
+        _make_solvable_tap_shunt_system(),
+    )
+    set = data.inner_control
+    tap = only(data.controlled_devices.voltage_taps)
+    # The regulated bus is on the other side: a higher ratio must lower its voltage.
+    @test !tap.regulates_from_side
+    @test PF._against_tap_direction(data, set, 1, 0.1)
+    @test !PF._against_tap_direction(data, set, 1, -0.1)
+    # The rule applies to voltage taps only.
+    @test !PF._against_tap_direction(data, set, set.offsets.shunts + 1, -0.1)
+    tap.regulates_from_side = true
+    @test PF._against_tap_direction(data, set, 1, -0.1)
+
+    # A bus that is not an end of the arc is on the side that the circuit states.
+    circuit = PSY.get_circuit(
+        only(get_components(PSY.TwoWindingTransformer, _make_solvable_tap_shunt_system())),
+    )
+    for (side, from) in (("FROM", true), ("TO", false))
+        PSY.set_regulated_bus_orientation!(
+            circuit, getproperty(PSY.TransformerRegulationOrientation, Symbol(side)))
+        @test PF._regulates_from_side(circuit, 1, 3) == from
+        @test PF._regulates_from_side(circuit, 1, 1)
+    end
+end

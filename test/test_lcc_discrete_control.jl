@@ -22,7 +22,7 @@ const LCC_OUTPUT_FIELDS = Dict(
     ],
 )
 const LCC_STATIC_MATRIX_FIELDS = Dict(
-    PF.LCCConverterParameters => Symbol[],
+    PF.LCCConverterParameters => [:thyristor_angle_setpoint],
     PF.LCCParameters => [:p_set],  # setpoint schedule: input, never solver-mutated
 )
 
