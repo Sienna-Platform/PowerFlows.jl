@@ -362,7 +362,7 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
  Row │ line_name  bus_from  bus_to  rectifier_tap  inverter_tap  rectifier_delay_angle  inverter_extinction_angle  P_from_to  P_to_from  Q_from_to  Q_to_from  P_losses    Q_losses
      │ String     Int64     Int64   Float64        Float64       Float64                Float64                    Float64    Float64    Float64    Float64    Float64     Float64
 ─────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-   1 │ LCC_2_3           2       3        1.22773       1.32849                    0.0                   0.296706       50.0   -49.9976    1.20316    15.3684  0.00236273   16.5716
+   1 │ LCC_2_3           2       3       0.423335      0.391286                    0.0                   0.296706       50.0   -49.9976   0.475004    15.2987  0.00236273   15.7737
   &quot;vsc_results&quot; =&gt; 0×12 DataFrame
  Row │ line_name  bus_from  bus_to  P_from_to  P_to_from  Q_from_to  Q_to_from  dc_current  Vdc_from  Vdc_to   P_losses  Q_losses
      │ String     Int64     Int64   Float64    Float64    Float64    Float64    Float64     Float64   Float64  Float64   Float64
@@ -372,8 +372,8 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
      │ Int64       Float64  Float64     Float64  Float64  Float64  Float64   Float64  Float64
 ─────┼─────────────────────────────────────────────────────────────────────────────────────────
    1 │          1  1.06      0.0        232.734      0.0  232.734  -14.2463      0.0  -14.2463
-   2 │          2  1.045    -0.0841758   40.0       21.7   18.3     39.515      12.7   26.815
-   3 │          3  1.01     -0.280684     0.0       94.2  -94.2     51.3437     19.0   32.3437
+   2 │          2  1.045    -0.0841758   40.0       21.7   18.3     38.7869     12.7   26.0869
+   3 │          3  1.01     -0.280684     0.0       94.2  -94.2     51.274      19.0   32.274
    4 │          4  1.01318  -0.195159     0.0       47.8  -47.8      0.0        -3.9    3.9
    5 │          5  1.01611  -0.163892     0.0        7.6   -7.6      0.0         1.6   -1.6
    6 │          6  1.07     -0.264357     0.0       11.2  -11.2     22.1377      7.5   14.6377
@@ -395,13 +395,13 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
    4 │ 2-5               2       5   49.6271         1.15936    -48.3379        -0.898354  1.28924      0.26101          0.079716
    5 │ 3-4               3       4  -44.2024        16.9753      45.69         -14.4883    1.48761      2.48696         -0.0855249
    6 │ 4-5               4       5  -71.1357        16.698       71.8301       -14.5078    0.694349     2.19019         -0.0312673
-   7 │ 4-7               4       7   26.7346        -6.14373    -26.7346         7.60996   1.11022e-14  1.46623          0.0514307
-   8 │ 4-9               4       9   15.2396         2.96915    -15.2396        -1.74277   5.55112e-15  1.22638          0.0785561
-   9 │ 5-6               5       6   46.4257        11.0922     -46.4257        -6.2615    5.55112e-15  4.83074          0.100465
+   7 │ 4-7               4       7   26.7346        -6.14373    -26.7346         7.60996   5.55112e-15  1.46623          0.0514307
+   8 │ 4-9               4       9   15.2396         2.96915    -15.2396        -1.74277   2.77556e-15  1.22638          0.0785561
+   9 │ 5-6               5       6   46.4257        11.0922     -46.4257        -6.2615    0.0          4.83074          0.100465
   10 │ 6-11              6      11    8.63391        8.19678     -8.51633       -7.95055   0.117579     0.246226         0.00837858
   11 │ 6-12              6      12    8.08918        3.0787      -8.00876       -2.91132   0.0804226    0.167382         0.0150012
   12 │ 6-13              6      13   18.5026         9.62379    -18.2513        -9.12887   0.251314     0.494916         0.0158338
-  13 │ 7-8               7       8   -3.53884e-14  -23.9808       3.60822e-14   24.9001    6.93889e-16  0.919243         0.0
+  13 │ 7-8               7       8   -1.94289e-14  -23.9808       2.01228e-14   24.9001    6.93889e-16  0.919243         0.0
   14 │ 7-9               7       9   26.7346        16.3708     -26.7346       -15.3897    0.0          0.981048         0.0271253
   15 │ 9-10              9      10    4.03565       -0.227269    -4.03078        0.240207  0.00487056   0.0129381        0.00326691
   16 │ 9-14              9      14    8.43852        0.759771    -8.35301       -0.577873  0.0855129    0.181897         0.0207225
@@ -453,16 +453,16 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
       <td style = "text-align: right;">LCC_2_3</td>
       <td style = "text-align: right;">2</td>
       <td style = "text-align: right;">3</td>
-      <td style = "text-align: right;">1.2277337065593534</td>
-      <td style = "text-align: right;">1.3284881015602672</td>
+      <td style = "text-align: right;">0.4233346384891192</td>
+      <td style = "text-align: right;">0.3912856922465669</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.29670597283903605</td>
-      <td style = "text-align: right;">50.00000000000002</td>
-      <td style = "text-align: right;">-49.99763727435443</td>
-      <td style = "text-align: right;">1.2031567096909175</td>
-      <td style = "text-align: right;">15.368434208959872</td>
-      <td style = "text-align: right;">0.0023627256455882595</td>
-      <td style = "text-align: right;">16.571590918650788</td>
+      <td style = "text-align: right;">49.99999999999999</td>
+      <td style = "text-align: right;">-49.997637274354425</td>
+      <td style = "text-align: right;">0.47500396840696596</td>
+      <td style = "text-align: right;">15.29871812278082</td>
+      <td style = "text-align: right;">0.002362725645571606</td>
+      <td style = "text-align: right;">15.773722091187786</td>
     </tr>
   </tbody>
 </table>
@@ -502,39 +502,39 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
       <td style = "text-align: right;">1</td>
       <td style = "text-align: right;">1.06</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">232.73359096612322</td>
+      <td style = "text-align: right;">232.7335909661235</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">232.73359096612322</td>
-      <td style = "text-align: right;">-14.246349303163916</td>
+      <td style = "text-align: right;">232.7335909661235</td>
+      <td style = "text-align: right;">-14.246349303164118</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">-14.246349303163916</td>
+      <td style = "text-align: right;">-14.246349303164118</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">2</td>
       <td style = "text-align: right;">1.045</td>
-      <td style = "text-align: right;">-0.08417579569478126</td>
+      <td style = "text-align: right;">-0.0841757956947814</td>
       <td style = "text-align: right;">40.0</td>
       <td style = "text-align: right;">21.7</td>
       <td style = "text-align: right;">18.3</td>
-      <td style = "text-align: right;">39.51504496714363</td>
+      <td style = "text-align: right;">38.786892225860306</td>
       <td style = "text-align: right;">12.7</td>
-      <td style = "text-align: right;">26.81504496714363</td>
+      <td style = "text-align: right;">26.086892225860307</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">3</td>
       <td style = "text-align: right;">1.01</td>
-      <td style = "text-align: right;">-0.2806839948246046</td>
+      <td style = "text-align: right;">-0.28068399482460504</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">94.2</td>
       <td style = "text-align: right;">-94.2</td>
-      <td style = "text-align: right;">51.34370780190445</td>
+      <td style = "text-align: right;">51.27399171572564</td>
       <td style = "text-align: right;">19.0</td>
-      <td style = "text-align: right;">32.34370780190445</td>
+      <td style = "text-align: right;">32.27399171572564</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">4</td>
-      <td style = "text-align: right;">1.0131790188465832</td>
-      <td style = "text-align: right;">-0.19515907551740383</td>
+      <td style = "text-align: right;">1.0131790188465828</td>
+      <td style = "text-align: right;">-0.19515907551740405</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">47.8</td>
       <td style = "text-align: right;">-47.8</td>
@@ -544,8 +544,8 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">5</td>
-      <td style = "text-align: right;">1.0161086824193677</td>
-      <td style = "text-align: right;">-0.16389178235721083</td>
+      <td style = "text-align: right;">1.0161086824193672</td>
+      <td style = "text-align: right;">-0.163891782357211</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">7.6</td>
       <td style = "text-align: right;">-7.6</td>
@@ -556,18 +556,18 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
     <tr class = "dataRow">
       <td style = "text-align: right;">6</td>
       <td style = "text-align: right;">1.07</td>
-      <td style = "text-align: right;">-0.2643572258036748</td>
+      <td style = "text-align: right;">-0.2643572258036751</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">11.2</td>
       <td style = "text-align: right;">-11.2</td>
-      <td style = "text-align: right;">22.137732107219925</td>
+      <td style = "text-align: right;">22.13773210722021</td>
       <td style = "text-align: right;">7.5</td>
-      <td style = "text-align: right;">14.637732107219925</td>
+      <td style = "text-align: right;">14.637732107220208</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">7</td>
-      <td style = "text-align: right;">1.0497601299190082</td>
-      <td style = "text-align: right;">-0.2465898237971059</td>
+      <td style = "text-align: right;">1.049760129919008</td>
+      <td style = "text-align: right;">-0.24658982379710617</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
@@ -578,18 +578,18 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
     <tr class = "dataRow">
       <td style = "text-align: right;">8</td>
       <td style = "text-align: right;">1.09</td>
-      <td style = "text-align: right;">-0.2465898237971059</td>
+      <td style = "text-align: right;">-0.24658982379710617</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">24.900062285761692</td>
+      <td style = "text-align: right;">24.900062285761866</td>
       <td style = "text-align: right;">0.0</td>
-      <td style = "text-align: right;">24.900062285761692</td>
+      <td style = "text-align: right;">24.900062285761866</td>
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">9</td>
-      <td style = "text-align: right;">1.0329843430424956</td>
-      <td style = "text-align: right;">-0.27371513836299316</td>
+      <td style = "text-align: right;">1.0329843430424954</td>
+      <td style = "text-align: right;">-0.27371513836299355</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">29.5</td>
       <td style = "text-align: right;">-29.5</td>
@@ -599,8 +599,8 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
     </tr>
     <tr class = "dataRow">
       <td style = "text-align: right;">10</td>
-      <td style = "text-align: right;">1.0319330103796132</td>
-      <td style = "text-align: right;">-0.27698204493454875</td>
+      <td style = "text-align: right;">1.0319330103796127</td>
+      <td style = "text-align: right;">-0.2769820449345491</td>
       <td style = "text-align: right;">0.0</td>
       <td style = "text-align: right;">9.0</td>
       <td style = "text-align: right;">-9.0</td>
@@ -621,4 +621,4 @@ lcc_results = solve_power_flow(ACPowerFlow(), sys_lcc)</code></pre><pre><code cl
     </tr>
   </tbody>
 </table>
-<h2 id="When-each-is-modeled"><a class="docs-heading-anchor" href="#When-each-is-modeled">When each is modeled</a><a id="When-each-is-modeled-1"></a><a class="docs-heading-anchor-permalink" href="#When-each-is-modeled" title="Permalink"></a></h2><p>Reach for VSC when a converter has independent control over active power, reactive power (or AC voltage), and DC voltage — the behavior of modern IGBT-based HVDC links. Reach for LCC to model classic thyristor-based HVDC, where the only controls are firing/extinction angles and transformer taps, and the converter is always a net reactive-power sink on the AC side. PowerFlows solves both inside the same AC power flow as the surrounding network, so no separate DC power-flow step is needed for either technology.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../generated_discrete_control_14bus/">« Discrete Shunt Voltage Control</a><a class="docs-footer-nextpage" href="../../how-tos/choose_ac_formulation_and_solver/">How to choose an AC formulation and solver »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Thursday 24 December 2026 19:26">Thursday 24 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+<h2 id="When-each-is-modeled"><a class="docs-heading-anchor" href="#When-each-is-modeled">When each is modeled</a><a id="When-each-is-modeled-1"></a><a class="docs-heading-anchor-permalink" href="#When-each-is-modeled" title="Permalink"></a></h2><p>Reach for VSC when a converter has independent control over active power, reactive power (or AC voltage), and DC voltage — the behavior of modern IGBT-based HVDC links. Reach for LCC to model classic thyristor-based HVDC, where the only controls are firing/extinction angles and transformer taps, and the converter is always a net reactive-power sink on the AC side. PowerFlows solves both inside the same AC power flow as the surrounding network, so no separate DC power-flow step is needed for either technology.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../generated_discrete_control_14bus/">« Discrete Shunt Voltage Control</a><a class="docs-footer-nextpage" href="../../how-tos/choose_ac_formulation_and_solver/">How to choose an AC formulation and solver »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Friday 25 December 2026 16:19">Friday 25 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
