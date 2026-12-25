@@ -876,3 +876,49 @@ end
     @test isapprox(row.P_net, p_br; atol = 1e-3)
     @test isapprox(row.Q_net, q_br; atol = 1e-3)
 end
+
+@testset "AC write_results leaves the withdrawals of data unchanged" begin
+    sys = deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    b = last(
+        sort(
+            collect(get_components(x -> get_bustype(x) == ACBusTypes.PQ, ACBus, sys));
+            by = get_number,
+        ),
+    )
+    add_component!(sys,
+        FixedAdmittance(; name = "fa_test", available = true, bus = b, Y = 0.1 - 0.2im))
+    pf = ACPowerFlow()
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    p_wd = copy(data.bus_active_power_withdrawals)
+    q_wd = copy(data.bus_reactive_power_withdrawals)
+    Vm = copy(data.bus_magnitude)
+    θ = copy(data.bus_angles)
+
+    first_res = write_results(pf, sys, data, 1, PF.FlowReporting.ARC_FLOWS)
+    second_res = write_results(pf, sys, data, 1, PF.FlowReporting.ARC_FLOWS)
+    for key in keys(first_res)
+        @test isequal(first_res[key], second_res[key])
+    end
+    @test data.bus_active_power_withdrawals == p_wd
+    @test data.bus_reactive_power_withdrawals == q_wd
+
+    @test solve_power_flow!(data)
+    @test isapprox(data.bus_magnitude, Vm; atol = 1e-8)
+    @test isapprox(data.bus_angles, θ; atol = 1e-8)
+
+    # The reported load includes the fixed admittance, so the bus balance closes.
+    bus_df = first_res["bus_results"]
+    fl = first_res["flow_results"]
+    for row in eachrow(bus_df)
+        n = row.bus_number
+        p_br =
+            sum(fl.P_from_to[fl.bus_from .== n]; init = 0.0) +
+            sum(fl.P_to_from[fl.bus_to .== n]; init = 0.0)
+        q_br =
+            sum(fl.Q_from_to[fl.bus_from .== n]; init = 0.0) +
+            sum(fl.Q_to_from[fl.bus_to .== n]; init = 0.0)
+        @test isapprox(row.P_net, p_br; atol = 1e-3)
+        @test isapprox(row.Q_net, q_br; atol = 1e-3)
+    end
+end
