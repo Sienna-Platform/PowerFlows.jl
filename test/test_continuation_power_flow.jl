@@ -194,6 +194,18 @@ end
     end
 end
 
+@testset "continuation: the default min_step reaches a sharp nose" begin
+    # A direction 1000 times smaller makes the turn at the nose shorter compared with the steps, as
+    # many more buses do. The smaller `tol` keeps the error of the points below that turn.
+    scale = 1000
+    data, direction = _cpf_two_branch_case(:high)
+    path = solve_continuation_power_flow!(
+        data; direction = map(values -> values ./ scale, direction),
+        step = 0.1 * scale, max_step = 0.5 * scale, tol = 1e-11)
+    @test path.stop_reason == :nose
+    @test isapprox(last(path.points).loading / scale, 13.050408; atol = 1e-6)
+end
+
 @testset "continuation: direction chosen by the caller" begin
     sys = _cpf_two_bus_system(0.0)
     # The load grows by 2 pu for a unit of λ, so the nose at 2.5 pu is at λ = 0.75.
