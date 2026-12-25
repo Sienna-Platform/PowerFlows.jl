@@ -680,12 +680,12 @@ end
         start = PF._save_tier(data, 1)
         # A failed first solve left a moved level on the held row.
         set.u_fix[held, 1] = level0 + 0.5
-        solves = PF.get_control_inner_solve_count(data)
+        solves = PF.get_inner_solve_count(data)
         ok = with_logger(NullLogger()) do
             PF._failure_trials!(pf, data, rows, p, first_levels, start, pre, 1)
         end
         @test ok
-        @test PF.get_control_inner_solve_count(data) > solves
+        @test PF.get_inner_solve_count(data) > solves
         @test set.u_fix[held, 1] == level0
     end
 
@@ -702,12 +702,12 @@ end
         vm0 = copy(data.bus_magnitude[:, 1])
         p, first_levels = _neighbour_trial(data, rows)
         data.bus_active_power_withdrawals .*= 100.0
-        solves = PF.get_control_inner_solve_count(data)
+        solves = PF.get_inner_solve_count(data)
         ok = with_logger(NullLogger()) do
             PF._failure_trials!(pf, data, rows, p, first_levels, pre, pre, 1)
         end
         @test !ok
-        @test PF.get_control_inner_solve_count(data) > solves
+        @test PF.get_inner_solve_count(data) > solves
         @test set.u[:, 1] == u0
         @test data.bus_magnitude[:, 1] == vm0
     end
