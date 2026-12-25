@@ -2208,8 +2208,9 @@ Returns a dictionary containing the AC power flow results.
 Only single-period evaluation is supported at the moment for AC Power flows. The resulting
 dictionary will therefore feature just one key linked to one `DataFrame`.
 
-`P_load`/`Q_load` report total bus withdrawal, including switched-shunt and StandardLoad
-constant-current/impedance (ZIP) terms, not just the constant-power load bucket.
+`P_load`/`Q_load` report total bus withdrawal: constant-power load, switched-shunt and
+StandardLoad constant-current/impedance (ZIP) terms, and `FixedAdmittance` power. The
+function does not change `data`.
 
 # Arguments:
 - `::ACPowerFlow`:
@@ -2227,12 +2228,6 @@ function write_results(
     flow_reporting::FlowReporting.Value,
 )
     @info("Voltages are exported in pu. Powers are exported in MW/MVAr.")
-    busIxToFAPower = _calculate_fixed_admittance_powers(sys, data, time_step)
-    for (bus_ix, fa_power) in busIxToFAPower
-        data.bus_active_power_withdrawals[bus_ix, time_step] += fa_power[1]
-        data.bus_reactive_power_withdrawals[bus_ix, time_step] += fa_power[2]
-    end
-
     # NOTE: this may be different than get_bus_numbers(sys) if there's a network reduction!
     bus_numbers = PNM.get_bus_axis(data.power_network_matrix)
 
@@ -2273,6 +2268,11 @@ function write_results(
         get_bus_reactive_power_total_withdrawals(data, ix, time_step) for
         ix in eachindex(bus_numbers)
     ]
+    # Add to the local totals only: a write to `data` changes a later solve.
+    for (bus_ix, fa_power) in _calculate_fixed_admittance_powers(sys, data, time_step)
+        P_load_total[bus_ix] += fa_power[1]
+        Q_load_total[bus_ix] += fa_power[2]
+    end
 
     _add_solved_shunt_withdrawals!(Q_load_total, data, time_step)
 
