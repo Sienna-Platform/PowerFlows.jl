@@ -1009,7 +1009,7 @@ function _row_dydu(
     if !_has_vm_state(data, cbus, ts)
         return 0.0
     end
-    return -_dVm_from_sol(residual, z, cbus, data, ts)
+    return -_dVm_from_sol(residual, z, cbus)
 end
 
 # `z = dx/du`, so the bus terms add (`_rect_bus_term` subtracts: its `sol` is `−dx/dp`). A REF bus

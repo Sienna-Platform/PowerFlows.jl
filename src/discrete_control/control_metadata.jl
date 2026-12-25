@@ -288,11 +288,14 @@ function _shunt_susceptance_model(
     current = imag(_switched_admittance(solved, engaged, y_increase))
     b_min = sum(min.(steps .* dB, 0.0); init = 0.0)
     b_max = sum(max.(steps .* dB, 0.0); init = 0.0)
-    if !(b_min - BOUNDS_TOLERANCE <= current <= b_max + BOUNDS_TOLERANCE)
+    # A shunt without a block range stays locked: `_validate_shunt` rejects it.
+    if b_min < b_max &&
+       !(b_min - BOUNDS_TOLERANCE <= current <= b_max + BOUNDS_TOLERANCE)
         @warn "ControlledSwitchedShunt \"$name\": initial susceptance $current p.u. lies \
-            outside the block-reachable range [$b_min, $b_max]; clamping the control \
-            baseline into the range."
-        current = clamp(current, b_min, b_max)
+            outside the block-reachable range [$b_min, $b_max]; the range now includes it."
+        # The network holds this value. A clamp here makes the reported setting differ from it.
+        b_min = min(b_min, current)
+        b_max = max(b_max, current)
     end
     return current, b_min, b_max
 end
