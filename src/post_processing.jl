@@ -1255,6 +1255,89 @@ function _compute_segment_flows(
     return entries
 end
 
+"""Push `(bus number, |V|, θ)` onto `rows` for each interior bus of the series chains of an arc.
+Siblings in a parallel group can be chains too. θ continues from the from-bus of the arc."""
+function _push_interior_buses!(
+    rows,
+    chain::PNM.BranchesSeries,
+    data::ACPowerFlowData,
+    arc::Tuple{Int, Int},
+    time_step::Int,
+)
+    V_endpoints = _get_arc_endpoint_voltages(data, arc, time_step)
+    x = _solve_series_interior_voltages(
+        chain, arc, V_endpoints, get_network_reduction_data(data))
+    bus_no = arc[1]
+    V_prev = V_endpoints[1]
+    θ = data.bus_angles[get_bus_lookup(data)[bus_no], time_step]
+    # The last segment ends at the to-bus of the arc.
+    for (V, segment) in zip(x, chain)
+        (segment_from, segment_to) = PNM.get_arc_tuple(segment)
+        if segment_from == bus_no
+            bus_no = segment_to
+        else
+            bus_no = segment_from
+        end
+        θ += angle(V * conj(V_prev))
+        push!(rows, (bus_no, abs(V), θ))
+        V_prev = V
+    end
+    return
+end
+
+function _push_interior_buses!(
+    rows,
+    group::PNM.AbstractBranchesParallel,
+    data::ACPowerFlowData,
+    ::Tuple{Int, Int},
+    time_step::Int,
+)
+    nrd = get_network_reduction_data(data)
+    for member in group
+        _push_interior_buses!(
+            rows, member, data, PNM.get_arc_tuple(member, nrd), time_step)
+    end
+    return
+end
+
+_push_interior_buses!(
+    rows,
+    ::Union{PSY.ACTransmission, PNM.ThreeWindingTransformerCircuit},
+    ::ACPowerFlowData,
+    ::Tuple{Int, Int},
+    ::Int,
+) = nothing
+
+_add_interior_buses!(
+    ::DataFrames.DataFrame, ::ACPowerFlowData, ::Val{FlowReporting.ARC_FLOWS}, ::Int,
+) = nothing
+
+"""Add a row to `bus_df` for each bus that a degree-two reduction removed from the solve. The
+reduced network has no injection at such a bus."""
+function _add_interior_buses!(
+    bus_df::DataFrames.DataFrame,
+    data::ACPowerFlowData,
+    ::Val{FlowReporting.BRANCH_FLOWS},
+    time_step::Int,
+)
+    nrd = get_network_reduction_data(data)
+    rows = Tuple{Int, Float64, Float64}[]
+    for map in (PNM.get_series_branch_map(nrd), PNM.get_parallel_branch_map(nrd)),
+        (arc, entry) in map
+
+        _push_interior_buses!(rows, entry, data, arc, time_step)
+    end
+    for (bus_number, Vm, θ) in rows
+        push!(
+            bus_df,
+            (; bus_number, Vm, θ, P_gen = 0.0, P_load = 0.0, P_net = 0.0, Q_gen = 0.0,
+                Q_load = 0.0, Q_net = 0.0),
+        )
+    end
+    DataFrames.sort!(bus_df, :bus_number)
+    return
+end
+
 # The DC network works per unit on the system base and the line's DC voltage base, so its
 # currents are per unit of `sys_base / V_dc` (MVA / kV = kA).
 function _vsc_current_base_ka(line::PSY.TwoTerminalVSCLine, sys_base::Float64)
@@ -2193,6 +2276,12 @@ dictionary will therefore feature just one key linked to one `DataFrame`.
 `P_load`/`Q_load` report total bus withdrawal, including switched-shunt and StandardLoad
 constant-current/impedance (ZIP) terms, not just the constant-power load bucket.
 
+With `FlowReporting.BRANCH_FLOWS`, `bus_results` also has a row for each bus that a degree-two
+reduction removed from inside a series chain, so it can have more rows than the solved network has
+buses. The row describes the reduced network. By default (`reduce_reactive_power_injectors = true`) the
+reduction drops the susceptive shunts and the synchronous condensers of these buses, and then the
+voltage and the powers of the row do not include them.
+
 # Arguments:
 - `::ACPowerFlow`:
         use ACPowerFlow() storing AC power flow results.
@@ -2270,6 +2359,8 @@ function write_results(
         Q_load_total,
         time_step,
     )
+    _add_interior_buses!(
+        results["bus_results"], data, Val(flow_reporting), time_step)
     _add_vsc_results!(results, sys, data, PSY.get_base_power(sys), time_step)
     results["area_interchange_results"] =
         area_interchange_results_dataframe(sys, data, time_step)

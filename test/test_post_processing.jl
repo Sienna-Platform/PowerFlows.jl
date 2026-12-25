@@ -125,6 +125,12 @@ end
         results_reduced["flow_results"];
         atol = 1e-2,
     )
+    # No bus is missing, and the buses inside the chains have the voltages of the full solve.
+    full = results_unreduced["bus_results"]
+    reduced = results_reduced["bus_results"]
+    @test reduced.bus_number == full.bus_number
+    @test reduced.Vm ≈ full.Vm atol = 1e-5
+    @test reduced.θ ≈ full.θ atol = 1e-5
 end
 
 @testset "_solve_series_interior_voltages: KCL at interior nodes" begin

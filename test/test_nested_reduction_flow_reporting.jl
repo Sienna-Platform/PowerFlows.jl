@@ -149,6 +149,25 @@ _ac_pf(; kwargs...) = PF.ACPowerFlow(; network_reductions = _degree_two(), kwarg
     end
 end
 
+@testset "bus results list the interior buses of a chain ($shape)" for shape in
+                                                                       (
+    :parallel_in_series, :series_in_parallel, :nested)
+    sys = _nested_reduction_system(shape)
+    pf = _ac_pf(; solution_parameters = PF.SolutionParameters(; tol = 1e-10))
+    full_pf = PF.ACPowerFlow(; solution_parameters = PF.SolutionParameters(; tol = 1e-10))
+    reduced = solve_power_flow(pf, sys, PF.FlowReporting.BRANCH_FLOWS)["bus_results"]
+    full = solve_power_flow(full_pf, sys, PF.FlowReporting.BRANCH_FLOWS)["bus_results"]
+    @test reduced.bus_number == full.bus_number
+    @test reduced.Vm ≈ full.Vm atol = 1e-5
+    @test reduced.θ ≈ full.θ atol = 1e-5
+    for column in (:P_gen, :P_load, :P_net, :Q_gen, :Q_load, :Q_net)
+        @test reduced[!, column] ≈ full[!, column] atol = 1e-3
+    end
+    # The solve and the arc-level report keep the two buses of the reduced network.
+    arcs = solve_power_flow(pf, sys, PF.FlowReporting.ARC_FLOWS)["bus_results"]
+    @test arcs.bus_number == [1, 2]
+end
+
 # `:series_in_parallel` nests a chain inside a parallel group (two levels); `:nested` adds a
 # parallel segment inside one of those chains (three levels).
 _NESTED_PARALLEL_SHAPES = (:series_in_parallel, :nested)
