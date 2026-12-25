@@ -205,6 +205,27 @@ end
     @test PF.solve_power_flow!(PF.PowerFlowData(pf_nr, sys); tol = 1e-9)
 end
 
+@testset "DC start holds the angle of every swing" begin
+    data = PF.PowerFlowData(
+        PF.ACPowerFlow{NewtonRaphsonACPowerFlow}(; correct_bustypes = false),
+        _two_swing_system(),
+    )
+    ref_ix = findall(==(PSY.ACBusTypes.REF), data.bus_type[:, 1])
+    valid_ix = setdiff(
+        axes(data.bus_type, 1),
+        PNM.get_ref_bus_position(PF.get_power_network_matrix(data)),
+    )
+    held = only(intersect(ref_ix, valid_ix))
+    data.bus_angles[held, 1] = 0.1
+    @test PF._dc_power_flow_fallback!(data, 1)
+    @test data.bus_angles[held, 1] == 0.1
+    # The DC balance holds at each bus that is not a swing.
+    p = [PF._net_active_power_injection(data, ix, 1) for ix in valid_ix]
+    gap = data.aux_network_matrix.data * data.bus_angles[valid_ix, 1] - p
+    @test maximum(abs, gap[valid_ix .!= held]) < 1e-10
+    @test abs(gap[only(findall(==(held), valid_ix))]) > 1e-3
+end
+
 @testset "Jacobian verification with two swings (multi-swing)" begin
     # Each swing's ∂F_P/∂x[2i−1] = −1 with no cross-terms; a wrong diagonal or stray
     # cross-term shows as order-1 decay in the asymptotic check.

@@ -447,8 +447,6 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
     # workspace. One global lock is enough: the fallback runs only on a cold start or a large
     # residual.
     @lock _DC_FALLBACK_LOCK PNM.solve!(solver_cache, p_inj)
-    # The ABA keeps one REF per island, so it solves for the angle of any other REF bus. The AC
-    # solve holds every REF angle fixed: keep the stored ones.
     ref_ix = findall(==(PSY.ACBusTypes.REF), view(data.bus_type, :, time_step))
     θ_ref = data.bus_angles[ref_ix, time_step]
     data.bus_angles[valid_ix, time_step] .= p_inj
@@ -457,8 +455,35 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
     # arcs incident to a ref bus with nonzero stored angle don't start with a spurious
     # angle difference. Only this column — others may hold solved AC states.
     _shift_angles_to_stored_reference!(data, time_step)
-    data.bus_angles[ref_ix, time_step] .= θ_ref
+    _hold_swing_angles!(data, solver_cache, rows, ref_ix, θ_ref, time_step)
     return true
+end
+
+# The ABA keeps one REF bus per island and solves for the angles of the others. That REF bus then
+# supplies the full imbalance of the island, for example the losses that the schedule covers. A
+# weak connection can turn the network by more than a full circle. The AC solve holds every REF
+# angle, so find the power of each other REF bus that puts it at its stored angle.
+function _hold_swing_angles!(
+    data::ACPowerFlowData,
+    solver_cache::PNM.LinearSolverCache,
+    rows::AbstractVector{Int},
+    ref_ix::Vector{Int},
+    θ_ref::Vector{Float64},
+    time_step::Int,
+)
+    held = findall(in(ref_ix), rows)
+    if !isempty(held)
+        response = zeros(length(rows), length(held))
+        for (j, k) in enumerate(held)
+            response[k, j] = 1.0
+        end
+        @lock _DC_FALLBACK_LOCK PNM.solve!(solver_cache, response)
+        θ = view(data.bus_angles, rows, time_step)
+        gap = [θ_ref[findfirst(==(rows[k]), ref_ix)] - θ[k] for k in held]
+        θ .+= response * (response[held, :] \ gap)
+    end
+    data.bus_angles[ref_ix, time_step] .= θ_ref
+    return
 end
 
 """
