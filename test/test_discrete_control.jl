@@ -263,6 +263,44 @@ end
     @test length(set.shunts) == 0
 end
 
+@testset "discrete control: BINIT $binit outside the blocks, band $band, $(nameof(typeof(mode)))" for binit in
+                                                                                                      (
+        0.6, 0.65),
+    band in ((min = 0.90, max = 1.10), (min = 0.95, max = 0.97)),
+    mode in (PF.DiscreteControl(), PF.ContinuousControl())
+
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 50.0, 45.0)
+    _add_simple_line!(sys, b1, b2, 0.0, 0.1, 0.0)
+    sa = _add_switched_shunt!(sys, 2; n_steps = 5, mvar_per_step = 10.0)
+    PSY.set_admittance_setting!(sa, binit)
+    PSY.set_voltage_limits!(sa, band)
+
+    data =
+        @test_logs (:warn, r"outside the block-reachable range") match_mode = :any PowerFlowData(
+            ACPowerFlow(; device_control = mode), sys)
+    @test solve_power_flow!(data)
+    d = only(PF.get_controlled_devices(data).shunts)
+    if band.max > 1.0
+        @test d.current == binit
+    else
+        @test d.current < 0.5
+    end
+    # The reported setting must reproduce the solved voltage.
+    PSY.set_admittance_setting!(sa, d.current)
+    plain = PowerFlowData(ACPowerFlow(; device_control = PF.LockedControl()), sys)
+    @test solve_power_flow!(plain)
+    @test data.bus_magnitude ≈ plain.bus_magnitude atol = 1e-8
+
+    # The writer accepts the value of the System.
+    PF.clear_injection_data!(data)
+    PF.add_switched_admittance!(data, sa, [binit])
+    @test only(PF.get_controlled_devices(data).shunt_current) == binit
+end
+
 @testset "discrete control: PSS/E parser shunt convention (admittance_setting = BINIT)" begin
     # A set `admittance_setting` marks a case read in as already solved: it holds the TOTAL
     # in-service admittance, so the reachable range is spanned by the blocks alone (base 0)
@@ -2049,4 +2087,15 @@ end
     data = PowerFlows.PowerFlowData(
         ACPowerFlow(; device_control = PF.DiscreteControl()), sys)
     @test_throws ArgumentError PF.set_bus_voltage_setpoint!(data, get_bus(sys, 14), [1.03])
+end
+
+@testset "discrete control: a shunt with BINIT and no block range stays locked" begin
+    sys = _make_tap_shunt_system()
+    sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
+    PSY.set_Y_increase!(sa, zeros(ComplexF64, length(PSY.get_number_of_steps(sa))))
+    PSY.set_admittance_setting!(sa, 0.6)
+    data =
+        @test_logs (:warn, r"no controllable susceptance range") match_mode = :any PowerFlowData(
+            ACPowerFlow(; device_control = PF.DiscreteControl()), sys)
+    @test isempty(PF.get_controlled_devices(data).shunts)
 end

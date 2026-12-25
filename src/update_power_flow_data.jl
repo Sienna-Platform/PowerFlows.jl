@@ -596,6 +596,33 @@ function _check_not_facts_regulated(set::ControlledDeviceSet, bus::PSY.ACBus, bu
     return
 end
 
+function _check_not_vsc_regulated(dcn::DCNetwork, bus::PSY.ACBus, bus_ix::Int)
+    for c in eachindex(dcn.converter_ac_bus_ix, dcn.converter_mode)
+        if dcn.converter_ac_bus_ix[c] == bus_ix &&
+           controls_ac_voltage(dcn.converter_mode[c])
+            throw(
+                ArgumentError(
+                    "Bus $(PSY.get_number(bus)) is regulated by VSC converter " *
+                    "$(dcn.converter_name[c]), which holds its setpoint from the build. " *
+                    "set_bus_voltage_setpoint! cannot change it.",
+                ),
+            )
+        end
+    end
+    return
+end
+
+function _check_voltage_setpoint(bus::PSY.ACBus, vset::AbstractVector{Float64})
+    t = findfirst(v -> !(isfinite(v) && v > 0.0), vset)
+    isnothing(t) || throw(
+        ArgumentError(
+            "The voltage setpoint $(vset[t]) p.u. of bus $(PSY.get_number(bus)) at time " *
+            "step $t is not finite and positive.",
+        ),
+    )
+    return
+end
+
 # A bus that had no voltage setpoint at the build has its target now.
 function _mark_supplied_target!(data::PowerFlowData, bus::PSY.ACBus)
     nrd = get_network_reduction_data(data)
@@ -619,6 +646,13 @@ of `data`. The bus rule of [`add_active_power!`](@ref) applies. The function wri
 `bus_magnitude`. A `PV` bus that the Q-limit check holds as `PQ` returns to `PV` at the new
 setpoint on the next solve. For a bus without a voltage setpoint in the `System`, `vset` is the
 voltage target that an AC solve needs ([`get_unscheduled_buses`](@ref)). On DC data the function validates the arguments and writes nothing.
+
+The function throws `ArgumentError` for a value that is not finite and positive, and for a bus that
+a FACTS device or a VSC converter regulates.
+
+Call the function only for the bus that sets the voltage of its node: `PV` or `REF` in the
+`System`. Buses that a network reduction merges share one setpoint, so the last write applies. For
+a `PQ` bus, write the start value to `bus_magnitude`.
 """
 function set_bus_voltage_setpoint!(
     data::PowerFlowData{<:AbstractACPowerFlow},
@@ -626,8 +660,10 @@ function set_bus_voltage_setpoint!(
     vset::AbstractVector{Float64},
 )
     _check_net_injection_length(data, vset, "vset")
+    _check_voltage_setpoint(bus, vset)
     _with_bus_ix(data, bus) do bus_ix
         _check_not_facts_regulated(get_controlled_devices(data), bus, bus_ix)
+        _check_not_vsc_regulated(get_dc_network(data), bus, bus_ix)
         for t in eachindex(vset)
             data.bus_voltage_setpoint[bus_ix, t] = vset[t]
             if data.bus_type[bus_ix, t] in (PSY.ACBusTypes.PV, PSY.ACBusTypes.REF)
@@ -645,6 +681,7 @@ function set_bus_voltage_setpoint!(
     vset::AbstractVector{Float64},
 )
     _check_net_injection_length(data, vset, "vset")
+    _check_voltage_setpoint(bus, vset)
     _with_bus_ix(data, bus) do _
     end
     return
