@@ -301,7 +301,10 @@ function _solve_shared_buses!(
     # Only the first solve starts from the caller's `x0`.
     chained = _without_x0(kwargs)
     ok = _newton_or_continuation!(pf, data, ts, pre; kwargs...)
-    while ok && _update_waiting!(set, data, moves, freed, ts)
+    # A negative voltage gives wrong gains and is no start point: `_inner_solve!` then starts the
+    # whole solve again from the positive form.
+    while ok && !_has_negative_voltage(data, ts) &&
+              _update_waiting!(set, data, moves, freed, ts)
         _hold_at_solution!(set, data, ts)
         ok = _newton_or_continuation!(pf, data, ts, pre; chained...)
     end

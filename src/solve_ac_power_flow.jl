@@ -428,12 +428,16 @@ function _column_arc_flows!(slot::Base.RefValue, data::ACPowerFlowData)
     return slot[]
 end
 
+_has_negative_voltage(data::ACPowerFlowData, time_step::Int)::Bool =
+    any(<(0.0), view(data.bus_magnitude, :, time_step))
+
 """Write each bus with `V < 0` as `|V|` at `θ − π`, the same phasor. Return whether there was one.
 The result is a start point and not yet a solution: a constant-current load is not even in `V`."""
 function _mirror_negative_voltages!(data::ACPowerFlowData, time_step::Int)::Bool
     Vm = view(data.bus_magnitude, :, time_step)
     negative = Vm .< 0.0
     any(negative) || return false
+    @debug "Time step $time_step ended with $(count(negative)) negative voltage magnitude(s)"
     θ = view(data.bus_angles, :, time_step)
     Vm[negative] .*= -1
     θ[negative] .= rem2pi.(θ[negative] .- pi, RoundNearest)

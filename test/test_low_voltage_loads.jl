@@ -315,7 +315,151 @@ end
     end
 end
 
+# The solved values of the buses, the branches and the features.
+function _solved_state(data)
+    dcn = PF.get_dc_network(data)
+    aid = data.area_interchange
+    net_interchange = map(aid.pristine_areas) do area
+        PF._area_net_interchange(aid.pristine_ties, aid.pristine_dc_ties,
+            aid.pristine_off_area_loads, area.tail_ix, data, 1)
+    end
+    lcc = data.lcc
+    return map(
+        copy,
+        (;
+            data.bus_magnitude, data.bus_angles, data.bus_active_power_injections,
+            data.bus_reactive_power_injections, data.arc_active_power_flow_from_to,
+            data.arc_active_power_flow_to_from, data.arc_reactive_power_flow_from_to,
+            data.arc_reactive_power_flow_to_from, data.arc_angle_differences,
+            rectifier_tap = lcc.rectifier.tap, inverter_tap = lcc.inverter.tap,
+            rectifier_angle = lcc.rectifier.thyristor_angle,
+            inverter_angle = lcc.inverter.thyristor_angle, dcn.p_c, dcn.q_c, dcn.node_vdc,
+            aid.delta_p, net_interchange,
+            device_settings = PF.get_controlled_device_results(data).final,
+            data.exit_status,
+        ),
+    )
+end
+
+function _check_same_state(data, expected)
+    actual = _solved_state(data)
+    @test all(>(0.0), actual.bus_magnitude)
+    @test actual.exit_status == expected.exit_status
+    for name in filter(!=(:exit_status), keys(expected))
+        @testset "$name" begin
+            @test actual[name] ≈ expected[name] atol = 1e-8
+        end
+    end
+    return
+end
+
+# Solve the data of `make`, then solve `time_steps` again from a start with `buses` at (−V, θ + π).
+# The start is that of the first of the `time_steps`, and each of them must end negative.
+function _check_mirrored_solve(make, buses; time_steps = [1])
+    data = make()
+    @test solve_power_flow!(data)
+    expected = _solved_state(data)
+    ixs = [PF.get_bus_lookup(data)[b] for b in buses]
+    x0 = PF.calculate_x0(data, first(time_steps))
+    for ix in ixs
+        x0[2 * ix - 1] *= -1
+        x0[2 * ix] += pi
+    end
+    logs, ok = Test.collect_test_logs(; min_level = Logging.Debug) do
+        solve_power_flow!(data; x0, time_steps)
+    end
+    @test ok
+    # Each step must end negative before the last solve.
+    @test all(time_steps) do t
+        any(l -> startswith(l.message, "Time step $t ended with $(length(ixs)) negative"),
+            filter(l -> l.message isa AbstractString, logs))
+    end
+    _check_same_state(data, expected)
+    return
+end
+
 @testset "review fixes: solver" begin
+    @testset "a negative voltage with an LCC" begin
+        _check_mirrored_solve(
+            () -> PowerFlowData(ACPolarPowerFlow(), first(simple_lcc_system())), (2, 3))
+    end
+
+    @testset "a negative voltage with a VSC line" begin
+        _check_mirrored_solve(
+            () -> PowerFlowData(ACPolarPowerFlow(), _build_vsc_pq_system()), (4, 5, 7))
+    end
+
+    @testset "a negative voltage with a DC network" begin
+        _check_mirrored_solve(
+            () -> PowerFlowData(ACPolarPowerFlow(), _build_mtdc_system()), (4, 5, 7))
+    end
+
+    @testset "a negative voltage with area interchange" begin
+        pf = ACPolarPowerFlow(; net_interchange_control = true)
+        _check_mirrored_solve(
+            () -> PowerFlowData(pf, _three_area_transfer_fixture()), (4, 5, 7))
+    end
+
+    @testset "a negative voltage with a switched shunt and a FACTS device" begin
+        _check_mirrored_solve(
+            () -> PowerFlowData(_engine_pf(), _engine_fixture()), (9, 14))
+    end
+
+    @testset "a negative voltage with a tap and a shunt, $(nameof(typeof(mode)))" for mode in
+                                                                                      (
+        PF.ContinuousControl(), PF.DiscreteControl())
+        pf = ACPolarPowerFlow(; device_control = mode)
+        _check_mirrored_solve(
+            () -> PowerFlowData(pf, _make_solvable_tap_shunt_system()), (2, 3))
+    end
+
+    # The devices of one bus act in turn, each with its own solve.
+    @testset "a negative voltage at a bus with two devices, $(nameof(typeof(mode)))" for mode in
+                                                                                         (
+        PF.ContinuousControl(), PF.DiscreteControl())
+        sys = _make_ieee14_scaled_load_system(1.4)
+        _add_facts_shunt!(sys, 14)
+        _add_switched_shunt!(sys, 14; voltage_setpoint = 1.0, deadband = 0.0)
+        pf = ACPolarPowerFlow(; device_control = mode)
+        _check_mirrored_solve(() -> PowerFlowData(pf, sys), (14,))
+    end
+
+    @testset "a negative voltage with distributed slack" begin
+        sys = PSB.build_system(PSB.PSITestSystems, "c_sys14")
+        ref_generator = first(
+            get_components(
+                g -> get_bustype(get_bus(g)) == ACBusTypes.REF, ThermalStandard, sys),
+        )
+        set_active_power_setpoint!(ref_generator, 20.0u"MW")
+        pf = ACPolarPowerFlow(;
+            correct_bustypes = true, distribute_slack_proportional_to_headroom = true)
+        _check_mirrored_solve(() -> PowerFlowData(pf, sys), (4, 5, 7))
+    end
+
+    @testset "a negative voltage with TrustRegionACPowerFlow" begin
+        sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
+        pf = ACPolarPowerFlow{TrustRegionACPowerFlow}()
+        _check_mirrored_solve(() -> PowerFlowData(pf, sys), (4, 5, 7))
+    end
+
+    # `x0` applies to each solved step, so a solve of one step gives one negative step.
+    @testset "a negative voltage with time steps $time_steps, n_threads = $n_threads" for (
+        time_steps, n_threads) in (
+        ([1, 2, 3], 1),
+        ([1, 2, 3], 2),
+        ([2], 1),
+    )
+        sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
+        pf = ACPolarPowerFlow(;
+            time_steps = 3, solution_parameters = SolutionParameters(; n_threads))
+        make = () -> begin
+            data = PowerFlowData(pf, sys)
+            prepare_ts_data!(data, 3)
+            return data
+        end
+        _check_mirrored_solve(make, (4, 5, 7); time_steps)
+    end
+
     @testset "two buses with a negative voltage magnitude" begin
         sys = _low_voltage_system(; scale = 0.2)
         bus_3 = PSY.get_component(ACBus, sys, "bus_3")
