@@ -40,10 +40,10 @@ function _ga_add_lcc_terms!(conv::GAConverterTerms, data::ACPowerFlowData, time_
         KI = SQRT6_DIV_PI * I
         vt_r =
             (P_r / KI + get_lcc_rectifier_transformer_reactance(data)[l] * I / sqrt(2)) /
-            cos(get_lcc_rectifier_min_thyristor_angle(data)[l])
+            cos(data.lcc.rectifier.thyristor_angle_setpoint[l, time_step])
         vt_i =
             (-P_i / KI + get_lcc_inverter_transformer_reactance(data)[l] * I / sqrt(2)) /
-            cos(get_lcc_inverter_min_thyristor_angle(data)[l])
+            cos(data.lcc.inverter.thyristor_angle_setpoint[l, time_step])
         fb, tb = data.lcc.bus_indices[l]
         conv.p_lcc[fb] += P_r
         conv.q_lcc[fb] += _ga_lcc_q(vt_r, I, P_r, l, "rectifier")

@@ -180,6 +180,37 @@ end
     end
 end
 
+# Two banks that are fully engaged below their band: the shared state has no room to move up.
+@testset "a group at its rail does not make the Jacobian singular" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    for name in ("a", "b")
+        sa = _add_switched_shunt!(
+            sys, 14; voltage_setpoint = 1.1, deadband = 0.0, n_steps = 1, name = name)
+        PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+        PSY.set_number_engaged!(sa, [1])
+    end
+    for F in _CHECK_FORMULATIONS
+        data = PowerFlowData(F(; device_control = PF.ContinuousControl()), sys)
+        set = data.inner_control
+        @test only(set.groups).members == [1, 2]
+        @test_logs min_level = Logging.Warn @test solve_power_flow!(data)
+        @test set.y[1, 1] < set.rows[1].y_lo
+        @test set.u[:, 1] ≈ [row.u_hi for row in set.rows]
+        @test set.ξ[1, 1] ≈ 0.5
+    end
+end
+
+@testset "a device without a consistent gain stays at its data setting" begin
+    data, _, _ = _solve_shared_bus(ACPolarPowerFlow, 0.6, (("a", (0.98, 1.02), 1.0),))
+    set = data.inner_control
+    @test abs(set.u[1, 1] - set.u0[1, 1]) > 1e-3
+    PF._set_waiting!(set, [1], 1)
+    set.resume[1] = true
+    @test PF._run_q_limit_rounds!(PF.get_pf(data), data, 1)
+    @test set.u[1, 1] == set.u0[1, 1]
+    @test isempty(PF._rows_with_wrong_gain_sign(PF.get_pf(data), data, 1))
+end
+
 # Without the check, trust region ends here at 1.49 and 1.52 pu with both shunts at their upper
 # rail, because the gain at the release was negative. The band is [0.964, 0.985].
 @testset "a wrong gain sign does not give a solution on the wrong rail" begin
@@ -368,4 +399,32 @@ end
     @test solve_power_flow!(data)
     d = only(d for d in data.controlled_devices.shunts if d.name == "discrete")
     @test d.current == d.initial
+end
+
+@testset "a tap that responds against its direction stays at its setting" begin
+    data = PowerFlowData(
+        ACPolarPowerFlow(; device_control = PF.ContinuousControl()),
+        _make_solvable_tap_shunt_system(),
+    )
+    set = data.inner_control
+    tap = only(data.controlled_devices.voltage_taps)
+    # The regulated bus is on the other side: a higher ratio must lower its voltage.
+    @test !tap.regulates_from_side
+    @test PF._against_tap_direction(data, set, 1, 0.1)
+    @test !PF._against_tap_direction(data, set, 1, -0.1)
+    # The rule applies to voltage taps only.
+    @test !PF._against_tap_direction(data, set, set.offsets.shunts + 1, -0.1)
+    tap.regulates_from_side = true
+    @test PF._against_tap_direction(data, set, 1, -0.1)
+
+    # A bus that is not an end of the arc is on the side that the circuit states.
+    circuit = PSY.get_circuit(
+        only(get_components(PSY.TwoWindingTransformer, _make_solvable_tap_shunt_system())),
+    )
+    for (side, from) in (("FROM", true), ("TO", false))
+        PSY.set_regulated_bus_orientation!(
+            circuit, getproperty(PSY.TransformerRegulationOrientation, Symbol(side)))
+        @test PF._regulates_from_side(circuit, 1, 3) == from
+        @test PF._regulates_from_side(circuit, 1, 1)
+    end
 end

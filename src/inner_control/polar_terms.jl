@@ -142,19 +142,40 @@ function _refresh_member_rails!(set::InnerControlSet, cd::ControlledDeviceSet, V
     return
 end
 
-# `ξ` above 0.5 raises the members; at exactly 0.5 the curve starts up when any member can rise.
-function _group_moves_up(g::ControlGroup, ξ::Float64, set::InnerControlSet, ts::Int)::Bool
-    if ξ > 0.5
-        return true
-    elseif ξ < 0.5
-        return false
-    end
+# `true` when a free member of `g` can move above (`up`) or below its setting `u0`.
+function _group_can_move(g::ControlGroup, set::InnerControlSet, ts::Int, up::Bool)::Bool
     for m in g.members
-        if !_is_held(set, m, ts) && _member_range(set, m, ts, true) > 0.0
+        if !_is_held(set, m, ts) && _member_range(set, m, ts, up) > 0.0
             return true
         end
     end
     return false
+end
+
+# Rails of `ξ`. A direction in which no member can move ends at 0.5: past it `ξ` moves nothing, so
+# a regulating row there gives the Jacobian a zero column.
+function _group_rails(
+    g::ControlGroup,
+    set::InnerControlSet,
+    ts::Int,
+)::Tuple{Float64, Float64}
+    ξ_lo = 0.5
+    ξ_hi = 0.5
+    if _group_can_move(g, set, ts, false)
+        ξ_lo = 0.0
+    end
+    if _group_can_move(g, set, ts, true)
+        ξ_hi = 1.0
+    end
+    return ξ_lo, ξ_hi
+end
+
+# `ξ` above 0.5 raises the members; at exactly 0.5 the curve starts up when any member can rise.
+function _group_moves_up(g::ControlGroup, ξ::Float64, set::InnerControlSet, ts::Int)::Bool
+    if ξ == 0.5
+        return _group_can_move(g, set, ts, true)
+    end
+    return ξ > 0.5
 end
 
 """Actuator `u(ξ)` of member row `m` of group `g` and its slope `∂u/∂ξ`. At `ξ = 0.5` every member
@@ -312,8 +333,9 @@ function _add_member_row!(F, bs, set, x, ts, ε, d, k::Int, g::Int)
         set.dr[1, k, ts] = 1.0
         set.dr[2, k, ts] = 0.0
     else
+        ξ_lo, ξ_hi = _group_rails(grp, set, ts)
         r, dr_du, dr_dy, _, _ = eval_control_row(
-            ξ, y, y_lo, y_hi, 0.0, 1.0, 0.5,
+            ξ, y, y_lo, y_hi, ξ_lo, ξ_hi, 0.5,
             set.κ[k, ts], ε,
         )
         F[slot] = r
@@ -902,8 +924,8 @@ function _group_all_held(set::InnerControlSet, g::Int, ts::Int)::Bool
 end
 
 """Hold row `k`, and the group it belongs to, at its hold value for the rest of the solve: the
-regulated value does not respond to the actuator, so no gain `κ` is usable. The refresh checks the
-row again."""
+regulated value does not respond to the actuator, or responds against the direction of a tap, so no
+gain `κ` is usable. The refresh checks the row again."""
 function _hold_without_authority!(
     data, set::InnerControlSet, k::Int, dydu::Float64, ts::Int,
 )
@@ -921,6 +943,17 @@ function _hold_without_authority!(
         set.hold[m, ts] = ROW_NO_AUTHORITY
     end
     return
+end
+
+# The side of the regulated bus fixes the direction of a voltage tap: a higher ratio raises the
+# voltage on its own side, the from side, and lowers it on the other side. PSS/E moves the tap in
+# this direction also where the network responds the other way. There the tap ends at a limit, so it
+# does not regulate.
+_tap_direction(d::ControlledVoltageTap) = ifelse(d.regulates_from_side, 1.0, -1.0)
+
+function _against_tap_direction(data, set::InnerControlSet, k::Int, dydu::Float64)
+    return k <= set.offsets.flow_taps &&
+           _tap_direction(data.controlled_devices.voltage_taps[k]) * dydu < 0.0
 end
 
 """Write the gain `κ` of every released row from the factor in `linSolveCache`. Return `true`
@@ -952,7 +985,8 @@ function _compute_control_kappa!(
     )
     for i in 1:m
         dydu = X[i, i] + d[i]
-        if abs(dydu) < CONTROL_KAPPA_FLOOR
+        if abs(dydu) < CONTROL_KAPPA_FLOOR ||
+           _against_tap_direction(data, set, rows[i], dydu)
             _hold_without_authority!(data, set, rows[i], dydu, ts)
         else
             set.κ[rows[i], ts] = 1 / dydu
@@ -1323,9 +1357,13 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
         _start_waiting!(set, ts)
     end
     _hold_rows_at_start!(get_device_control(pf), set, data, cd, ts, carry)
-    set.ξ[:, ts] .= 0.5
     for g in eachindex(set.groups)
+        ξ = set.ξ[g, ts]
         _refresh_group_pin!(set, g, ts)
+        # A later round starts a group where the last one left it, like the other rows.
+        if carry && !set.group_pinned[g, ts]
+            set.ξ_fix[g, ts] = ξ
+        end
         set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
     set.latched[:, ts] .= false

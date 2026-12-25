@@ -1658,8 +1658,8 @@ function lcc_results_dataframe(
     # could simply omit the key from the results dict instead.
     get_lcc_count(data) == 0 && return empty_lcc_results()
 
-    rectifier_tap = data.lcc.rectifier.tap[:, time_step]
-    inverter_tap = data.lcc.inverter.tap[:, time_step]
+    rectifier_tap = data.lcc.rectifier.tap_base ./ data.lcc.rectifier.tap[:, time_step]
+    inverter_tap = data.lcc.inverter.tap_base ./ data.lcc.inverter.tap[:, time_step]
     rectifier_angle = data.lcc.rectifier.thyristor_angle[:, time_step]
     inverter_angle = data.lcc.inverter.thyristor_angle[:, time_step]
     P_from_to = data.lcc.arc_active_power_flow_from_to[:, time_step]

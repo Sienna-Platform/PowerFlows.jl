@@ -265,6 +265,9 @@ the respective type of power flow evaluations.
         depending on the method considered.
 - `neighbors::Vector{Set{Int}}`: Vector with the sets of adjacent buses.
 - `solve_counters::SolveCounters`: per-time-step counts of solves and factorizations.
+- `q_limit_start::Matrix{Float64}`: per `[bus, ts]`, the `|V|` of a loaded solution at each PV bus that
+        it leaves at a Q limit. Zero at the other buses. A solve that enforces Q
+        limits starts such a bus PQ at that limit.
 - `q_limit_flipped::Matrix{Bool}`: per `[bus, ts]`, the PV buses that the Q-limit check flipped
         to PQ. Their voltage setpoint stays in `bus_voltage_setpoint`. `0 × 0` for DC data.
 - `q_limit_rounds::Vector{Int}`: per time step, the number of inner solves of the Q-limit loop.
@@ -330,6 +333,7 @@ struct PowerFlowData{
     # `[bus, ts]`: PV buses flipped to PQ by the Q-limit check.
     # `Matrix{Bool}`, not `BitMatrix`: parallel time steps write neighbouring entries.
     q_limit_flipped::Matrix{Bool}
+    q_limit_start::Matrix{Float64}
     q_limit_rounds::Vector{Int}
     loss_factors::Union{Matrix{Float64}, Nothing}
     voltage_stability_factors::Union{Matrix{Float64}, Nothing}
@@ -792,6 +796,7 @@ function PowerFlowData(
         zeros(Int, n_time_steps), # iterations
         SolveCounters(n_time_steps), # solve_counters
         _make_q_limit_flipped(pf, n_buses, n_time_steps), # q_limit_flipped
+        zeros(size(_make_q_limit_flipped(pf, n_buses, n_time_steps))), # q_limit_start
         zeros(Int, n_time_steps), # q_limit_rounds
         calculate_loss_factors ? zeros(n_buses, n_time_steps) : nothing, # loss_factors
         calculate_voltage_stability_factors ? zeros(n_buses, n_time_steps) : nothing, # voltage_stability_factors

@@ -433,7 +433,7 @@ end
 @testset "discrete control: snap" begin
     d = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 1.0, 1.0, 1.0 + 0im,
         0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 5)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)  # levels: 0.9,0.95,1.0,1.05,1.1
+        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer, false)  # levels: 0.9,0.95,1.0,1.05,1.1
     @test PowerFlows.snap_to_discrete(d, 1.03) == 1.05
     @test PowerFlows.snap_to_discrete(d, 1.20) == 1.1   # clamp
     block_dB_sh_snap = [0.05]
@@ -987,7 +987,7 @@ end
     # Taps carry a VMI/VMA band and are held anywhere inside it.
     tap = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 0.98, 1.02, 1.0 + 0im,
         0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 5)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)
+        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer, false)
     @test PowerFlows._in_deadband(tap, 1.0)
     @test PowerFlows._in_deadband(tap, 0.99)
     @test !PowerFlows._in_deadband(tap, 0.97)
@@ -1529,7 +1529,7 @@ end
     d = PowerFlows.ControlledBranch{PowerFlows.PhaseAngle, PowerFlows.ActivePowerFlow}(
         "ps", 1, 2, 1, 0.5, 0.4, 0.6, 1.0 / (0.01 + 0.1im), 0.0im, 1.0,
         -0.5, 0.5, collect(range(-0.5, 0.5; length = 5)), (1, 2, 3, 4),
-        0.0, 0.0, "ps", 1, PSY.TwoWindingTransformer)
+        0.0, 0.0, "ps", 1, PSY.TwoWindingTransformer, true)
     @test PowerFlows.control_setpoint(d) == 0.5
     @test PowerFlows._in_deadband(d, 0.45)
     @test !PowerFlows._in_deadband(d, 0.61)
@@ -1539,7 +1539,7 @@ end
     t = PowerFlows.ControlledBranch{PowerFlows.TapRatio, PowerFlows.ReactivePowerFlow}(
         "ft", 1, 2, 1, 0.1, 0.0, 0.2, 1.0 / (0.01 + 0.1im), 0.0im, 0.3,
         0.9, 1.1, collect(range(0.9, 1.1; length = 5)), (1, 2, 3, 4),
-        1.0, 1.0, "ft", 1, PSY.TwoWindingTransformer)
+        1.0, 1.0, "ft", 1, PSY.TwoWindingTransformer, true)
     @test PowerFlows._complex_tap(t, 1.05) ≈ 1.05 * cis(0.3)
     @test PowerFlows.regulated_quantity(t) === PowerFlows.ReactivePowerFlow()
 end
