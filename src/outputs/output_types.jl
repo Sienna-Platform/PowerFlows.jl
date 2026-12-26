@@ -168,8 +168,7 @@ function _bus_load_powers(data::ACPowerFlowData)
     P = similar(get_bus_magnitude(data))
     Q = similar(P)
     for t in axes(P, 2)
-        cuts = [_load_cut_at(data, ix, t) for ix in axes(P, 1)]
-        P[:, t], Q[:, t] = _bus_load_powers(data, cuts, t)
+        P[:, t], Q[:, t] = _bus_load_powers(data, t)
     end
     return P, Q
 end
@@ -184,9 +183,9 @@ function _load_reductions(data::ACPowerFlowData)
     δQ = copy(δP)
     for t in axes(δP, 2)
         get_converged(data)[t] || continue
-        for ix in axes(δP, 1)
-            δP[ix, t], δQ[ix, t] = _load_cut_at(data, ix, t)
-        end
+        cuts = _load_cuts(data, t)
+        δP[:, t] .= first.(cuts)
+        δQ[:, t] .= last.(cuts)
     end
     return δP, δQ
 end

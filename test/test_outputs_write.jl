@@ -690,13 +690,15 @@ function _low_voltage_load_system(scale)
     return sys
 end
 
-_read_load_datasets(dir) = map(
+_read_bus_datasets(dir, types) = map(
     T -> first(
         IS.read_dataset(
             IS.open_outputs_reader(dir), "model", _dataset_name(T, "ACBus")),
     ),
-    (PF.PowerFlowLoadActivePower, PF.PowerFlowLoadReactivePower),
+    types,
 )
+
+const LOAD_TYPES = (PF.PowerFlowLoadActivePower, PF.PowerFlowLoadReactivePower)
 
 @testset "write_outputs writes the load that each bus draws" begin
     for (m, scale, reduced) in (
@@ -714,7 +716,7 @@ _read_load_datasets(dir) = map(
         dir = write_outputs(mktempdir(), data, sys)
         @test PF.get_bus_active_power_withdrawals(data) == P_before
         @test isnothing(_check_power_convention(dir))
-        P, Q = _read_load_datasets(dir)
+        P, Q = _read_bus_datasets(dir, LOAD_TYPES)
         ix = PF.get_bus_lookup(data)[2]
         nominal_P = PF.get_bus_active_power_total_withdrawals(data, ix, 1)
         nominal_Q = PF.get_bus_reactive_power_total_withdrawals(data, ix, 1)
@@ -741,23 +743,8 @@ _read_load_datasets(dir) = map(
     end
 end
 
-@testset "write_outputs writes no load datasets for DC data" begin
-    sys = _low_voltage_load_system(0.1)
-    data = PowerFlowData(DCPowerFlow(), sys)
-    @test !PF.has_output(PF.PowerFlowLoadActivePower, data)
-    @test !PF.has_output(PF.PowerFlowLoadReactivePower, data)
-end
-
 const LOAD_REDUCTION_TYPES =
     (PF.PowerFlowLoadActivePowerReduction, PF.PowerFlowLoadReactivePowerReduction)
-
-_read_reduction_datasets(dir) = map(
-    T -> first(
-        IS.read_dataset(
-            IS.open_outputs_reader(dir), "model", _dataset_name(T, "ACBus")),
-    ),
-    LOAD_REDUCTION_TYPES,
-)
 
 # Solve with `scales[t]` on the constant-power load of time step `t`, and write the artifact.
 function _written_reductions(m, scale; scales = [1.0, 1.0])
@@ -794,8 +781,8 @@ _has_reduction_datasets(dir) = count(
     @test _has_reduction_datasets(dir) == 2
     ix = PF.get_bus_lookup(data)[2]
     for (drawn, reduction, total) in zip(
-        _read_load_datasets(dir),
-        _read_reduction_datasets(dir),
+        _read_bus_datasets(dir, LOAD_TYPES),
+        _read_bus_datasets(dir, LOAD_REDUCTION_TYPES),
         (
             PF.get_bus_active_power_total_withdrawals,
             PF.get_bus_reactive_power_total_withdrawals,
@@ -812,7 +799,7 @@ _has_reduction_datasets(dir) = count(
         data, dir, _ =
             _written_reductions(PF.EllipticalLoadModel(), 1.6; scales = [1.0, 0.2])
         ix = PF.get_bus_lookup(data)[2]
-        for reduction in _read_reduction_datasets(dir)
+        for reduction in _read_bus_datasets(dir, LOAD_REDUCTION_TYPES)
             @test reduction[ix, 1] > 0
             @test iszero(reduction[:, 2])
         end
@@ -822,7 +809,7 @@ _has_reduction_datasets(dir) = count(
         data, dir, _ =
             _written_reductions(PF.EllipticalLoadModel(), 1.6; scales = [1.0, 10.0])
         @test data.converged == [true, false]
-        for reduction in _read_reduction_datasets(dir)
+        for reduction in _read_bus_datasets(dir, LOAD_REDUCTION_TYPES)
             @test all(isnan, reduction[:, 2])
             @test !any(isnan, reduction[:, 1])
         end
@@ -838,5 +825,5 @@ _has_reduction_datasets(dir) = count(
     end
 
     dc = PowerFlowData(DCPowerFlow(), _low_voltage_load_system(1.6))
-    @test !any(T -> PF.has_output(T, dc), LOAD_REDUCTION_TYPES)
+    @test !any(T -> PF.has_output(T, dc), (LOAD_TYPES..., LOAD_REDUCTION_TYPES...))
 end

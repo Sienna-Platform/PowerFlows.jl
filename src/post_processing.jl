@@ -2205,7 +2205,8 @@ end
 # Total withdrawal less the load cut, not the constant-power bucket alone: switched shunts and
 # StandardLoad's constant-current/impedance terms live in the ZIP withdrawal buckets and are in the
 # solved injections.
-function _bus_load_powers(data::ACPowerFlowData, load_cuts, time_step::Int)
+function _bus_load_powers(data::ACPowerFlowData, time_step::Int)
+    load_cuts = _load_cuts(data, time_step)
     buses = axes(data.bus_magnitude, 1)
     P = [
         get_bus_active_power_total_withdrawals(data, ix, time_step) - first(load_cuts[ix])
@@ -2253,7 +2254,6 @@ function write_results(
 )
     _check_solved_voltages(data, time_step)
     @info("Voltages are exported in pu. Powers are exported in MW/MVAr.")
-    load_cuts = [_load_cut_at(data, ix, time_step) for ix in axes(data.bus_magnitude, 1)]
     # NOTE: this may be different than get_bus_numbers(sys) if there's a network reduction!
     bus_numbers = PNM.get_bus_axis(data.power_network_matrix)
 
@@ -2283,7 +2283,7 @@ function write_results(
         time_step = time_step,
     )
 
-    P_load_total, Q_load_total = _bus_load_powers(data, load_cuts, time_step)
+    P_load_total, Q_load_total = _bus_load_powers(data, time_step)
     # Add to the local totals only: a write to `data` changes a later solve.
     for (bus_ix, fa_power) in _calculate_fixed_admittance_powers(sys, data, time_step)
         P_load_total[bus_ix] += fa_power[1]

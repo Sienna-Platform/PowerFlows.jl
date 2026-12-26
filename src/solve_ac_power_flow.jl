@@ -446,8 +446,8 @@ The result is a start point and not yet a solution: a constant-current load is n
 function _mirror_negative_voltages!(
     Vm::AbstractVector{Float64}, θ::AbstractVector{Float64}, data::ACPowerFlowData,
 )::Bool
+    any(<(0.0), Vm) || return false
     negative = Vm .< 0.0
-    any(negative) || return false
     Vm[negative] .*= -1
     θ[negative] .= rem2pi.(θ[negative] .- pi, RoundNearest)
     _align_angles_to_neighbors!(θ, negative, data)
@@ -461,8 +461,9 @@ end
 
 """Correct negative voltage magnitudes in the start that `data` holds, with a warning."""
 function _correct_negative_start!(data::ACPowerFlowData, time_step::Int)
-    Vm = view(data.bus_magnitude, :, time_step)
-    _warn_negative_start(data, Vm, "PowerFlowData", time_step)
+    _has_negative_voltage(data, time_step) || return
+    _warn_negative_start(
+        data, view(data.bus_magnitude, :, time_step), "PowerFlowData", time_step)
     _mirror_negative_voltages!(data, time_step)
     return
 end
@@ -479,6 +480,10 @@ function _correct_negative_x0(
     # The solver setup reports a wrong length.
     length(x0) < 2 * length(bus_types) && return kwargs
     # Only a PQ bus holds `(V, θ)`. A PV bus holds `(Q, θ)` and a REF bus holds `(P, Q)`.
+    any(
+        ix -> bus_types[ix] == PSY.ACBusTypes.PQ && x0[2 * ix - 1] < 0.0,
+        eachindex(bus_types),
+    ) || return kwargs
     Vm = ones(length(bus_types))
     θ = data.bus_angles[:, time_step]
     for (ix, bt) in enumerate(bus_types)
@@ -490,7 +495,6 @@ function _correct_negative_x0(
         end
     end
     negative = findall(<(0.0), Vm)
-    isempty(negative) && return kwargs
     _warn_negative_start(data, Vm, "x0", time_step)
     _mirror_negative_voltages!(Vm, θ, data)
     corrected = copy(x0)
@@ -505,7 +509,6 @@ function _warn_negative_start(
     data::ACPowerFlowData, Vm::AbstractVector{Float64}, source::String, time_step::Int,
 )
     negative = findall(<(0.0), Vm)
-    isempty(negative) && return
     buses = get_bus_axis(data)[first(negative, PF_MAX_LOG)]
     @warn "The start in $source for time step $time_step has a negative voltage magnitude at \
         $(length(negative)) bus(es), starting with $buses. The solve starts from the same \
@@ -553,8 +556,9 @@ _check_solved_voltages(::PowerFlowData, ::Int) = nothing
 """Whether every |V| of the step is at least `MIN_VOLTAGE_MAGNITUDE`. No setting turns
 this check off."""
 function _voltages_above_floor(data::ACPowerFlowData, time_step::Int)::Bool
-    low = findall(<(MIN_VOLTAGE_MAGNITUDE), view(data.bus_magnitude, :, time_step))
-    isempty(low) && return true
+    Vm = view(data.bus_magnitude, :, time_step)
+    any(<(MIN_VOLTAGE_MAGNITUDE), Vm) || return true
+    low = findall(<(MIN_VOLTAGE_MAGNITUDE), Vm)
     buses = get_bus_axis(data)[first(low, PF_MAX_LOG)]
     @error "Time step $time_step met the tolerance with a voltage magnitude below the floor of " *
            "$MIN_VOLTAGE_MAGNITUDE pu and is reported not converged: $(length(low)) bus(es), " *
