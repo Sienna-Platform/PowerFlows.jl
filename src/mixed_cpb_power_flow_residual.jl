@@ -306,5 +306,10 @@ function _update_mixed_cpb_residual_values!(
         )
         _set_vsc_tail_residuals_rect!(F, dcn, e_state, f_state, vsc_off, time_step)
     end
+
+    # 8) Inner control engine: actuator injections and the control rows.
+    if _has_control_rows(data)
+        _add_control_terms_mixed!(F, e_state, f_state, bus_state_offset, data, x, time_step)
+    end
     return
 end

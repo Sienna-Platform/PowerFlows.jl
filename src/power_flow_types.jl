@@ -108,30 +108,6 @@ function _reject_fd_decoupled_on_nonpolar(
     return
 end
 
-# Discrete device control is validated only for NR/TR inner solvers (FD reuses stale B′/B″
-# after tap moves; LM/GD/Homotopy are unvalidated). All device families support multiple
-# time steps: shunts/FACTS via the per-ts state store, taps via the reset-to-baseline Y-bus
-# design (see `ControlledDeviceSet`/`load_device_state!`). Centralized so the three
-# formulation constructors cannot drift. NR/TR types are defined later in this file —
-# references resolve at call time.
-function _validate_discrete_control_settings(
-    control_discrete_devices::Bool,
-    ::Type{ACSolver},
-) where {ACSolver <: ACPowerFlowSolverType}
-    control_discrete_devices || return
-    if !(ACSolver <: Union{NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow})
-        throw(
-            ArgumentError(
-                "control_discrete_devices=true requires a NewtonRaphsonACPowerFlow or " *
-                "TrustRegionACPowerFlow solver; got $(ACSolver). Other solvers are not " *
-                "validated as continuation inner solvers (FastDecoupled would reuse " *
-                "stale B′/B″ factorizations after tap moves).",
-            ),
-        )
-    end
-    return
-end
-
 function _validate_n_threads(n_threads::Int)
     n_threads >= 1 || throw(ArgumentError("n_threads must be >= 1, got $n_threads."))
     return
@@ -234,6 +210,30 @@ See also: [`ACPowerFlow`](@ref).
 """
 struct TrustRegionACPowerFlow <: ACPowerFlowSolverType end
 
+# Device control is validated for NR/TR inner solvers, and LM with ContinuousControl (FD reuses stale B′/B″
+# after tap moves; LM/GD/Homotopy are unvalidated). The three formulation constructors
+# call this, so they cannot drift.
+_validate_device_control(::LockedControl, ::Type{<:ACPowerFlowSolverType}) = nothing
+function _validate_device_control(
+    ::DeviceControlMode,
+    ::Type{ACSolver},
+) where {ACSolver <: ACPowerFlowSolverType}
+    return _require_control_solver(ACSolver)
+end
+
+_require_control_solver(::Type{NewtonRaphsonACPowerFlow}) = nothing
+_require_control_solver(::Type{TrustRegionACPowerFlow}) = nothing
+function _require_control_solver(::Type{ACSolver}) where {ACSolver <: ACPowerFlowSolverType}
+    throw(
+        ArgumentError(
+            "device_control requires a NewtonRaphsonACPowerFlow or " *
+            "TrustRegionACPowerFlow solver; got $(ACSolver). Other solvers are not " *
+            "validated as control inner solvers (FastDecoupled would reuse " *
+            "stale B′/B″ factorizations after tap moves).",
+        ),
+    )
+end
+
 """
     LevenbergMarquardtACPowerFlow <: ACPowerFlowSolverType
 
@@ -258,6 +258,9 @@ solvers numerically unchanged.
 See also: [`ACPowerFlow`](@ref).
 """
 struct LevenbergMarquardtACPowerFlow <: ACPowerFlowSolverType end
+
+_validate_device_control(::ContinuousControl, ::Type{LevenbergMarquardtACPowerFlow}) =
+    nothing
 
 """
     RobustHomotopyPowerFlow <: ACPowerFlowSolverType
@@ -490,8 +493,9 @@ with the specified solver type.
 - `time_step_names::Vector{String}`: Names for each time step. Default is an empty vector.
 - `correct_bustypes::Bool`: Whether to automatically correct bus types based on available generation.
     Default is `false`.
-- `control_discrete_devices::Bool`: Whether to run discrete device control (tap changers, switched
-    shunts) via λ-continuation. Default is `false`.
+- `device_control::DeviceControlMode`: How the solve treats controllable devices:
+    [`LockedControl`](@ref), [`ContinuousControl`](@ref) or [`DiscreteControl`](@ref).
+    Default is `LockedControl()`.
 - `net_interchange_control::Bool`: Whether to embed PSS/E-style per-area net-interchange
     control in the AC solve (polar formulation; NR/TR/LM/FastDecoupled solvers).
     Default is `false`.
@@ -503,9 +507,10 @@ with the specified solver type.
     counts each area's `out_of_area_loads`. Default is `LinesOnly()`.
 - `solution_parameters::SolutionParameters`: The solve parameters — convergence targets,
     step-control limits, network controls and the linear-solver backend. Also the home of
-    `check_reactive_power_limits`, `dc_warm_start`, `control_discrete_devices`,
+    `check_reactive_power_limits`, `dc_warm_start`, `device_control`,
     `net_interchange_control`, `interchange_tolerance` and `tie_definition`, which remain
-    accepted as keywords here and are folded into the stored parameters.
+    accepted as keywords here and are folded into the stored parameters. `control_kernel` is
+    a `SolutionParameters` field only.
 """
 struct ACPolarPowerFlow{ACSolver <: ACPowerFlowSolverType} <: AbstractACPowerFlow{ACSolver}
     exporter::Union{Nothing, PowerFlowEvaluationModel}
@@ -582,7 +587,7 @@ function ACPolarPowerFlow{ACSolver}(;
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
-    control_discrete_devices::Union{Nothing, Bool} = nothing,
+    device_control::Union{Nothing, DeviceControlMode} = nothing,
     net_interchange_control::Union{Nothing, Bool} = nothing,
     interchange_tolerance::Union{Nothing, Float64} = nothing,
     tie_definition::Union{Nothing, TieDefinition} = nothing,
@@ -597,7 +602,7 @@ function ACPolarPowerFlow{ACSolver}(;
         check_reactive_power_limits,
         q_limit_violation,
         dc_warm_start,
-        control_discrete_devices,
+        device_control,
         net_interchange_control,
         interchange_tolerance,
         tie_definition,
@@ -607,7 +612,7 @@ function ACPolarPowerFlow{ACSolver}(;
         generator_slack_participation_factors,
         time_steps,
     )
-    _validate_discrete_control_settings(params.control_discrete_devices, ACSolver)
+    _validate_device_control(params.device_control, ACSolver)
     _validate_solver_specific_settings(
         ACSolver,
         params,
@@ -689,9 +694,10 @@ get_calculate_voltage_stability_factors(pf::ACPolarPowerFlow) =
 get_log_solver_diagnostics(::PowerFlowEvaluationModel) = false
 get_log_solver_diagnostics(pf::AbstractACPowerFlow) = pf.log_solver_diagnostics
 
-get_control_discrete_devices(pf::AbstractACPowerFlow) =
-    get_solution_parameters(pf).control_discrete_devices
-get_control_discrete_devices(::PowerFlowEvaluationModel) = false
+get_device_control(pf::AbstractACPowerFlow) = get_solution_parameters(pf).device_control
+get_device_control(::PowerFlowEvaluationModel) = LockedControl()
+get_control_kernel(pf::AbstractACPowerFlow) = get_solution_parameters(pf).control_kernel
+get_band_target(pf::AbstractACPowerFlow) = get_solution_parameters(pf).band_target
 
 get_net_interchange_control(pf::AbstractACPowerFlow) =
     get_solution_parameters(pf).net_interchange_control
@@ -750,8 +756,7 @@ rectangular equivalent.
 - `time_steps::Int`: Default `1`.
 - `time_step_names::Vector{String}`: Default empty.
 - `correct_bustypes::Bool`: Default `false`.
-- `control_discrete_devices::Bool`: Whether to run discrete device control via λ-continuation.
-    Default `false`.
+- `device_control::DeviceControlMode`: Default `LockedControl()`.
 - `net_interchange_control::Bool`: Not supported on this formulation (area interchange control is polar-only);
     passing `true` throws `ArgumentError`. Default `false`.
 - `solution_parameters::SolutionParameters`: The solve parameters; see
@@ -792,7 +797,7 @@ function ACRectangularPowerFlow{ACSolver}(;
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
-    control_discrete_devices::Union{Nothing, Bool} = nothing,
+    device_control::Union{Nothing, DeviceControlMode} = nothing,
     net_interchange_control::Union{Nothing, Bool} = nothing,
     interchange_tolerance::Union{Nothing, Float64} = nothing,
     tie_definition::Union{Nothing, TieDefinition} = nothing,
@@ -820,7 +825,7 @@ function ACRectangularPowerFlow{ACSolver}(;
         check_reactive_power_limits,
         q_limit_violation,
         dc_warm_start,
-        control_discrete_devices,
+        device_control,
         net_interchange_control,
         interchange_tolerance,
         tie_definition,
@@ -834,7 +839,7 @@ function ACRectangularPowerFlow{ACSolver}(;
         generator_slack_participation_factors,
         time_steps,
     )
-    _validate_discrete_control_settings(params.control_discrete_devices, ACSolver)
+    _validate_device_control(params.device_control, ACSolver)
     _validate_threading_settings(params)
     params = _resolve_solver_defaults(
         params,
@@ -904,8 +909,7 @@ mixed current-power equivalent.
 - `time_steps::Int`: Default `1`.
 - `time_step_names::Vector{String}`: Default empty.
 - `correct_bustypes::Bool`: Default `false`.
-- `control_discrete_devices::Bool`: Whether to run discrete device control via λ-continuation.
-    Default `false`.
+- `device_control::DeviceControlMode`: Default `LockedControl()`.
 - `net_interchange_control::Bool`: Not supported on this formulation (area interchange control is polar-only);
     passing `true` throws `ArgumentError`. Default `false`.
 - `solution_parameters::SolutionParameters`: The solve parameters; see
@@ -946,7 +950,7 @@ function ACMixedPowerFlow{ACSolver}(;
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
-    control_discrete_devices::Union{Nothing, Bool} = nothing,
+    device_control::Union{Nothing, DeviceControlMode} = nothing,
     net_interchange_control::Union{Nothing, Bool} = nothing,
     interchange_tolerance::Union{Nothing, Float64} = nothing,
     tie_definition::Union{Nothing, TieDefinition} = nothing,
@@ -975,7 +979,7 @@ function ACMixedPowerFlow{ACSolver}(;
         check_reactive_power_limits,
         q_limit_violation,
         dc_warm_start,
-        control_discrete_devices,
+        device_control,
         net_interchange_control,
         interchange_tolerance,
         tie_definition,
@@ -989,7 +993,7 @@ function ACMixedPowerFlow{ACSolver}(;
         generator_slack_participation_factors,
         time_steps,
     )
-    _validate_discrete_control_settings(params.control_discrete_devices, ACSolver)
+    _validate_device_control(params.device_control, ACSolver)
     _validate_threading_settings(params)
     params = _resolve_solver_defaults(params, ACMixedPowerFlow, ACSolver, marquardt_scaling)
     return ACMixedPowerFlow{ACSolver}(

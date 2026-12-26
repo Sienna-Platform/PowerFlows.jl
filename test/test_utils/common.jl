@@ -1093,7 +1093,7 @@ end
 function _solve_shunt_single_ts_at_step(t::Int)
     return _solve_single_ts_at_step(
         _make_multiperiod_shunt_system_with_baseline(),
-        ACPowerFlow{NewtonRaphsonACPowerFlow}(; control_discrete_devices = true),
+        ACPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl()),
         t,
     )
 end
@@ -1101,7 +1101,7 @@ end
 """Build a 3-bus system (REF—PV—PQ) combining both control mechanisms: a PV-bus generator
 with TIGHT reactive limits (so heavier steps force a PV→PQ Q-limit switch) and a
 CONTINUOUS_VOLTAGE `SwitchedAdmittance` regulating the PQ bus. Exercises
-`control_discrete_devices = true` together with `check_reactive_power_limits = true` in a
+`device_control = PF.DiscreteControl()` together with `check_reactive_power_limits = true` in a
 multiperiod solve."""
 function _make_multiperiod_qlimit_shunt_system()
     sys = System(100.0)
@@ -1119,13 +1119,13 @@ function _make_multiperiod_qlimit_shunt_system()
 end
 
 """`_solve_single_ts_at_step` for `_make_multiperiod_qlimit_shunt_system` with BOTH
-`control_discrete_devices` and `check_reactive_power_limits` — the parity oracle for the
+`device_control` and `check_reactive_power_limits` — the parity oracle for the
 combined-mode multiperiod test."""
 function _solve_qlimit_shunt_single_ts_at_step(t::Int)
     return _solve_single_ts_at_step(
         _make_multiperiod_qlimit_shunt_system(),
         ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-            control_discrete_devices = true, check_reactive_power_limits = true),
+            device_control = PF.DiscreteControl(), check_reactive_power_limits = true),
         t,
     )
 end
@@ -1327,11 +1327,12 @@ function _add_facts_shunt!(
     bus_number::Int;
     voltage_setpoint::Float64 = 1.0,
     max_shunt_current::Float64 = 100.0,
+    name::String = "facts_$bus_number",
 )
     b = get_bus(sys, bus_number)
     PSY.set_voltage_setpoint!(b, voltage_setpoint)
     facts = FACTSControlDevice(;
-        name = "facts_$bus_number",
+        name = name,
         available = true,
         bus = b,
         control_mode = PSY.FACTSOperationModes.NML,
@@ -1375,6 +1376,20 @@ function _add_switched_shunt!(
     )
     add_component!(sys, sa)
     return sa
+end
+
+"""The PSS/E 14-bus case with voltage control on winding 2 of its three-winding transformer. The
+case file sets `COD = 1` on that winding but names no controlled bus, so the parser disables the
+control; here the winding regulates its star bus."""
+function _psse14_controlled_tap_system()
+    sys = deepcopy(
+        PSB.build_system(PSB.PSSEParsingTestSystems, "psse_14_tap_correction_test_system"),
+    )
+    transformer = only(PSY.get_components(PSY.ThreeWindingTransformer, sys))
+    circuit = PSY.get_circuits(transformer)[2]
+    PSY.set_regulated_bus!(circuit, PSY.get_star_bus(transformer))
+    PSY.set_control_objective!(circuit, PSY.TransformerControlObjective.VOLTAGE)
+    return sys
 end
 
 """Build a 4-bus system for the snap failure path. REF(1) feeds a Q-limited PV bus (2) that
@@ -2039,4 +2054,34 @@ function _without_lean(f)
     finally
         PF._USE_LEAN_LU[] = true
     end
+end
+
+"""Names of the control rows whose exact kernel residual is above `tol` or not finite at the final state."""
+function control_residual_violations(data, ts::Int; tol::Float64)
+    out = String[]
+    for r in PF._kkt_rows(data, ts)
+        res = PF.eval_control_row(PF.SemismoothBoxMCP(), r.u, r.y, r.y_lo,
+            r.y_hi, r.u_lo, r.u_hi, r.u0, r.κ, 0.0)[1]
+        if !(abs(res) <= tol)
+            push!(out, r.name)
+        end
+    end
+    return out
+end
+
+"""Names of the controlled devices whose solved setting is more than `tol` outside its limits at
+the final state."""
+function controls_outside_limits(data, ts::Int; tol::Float64 = 1e-6)
+    set = data.inner_control
+    Vm = view(data.bus_magnitude, :, ts)
+    out = String[]
+    for k in eachindex(set.rows)
+        d = PF._row_device(data.controlled_devices, set.offsets, k)
+        row = set.rows[k]
+        u_lo, u_hi, _, _ = PF._effective_rails(d, row, PF._terminal_vm(d, row, Vm))
+        if !(u_lo - tol <= set.u[k, ts] <= u_hi + tol)
+            push!(out, d.name)
+        end
+    end
+    return out
 end

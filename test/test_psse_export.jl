@@ -1005,7 +1005,7 @@ end
     sys = _make_solvable_tap_shunt_system()
     tx = first(PSY.get_components(PSY.TwoWindingTransformer, sys))
     tap_before = PSY.get_tap(PSY.get_circuit(tx))
-    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; control_discrete_devices = true)
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
     @test PowerFlows.solve_power_flow!(data)
     t = data.controlled_devices.voltage_taps[1]
@@ -1088,7 +1088,7 @@ end
             tol = 1e-6,
             maxIterations = 30,
             check_reactive_power_limits = true,
-            control_discrete_devices = true,
+            device_control = PF.DiscreteControl(),
         ),
     )
     data = PowerFlowData(pf, sys)
@@ -1117,7 +1117,7 @@ end
     recovered = read_solution_parameters(raw_after)
     @test !isnothing(recovered)
     @test recovered.maxIterations == 30
-    @test recovered.control_discrete_devices
+    @test recovered.device_control === PF.DiscreteControl()
     @test recovered.check_reactive_power_limits
     @test recovered.tol ≈ 1e-6
 
@@ -1130,7 +1130,7 @@ end
 @testset "A v33 export warns that solve parameters are dropped" begin
     sys = _make_solvable_tap_shunt_system()
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
-        solution_parameters = SolutionParameters(; control_discrete_devices = true),
+        solution_parameters = SolutionParameters(; device_control = PF.DiscreteControl()),
     )
     data = PowerFlowData(pf, sys)
     @test PowerFlows.solve_power_flow!(data)

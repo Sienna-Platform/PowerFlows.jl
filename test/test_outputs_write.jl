@@ -585,7 +585,7 @@ end
 
 @testset "write_outputs, an AC direct-branch row follows the solved tap" begin
     sys = _make_solvable_tap_shunt_system()
-    data = PowerFlowData(ACPolarPowerFlow(; control_discrete_devices = true), sys)
+    data = PowerFlowData(ACPolarPowerFlow(; device_control = PF.DiscreteControl()), sys)
     solve_power_flow!(data)
     @test all(PF.get_converged(data))
     results = PF.get_controlled_device_results(data)
@@ -630,7 +630,7 @@ end
     b1 = PSY.get_component(PSY.ACBus, sys, "bus_1")
     b2 = PSY.get_component(PSY.ACBus, sys, "bus_2")
     _add_simple_line!(sys, b1, b2, 1e-2, 1e-1, 0.0)
-    data = PowerFlowData(ACPolarPowerFlow(; control_discrete_devices = true), sys)
+    data = PowerFlowData(ACPolarPowerFlow(; device_control = PF.DiscreteControl()), sys)
     solve_power_flow!(data)
     @test all(PF.get_converged(data))
     nrd = PF.get_network_reduction_data(data)

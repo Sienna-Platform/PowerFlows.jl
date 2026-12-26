@@ -271,7 +271,8 @@ function _pv_without_source_system(; zero_impedance::Bool = true)
 end
 
 @testset "a PV bus without a source throws unless the zero-impedance merge reaches a source" begin
-    @test PF.PowerFlowData(ACPowerFlow(), _pv_without_source_system()) isa Any
+    data = PF.PowerFlowData(ACPowerFlow(), _pv_without_source_system())
+    @test data.bus_type[:, 1] == [PSY.ACBusTypes.REF, PSY.ACBusTypes.PV]
     @test_throws ArgumentError PF.PowerFlowData(
         ACPowerFlow(), _pv_without_source_system(; zero_impedance = false))
 end
@@ -373,7 +374,7 @@ end
 @testset "bus type of a generator-free PV bus follows its voltage regulator" begin
     DV = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE
     band_ok = (min = 1.0, max = 1.04)
-    pf_on = PF.ACPolarPowerFlow(; control_discrete_devices = true)
+    pf_on = PF.ACPolarPowerFlow(; device_control = PF.DiscreteControl())
 
     sys = _shunt_only_pv_system(; band = band_ok, mode = DV)
     data = @test_logs (:info,) match_mode = :any PF.PowerFlowData(pf_on, sys)
@@ -399,7 +400,7 @@ end
     )
     @test_throws ArgumentError PF.PowerFlowData(pf_on, sys_fixed)
     # device control off
-    @test_throws "no enabled voltage control device. Switched shunt(s) sa2 regulate only when control_discrete_devices = true" PF.PowerFlowData(
+    @test_throws "no enabled voltage control device. Switched shunt(s) sa2 regulate only when device_control is not LockedControl()" PF.PowerFlowData(
         PF.ACPolarPowerFlow(), sys,
     )
     # band excludes the bus setpoint 1.02
@@ -416,14 +417,84 @@ end
     @test !any(l -> occursin("Active generators found", l.message), logs)
 end
 
+function _c_sys14_with_facts(bus_number::Int = 13)
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    PSY.set_voltage_setpoint!(PSY.get_bus(sys, bus_number), 1.0)
+    facts = PSY.FACTSControlDevice(;
+        name = "facts_$(bus_number)",
+        available = true,
+        bus = PSY.get_bus(sys, bus_number),
+        control_mode = PSY.FACTSOperationModes.NML,
+        input_basis = u"CU",
+    )
+    PSY.add_component!(sys, facts)
+    return sys
+end
+
+_facts_q_diff(data, data0, ix) = (
+    data.bus_reactive_power_injections[ix, 1] - data0.bus_reactive_power_injections[ix, 1],
+    data.bus_reactive_power_withdrawals[ix, 1] -
+    data0.bus_reactive_power_withdrawals[ix, 1],
+)
+
+# The FACTSControlDevice has no reactive power field, so the System gives a locked FACTS no Q.
+@testset "locked FACTS adds no reactive power from the System" begin
+    sys0 = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    sys = _c_sys14_with_facts()
+    data0 = PowerFlowData(ACPowerFlow(), sys0)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    ix = PF.get_bus_lookup(data)[13]
+    @test all(_facts_q_diff(data, data0, ix) .≈ 0.0)
+
+    # DiscreteControl: the control set owns the FACTS.
+    data_dc = PowerFlowData(ACPowerFlow(; device_control = DiscreteControl()), sys)
+    @test all(_facts_q_diff(data_dc, data0, ix) .≈ 0.0)
+
+    # A FACTS in the device set given to the constructor is not counted again under LockedControl.
+    set = PF.get_controlled_devices(data_dc)
+    @test !isnothing(set)
+    data_set = PF.make_and_initialize_power_flow_data(
+        ACPowerFlow(),
+        sys,
+        PNM.Ybus(sys; make_arc_admittance_matrices = true),
+        nothing;
+        controlled_devices = set,
+    )
+    @test all(_facts_q_diff(data_set, data0, ix) .≈ 0.0)
+
+    # The update path adds a given locked Q as a negative withdrawal, never as generator Q.
+    PF.clear_injection_data!(data)
+    PF.add_reactive_power!(
+        data,
+        PSY.get_component(PSY.FACTSControlDevice, sys, "facts_13"),
+        [0.5],
+    )
+    @test data.bus_reactive_power_withdrawals[ix, 1] ≈ -0.5 atol = 1e-12
+    @test iszero(data.bus_reactive_power_injections[ix, 1])
+end
+
+@testset "locked FACTS that is out of service adds no withdrawal" begin
+    sys0 = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    sys = _c_sys14_with_facts()
+    facts = PSY.get_component(PSY.FACTSControlDevice, sys, "facts_13")
+    PSY.set_control_mode!(facts, PSY.FACTSOperationModes.OOS)
+    data0 = PowerFlowData(ACPowerFlow(), sys0)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    ix = PF.get_bus_lookup(data)[13]
+    @test all(_facts_q_diff(data, data0, ix) .≈ 0.0)
+    PF.clear_injection_data!(data)
+    PF.add_reactive_power!(data, facts, [0.5])
+    @test iszero(data.bus_reactive_power_withdrawals[ix, 1])
+end
+
 @testset "a shunt beside a source that does not regulate leaves the PV bus PQ" begin
     band = (min = 1.0, max = 1.04)
     mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE
-    for control_discrete_devices in (true, false)
+    for device_control in (PF.DiscreteControl(), PF.LockedControl())
         sys = _shunt_only_pv_system(; band = band, mode = mode)
         gen = _add_simple_thermal_standard!(sys, get_bus(sys, 2), 0.1, 0.0)
         _fix_reactive_power!(gen, 0.05)
-        pf = PF.ACPolarPowerFlow(; control_discrete_devices = control_discrete_devices)
+        pf = PF.ACPolarPowerFlow(; device_control = device_control)
         data =
             @test_logs (:warn, r"treats it as PQ: bus b2") match_mode = :any PF.PowerFlowData(
                 pf, sys)

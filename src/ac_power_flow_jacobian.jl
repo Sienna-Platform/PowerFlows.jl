@@ -515,6 +515,10 @@ function _create_jacobian_matrix_structure(
     _create_jacobian_matrix_structure_lcc(data, rows, columns, values, num_buses)
     _create_jacobian_matrix_structure_vsc(data, rows, columns, values, num_buses)
     _create_jacobian_matrix_structure_area(data, rows, columns, values)
+    control_rows, control_cols = _create_jacobian_matrix_structure_control(data)
+    append!(rows, J_INDEX_TYPE.(control_rows))
+    append!(columns, J_INDEX_TYPE.(control_cols))
+    append!(values, zeros(length(control_rows)))
     if isempty(rows)
         return _bus_block_pattern(data.neighbors, num_buses, 2 * num_buses)
     end
@@ -1069,6 +1073,9 @@ function _set_jacobian_tails!(
     _set_entries_for_lcc(data, J.Jv, num_buses, time_step)
     _set_entries_for_vsc(data, J.Jv, num_buses, time_step)
     _set_entries_for_area(data, J.Jv, time_step)
+    if _has_control_rows(data)
+        _set_entries_for_control(data, J, time_step)
+    end
     return
 end
 

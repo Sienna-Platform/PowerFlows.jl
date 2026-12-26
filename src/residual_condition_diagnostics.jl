@@ -113,7 +113,7 @@ function _describe_vsc_residual_entry(
 end
 
 """Describe a residual entry in the non-bus tail, `tail_ix` being 1-based within the tail.
-Bands are `[LCC][VSC][area]`, sized from the same terms as
+Bands are `[LCC][VSC][control][area]`, sized from the same terms as
 [`state_tail_length`](@ref); every index in `1:state_tail_length(...)` lands in exactly one."""
 function _describe_tail_residual_entry(data::ACPowerFlowData, tail_ix::Int)
     n_lcc_rows = 4 * size(data.lcc.p_set, 1)
@@ -122,7 +122,13 @@ function _describe_tail_residual_entry(data::ACPowerFlowData, tail_ix::Int)
     n_vsc_rows = vsc_tail_length(dcn)
     tail_ix <= n_lcc_rows + n_vsc_rows &&
         return _describe_vsc_residual_entry(data, dcn, tail_ix - n_lcc_rows)
-    return _describe_area_residual_entry(data, tail_ix - n_lcc_rows - n_vsc_rows)
+    n_control_rows = control_tail_length(data)
+    tail_ix <= n_lcc_rows + n_vsc_rows + n_control_rows &&
+        return "control row $(tail_ix - n_lcc_rows - n_vsc_rows)"
+    return _describe_area_residual_entry(
+        data,
+        tail_ix - n_lcc_rows - n_vsc_rows - n_control_rows,
+    )
 end
 
 """Describe a residual entry that falls in the area-interchange tail (1 row per
@@ -397,6 +403,17 @@ function setup_solver_diagnostics(
     return monitor, diag_state
 end
 
+# `true` when a factor of `A` with a new pivot order exists. KLU throws for a singular `A`.
+function _factors_with_new_pivots!(cache::PNM.LinearSolverCache, A)::Bool
+    try
+        _repivot!(cache, A)
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return false
+    end
+    return PNM.is_factored(cache)
+end
+
 """Run one iteration's diagnostics against the current `J`/residual. Does the
 *single* per-iteration refactor of `cache` on `J.Jv` (NR/TR pass `linSolveCache`, LM
 its own KLU `diag_cache`), then the bordered `sign(det J)` monitor (one back-solve
@@ -422,7 +439,9 @@ function run_solver_diagnostics!(
         numeric_refactor!(cache, J.Jv)
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
-        singular = true
+        # A control row that changes its branch can put a zero on a pivot of the last factor. `J` is
+        # singular only when a factor with new pivots fails too.
+        singular = !_factors_with_new_pivots!(cache, J.Jv)
     end
 
     if singular

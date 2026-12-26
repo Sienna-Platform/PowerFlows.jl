@@ -68,6 +68,24 @@ Pages = [
 ]
 ```
 
+## In-Newton Control Engine
+
+```@autodocs
+Modules = [PowerFlows]
+Public = false
+Private = true
+Pages = [
+    "inner_control/control_types.jl",
+    "inner_control/control_rows.jl",
+    "inner_control/kernels.jl",
+    "inner_control/polar_terms.jl",
+    "inner_control/control_table.jl",
+    "inner_control/epsilon_continuation.jl",
+    "inner_control/solution_checks.jl",
+    "inner_control/rect_mixed_terms.jl",
+]
+```
+
 # Linear Algebra Backends
 
 ## Robust Homotopy

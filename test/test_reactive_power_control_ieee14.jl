@@ -145,7 +145,7 @@ end
     _add_facts_shunt!(sys, 14; voltage_setpoint = 1.0)
     pf = ACPolarPowerFlow(;
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
     )
     data, converged = _ieee14_solve(sys, pf)
     @test converged
@@ -172,7 +172,7 @@ end
     _add_switched_shunt!(sys, 14; voltage_setpoint = 1.0)
     pf = ACPolarPowerFlow(;
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
     )
     data, converged = _ieee14_solve(sys, pf)
     @test converged
@@ -198,7 +198,7 @@ end
     _add_facts_shunt!(sys, 13; voltage_setpoint = 1.0)
     pf = ACPolarPowerFlow(;
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
     )
     data, converged = _ieee14_solve(sys, pf)
     @test converged
@@ -232,7 +232,7 @@ end
     _add_switched_shunt!(sys, 13; voltage_setpoint = 1.0)
     pf = ACPolarPowerFlow(;
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
     )
     data, converged = _ieee14_solve(sys, pf)
     @test converged
@@ -365,12 +365,13 @@ end
         (3, 0.6, -0.1, 0.5, "Q outside limits"),
         (4, 0.5, -0.1, 0.5, "held at a limit on the wrong side of its setpoint"),
     ]
-    @test_logs @test isempty(PF._on_limit_violation(PF.IgnoreViolation(), v))
-    @test_logs (:warn, r"bus 3") PF._on_limit_violation(PF.WarnViolation(), v)
-    @test isempty(PF._on_limit_violation(PF.WarnViolation(), PF.QLimitViolation[]))
-    @test PF._on_limit_violation(PF.StrictViolation(), v) === v
+    @test_logs @test isempty(PF._on_limit_violation(PF.IgnoreViolation(), v, 1))
+    @test_logs (:warn, r"time step 1: bus 3") PF._on_limit_violation(
+        PF.WarnViolation(), v, 1)
+    @test isempty(PF._on_limit_violation(PF.WarnViolation(), PF.QLimitViolation[], 1))
+    @test PF._on_limit_violation(PF.StrictViolation(), v, 1) === v
     for policy in (PF.IgnoreViolation(), PF.WarnViolation(), PF.StrictViolation())
-        @test_logs @test isempty(PF._on_limit_violation(policy, PF.QLimitViolation[]))
+        @test_logs @test isempty(PF._on_limit_violation(policy, PF.QLimitViolation[], 1))
     end
 end
 
@@ -466,6 +467,29 @@ end
     d_override = make(PF.WarnViolation())
     @test_throws Regex(first(names)) solve_power_flow!(
         d_override; q_limit_violation = PF.StrictViolation())
+end
+
+@testset "Q-limit return to PV needs a voltage strictly past the setpoint" begin
+    data =
+        PowerFlowData(ACPolarPowerFlow(), PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    ix = first(findall(==(ACBusTypes.PV), data.bus_type[:, 1]))
+    Q_min, Q_max = data.bus_reactive_power_bounds[ix, 1]
+    vset = 1.02
+    data.bus_type[ix, 1] = ACBusTypes.PQ
+    data.q_limit_flipped[ix, 1] = true
+    data.q_limit_vset[ix, 1] = vset
+
+    data.bus_reactive_power_injections[ix, 1] = Q_max
+    data.bus_magnitude[ix, 1] = vset
+    @test !PF._returns_to_pv(data, ix, 1)
+    data.bus_magnitude[ix, 1] = vset + 1e-5
+    @test PF._returns_to_pv(data, ix, 1)
+
+    data.bus_reactive_power_injections[ix, 1] = Q_min
+    data.bus_magnitude[ix, 1] = vset
+    @test !PF._returns_to_pv(data, ix, 1)
+    data.bus_magnitude[ix, 1] = vset - 1e-5
+    @test PF._returns_to_pv(data, ix, 1)
 end
 
 @testset "a new setpoint applies to a bus that a Q limit switched ($(nameof(F)))" for F in (

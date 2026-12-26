@@ -118,6 +118,10 @@ function _tie_definition_from_areain(areain::Int)
     return LinesOnly()
 end
 
+# One format flag pair (ACTAPS, SWSHNT) maps to one device-control mode.
+_tap_and_shunt_flag(::LockedControl) = 0
+_tap_and_shunt_flag(::DeviceControlMode) = 1
+
 # The fast-decoupled step-control fields; every other solver reports the format defaults.
 _solution_record_step_control(
     ::Type{<:FastDecoupledACPowerFlow},
@@ -145,6 +149,9 @@ call site rather than stored on the model. `base_power` is the system base in MV
 converts the per-unit convergence tolerance into the record's MW/MVAr mismatch.
 
 DC models carry no solve parameters, so they map to the format defaults.
+
+PSS/E has no continuous tap mode. `ContinuousControl` and `DiscreteControl` both map to
+`ACTAPS=1`, so the record cannot tell them apart. This is by design.
 """
 function solution_record_values(
     pf::AbstractACPowerFlow,
@@ -156,11 +163,7 @@ function solution_record_values(
 
     # A discrete-control solve moves both tap changers and switched shunts; PowerFlows has
     # one flag where the format has two.
-    if params.control_discrete_devices
-        tap_and_shunt = 1
-    else
-        tap_and_shunt = 0
-    end
+    tap_and_shunt = _tap_and_shunt_flag(params.device_control)
 
     area = if params.net_interchange_control
         _areain_code(params.tie_definition)
@@ -482,26 +485,29 @@ function solution_parameters(values::SolutionRecordValues, base_power::Float64)
         )
     end
 
-    control_discrete_devices = values.actaps != 0 || values.swshnt != 0
+    device_control = LockedControl()
+    if values.actaps != 0 || values.swshnt != 0
+        device_control = DiscreteControl()
+    end
     # Discrete control is a Newton/trust-region continuation; the model constructor
     # rejects it under fast-decoupled solving, so a case that requests both is read with
     # the control flag dropped rather than producing a `SolutionParameters` that fails to
     # build a model.
-    if fd && control_discrete_devices
+    if fd && _controls_devices(device_control)
         @warn(
             "The solution records request discrete-device control (ACTAPS/SWSHNT) under " *
             "fast-decoupled solving (FDNS); PowerFlows does not support discrete control " *
             "as a fast-decoupled continuation, so it is being dropped.",
             maxlog = 1,
         )
-        control_discrete_devices = false
+        device_control = LockedControl()
     end
 
     return SolutionParameters(;
         tol = tol,
         maxIterations = maxIterations,
         check_reactive_power_limits = values.varlim >= 0,
-        control_discrete_devices = control_discrete_devices,
+        device_control = device_control,
         net_interchange_control = values.areain != 0,
         tie_definition = _tie_definition_from_areain(values.areain),
         fd_step_control...,

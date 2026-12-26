@@ -271,3 +271,21 @@ const FOLD_N_BORDERINGS = 2
 # Stride of the deterministic bordering vectors: v[i] = sin(i * k * stride). Irrational
 # so the samples never fall into a short cycle, whatever the state size.
 const FOLD_BORDER_STRIDE = 0.7390851332151607
+
+# Right-hand sides per solve of the control gains. `klu_solve` splits a wider block into passes of
+# 4 columns, so 4 is its natural width. The width changes the speed only, not the gains.
+const KLU_RHS_PER_PASS = 4
+# More solves after a wrong sign of the control-row gain κ at the solution.
+const CONTROL_GAIN_SIGN_RETRIES = 2
+# Floor on `|∂y/∂u|` in the control-row gain κ.
+const CONTROL_KAPPA_FLOOR = 1e-3
+# The gain κ is computed again once at the first accepted step with a residual below this norm.
+const CONTROL_KAPPA_REFRESH_NORM = 1e-2
+# The rows do not release at a step whose residual grew more than this factor.
+const CONTROL_RELEASE_GROWTH = 1e3
+# Smoothing of the control rows at the start of an engine solve.
+const CONTROL_EPS0 = 1e-5
+# Two control rows on one bus conflict when their bands match within this tolerance.
+const CONTROL_GROUP_BAND_TOL = 1e-9
+# Plain `solve!` wins only for k <= ~3 rows; see `perf/selected_solve_microbench.md`.
+const SELECTED_SOLVE_MIN_ROWS = 4

@@ -216,6 +216,9 @@ function _null_setpoint_problem(
     return nothing
 end
 
+_enrolled_facts_names(::Nothing) = Set{String}()
+_enrolled_facts_names(set::ControlledDeviceSet) = Set{String}(d.name for d in set.facts)
+
 function _has_finite_headroom(::PSY.Source, range_k::Float64)
     return isfinite(range_k)
 end
@@ -432,6 +435,7 @@ function _get_withdrawals!(
     reverse_bus_search_map::Dict{Int, Int},
     removed_buses::Set{Int},
     sys::PSY.System,
+    controlled_devices::Union{Nothing, ControlledDeviceSet} = nothing,
 )
     # constant power withdrawals
     for l in PSY.get_available_components(PSY.StaticInjection, sys)
@@ -819,7 +823,7 @@ function _start_bus_types(
         argmax(x -> (x[1] in system_ref_buses, length(x[2]), -x[1]), subnetworks)[1]
     pv_buses = _pv_bus_sets(sys)
     regulated_PV, unmatched_regulators =
-        _find_voltage_regulators(sys, get_control_discrete_devices(pf))
+        _find_voltage_regulators(sys, _controls_devices(get_device_control(pf)))
     shunt_notes = _switched_shunt_notes(sys)
     demoted = Int[]
     per_bus_types = Dict{Int, PSY.ACBusTypes.Value}()

@@ -737,3 +737,38 @@ function set_scheduled_net_interchange!(
     )
     return
 end
+
+# A controlled branch on an enrolled tie moves with the actuator. The area residual and its
+# Jacobian read the base Y-bus, so they never see the moved branch.
+function _tie_has_branch(tie::AreaTie, d::ControlledBranch)
+    return (tie.from_bus_ix == d.from_ix && tie.to_bus_ix == d.to_ix) ||
+           (tie.from_bus_ix == d.to_ix && tie.to_bus_ix == d.from_ix)
+end
+
+function _controlled_branch_on_tie(ties::Vector{AreaTie}, devs)::Bool
+    for d in devs, tie in ties
+        _tie_has_branch(tie, d) && return true
+    end
+    return false
+end
+
+_reject_controlled_area_ties(::DeviceControlMode, ::ACPowerFlowData) = nothing
+
+function _reject_controlled_area_ties(mode::ContinuousControl, data::ACPowerFlowData)
+    cd = get_controlled_devices(data)
+    isnothing(cd) && return
+    ties = data.area_interchange.ties
+    if _controlled_branch_on_tie(ties, cd.voltage_taps) ||
+       _controlled_branch_on_tie(ties, cd.flow_taps) ||
+       _controlled_branch_on_tie(ties, cd.phase_shifters)
+        throw(
+            ArgumentError(
+                "net_interchange_control=true cannot combine with $(nameof(typeof(mode))): " *
+                "a controlled branch is an enrolled area tie, and the area residual does " *
+                "not include the controlled-branch change. Use DiscreteControl or LockedControl, or turn " *
+                "net_interchange_control off.",
+            ),
+        )
+    end
+    return
+end

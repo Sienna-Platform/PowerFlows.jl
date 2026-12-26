@@ -56,7 +56,7 @@ A device regulates the voltage of its bus when it is available, injects reactive
 A `Source`, a `Storage` and a `SynchronousCondenser` always regulate.
 A `RenewableNonDispatch` with a `reactive_power_setpoint` never does: the power flow takes its reactive power limits from that setpoint.
 A switched shunt or a FACTS device does not make its bus PV.
-With `control_discrete_devices = true`, a PV bus whose only voltage control is such a device is solved as PQ, and the device regulates its voltage.
+With `device_control = ContinuousControl()` or `DiscreteControl()`, a PV bus whose only voltage control is such a device is solved as PQ, and the device regulates its voltage.
 
 A PV or REF bus with available devices but none that regulates becomes PQ, whatever `correct_bustypes` says.
 No reactive power is unknown there.

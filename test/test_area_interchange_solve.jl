@@ -912,6 +912,25 @@ end
     @test area3_row.ni_solved < 0.5 * area3_row.pdes
 end
 
+@testset "area interchange relax retry restarts the Q-limit round count" begin
+    sys = _weak_tie_three_area_fixture()
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
+        net_interchange_control = true,
+        check_reactive_power_limits = true,
+    )
+    data = PowerFlowData(pf, sys)
+    @test_logs(
+        (:error, r"Area interchange:.*de-enrolling"),
+        (:error, r"converged only after relaxing"),
+        match_mode = :any,
+        min_level = Logging.Warn,
+        solve_power_flow!(data)
+    )
+    @test only(data.area_interchange.relaxed[1]).name == "Area3"
+    # The failed first attempt does not count: only the converged retry does.
+    @test PF.get_q_limit_round_count(data, 1) == 1
+end
+
 # SAME strong-tie topology as `_weak_tie_three_area_fixture` -- the schedule is achievable,
 # `maxIterations = 1` from a flat start is what fails.
 function _normal_two_area_fixture(; pdes2::Float64 = 0.05, pdes3::Float64 = 0.02)

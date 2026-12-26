@@ -186,8 +186,10 @@ function _refresh_or_rebuild_context(
 end
 
 # ∂Y/∂p of the from-side terms (t = p·cis(α)); Y_tt = yt is p-independent (see `_branch_terms`).
-function _branch_dY(d::ControlledBranch{TapRatio})
-    p, a = d.current, d.fixed
+_branch_dY(d::ControlledBranch) = _branch_dY(d, d.current)
+
+function _branch_dY(d::ControlledBranch{TapRatio}, p::Float64)
+    a = d.fixed
     dYff = -2.0 * d.yt / p^3
     dYft = d.yt * cis(a) / p^2
     dYtf = d.yt * cis(-a) / p^2
@@ -195,8 +197,8 @@ function _branch_dY(d::ControlledBranch{TapRatio})
 end
 
 # The phase-angle actuator moves α at a fixed ratio p, so |t| and Y_ff do not change.
-function _branch_dY(d::ControlledBranch{PhaseAngle})
-    p, a = d.fixed, d.current
+function _branch_dY(d::ControlledBranch{PhaseAngle}, a::Float64)
+    p = d.fixed
     dYff = 0.0 + 0.0im
     c = cis(a)
     dYft = -im * d.yt * c / p
@@ -206,7 +208,11 @@ end
 
 # Explicit part of ∂S_f/∂p: V_f·conj(∂I_f/∂p) at fixed voltages.
 function _explicit_dSf(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64)
-    dYff, dYft, _ = _branch_dY(d)
+    return _explicit_dSf(d, Vf, Vt, d.current)
+end
+
+function _explicit_dSf(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64, p::Float64)
+    dYff, dYft, _ = _branch_dY(d, p)
     return Vf * conj(dYff * Vf + dYft * Vt)
 end
 
@@ -253,7 +259,13 @@ function _dF_dp!(
 end
 
 # Polar: x[2b−1] is Vm directly, so dVm/dp = −sol[2b−1] (dx/dp = −J⁻¹·∂F/∂p).
-_dVm_from_sol(::ACPowerFlowResidual, sol::Vector{Float64}, cbus::Int, data, ts::Int) =
+_dVm_from_sol(
+    ::ACPowerFlowResidual,
+    sol::AbstractVector{Float64},
+    cbus::Int,
+    data,
+    ts::Int,
+) =
     -sol[2 * cbus - 1]
 
 function _linear_plant_sign(d, data, ts::Int, ctx::AbstractSensitivityContext)
@@ -514,7 +526,7 @@ end
 # residuals' own guard — never binds at a converged base.
 function _dVm_from_sol(
     r::_RectOrMixedResidual,
-    sol::Vector{Float64},
+    sol::AbstractVector{Float64},
     cbus::Int,
     data,
     ts::Int,
@@ -530,7 +542,6 @@ function _sensitivity_residual_jacobian(::ACRectangularPowerFlow, data, ts::Int)
     x = _sensitivity_x0(residual, data, ts)
     residual(data, x, ts)
     J = ACRectangularCIJacobian(data, residual, ts)
-    J(data, ts)
     return residual, J
 end
 
@@ -539,7 +550,6 @@ function _sensitivity_residual_jacobian(::ACMixedPowerFlow, data, ts::Int)
     x = _sensitivity_x0(residual, data, ts)
     residual(data, x, ts)
     J = ACMixedCPBJacobian(data, residual, ts)
-    J(data, ts)
     return residual, J
 end
 

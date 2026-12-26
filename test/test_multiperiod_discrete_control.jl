@@ -2,7 +2,7 @@
     sys = _make_multiperiod_shunt_system()
     time_steps = 3
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true, time_steps = time_steps)
+        device_control = PF.DiscreteControl(), time_steps = time_steps)
     data = PowerFlowData(pf, sys)
     _set_multiperiod_shunt_loads!(data, time_steps)
     @test solve_power_flow!(data)
@@ -22,7 +22,7 @@ end
     time_steps = 3
     sys = _make_multiperiod_shunt_system_with_baseline()
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true, time_steps = time_steps)
+        device_control = PF.DiscreteControl(), time_steps = time_steps)
     data = PowerFlowData(pf, sys)
     _set_multiperiod_shunt_loads!(data, time_steps)
     @test solve_power_flow!(data)
@@ -77,7 +77,7 @@ end
     sys = _make_multiperiod_facts_system()
     time_steps = 3
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true, time_steps = time_steps)
+        device_control = PF.DiscreteControl(), time_steps = time_steps)
     data = PowerFlowData(pf, sys)
     _set_multiperiod_facts_loads!(data, time_steps)
     @test solve_power_flow!(data)
@@ -94,7 +94,7 @@ end
 end
 
 @testset "FACTS state restarts after clear_injection_data!" begin
-    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(; control_discrete_devices = true)
+    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl())
     fresh = PowerFlowData(pf, _make_multiperiod_facts_system())
     @test solve_power_flow!(fresh)
     data = PowerFlowData(pf, _make_multiperiod_facts_system())
@@ -126,7 +126,7 @@ end
     solved_before = PSY.get_admittance_setting(shunt)
     time_steps = 3
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true, time_steps = time_steps)
+        device_control = PF.DiscreteControl(), time_steps = time_steps)
     data = PowerFlowData(pf, sys)
     _set_multiperiod_shunt_loads!(data, time_steps)
     @test solve_power_flow!(data)
@@ -143,7 +143,7 @@ end
     shunt = only(collect(PSY.get_components(PSY.SwitchedAdmittance, sys)))
     engaged_before = copy(PSY.get_number_engaged(shunt))
     solved_before = PSY.get_admittance_setting(shunt)
-    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(; control_discrete_devices = true)
+    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
     PowerFlows.write_device_settings!(sys, data)
@@ -193,7 +193,7 @@ end
     time_steps = 3
     sys = _make_multiperiod_tap_system()
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true, time_steps = time_steps)
+        device_control = PF.DiscreteControl(), time_steps = time_steps)
     data = PowerFlowData(pf, sys)
     _set_multiperiod_tap_loads!(data, time_steps)
     @test solve_power_flow!(data)
@@ -203,7 +203,7 @@ end
     for t in 1:time_steps
         sys_t = _make_multiperiod_tap_system()
         pf1 = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-            control_discrete_devices = true, time_steps = 1)
+            device_control = PF.DiscreteControl(), time_steps = 1)
         data1 = PowerFlowData(pf1, sys_t)
         _set_single_tap_load!(data1, t)
         @test solve_power_flow!(data1)
@@ -253,7 +253,7 @@ end
     time_steps = 3
     sys = _make_multiperiod_qlimit_shunt_system()
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
         check_reactive_power_limits = true,
         time_steps = time_steps,
     )
@@ -278,5 +278,68 @@ end
         ref_final = PowerFlows.get_controlled_device_results(ref).final
         multi_final = results[results.time_step .== t, :].final
         @test isapprox(multi_final, ref_final; atol = 1e-6)
+    end
+end
+
+function _continuous_qlimit_pf(::Type{F}, time_steps::Int) where {F}
+    return F{NewtonRaphsonACPowerFlow}(;
+        device_control = PF.ContinuousControl(),
+        check_reactive_power_limits = true,
+        time_steps = time_steps,
+    )
+end
+
+@testset "ContinuousControl multiperiod keeps per-step settings, counters and Q flips" begin
+    # The shunt saturates and the PV generator hits its Q bound only at the heavy step. The step
+    # order is permuted, so the flip must follow the load and not the column number.
+    formulations = (
+        PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
+    for F in formulations, scales in ((0.5, 3.0, 4.0), (4.0, 0.5, 3.0))
+        time_steps = length(scales)
+        sys = _make_multiperiod_qlimit_shunt_system()
+        data = PowerFlowData(_continuous_qlimit_pf(F, time_steps), sys)
+        _set_multiperiod_loads!(data, time_steps, t -> scales[t])
+        @test solve_power_flow!(data)
+        @test all(data.converged)
+        pv_ix = PF.get_bus_lookup(data)[2]
+        pq_ix = PF.get_bus_lookup(data)[3]
+        results = PowerFlows.get_controlled_device_results(data)
+        @test results.time_step == collect(1:time_steps)
+        for t in 1:time_steps
+            ref_pf = F{NewtonRaphsonACPowerFlow}(;
+                device_control = PF.ContinuousControl(),
+                check_reactive_power_limits = true)
+            ref = PowerFlowData(ref_pf, _make_multiperiod_qlimit_shunt_system())
+            ref.bus_reactive_power_withdrawals[:, 1] .*= scales[t]
+            @test solve_power_flow!(ref)
+            @test data.bus_type[:, t] == ref.bus_type[:, 1]
+            @test isapprox(data.bus_magnitude[:, t], ref.bus_magnitude[:, 1]; atol = 1e-6)
+            @test isapprox(data.bus_angles[:, t], ref.bus_angles[:, 1]; atol = 1e-6)
+            @test isapprox(data.bus_reactive_power_injections[:, t],
+                ref.bus_reactive_power_injections[:, 1]; atol = 1e-6)
+            @test isapprox(results.final[t],
+                PowerFlows.get_controlled_device_results(ref).final[1]; atol = 1e-6)
+            @test PF.get_q_limit_round_count(data, t) ==
+                  PF.get_q_limit_round_count(ref, 1)
+            @test data.solve_counters.inner_solves[t] ==
+                  ref.solve_counters.inner_solves[1]
+
+            # Absolute values: the heavy step (scale 4) flips PV to PQ at the Q bound and
+            # rails the shunt; the other steps stay PV with the bus-3 voltage at the band.
+            if scales[t] == 4.0
+                @test data.bus_type[pv_ix, t] == PSY.ACBusTypes.PQ
+                @test PF.get_q_limit_round_count(data, t) == 2
+                @test isapprox(data.bus_reactive_power_injections[pv_ix, t], 0.02;
+                    atol = 1e-6)
+                @test isapprox(results.final[t], 1.2; atol = 1e-6)
+            else
+                @test data.bus_type[pv_ix, t] == PSY.ACBusTypes.PV
+                @test PF.get_q_limit_round_count(data, t) == 1
+                @test isapprox(data.bus_magnitude[pq_ix, t], 0.9995; atol = 1e-5)
+                @test isapprox(data.bus_magnitude[pv_ix, t], 1.0; atol = 1e-6)
+            end
+        end
+        @test isapprox(
+            sort(results.final[collect(scales) .< 4.0]), [0.167205, 0.917956]; atol = 1e-4)
     end
 end

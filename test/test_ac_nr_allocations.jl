@@ -241,3 +241,34 @@ end
     PF.solve_power_flow!(data)   # 2nd: cache + scratch reused
     @test (@allocated PF.solve_power_flow!(data)) < 50_000
 end
+
+@testset "AC NR allocation regression, inner control engine on" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_facts_shunt!(sys, 3)
+    _add_switched_shunt!(sys, 9)
+    pf = PF.ACPolarPowerFlow(; device_control = PF.ContinuousControl())
+    pf_data = PF.PowerFlowData(pf, sys)
+    PF.get_inner_control(pf_data).ε[1] = 1e-4
+    residual = PF.ACPowerFlowResidual(pf_data, 1)
+    J = PF.ACPowerFlowJacobian(pf_data, residual, 1)
+    x0 = PF.calculate_x0(pf_data, 1)
+    residual(pf_data, x0, 1)    # warm
+    J(pf_data, 1)               # warm
+    PF._update_residual_and_jacobian!(residual, J, x0, pf_data, 1)  # warm
+    @test (@allocated residual(pf_data, x0, 1)) < 200
+    @test (@allocated PF._update_residual_and_jacobian!(residual, J, x0, pf_data, 1)) < 200
+end
+
+@testset "AC NR allocation regression, inner control engine on, rectangular" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_facts_shunt!(sys, 3)
+    _add_switched_shunt!(sys, 9)
+    pf = PF.ACRectangularPowerFlow(; device_control = PF.ContinuousControl())
+    pf_data = PF.PowerFlowData(pf, sys)
+    PF.get_inner_control(pf_data).ε[1] = 1e-4
+    residual = PF.ACRectangularCIResidual(pf_data, 1)
+    x0 = Vector{Float64}(undef, length(residual.Rv))
+    PF.rect_initial_state!(x0, pf_data, residual.bus_state_offset, 1)
+    residual(pf_data, x0, 1)    # warm
+    @test (@allocated residual(pf_data, x0, 1)) < 200
+end

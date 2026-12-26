@@ -19,6 +19,7 @@ Private = false
 Pages = [
     "power_flow_types.jl",
     "solution_parameters.jl",
+    "inner_control/control_types.jl",
 ]
 ```
 

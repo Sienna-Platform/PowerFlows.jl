@@ -123,7 +123,7 @@ function run_size(K::Int; reps::Int = 3, seed::Int = 1)
         with_logger(NullLogger()) do
             sys = build_controlled_system(K)
             _perturb_loads!(sys, rng)
-            pf = PF.ACPowerFlow(; control_discrete_devices = true)
+            pf = PF.ACPowerFlow(; device_control = PF.DiscreteControl())
             data = PF.PowerFlowData(pf, sys)
             PF.solve_power_flow!(data)
             push!(conv, all(data.converged))

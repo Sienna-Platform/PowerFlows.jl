@@ -526,7 +526,7 @@ function _enroll_facts!(
         cix = _resolve_bus_ix(bus_lookup, reverse_bus_search_map, reg)
         if isnothing(cix)
             @warn "ControlledFACTS \"$name\": regulated bus $reg is not in the \
-                (reduced) network; device not enrolled."
+                (reduced) network; device not enrolled; it is held at its constant Q."
             continue
         end
         # `rating` (SHMX) is MVA at unity voltage ⇒ the SVC susceptance-at-unity bound or
@@ -536,7 +536,13 @@ function _enroll_facts!(
         svc = PSY.get_shunt_control_type(fd) == PSY.FACTSShuntControlType.SVC
         if rating <= 0.0
             @warn "ControlledFACTS \"$name\": max_shunt_current must be positive \
-                (series-only FACTS records parse with 0.0); device not enrolled."
+                (series-only FACTS records parse with 0.0); device not enrolled, \
+                held at its constant Q."
+            continue
+        end
+        if q_cap <= 0.0
+            @warn "ControlledFACTS \"$name\": max_reactive_power must be positive; \
+                device not enrolled; it is held at its constant Q."
             continue
         end
         vset = _regulated_voltage_target(fd, reg_bus)
