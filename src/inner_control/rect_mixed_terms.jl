@@ -38,96 +38,22 @@ function _accumulate_dS!(F, off::Int, bt::PSY.ACBusTypes.Value, dS::ComplexF64)
     return
 end
 
-function _add_group_injections_rect!(F, R, bus_types, Vm, set, x, ts, devs, off)
-    for (i, d) in enumerate(devs)
-        k = off + i
-        t = set.rows[k].terminal_ix
-        Δu = _row_actuator(set, k, x, ts) - set.u0[k, ts]
-        F[_state_offset(R, t) + 1] -=
-            _q_row_weight(bus_types[t]) * Δu * _injection_scale(d, Vm[t])
-    end
-    return
-end
+_bus_state(R::ACRectangularCIResidual) = RectBusState(R.e_state, R.f_state)
 
-"""Add the change `u − u0` of each shunt and FACTS actuator to the reactive row of its terminal
-bus, as `ΔS = V·conj(ΔI)` with `ΔI = j(u − u0)·V` (SVC, shunt) or `j(u − u0)·V/|V|` (STATCOM)."""
-function _add_control_injections_rect!(F, R::ACRectangularCIResidual, data, x, ts::Int)
-    set = data.inner_control
-    cd = data.controlled_devices
-    Vm = RectMagnitudes(R.e_state, R.f_state)
-    bus_types = view(data.bus_type, :, ts)
-    _refresh_member_rails!(set, cd, Vm, ts)
-    _add_group_injections_rect!(
-        F,
-        R,
-        bus_types,
-        Vm,
-        set,
-        x,
-        ts,
-        cd.shunts,
-        set.offsets.shunts,
-    )
-    _add_group_injections_rect!(
-        F,
-        R,
-        bus_types,
-        Vm,
-        set,
-        x,
-        ts,
-        cd.facts,
-        set.offsets.facts,
-    )
-    return
-end
-
-function _add_branch_group_injections_rect!(F, R, bus_types, set, x, ts, devs, off)
-    for (i, d) in enumerate(devs)
-        p = x[set.tail_offset + set.tail_slot[off + i]]
-        f, t = d.from_ix, d.to_ix
-        Vf = _bus_voltage(R, f)
-        Vt = _bus_voltage(R, t)
-        dYff, dYft, dYtf = _branch_delta_terms(d, p)
-        dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
-        _accumulate_dS!(
-            F, _state_offset(R, f), bus_types[f], ComplexF64(Vf * conj(dIf)),
-        )
-        _accumulate_dS!(
-            F, _state_offset(R, t), bus_types[t], ComplexF64(Vt * conj(dIt)),
-        )
-    end
-    return
-end
-
-"""Add the change of each controlled branch from the base Y-bus to the power rows of its from and
-to buses: `ΔI_f = ΔY_ff·V_f + ΔY_ft·V_t`, `ΔI_t = ΔY_tf·V_f`. The Y-bus is never written during a
-solve."""
-function _add_branch_control_injections_rect!(
-    F, R::ACRectangularCIResidual, data, x, ts::Int,
+function _add_power!(
+    F, R::ACRectangularCIResidual, data, b::Int, ts::Int, dS::ComplexF64,
 )
-    set = data.inner_control
-    cd = data.controlled_devices
-    offs = set.offsets
-    bus_types = view(data.bus_type, :, ts)
-    _add_branch_group_injections_rect!(F, R, bus_types, set, x, ts, cd.voltage_taps, 0)
-    _add_branch_group_injections_rect!(
-        F, R, bus_types, set, x, ts, cd.flow_taps, offs.flow_taps,
-    )
-    _add_branch_group_injections_rect!(
-        F, R, bus_types, set, x, ts, cd.phase_shifters, offs.phase_shifters,
-    )
+    _accumulate_dS!(F, _state_offset(R, b), data.bus_type[b, ts], dS)
     return
 end
 
 """Add the injections and the control rows to the rectangular residual. The regulated `y` of a
 device row is `|V|` at `regulated_ix`."""
 function _add_control_terms_rect!(F, R::ACRectangularCIResidual, data, x, ts::Int)
-    _add_control_injections_rect!(F, R, data, x, ts)
-    _add_branch_control_injections_rect!(F, R, data, x, ts)
+    _add_control_injections!(F, R, data, x, ts)
+    _add_branch_control_injections!(F, R, data, x, ts)
     set = data.inner_control
-    bs = RectBusState(R.e_state, R.f_state)
-    _add_all_group_rows!(F, bs, set, x, ts, data.controlled_devices)
+    _add_all_group_rows!(F, _bus_state(R), set, x, ts, data.controlled_devices)
     return
 end
 
@@ -364,7 +290,7 @@ function _set_device_group_rect!(Jvnz, nz, n::Int, set, bus_types, e, f, ts, dev
 end
 
 function _set_branch_row_rect!(
-    ::BusVoltage, Jvnz, nz, n::Int, set, bus_types, k::Int, ts, d, e, f, p, partials,
+    ::BusVoltage, Jvnz, nz, n::Int, set, bus_types, k::Int, ts, d, e, f, partials,
 )::Int
     reg = set.rows[k].regulated_ix
     n = _bump!(Jvnz, nz, n, set.dr[1, k, ts])
@@ -373,7 +299,7 @@ end
 
 function _set_branch_row_rect!(
     q::Union{ReactivePowerFlow, ActivePowerFlow}, Jvnz, nz, n::Int, set, bus_types, k::Int,
-    ts, d, e, f, p, partials,
+    ts, d, e, f, partials,
 )::Int
     de_f, df_f, de_t, df_t, dSf_du = partials
     dr_dy = set.dr[2, k, ts]
@@ -425,7 +351,7 @@ function _set_branch_control_rect!(
     Yff, Yft, If = _from_side_terms(d, Vf, Vt, p)
     de_f, df_f, de_t, df_t = _flow_partials_rect(Vf, Yff, Yft, If)
     return _set_branch_row_rect!(
-        regulated_quantity(d), Jvnz, nz, n, set, bus_types, k, ts, d, e, f, p,
+        regulated_quantity(d), Jvnz, nz, n, set, bus_types, k, ts, d, e, f,
         (de_f, df_f, de_t, df_t, dSf_du),
     )
 end
@@ -873,7 +799,7 @@ function _set_branch_control_mixed!(
     de_f, df_f, de_t, df_t = _flow_partials_rect(Vf, Yff, Yft, If)
     dSf_du = ComplexF64(Vf * conj(dIf_du))
     return _set_branch_row_rect!(
-        regulated_quantity(d), Jvnz, nz, n, set, bus_types, k, ts, d, e, f, p,
+        regulated_quantity(d), Jvnz, nz, n, set, bus_types, k, ts, d, e, f,
         (de_f, df_f, de_t, df_t, dSf_du),
     )
 end

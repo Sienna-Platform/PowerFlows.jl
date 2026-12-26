@@ -1215,15 +1215,12 @@ function _ac_power_flow(
     time_step::Int64;
     kwargs...,
 )
-    if _engine_active(pf) || isempty(cd)
-        _clear_pins!(data, time_step)
-        converged = _solve_with_q_limits!(pf, data, time_step; kwargs...)
-        converged = _discrete_stage!(
-            get_device_control(pf), converged, pf, data, time_step; kwargs...)
-        _engine_active(pf) && _classify_facts_saturation!(cd, data, converged, time_step)
-        return converged
-    end
-    return _solve_with_q_limits!(pf, data, time_step; kwargs...)
+    _clear_pins!(data, time_step)
+    converged = _solve_with_q_limits!(pf, data, time_step; kwargs...)
+    converged = _discrete_stage!(
+        get_device_control(pf), converged, pf, data, time_step; kwargs...)
+    _engine_active(pf) && _classify_facts_saturation!(cd, data, converged, time_step)
+    return converged
 end
 
 """

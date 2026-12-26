@@ -752,6 +752,7 @@ function PowerFlowData(
     calculate_voltage_stability_factors = get_calculate_voltage_stability_factors(pf)
 
     lcc_parameters = LCCParameters(n_time_steps, n_lccs)
+    q_limit_flipped = _make_q_limit_flipped(pf, n_buses, n_time_steps)
     return PowerFlowData(
         pf,
         zeros(n_buses, n_time_steps), # bus_active_power_injections
@@ -795,8 +796,8 @@ function PowerFlowData(
         fill(ExitStatus.NOT_SOLVED, n_time_steps), # exit_status
         zeros(Int, n_time_steps), # iterations
         SolveCounters(n_time_steps), # solve_counters
-        _make_q_limit_flipped(pf, n_buses, n_time_steps), # q_limit_flipped
-        zeros(size(_make_q_limit_flipped(pf, n_buses, n_time_steps))), # q_limit_start
+        q_limit_flipped,
+        zeros(size(q_limit_flipped)), # q_limit_start
         zeros(Int, n_time_steps), # q_limit_rounds
         calculate_loss_factors ? zeros(n_buses, n_time_steps) : nothing, # loss_factors
         calculate_voltage_stability_factors ? zeros(n_buses, n_time_steps) : nothing, # voltage_stability_factors

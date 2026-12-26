@@ -354,7 +354,7 @@ end
             PF._pin_row!(set, k, cur, 1)
             y = PF._row_y(data, set, k, cur, 1)
             set.rows[k] = PF.ControlRow(
-                r.device_index, r.terminal_ix, r.regulated_ix,
+                r.terminal_ix, r.regulated_ix,
                 y + min(lo_frac * s, hi_frac * s), y + max(lo_frac * s, hi_frac * s),
                 r.u_lo, r.u_hi,
             )
@@ -666,7 +666,7 @@ end
         PF._pin_row!(set, k, set.u[k, 1], 1)
         y = PF._row_y(data, set, k, set.u_fix[k, 1], 1)
         set.rows[k] = PF.ControlRow(
-            r.device_index, r.terminal_ix, r.regulated_ix, y + 1.0, y + 2.0, r.u_lo,
+            r.terminal_ix, r.regulated_ix, y + 1.0, y + 2.0, r.u_lo,
             r.u_hi,
         )
         @test_logs (:warn, Regex(name)) PF._warn_unreached_bands(data, members, 1)
@@ -873,7 +873,7 @@ end
         r = set.rows[k]
         y = PF._row_y(data, set, k, set.u_fix[k, 1], 1)
         set.rows[k] = PF.ControlRow(
-            r.device_index, r.terminal_ix, r.regulated_ix, y + 1.0, y + 2.0, r.u_lo,
+            r.terminal_ix, r.regulated_ix, y + 1.0, y + 2.0, r.u_lo,
             r.u_hi,
         )
         level0 = set.u_fix[k, 1]

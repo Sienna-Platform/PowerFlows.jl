@@ -372,16 +372,9 @@ _measure(q::Union{ReactivePowerFlow, ActivePowerFlow}, d, data, ts::Int, u::Floa
 _flow_component(::ReactivePowerFlow, S::ComplexF64) = imag(S)
 _flow_component(::ActivePowerFlow, S::ComplexF64) = real(S)
 
-control_setpoint(d::AbstractShuntControl) = d.vset
-control_setpoint(d::ControlledBranch) = d.setpoint
-
 """The quantity that a device regulates, as a dispatch tag."""
 regulated_quantity(::ControlledBranch{A, Q}) where {A, Q} = Q()
 regulated_quantity(::AbstractShuntControl) = BusVoltage()
-
-# Devices that regulate a bus voltage split the correction when they share the bus.
-_shares_bus(::BusVoltage) = true
-_shares_bus(::Union{ReactivePowerFlow, ActivePowerFlow}) = false
 
 """`S_f = V_f·conj(I_f)` terms: the effective `Y_ff` (with the from-side shunt), `Y_ft` and `I_f`."""
 function _from_side_terms(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64, p::Float64)
@@ -401,18 +394,6 @@ function _from_side_flow(d::ControlledBranch, data, ts::Int, u::Float64)
     _, _, If = _from_side_terms(d, Vf, Vt, u)
     return Vf * conj(If)
 end
-
-# Seam: future implicit embedding dispatches here. Never called by the outer loop.
-stamp_control!(d::AbstractControlledDevice, args...) =
-    error("implicit embedding not implemented for $(typeof(d))")
-
-# PSS/E deadband semantics: the device is held while the regulated quantity is anywhere INSIDE
-# its band — [VSWLO, VSWHI] for a switched shunt, [VMI, VMA] (the circuit's controlled
-# voltage or flow limits) for a transformer circuit; only excursions outside trigger a move.
-# Families with a point setpoint and no parsed band always regulate.
-_in_deadband(::AbstractControlledDevice, ::Float64) = false
-_in_deadband(d::ControlledSwitchedShunt, y::Float64) = d.vset_lo <= y <= d.vset_hi
-_in_deadband(d::ControlledBranch, y::Float64) = d.band_lo <= y <= d.band_hi
 
 function _nz_index(A::SparseArrays.SparseMatrixCSC, row::Int, col::Int)
     @inbounds for k in SparseArrays.nzrange(A, col)
@@ -530,11 +511,6 @@ function apply_parameter!(d::AbstractShuntControl, data, b::Float64, ts::Int)
         d.current - b
     d.current = b
     return
-end
-
-@inline function _sigmoid(lo::Float64, hi::Float64, S::Float64,
-    x::Float64, xset::Float64)
-    return (hi - lo) / (1.0 + exp(S * (x - xset))) + lo
 end
 
 function snap_to_discrete(d::ControlledBranch, p::Float64)
@@ -721,16 +697,11 @@ function _facts_b_limit(d::ControlledFACTS, vmag::Float64)
     end
 end
 
-# Continuous devices: no discrete grid, just clamp into the refreshed voltage-dependent band.
-snap_to_discrete(d::ControlledFACTS, b::Float64) = clamp(b, -d.b_lim, d.b_lim)
-
 # Delivered reactive power Q = b·|V|² in MVA, evaluated at the device's own (sending) bus
 # voltage `vmag` — the susceptance sits there, not at the regulated bus (which may be remote).
 # The 3-arg form takes an explicit susceptance so results-reporting can read a stored
 # (possibly non-live, past-time-step) value without touching `d.current`.
 delivered_q_mvar(b::Float64, vmag::Float64, base_mva::Float64) = b * vmag^2 * base_mva
-delivered_q_mvar(d::ControlledFACTS, vmag::Float64) =
-    delivered_q_mvar(d.current, vmag, d.base_mva)
 
 # Post-solve classification of one FACTS endpoint against its final (voltage-dependent) bound
 # and setpoint. `saturated` = pinned at the |b| bound while off setpoint — the device cannot
@@ -876,3 +847,16 @@ function _sync_arc_admittances!(data, set::ControlledDeviceSet)
     _write_entries!(pnm.arc_admittance_to_from, set.tf_entries, set)
     return
 end
+
+# Scale-aware settle tolerance: 1e-5 absolute is 5e-5 relative for a 0.2-wide tap band
+# but only 1e-6 relative for a 10 p.u. shunt; a relative floor lets wide-range devices
+# settle in comparable pass counts. Sub-grid precision is wasted anyway — final values
+# snap to discrete grids.
+@inline function _param_tol(d::AbstractControlledDevice)
+    lo, hi = parameter_limits(d)
+    return max(CONTROL_PARAM_TOL, CONTROL_PARAM_RTOL * (hi - lo))
+end
+
+_is_continuous(::ControlledBranch) = false
+_is_continuous(d::ControlledSwitchedShunt) = d.continuous
+_is_continuous(::ControlledFACTS) = true

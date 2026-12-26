@@ -226,40 +226,36 @@ function _row_actuator(set::InnerControlSet, k::Int, x, ts::Int)::Float64
     return first(_group_member_actuator(set.groups[g], k, ξ, set, ts))
 end
 
-# Not `_row_fixed`: a member pin does not fix the coordinator, `group_pinned` does.
-function _group_fixed(set::InnerControlSet, g::ControlGroup, ts::Int)::Bool
-    if set.release_pending[ts]
-        return true
-    end
-    for m in g.members
-        if !_is_held(set, m, ts)
-            return false
-        end
-    end
-    return true
+_bus_state(R::ACPowerFlowResidual) = R.bus_state
+
+# Add `dS` to the power rows of bus `b`.
+function _add_power!(
+    F, ::ACPowerFlowResidual, data, b::Int, ts::Int, dS::ComplexF64,
+)
+    F[2 * b - 1] += real(dS)
+    F[2 * b] += imag(dS)
+    return
 end
 
-function _add_group_injections!(F, Vm, set, x, ts, devs, off)
+function _add_group_injections!(F, R, data, Vm, set, x, ts, devs, off)
     for (i, d) in enumerate(devs)
         k = off + i
         t = set.rows[k].terminal_ix
         Δu = _row_actuator(set, k, x, ts) - set.u0[k, ts]
-        F[2 * t] -= Δu * _injection_scale(d, Vm[t])
+        _add_power!(F, R, data, t, ts, complex(0.0, -Δu * _injection_scale(d, Vm[t])))
     end
     return
 end
 
-"""Add the change `u − u0` of each actuator to the reactive balance of its terminal bus."""
-function _add_control_injections!(F, R::ACPowerFlowResidual, data, x, ts::Int)
+"""Add the change `u − u0` of each shunt and FACTS actuator to the reactive balance of its terminal
+bus, as `ΔS = V·conj(ΔI)` with `ΔI = j(u − u0)·V` (SVC, shunt) or `j(u − u0)·V/|V|` (STATCOM)."""
+function _add_control_injections!(F, R, data, x, ts::Int)
     set = data.inner_control
-    if isempty(set.rows)
-        return
-    end
     cd = data.controlled_devices
-    Vm = R.bus_state.Vm
+    Vm = _bus_state(R).Vm
     _refresh_member_rails!(set, cd, Vm, ts)
-    _add_group_injections!(F, Vm, set, x, ts, cd.shunts, set.offsets.shunts)
-    _add_group_injections!(F, Vm, set, x, ts, cd.facts, set.offsets.facts)
+    _add_group_injections!(F, R, data, Vm, set, x, ts, cd.shunts, set.offsets.shunts)
+    _add_group_injections!(F, R, data, Vm, set, x, ts, cd.facts, set.offsets.facts)
     return
 end
 
@@ -276,7 +272,7 @@ function _branch_currents(dYff, dYft, dYtf, Vf::ComplexF64, Vt::ComplexF64)
     return ComplexF64(dYff * Vf + dYft * Vt), ComplexF64(dYtf * Vf)
 end
 
-function _add_branch_group_injections!(F, bs::PolarBusState, set, x, ts, devs, off)
+function _add_branch_group_injections!(F, R, data, bs, set, x, ts, devs, off)
     for (i, d) in enumerate(devs)
         p = x[set.tail_offset + set.tail_slot[off + i]]
         f, t = d.from_ix, d.to_ix
@@ -284,30 +280,25 @@ function _add_branch_group_injections!(F, bs::PolarBusState, set, x, ts, devs, o
         Vt = _bus_voltage(bs, t)
         dYff, dYft, dYtf = _branch_delta_terms(d, p)
         dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
-        dSf = Vf * conj(dIf)
-        dSt = Vt * conj(dIt)
-        F[2 * f - 1] += real(dSf)
-        F[2 * f] += imag(dSf)
-        F[2 * t - 1] += real(dSt)
-        F[2 * t] += imag(dSt)
+        _add_power!(F, R, data, f, ts, ComplexF64(Vf * conj(dIf)))
+        _add_power!(F, R, data, t, ts, ComplexF64(Vt * conj(dIt)))
     end
     return
 end
 
 """Add the change of each controlled branch from the base Y-bus to the power balance of its
-from and to buses. The base Y-bus holds each branch at `d.initial`, and the Y-bus is never
-written during a solve."""
-function _add_branch_control_injections!(F, R::ACPowerFlowResidual, data, x, ts::Int)
+from and to buses: `ΔI_f = ΔY_ff·V_f + ΔY_ft·V_t`, `ΔI_t = ΔY_tf·V_f`. The base Y-bus holds each
+branch at `d.initial`, and the Y-bus is never written during a solve."""
+function _add_branch_control_injections!(F, R, data, x, ts::Int)
     set = data.inner_control
-    if isempty(set.rows)
-        return
-    end
     cd = data.controlled_devices
     offs = set.offsets
-    bs = R.bus_state
-    _add_branch_group_injections!(F, bs, set, x, ts, cd.voltage_taps, 0)
-    _add_branch_group_injections!(F, bs, set, x, ts, cd.flow_taps, offs.flow_taps)
-    _add_branch_group_injections!(F, bs, set, x, ts, cd.phase_shifters, offs.phase_shifters)
+    bs = _bus_state(R)
+    _add_branch_group_injections!(F, R, data, bs, set, x, ts, cd.voltage_taps, 0)
+    _add_branch_group_injections!(F, R, data, bs, set, x, ts, cd.flow_taps, offs.flow_taps)
+    _add_branch_group_injections!(
+        F, R, data, bs, set, x, ts, cd.phase_shifters, offs.phase_shifters,
+    )
     return
 end
 
@@ -328,7 +319,8 @@ function _add_member_row!(F, bs, set, x, ts, ε, d, k::Int, g::Int)
         return
     end
     y_lo, y_hi = _row_band(set, k, ts)
-    if set.group_pinned[g, ts] || _group_fixed(set, grp, ts)
+    # Not `_row_fixed`: a member pin does not fix the coordinator, `group_pinned` does.
+    if set.group_pinned[g, ts] || set.release_pending[ts] || _group_all_held(set, g, ts)
         F[slot] = ξ - set.ξ_fix[g, ts]
         set.dr[1, k, ts] = 1.0
         set.dr[2, k, ts] = 0.0
@@ -389,9 +381,6 @@ end
 The injections of the same evaluation refresh `member_rails` before the rows read them."""
 function _add_control_rows!(F, R::ACPowerFlowResidual, data, x, ts::Int)
     set = data.inner_control
-    if isempty(set.rows)
-        return
-    end
     _add_all_group_rows!(F, R.bus_state, set, x, ts, data.controlled_devices)
     return
 end
@@ -622,9 +611,6 @@ end
 `(terminal Q row, Vm)` entry, so this adds to it."""
 function _set_entries_for_control(data, J::ACPowerFlowJacobian, ts::Int)
     set = data.inner_control
-    if isempty(set.rows)
-        return
-    end
     cd = data.controlled_devices
     Vm = J.bus_state.Vm
     offs = set.offsets
@@ -664,9 +650,6 @@ function _hold_device_row(data, row::ControlRow, ts::Int)::Bool
     return regulated || terminal
 end
 
-# Slots of the state that `_row_dydu` reads.
-_bus_state_slots(::ACPowerFlowResidual, b::Int) = (2 * b - 1, 2 * b)
-
 """The device of row `row`, by the group ranges of `offs`."""
 function _row_device(cd::ControlledDeviceSet, offs::GroupOffsets, row::Int)
     return _with_row_device(identity, cd, offs, row)
@@ -692,31 +675,24 @@ function _with_row_device(
     return f(cd.facts[row - offs.facts])
 end
 
-function _row_state_slots(
-    residual::ACPowerFlowResidual,
-    data,
-    set::InnerControlSet,
-    row::Int,
-)
+# Slots of the polar state that `_row_dydu` reads.
+function _row_state_slots(data, set::InnerControlSet, row::Int)
     return _with_row_device(data.controlled_devices, set.offsets, row) do d
-        return _row_state_slots(regulated_quantity(d), d, residual, set, row)
+        return _row_state_slots(regulated_quantity(d), d, set, row)
     end
 end
 
-function _row_state_slots(
-    ::BusVoltage, d, residual::ACPowerFlowResidual, set::InnerControlSet, row::Int,
-)
-    return collect(Int, _bus_state_slots(residual, set.rows[row].regulated_ix))
+function _row_state_slots(::BusVoltage, d, set::InnerControlSet, row::Int)
+    b = set.rows[row].regulated_ix
+    return [2 * b - 1, 2 * b]
 end
 
 function _row_state_slots(
-    ::Union{ReactivePowerFlow, ActivePowerFlow}, d::ControlledBranch,
-    residual::ACPowerFlowResidual, ::InnerControlSet, ::Int,
+    ::Union{ReactivePowerFlow, ActivePowerFlow}, d::ControlledBranch, ::InnerControlSet,
+    ::Int,
 )
-    return vcat(
-        collect(Int, _bus_state_slots(residual, d.from_ix)),
-        collect(Int, _bus_state_slots(residual, d.to_ix)),
-    )
+    f, t = d.from_ix, d.to_ix
+    return [2 * f - 1, 2 * f, 2 * t - 1, 2 * t]
 end
 
 """Change of the regulated quantity of row `row` per unit of its tail state, read from the
@@ -789,7 +765,7 @@ function _row_coefficients(
     J = Int[]
     V = Float64[]
     for (i, k) in enumerate(rows)
-        for s in _row_state_slots(residual, data, set, k)
+        for s in _row_state_slots(data, set, k)
             z[s] = 1.0
             c = _row_dydu(residual, data, set, k, z, ts) - d[i]
             z[s] = 0.0
@@ -1012,7 +988,7 @@ end
 
 """Compute `κ` from a new local KLU factor of the Jacobian at the solved state. Every row is
 still held. Return `false` when the Jacobian is singular."""
-function _fresh_control_kappa!(pf, data, ts::Int; kwargs...)::Bool
+function _fresh_control_kappa!(pf, data, ts::Int)::Bool
     residual, J = _sensitivity_residual_jacobian(pf, data, ts)
     cache = try
         _local_state_factor!(J.Jv, data, ts)
@@ -1202,8 +1178,6 @@ function _write_inner_control_tail!(data, x0::Vector{Float64}, ts::Int)
     return
 end
 
-_write_device_actuators!(::Nothing, mode, data, ts::Int) = nothing
-
 _snap_held_shunt!(::ContinuousControl, d) = nothing
 function _snap_held_shunt!(::DiscreteControl, d)
     d.continuous || snap_to_discrete(d, d.current)
@@ -1313,7 +1287,7 @@ function _newton_with_release!(pf, data, ts::Int; kwargs...)::Bool
     _count!(data, INNER_SOLVES, ts)
     ok = _newton_power_flow(pf, data, ts; kwargs...)
     if ok && set.release_pending[ts]
-        _fresh_control_kappa!(pf, data, ts; kwargs...) || return false
+        _fresh_control_kappa!(pf, data, ts) || return false
         set.release_pending[ts] = false
         _update_latches!(set, ts)
         @debug "engine: rows not released; rerun with released rows" ts

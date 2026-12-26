@@ -1,9 +1,7 @@
-"""One control row of the inner engine. `device_index` indexes the device in its group vector of
-`ControlledDeviceSet`. `terminal_ix` is the bus where a shunt or FACTS actuator injects (0 for
-branch rows). `regulated_ix` is the regulated bus (0 for flow targets). `u_lo` and `u_hi` are the
+"""One control row of the inner engine. `terminal_ix` is the bus where a shunt or FACTS actuator
+injects (0 for branch rows). `regulated_ix` is the regulated bus (0 for flow targets). `u_lo` and `u_hi` are the
 static rails. Rails that depend on voltage are evaluated at the state."""
 struct ControlRow
-    device_index::Int
     terminal_ix::Int
     regulated_ix::Int
     y_lo::Float64
@@ -151,36 +149,27 @@ mutable struct InnerControlSet
     end
 end
 
-"""`true` when the solve of `pf` runs the inner control engine: a device control mode on a
-Newton, trust-region or Levenberg-Marquardt solver."""
-_engine_active(::PowerFlowEvaluationModel) = false
-_engine_active(pf::AbstractACPowerFlow) = _engine_active(pf, get_device_control(pf))
-function _engine_active(pf::AbstractACPowerFlow, mode::DeviceControlMode)
-    return _controls_devices(mode) && _engine_solver(pf)
-end
-
-_engine_solver(::AbstractACPowerFlow) = false
-_engine_solver(::AbstractACPowerFlow{NewtonRaphsonACPowerFlow}) = true
-_engine_solver(::AbstractACPowerFlow{TrustRegionACPowerFlow}) = true
-_engine_solver(::AbstractACPowerFlow{LevenbergMarquardtACPowerFlow}) = true
+"""`true` when the solve of `pf` runs the inner control engine: a device control mode. The
+formulation constructors reject a mode with a solver that the engine does not support."""
+_engine_active(pf::PowerFlowEvaluationModel) = _controls_devices(get_device_control(pf))
 
 # A voltage tap regulates a bus; a flow tap or phase shifter regulates a branch flow.
 _regulated_bus_ix(::BusVoltage, d::ControlledBranch) = d.controlled_ix
 _regulated_bus_ix(::Union{ReactivePowerFlow, ActivePowerFlow}, ::ControlledBranch) = 0
 
-function _control_row(i::Int, d::ControlledBranch)
+function _control_row(d::ControlledBranch)
     return ControlRow(
-        i, 0, _regulated_bus_ix(regulated_quantity(d), d), d.band_lo, d.band_hi,
+        0, _regulated_bus_ix(regulated_quantity(d), d), d.band_lo, d.band_hi,
         d.p_min, d.p_max,
     )
 end
 
-function _control_row(i::Int, d::ControlledSwitchedShunt)
-    return ControlRow(i, d.bus_ix, d.controlled_ix, d.vset_lo, d.vset_hi, d.b_min, d.b_max)
+function _control_row(d::ControlledSwitchedShunt)
+    return ControlRow(d.bus_ix, d.controlled_ix, d.vset_lo, d.vset_hi, d.b_min, d.b_max)
 end
 
-function _control_row(i::Int, d::ControlledFACTS)
-    return ControlRow(i, d.bus_ix, d.controlled_ix, d.vset, d.vset, -d.rating, d.rating)
+function _control_row(d::ControlledFACTS)
+    return ControlRow(d.bus_ix, d.controlled_ix, d.vset, d.vset, -d.rating, d.rating)
 end
 
 """Rewrite column `ts` of `set.u0` from the held settings in `cd`. `add_switched_admittance!`
@@ -431,11 +420,11 @@ function _fill_inner_control_set!(
     cd::ControlledDeviceSet,
     band_midpoint::Bool,
 )
-    rows = ControlRow[_control_row(i, d) for (i, d) in enumerate(cd.voltage_taps)]
-    append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.flow_taps)))
-    append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.phase_shifters)))
-    append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.shunts)))
-    append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.facts)))
+    rows = ControlRow[_control_row(d) for d in cd.voltage_taps]
+    append!(rows, (_control_row(d) for d in cd.flow_taps))
+    append!(rows, (_control_row(d) for d in cd.phase_shifters))
+    append!(rows, (_control_row(d) for d in cd.shunts))
+    append!(rows, (_control_row(d) for d in cd.facts))
     offsets = GroupOffsets(cd)
     groups, conflict_held = _find_control_groups(rows, offsets, cd, get_bus_axis(data))
     dcn = get_dc_network(data)

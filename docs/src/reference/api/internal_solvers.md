@@ -64,7 +64,6 @@ Private = true
 Pages = [
     "discrete_control/controlled_devices.jl",
     "discrete_control/control_metadata.jl",
-    "discrete_control/control_continuation.jl",
     "inner_control/results.jl",
 ]
 ```
