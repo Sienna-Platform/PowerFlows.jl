@@ -817,6 +817,13 @@ end
     _scheduled_active_power_balance(pfd, ix, time_step) +
     pfd.bus_phase_shift_injections[ix]
 
+# The DC start of an AC solve counts the ZIP loads at the voltage magnitudes of the start.
+@inline _net_active_power_injection(pfd::ACPowerFlowData, ix::Int, time_step::Int) =
+    pfd.bus_active_power_injections[ix, time_step] -
+    get_bus_active_power_total_withdrawals(pfd, ix, time_step) +
+    get_bus_total_hvdc_power(pfd, ix, time_step) +
+    pfd.bus_phase_shift_injections[ix]
+
 """Total active power withdrawn at a bus, including the ZIP terms: the constant-power
 withdrawal plus the constant-current and constant-impedance withdrawals evaluated at the
 bus's current voltage magnitude. This is the `P_load_total` that `ACPowerFlowResidual`
