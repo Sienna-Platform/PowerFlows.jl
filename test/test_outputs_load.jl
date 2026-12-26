@@ -1170,6 +1170,50 @@ end
     @test PF.get_bus_type(target) == PF.get_bus_type(source)
     @test isapprox(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source); atol = 1e-8)
     @test all(iszero, target.q_limit_start)
+
+    # A PV bus with a Q inside its limits does not start as limited.
+    inside = PowerFlowData(pf, sys)
+    q = PF.get_bus_reactive_power_injections(inside)
+    copyto!(q, PF.get_bus_reactive_power_injections(source))
+    ix = first(limited)
+    q[ix, 1] = sum(inside.bus_reactive_power_bounds[ix, 1]) / 2
+    _start_from_stored_voltages!(inside, source)
+    @test iszero(inside.q_limit_start[ix, 1])
+end
+
+@testset "load_outputs! keeps the voltage of a radial converter bus" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.01, 0.1, 0.0)
+    _add_simple_line!(sys, b2, b4, 0.01, 0.1, 0.0)
+    _add_simple_load!(sys, b2, 0.2, 0.05)
+    add_component!(
+        sys,
+        TwoTerminalVSCLine(;
+            name = "vsc", available = true, arc = _get_or_make_arc(sys, b3, b4),
+            rating = 2.0, g = 1 / 32.0, rated_dc_voltage = 400.0,
+            dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
+            ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
+            power_factor_setpoint_from = 1.0, dc_voltage_setpoint_from = 1.05,
+            reactive_power_setpoint_from = 0.3,
+            dc_control_to = PSY.VSCDCControlModes.DC_POWER,
+            ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
+            power_factor_setpoint_to = 1.0, dc_power_setpoint_to = 0.4,
+            reactive_power_setpoint_to = 0.2, input_basis = u"CU",
+        ),
+    )
+    source = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(source)
+    dir = write_outputs(joinpath(mktempdir(), "artifact"), source, sys)
+    target = PowerFlowData(ACPowerFlow(), sys)
+    load_outputs!(target, dir, sys)
+    @test isapprox(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source); atol = 1e-8)
+    @test isapprox(PF.get_bus_angles(target), PF.get_bus_angles(source); atol = 1e-8)
 end
 
 @testset "a FACTS device starts at the output that balances its bus" begin

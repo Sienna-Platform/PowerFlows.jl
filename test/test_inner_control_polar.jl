@@ -1019,11 +1019,11 @@ end
             sys = _make_ieee14_scaled_load_system(1.4)
             _add_facts_shunt!(sys, 13)
             _add_switched_shunt!(sys, 14)
-            data = PF.PowerFlowData(_engine_pf(), sys)
+            d = PF.PowerFlowData(_engine_pf(), sys)
             ok = with_logger(NullLogger()) do
-                PF.solve_power_flow!(data; maxIterations = max_iter)
+                PF.solve_power_flow!(d; maxIterations = max_iter)
             end
-            return ok, data
+            return ok, d
         end
         ok, data = rescued(5)
         set = data.inner_control
@@ -1037,6 +1037,7 @@ end
         # A solve with a loose cap needs no continuation and reaches the same state.
         ok_ref, ref = rescued(50)
         @test ok_ref
+        @test data !== ref
         @test iszero(ref.inner_control.epsilon_continuations[1])
         @test data.bus_magnitude ≈ ref.bus_magnitude atol = 1e-6
         @test data.bus_angles ≈ ref.bus_angles atol = 1e-6
@@ -1132,6 +1133,26 @@ end
 end
 
 PF._control_step_ok(::Val{:ok}, _) = true
+
+@testset "inner control polar midpoint latches a group whose first member is held" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    # Bus 3 is a PV bus, so its shunt is held. Its name makes it the first member.
+    for (bus, name) in ((3, "a"), (14, "b"))
+        sa = _add_switched_shunt!(
+            sys, bus; voltage_setpoint = 1.08, deadband = 0.02, name = name)
+        PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+        PSY.set_remote_regulated_bus!(sa, PSY.get_bus(sys, 13))
+    end
+    data = PF.PowerFlowData(_engine_pf(; band_target = PF.BandMidpoint()), sys)
+    @test PF.solve_power_flow!(data)
+    set = data.inner_control
+    lead = first(only(set.groups).members)
+    @test PF._is_held(set, lead, 1)
+    @test set.latched[lead, 1]
+    row = set.rows[lead]
+    # The free shunt goes to its limit on the way to the midpoint.
+    @test set.y[lead, 1] > row.y_lo + 1e-3
+end
 
 @testset "inner control polar refresh keeps structural hold" begin
     sys = _make_ieee14_scaled_load_system(1.4)

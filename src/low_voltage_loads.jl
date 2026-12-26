@@ -207,6 +207,7 @@ function _warn_load_cut(data::ACPowerFlowData, steps::AbstractVector{Int})
     iszero(_threshold(data.load_cut)) && return
     n_cut, worst_ts, worst_size = 0, 0, 0.0
     for ts in steps
+        any(<(_threshold(data.load_cut)), view(data.bus_magnitude, :, ts)) || continue
         cuts = _load_cuts(data, ts)
         all(==((0.0, 0.0)), cuts) && continue
         n_cut += 1
@@ -216,6 +217,12 @@ function _warn_load_cut(data::ACPowerFlowData, steps::AbstractVector{Int})
         end
     end
     iszero(n_cut) && return
+    _log_load_cut(data, worst_ts, n_cut, length(steps))
+    return
+end
+
+# A separate function, so that the closures do not box the variables of the loop above.
+function _log_load_cut(data::ACPowerFlowData, worst_ts::Int, n_cut::Int, n_steps::Int)
     cuts = _load_cuts(data, worst_ts)
     cut_buses = findall(!=((0.0, 0.0)), cuts)
     sort!(cut_buses; by = ix -> hypot(cuts[ix]...), rev = true)
@@ -229,7 +236,7 @@ function _warn_load_cut(data::ACPowerFlowData, steps::AbstractVector{Int})
         ", ",
     )
     P_cut, Q_cut = sum(first, cuts), sum(last, cuts)
-    @warn "$(nameof(typeof(get_low_voltage_load_model(get_pf(data))))) reduced the load in $n_cut of $(length(steps)) time step(s). \
+    @warn "$(nameof(typeof(get_low_voltage_load_model(get_pf(data))))) reduced the load in $n_cut of $n_steps time step(s). \
         The largest reduction is in time step $worst_ts: $(length(cut_buses)) bus(es) below the threshold voltage, \
         P = $(round(P_cut; digits = 4)) pu and Q = $(round(Q_cut; digits = 4)) pu. Largest: $shown."
     return

@@ -221,8 +221,15 @@ _holds_values(::Type{PowerFlowVoltageStabilityFactors}, data::PowerFlowData) =
     _is_stored(get_voltage_stability_factors(data))
 # A DC solve has no load model. A NaN of a failed step does not count as a reduction.
 _holds_values(::Type{<:PowerFlowLoadReductionOutputType}, ::PowerFlowData) = false
-_holds_values(::Type{<:PowerFlowLoadReductionOutputType}, data::ACPowerFlowData) =
-    any(x -> abs(x) > 0, Iterators.flatten(_load_reductions(data)))
+function _holds_values(
+    ::Type{<:PowerFlowLoadReductionOutputType}, data::ACPowerFlowData,
+)
+    return any(
+        any(!iszero, _load_cut_at(data, ix, t))
+        for t in axes(data.bus_magnitude, 2) if get_converged(data)[t]
+        for ix in axes(data.bus_magnitude, 1)
+    )
+end
 _holds_values(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData) =
     get_lcc_count(data) > 0
 

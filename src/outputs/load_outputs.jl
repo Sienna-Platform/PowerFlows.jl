@@ -988,6 +988,7 @@ function _set_dead_end_voltages!(data::ACPowerFlowData, ts::Int)
     has_device = falses(size(data.bus_type, 1))
     has_device[data.lcc.rectifier.bus] .= true
     has_device[data.lcc.inverter.bus] .= true
+    has_device[get_dc_network(data).converter_ac_bus_ix] .= true
     has_device[.!iszero.(view(data.bus_generic_hvdc_power, :, ts))] .= true
     for row in data.inner_control.rows
         if !iszero(row.terminal_ix)

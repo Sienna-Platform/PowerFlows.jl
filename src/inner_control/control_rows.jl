@@ -219,7 +219,8 @@ end
 
 """Latch each unlatched, free row whose regulated value is out of band. Return `true` when a row
 latched. `BandEdge` never latches (`band_midpoint` is false). A held row (`_is_held`, which
-includes a conflicting tap and a row without authority) never latches."""
+includes a conflicting tap and a row without authority) never latches. A group latches the row of
+its first member, because the group row reads that band."""
 function _update_latches!(set::InnerControlSet, ts::Int)::Bool
     if !set.band_midpoint
         return false
@@ -227,9 +228,16 @@ function _update_latches!(set::InnerControlSet, ts::Int)::Bool
     changed = false
     for (k, row) in enumerate(set.rows)
         y = set.y[k, ts]
-        if !_is_held(set, k, ts) && !set.latched[k, ts] && (y < row.y_lo || y > row.y_hi)
-            set.latched[k, ts] = true
-            changed = true
+        if !_is_held(set, k, ts) && (y < row.y_lo || y > row.y_hi)
+            lead = k
+            g = set.row_group[k]
+            if !iszero(g)
+                lead = first(set.groups[g].members)
+            end
+            if !set.latched[lead, ts]
+                set.latched[lead, ts] = true
+                changed = true
+            end
         end
     end
     return changed

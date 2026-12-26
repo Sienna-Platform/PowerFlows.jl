@@ -825,3 +825,20 @@ end
     @test V2[1] < 0.7
     @test V2[2] ≈ V2[1]
 end
+
+@testset "low-voltage loads: a solve with no cut builds no bus-sized array" begin
+    n_steps = 500
+    pf = ACPolarPowerFlow(;
+        time_steps = n_steps,
+        solution_parameters = _low_voltage_params(PF.EllipticalLoadModel()),
+    )
+    data = PowerFlowData(pf, _low_voltage_system())
+    data.converged .= true
+    steps = collect(1:n_steps)
+    holds(d) = PF._holds_values(PF.PowerFlowLoadActivePowerReduction, d)
+    PF._warn_load_cut(data, steps)
+    holds(data)
+    @test !holds(data)
+    @test @allocated(holds(data)) < sizeof(data.bus_magnitude)
+    @test @allocated(PF._warn_load_cut(data, steps)) < sizeof(data.bus_magnitude)
+end
