@@ -347,6 +347,23 @@ function _settle_lean_plan!(
     return
 end
 
+# The plan eliminates the control slots last, with the area slots that follow them in the state. A
+# released row can have a zero diagonal, and its pivot then exists only there. Each such slot adds
+# fill: on the Eastern Interconnection, 200 slots add half of the refactor time and 800 add six times.
+# With more slots than this, control and area together, the plan keeps the AMD order.
+const MAX_LAST_SLOTS = 200
+
+function _n_last_slots(data::ACPowerFlowData)::Int
+    if !_has_control_rows(data)
+        return 0
+    end
+    n_last = control_tail_length(data) + area_tail_length(data.area_interchange)
+    if n_last > MAX_LAST_SLOTS
+        return 0
+    end
+    return n_last
+end
+
 """Build the lean plan of the Jacobian structure of `data`, once. The plan uses
 `start_types`, the bus types the step began with, at the voltages the step solved. A Q-limit
 switch during the step changes the types in `data`, and the later steps start on the plan
@@ -369,11 +386,13 @@ function _plan_at_solved!(
     solved_types = copy(column)
     copyto!(column, start_types)
     # A row that the start types hold is an identity row. The solved `dr` holds the released
-    # partials of a row that a Q-limit flip released.
+    # partials of a row that a Q-limit flip released. With the control slots last, every row is
+    # held: an identity row takes its own pivot.
+    n_last = _n_last_slots(data)
     set = data.inner_control
     saved_dr = [set.dr[:, k, time_step] for k in eachindex(set.rows)]
     for k in eachindex(set.rows)
-        if _structural_hold(data, set, k, time_step) != ROW_FREE
+        if n_last > 0 || _structural_hold(data, set, k, time_step) != ROW_FREE
             set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
         end
     end
@@ -387,7 +406,7 @@ function _plan_at_solved!(
         slot = (data.ac_jacobian_structure_cache[]::ACJacobianStructureCache).lean
         slot.tried = true
         slot.bus_types = copy(start_types)
-        _build_lean_plan!(slot, J.Jv, time_step)
+        _build_lean_plan!(slot, J.Jv, time_step, n_last)
     finally
         copyto!(column, solved_types)
         for k in eachindex(set.rows)
@@ -397,13 +416,21 @@ function _plan_at_solved!(
     return
 end
 
+# AMD, with the last `n_last` slots eliminated last.
+function _elimination_order(Jv::SparseMatrixCSC{Float64}, n_last::Int)
+    n = size(Jv, 1)
+    m = n - n_last
+    return [PNM.KLUWrapper.amd_order(Jv[1:m, 1:m]); (m + 1):n]
+end
+
 function _build_lean_plan!(
     slot::LeanPlanSlot,
     Jv::SparseMatrixCSC{Float64},
     time_step::Int64,
+    n_last::Int = 0,
 )
     try
-        slot.plan = PNM.KLUWrapper.build_lean_plan(Jv)
+        slot.plan = PNM.KLUWrapper.build_lean_plan(Jv, _elimination_order(Jv, n_last))
         slot.valid = true
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
@@ -2040,7 +2067,8 @@ _plan_rejected(cache::RectMixedNRCache) = !iszero(_lean_counts(cache).rejects)
 
 # A rect/mixed solve with control rows starts on held identity rows, so its cache gets no plan at
 # build (`_build_rect_mixed_cache!`). The plan is built after the step converges, on the Jacobian
-# at the solved state with the start bus types: the same rule as `_plan_at_solved!`.
+# at the solved state with the start bus types: the rule of `_plan_at_solved!`
+# without control slots.
 function _settle_lean_plan!(
     pf::Union{ACRectangularPowerFlow, ACMixedPowerFlow},
     ::PNM.LinearSolverType,
