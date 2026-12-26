@@ -92,7 +92,6 @@ end
               PF.DiscreteControl()
     end
     @test PF.get_device_control(DCPowerFlow()) === PF.LockedControl()
-    @test PF.get_control_kernel(PF.ACPolarPowerFlow()) === PF.SemismoothBoxMCP()
     @test_throws ArgumentError PF.ACPolarPowerFlow{PF.GradientDescentACPowerFlow}(;
         device_control = PF.ContinuousControl(),
     )
@@ -472,7 +471,7 @@ end
 @testset "discrete control: snap" begin
     d = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 1.0, 1.0, 1.0 + 0im,
         0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 5)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)  # levels: 0.9,0.95,1.0,1.05,1.1
+        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer, false)  # levels: 0.9,0.95,1.0,1.05,1.1
     @test PowerFlows.snap_to_discrete(d, 1.03) == 1.05
     @test PowerFlows.snap_to_discrete(d, 1.20) == 1.1   # clamp
     block_dB_sh_snap = [0.05]
@@ -1026,7 +1025,7 @@ end
     # Taps carry a VMI/VMA band and are held anywhere inside it.
     tap = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 0.98, 1.02, 1.0 + 0im,
         0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 5)),
-        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer)
+        (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer, false)
     @test PowerFlows._in_deadband(tap, 1.0)
     @test PowerFlows._in_deadband(tap, 0.99)
     @test !PowerFlows._in_deadband(tap, 0.97)
@@ -1527,7 +1526,7 @@ end
         row = PowerFlows.get_arc_lookup(data)[(1, 2)]
         reported_p = data.arc_active_power_flow_from_to[row, 1]
         reported_q = data.arc_reactive_power_flow_from_to[row, 1]
-        S = PowerFlows._from_side_flow(d, data, 1)
+        S = PowerFlows._from_side_flow(d, data, 1, d.current)
         @test reported_p ≈ real(S) atol = 1e-6
         @test reported_q ≈ imag(S) atol = 1e-6
     end
@@ -1568,7 +1567,7 @@ end
     d = PowerFlows.ControlledBranch{PowerFlows.PhaseAngle, PowerFlows.ActivePowerFlow}(
         "ps", 1, 2, 1, 0.5, 0.4, 0.6, 1.0 / (0.01 + 0.1im), 0.0im, 1.0,
         -0.5, 0.5, collect(range(-0.5, 0.5; length = 5)), (1, 2, 3, 4),
-        0.0, 0.0, "ps", 1, PSY.TwoWindingTransformer)
+        0.0, 0.0, "ps", 1, PSY.TwoWindingTransformer, true)
     @test PowerFlows.control_setpoint(d) == 0.5
     @test PowerFlows._in_deadband(d, 0.45)
     @test !PowerFlows._in_deadband(d, 0.61)
@@ -1578,7 +1577,7 @@ end
     t = PowerFlows.ControlledBranch{PowerFlows.TapRatio, PowerFlows.ReactivePowerFlow}(
         "ft", 1, 2, 1, 0.1, 0.0, 0.2, 1.0 / (0.01 + 0.1im), 0.0im, 0.3,
         0.9, 1.1, collect(range(0.9, 1.1; length = 5)), (1, 2, 3, 4),
-        1.0, 1.0, "ft", 1, PSY.TwoWindingTransformer)
+        1.0, 1.0, "ft", 1, PSY.TwoWindingTransformer, true)
     @test PowerFlows._complex_tap(t, 1.05) ≈ 1.05 * cis(0.3)
     @test PowerFlows.regulated_quantity(t) === PowerFlows.ReactivePowerFlow()
 end
@@ -1693,7 +1692,7 @@ end
     @test solve_power_flow!(data)
     @test PF.get_numeric_refactor_count(data) > 0
     @test PF.get_inner_solve_count(data) == 0
-    data.solve_counters.numeric_refactors[1] = 10^6
+    data.solve_counters.counts[PF.NUMERIC_REFACTORS, 1] = 10^6
     solve_power_flow!(data)
     @test PF.get_numeric_refactor_count(data) < 10^6
 end
@@ -2054,9 +2053,13 @@ end
     excess = q - clamp(q, q_min, q_max)
     u_before = sum(set.u[rows, 1])
     @test PF._back_off_engine_shunts!(pf, data, 1)
-    # The total move covers the excess once, not once per shunt.
-    @test abs(sum(set.u[rows, 1]) - u_before) <=
-          abs(excess) / data.bus_magnitude[ix, 1]^2 + PF.BOUNDS_TOLERANCE
+    # The total move covers the excess once, not once per shunt, and no less: neither shunt
+    # reaches a rail.
+    @test abs(excess) > PF.BOUNDS_TOLERANCE
+    @test sum(set.u[rows, 1]) - u_before ≈ excess / data.bus_magnitude[ix, 1]^2 atol =
+        PF.BOUNDS_TOLERANCE
+    @test q_min - PF.BOUNDS_TOLERANCE <= data.bus_reactive_power_injections[ix, 1] <=
+          q_max + PF.BOUNDS_TOLERANCE
 end
 
 @testset "write_results: Q_load includes the solved FACTS susceptance" begin

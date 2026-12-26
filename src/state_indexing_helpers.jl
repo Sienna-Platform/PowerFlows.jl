@@ -34,8 +34,14 @@ polar/rectangular/mixed formulations. The ONLY place the tail composition is def
 state/residual sizing site calls this.
 """
 function state_tail_length(data::ACPowerFlowData, dcn::DCNetwork)
-    return 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn) +
-           control_tail_length(data) + area_tail_length(data.area_interchange)
+    return _state_tail_length(data, dcn, control_tail_length(data))
+end
+
+# `n_control` is the length of the control band.
+# The inner control set calls this while it is built.
+function _state_tail_length(data::ACPowerFlowData, dcn::DCNetwork, n_control::Int)
+    return 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn) + n_control +
+           area_tail_length(data.area_interchange)
 end
 
 """
@@ -45,6 +51,24 @@ row `r_a` at the same index.
 """
 function area_tail_offset(data::ACPowerFlowData, dcn::DCNetwork)
     return control_tail_offset(data, dcn) + control_tail_length(data)
+end
+
+"""Write the control tail of `x` from column `time_step`: the held setting `u` of each inner-engine
+row, or `ξ` for a group slot. Return the number of slots written."""
+function _fill_control_tail!(x::Vector{Float64}, set, time_step::Int)
+    n = 0
+    for row in eachindex(set.rows)
+        g = set.row_group[row]
+        slot = set.tail_offset + set.tail_slot[row]
+        if iszero(g)
+            x[slot] = set.u[row, time_step]
+            n += 1
+        elseif row == first(set.groups[g].members)
+            x[slot] = set.ξ[g, time_step]
+            n += 1
+        end
+    end
+    return n
 end
 
 """Update state vector based on values of fields of data.
@@ -106,18 +130,7 @@ function update_state!(x::Vector{Float64},
         x[state_variable_count] = dcn.node_vdc[k, time_step]
         state_variable_count += 1
     end
-    # Control tail: the held setting of each inner-engine row, or `ξ` for a group slot.
-    set = data.inner_control
-    for row in eachindex(set.rows)
-        g = set.row_group[row]
-        if iszero(g)
-            x[set.tail_offset + set.tail_slot[row]] = set.u[row, time_step]
-            state_variable_count += 1
-        elseif row == first(set.groups[g].members)
-            x[set.tail_offset + set.tail_slot[row]] = set.ξ[g, time_step]
-            state_variable_count += 1
-        end
-    end
+    state_variable_count += _fill_control_tail!(x, data.inner_control, time_step)
     # Area-interchange tail (ΔP_a): mirrored on `delta_p` every residual evaluation and
     # read back here (time-step indexed, like the LCC/VSC tails above) so a warm re-solve
     # resumes from the converged ΔP_a instead of resetting to 0.

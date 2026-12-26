@@ -492,9 +492,32 @@ function _enroll_circuit!(
             device_name,
             circuit_index,
             _transformer_type(branch),
+            _tap_direction(circuit, fix, tix, cix),
         ),
     )
     return
+end
+
+# The sign of `∂V/∂tap` that the side of the regulated bus gives: a higher ratio raises the voltage
+# on the from side (1) and lowers it on the to side (-1). An end of the arc gives the side. For
+# another bus the circuit states it, and 0 means that it does not.
+function _tap_direction(
+    circuit::PSY.TransformerCircuit,
+    from_ix::Int,
+    to_ix::Int,
+    controlled_ix::Int,
+)::Float64
+    orientation = PSY.get_regulated_bus_orientation(circuit)
+    if controlled_ix == from_ix
+        return 1.0
+    elseif controlled_ix == to_ix
+        return -1.0
+    elseif orientation == PSY.TransformerRegulationOrientation.FROM
+        return 1.0
+    elseif orientation == PSY.TransformerRegulationOrientation.TO
+        return -1.0
+    end
+    return 0.0
 end
 
 # Continuous shunt FACTS (SVC/STATCOM) voltage control. `rating` (SHMX) bounds the SVC

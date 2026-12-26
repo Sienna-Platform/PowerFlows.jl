@@ -169,14 +169,46 @@ end
         data, _, _ = _solve_shared_bus(F, 0.6, (("a", (0.98, 1.02), 1.0),))
         pf = PF.get_pf(data)
         set = data.inner_control
-        held = copy(set.held)
+        hold = copy(set.hold)
         dr = copy(set.dr)
         @test isempty(PF._rows_with_wrong_gain_sign(pf, data, 1))
         set.κ[1, 1] = -set.κ[1, 1]
         @test PF._rows_with_wrong_gain_sign(pf, data, 1) == [1]
-        @test set.held == held
+        @test set.hold == hold
+        @test !set.release_pending[1]
         @test set.dr == dr
     end
+end
+
+# Two banks that are fully engaged below their band: the shared state has no room to move up.
+@testset "a group at its rail does not make the Jacobian singular" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    for name in ("a", "b")
+        sa = _add_switched_shunt!(
+            sys, 14; voltage_setpoint = 1.1, deadband = 0.0, n_steps = 1, name = name)
+        PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+        PSY.set_number_engaged!(sa, [1])
+    end
+    for F in _CHECK_FORMULATIONS
+        data = PowerFlowData(F(; device_control = PF.ContinuousControl()), sys)
+        set = data.inner_control
+        @test only(set.groups).members == [1, 2]
+        @test_logs min_level = Logging.Warn @test solve_power_flow!(data)
+        @test set.y[1, 1] < set.rows[1].y_lo
+        @test set.u[:, 1] ≈ [row.u_hi for row in set.rows]
+        @test set.ξ[1, 1] ≈ 0.5
+    end
+end
+
+@testset "a device without a consistent gain stays at its data setting" begin
+    data, _, _ = _solve_shared_bus(ACPolarPowerFlow, 0.6, (("a", (0.98, 1.02), 1.0),))
+    set = data.inner_control
+    @test abs(set.u[1, 1] - set.u0[1, 1]) > 1e-3
+    PF._set_waiting!(set, [1], 1)
+    set.resume[1] = true
+    @test PF._run_q_limit_rounds!(PF.get_pf(data), data, 1)
+    @test isapprox(set.u[1, 1], set.u0[1, 1]; atol = 1e-12)
+    @test isempty(PF._rows_with_wrong_gain_sign(PF.get_pf(data), data, 1))
 end
 
 # Without the check, trust region ends here at 1.49 and 1.52 pu with both shunts at their upper
@@ -249,7 +281,7 @@ end
         cache = PF._local_state_factor!(J.Jv, data, 1)
         function gain(rows)
             X = zeros(length(rows), length(rows))
-            PF._plain_adjoint!(X, residual, data, set, rows, cache, 1)
+            PF._forward_rows!(X, residual, data, set, rows, cache, 1)
             return diag(X)
         end
         one_by_one = [only(gain([k])) for k in eachindex(set.rows)]
@@ -266,17 +298,17 @@ end
     data, _, _ = _solve_shared_bus(ACPolarPowerFlow, 0.6, (("a", (0.98, 1.02), 1.0),))
     pf = PF.get_pf(data)
     set = data.inner_control
-    set.held[:, 1] .= true
+    set.release_pending[1] = true
     residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
     cache = PF._local_state_factor!(J.Jv, data, 1)
-    set.held[:, 1] .= false
+    set.release_pending[1] = false
     residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
     slot = set.tail_offset + set.tail_slot[1]
     @test iszero(J.Jv[slot, slot])
     @test abs(det(Matrix(J.Jv))) > 1e-6
     @test_throws LinearAlgebra.SingularException PF.numeric_refactor!(cache, J.Jv)
     state = PF.SolverDiagnosticsState(size(J.Jv, 1))
-    set.held[:, 1] .= true
+    set.release_pending[1] = true
     _, J_held = PF._sensitivity_residual_jacobian(pf, data, 1)
     cache = PF._local_state_factor!(J_held.Jv, data, 1)
     @test !PF.run_solver_diagnostics!(
@@ -292,4 +324,166 @@ end
         @test !with_logger(() -> solve_power_flow!(data), NullLogger())
         @test data.inner_control.epsilon_continuations[1] == Int(!stop)
     end
+end
+
+@testset "shared bus: an SVC stays inside its reactive power limit when a shunt raises the voltage" begin
+    # (setpoint of the SVC, its reactive power limit in MVA, band of the shunt, load)
+    cases = (
+        (1.0, 19.0, (0.99, 1.03), 1.2),
+        (1.0, 19.5, (0.985, 1.03), 1.2),
+        (1.07, 22.0, (1.05, 1.10), 1.2),
+    )
+    for F in _CHECK_FORMULATIONS, (vset, q_cap, band, q_load) in cases
+        sys = _shared_bus_system(q_load)
+        _add_band_shunt!(sys, 2, "shunt", band; b_max = 2.0)
+        svc = _add_facts_shunt!(sys, 2; voltage_setpoint = vset, max_shunt_current = 20.0)
+        PSY.set_max_reactive_power!(svc, q_cap * u"MVA")
+        PSY.set_shunt_control_type!(svc, PSY.FACTSShuntControlType.SVC)
+        data = PowerFlowData(_continuous_pf(F), sys)
+        @testset "$(nameof(F)), limit $q_cap MVA" begin
+            @test solve_power_flow!(data)
+            @test isempty(controls_outside_limits(data, 1))
+            V = data.bus_magnitude[PF.get_bus_lookup(data)[2], 1]
+            @test V ≈ band[1] atol = 1e-6
+            # The SVC is at the lower of its reactive power limit and its rating.
+            @test only(data.controlled_devices.facts).current * V^2 ≈
+                  min(q_cap / 100, 0.2 * V^2) atol = 1e-6
+        end
+    end
+end
+
+@testset "shared bus: a pinned member does not keep its group from acting" begin
+    sys = _shared_bus_system(0.3)
+    _add_band_shunt!(sys, 2, "narrow", (0.995, 1.005); b_max = 0.05)
+    _add_band_shunt!(sys, 2, "continuous", (0.99, 1.01))
+    discrete = _add_switched_shunt!(
+        sys, 2; voltage_setpoint = 1.0, deadband = 0.01, n_steps = 20,
+        mvar_per_step = 5.0, name = "discrete")
+    PSY.set_control_mode!(
+        discrete, PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE)
+    data = PowerFlowData(
+        ACPolarPowerFlow(; device_control = PF.DiscreteControl()), sys)
+    @test solve_power_flow!(data)
+    set = data.inner_control
+    members = only(set.groups).members
+    pinned = only(
+        k for k in members if
+        !PF._is_continuous(PF._row_device(data.controlled_devices, set.offsets, k)))
+    data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] = 0.95
+    for (pins, released) in (([pinned], true), (members, false))
+        set.waiting[:, 1] .= false
+        set.waiting[members, 1] .= true
+        set.pinned[:, 1] .= false
+        set.pinned[pins, 1] .= true
+        set.u[members, 1] .= set.u0[members, 1]
+        PF._update_waiting!(
+            set, data, zeros(Int, length(set.shared_buses)),
+            fill(false, length(set.rows)), 1)
+        @test set.waiting[first(members), 1] == !released
+    end
+end
+
+@testset "discrete tier: a group member that did not move keeps an off-grid data setting" begin
+    sys = _make_ieee14_scaled_load_system(1.0)
+    discrete = _add_switched_shunt!(
+        sys, 13; deadband = 0.2, n_steps = 1, mvar_per_step = 10.0, name = "discrete")
+    PSY.set_admittance_setting!(discrete, 0.04)
+    continuous = _add_switched_shunt!(
+        sys, 13; deadband = 0.2, n_steps = 1, mvar_per_step = 10.0, name = "continuous",
+    )
+    PSY.set_control_mode!(
+        continuous, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+    data = PowerFlowData(
+        ACPolarPowerFlow(; device_control = PF.DiscreteControl()), sys)
+    @test length(data.inner_control.groups) == 1
+    @test solve_power_flow!(data)
+    d = only(d for d in data.controlled_devices.shunts if d.name == "discrete")
+    @test d.current == d.initial
+end
+
+@testset "a tap that responds against its direction stays at its setting" begin
+    data = PowerFlowData(
+        ACPolarPowerFlow(; device_control = PF.ContinuousControl()),
+        _make_solvable_tap_shunt_system(),
+    )
+    set = data.inner_control
+    tap = only(data.controlled_devices.voltage_taps)
+    # The regulated bus is on the other side: a higher ratio must lower its voltage.
+    @test tap.tap_direction == -1.0
+    @test PF._against_tap_direction(data, set, 1, 0.1)
+    @test !PF._against_tap_direction(data, set, 1, -0.1)
+    # The rule applies to voltage taps only.
+    @test !PF._against_tap_direction(data, set, set.offsets.shunts + 1, -0.1)
+    tap.tap_direction = 1.0
+    @test PF._against_tap_direction(data, set, 1, -0.1)
+    tap.tap_direction = 0.0
+    @test !PF._against_tap_direction(data, set, 1, 0.1)
+    @test !PF._against_tap_direction(data, set, 1, -0.1)
+
+    # A bus that is not an end of the arc is on the side that the circuit states.
+    circuit = PSY.get_circuit(
+        only(get_components(PSY.TwoWindingTransformer, _make_solvable_tap_shunt_system())),
+    )
+    for (side, direction) in (("FROM", 1.0), ("TO", -1.0), ("UNDEFINED", 0.0))
+        PSY.set_regulated_bus_orientation!(
+            circuit, getproperty(PSY.TransformerRegulationOrientation, Symbol(side)))
+        @test PF._tap_direction(circuit, 1, 2, 3) == direction
+        @test PF._tap_direction(circuit, 1, 2, 1) == 1.0
+        @test PF._tap_direction(circuit, 1, 2, 2) == -1.0
+    end
+end
+
+@testset "tap 2-3 regulates bus $regulated, orientation $side" for (
+    regulated,
+    side,
+    regulates,
+) in (
+    (4, "UNDEFINED", true),
+    (4, "FROM", true),
+    (4, "TO", false),
+    (3, "UNDEFINED", true),
+    (3, "FROM", true),
+)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2, b3, b4 = [_add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0) for i in 2:4]
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b3, 30.0, 10.0)
+    _add_simple_load!(sys, b4, 30.0, 15.0)
+    for (from, to) in ((b1, b2), (b1, b3), (b2, b4))
+        _add_simple_line!(sys, from, to, 0.01, 0.1, 0.0)
+    end
+    target = 0.97
+    if regulated == 3
+        target = 0.985
+    end
+    circuit = PSY.TransformerCircuit(;
+        available = true,
+        arc = PSY.Arc(; from = b2, to = b3),
+        r = 0.01,
+        x = 0.1,
+        tap = 1.0,
+        rating = 1.0,
+        base_power = 100.0,
+        control_objective = PSY.TransformerControlObjective.VOLTAGE,
+        regulated_bus = get_bus(sys, regulated),
+        regulated_bus_orientation = getproperty(
+            PSY.TransformerRegulationOrientation, Symbol(side)),
+        tap_ratio_limits = (min = 0.9, max = 1.1),
+        controlled_voltage_limits = (min = target, max = target),
+        input_basis = u"CU",
+    )
+    add_component!(
+        sys, PSY.TwoWindingTransformer(; name = "tap", circuit, input_basis = u"CU"))
+    data = PowerFlowData(ACPolarPowerFlow(; device_control = PF.ContinuousControl()), sys)
+    logs, converged = Test.collect_test_logs(; min_level = Logging.Warn) do
+        solve_power_flow!(data)
+    end
+    @test converged
+    V = data.bus_magnitude[PF.get_bus_lookup(data)[regulated], 1]
+    tap = only(data.controlled_devices.voltage_taps)
+    @test isapprox(V, target; atol = 1e-6) == regulates
+    @test (tap.current == 1.0) == !regulates
+    @test any(l -> occursin("against the tap direction", string(l.message)), logs) ==
+          !regulates
 end

@@ -216,8 +216,19 @@ function _null_setpoint_problem(
     return nothing
 end
 
-_enrolled_facts_names(::Nothing) = Set{String}()
-_enrolled_facts_names(set::ControlledDeviceSet) = Set{String}(d.name for d in set.facts)
+_is_enrolled_facts(::Nothing, ::PSY.FACTSControlDevice) = false
+function _is_enrolled_facts(set::ControlledDeviceSet, fd::PSY.FACTSControlDevice)
+    return any(d -> d.name == PSY.get_name(fd), set.facts)
+end
+
+# A FACTS in the device set is owned by the control set; any other FACTS in voltage mode is locked.
+function _is_locked_facts(
+    ::DeviceControlMode,
+    controlled_devices,
+    fd::PSY.FACTSControlDevice,
+)
+    return !_is_enrolled_facts(controlled_devices, fd) && _is_voltage_mode(fd)
+end
 
 function _has_finite_headroom(::PSY.Source, range_k::Float64)
     return isfinite(range_k)

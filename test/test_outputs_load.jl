@@ -399,7 +399,7 @@ end
     @test all(==(1), PF.get_iterations(target))
     @test isapprox(PF.get_bus_angles(target), PF.get_bus_angles(source); atol = 1e-8)
 
-    # A DC artifact holds no LCC state: the System start values stay.
+    # A DC artifact holds no LCC state: the start values stay.
     dc = PowerFlowData(DCPowerFlow(; time_steps = 2), sys)
     solve_power_flow!(dc)
     ac = PowerFlowData(pf, sys)
@@ -1139,4 +1139,137 @@ end
     @test_logs (:warn, r"time steps \[1\] again from the System") match_mode = :any min_level =
         Logging.Warn load_outputs!(data, dir, sys)
     @test PF.get_bus_active_power_injections(data) ≈ built
+end
+
+# The start that `load_outputs!` gives `target` for the stored voltages of the solved `source`.
+function _start_from_stored_voltages!(target, source)
+    copyto!(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source))
+    copyto!(PF.get_bus_angles(target), PF.get_bus_angles(source))
+    copyto!(target.q_limit_start, PF.get_bus_magnitude(source))
+    PF._start_from_loaded_voltages!(target, true)
+    return target
+end
+
+@testset "a generator that the stored solution leaves at a Q limit starts there" begin
+    pf = ACPowerFlow(; check_reactive_power_limits = true)
+    sys = _make_ieee14_scaled_load_system(1.4)
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    limited = findall(view(source.q_limit_flipped, :, 1))
+    @test !isempty(limited)
+
+    target = PowerFlowData(pf, sys)
+    copyto!(
+        PF.get_bus_reactive_power_injections(target),
+        PF.get_bus_reactive_power_injections(source),
+    )
+    _start_from_stored_voltages!(target, source)
+    @test findall(!iszero, view(target.q_limit_start, :, 1)) == limited
+    @test solve_power_flow!(target)
+    @test PF.get_q_limit_round_count(target, 1) == 1
+    @test PF.get_bus_type(target) == PF.get_bus_type(source)
+    @test isapprox(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source); atol = 1e-8)
+    @test all(iszero, target.q_limit_start)
+end
+
+@testset "a FACTS device starts at the output that balances its bus" begin
+    pf = ACPowerFlow(; device_control = PF.ContinuousControl())
+    sys = _make_remote_statcom_system(; max_shunt_current = 100.0)
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    @test abs(source.inner_control.u[1, 1]) > 1e-2
+
+    target = _start_from_stored_voltages!(PowerFlowData(pf, sys), source)
+    @test isapprox(target.inner_control.u, source.inner_control.u; atol = 1e-6)
+    @test solve_power_flow!(target)
+    @test only(PF.get_iterations(target)) <= 2
+    @test isapprox(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source); atol = 1e-8)
+end
+
+@testset "FACTS devices that share a regulated bus start at their common share" begin
+    pf = ACPowerFlow(; device_control = PF.ContinuousControl())
+    sys = _make_remote_statcom_system(; max_shunt_current = 100.0)
+    b3 = PSY.get_bus(sys, 3)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_line!(sys, b4, b3, 0.01, 0.15, 0.0)
+    second = FACTSControlDevice(;
+        name = "statcom_4_reg_3",
+        available = true,
+        bus = b4,
+        remote_regulated_bus = b3,
+        control_mode = PSY.FACTSOperationModes.NML,
+        shunt_control_type = PSY.FACTSShuntControlType.STATCOM,
+        input_basis = u"CU",
+    )
+    set_max_shunt_current!(second, 50.0 * u"MVA")
+    set_max_reactive_power!(second, 9999.0 * u"MVA")
+    add_component!(sys, second)
+    source = PowerFlowData(pf, sys)
+    @test length(only(source.inner_control.groups).members) == 2
+    @test solve_power_flow!(source)
+    @test abs(source.inner_control.ξ[1, 1] - 0.5) > 1e-2
+
+    target = _start_from_stored_voltages!(PowerFlowData(pf, sys), source)
+    @test isapprox(target.inner_control.ξ, source.inner_control.ξ; atol = 1e-6)
+    @test solve_power_flow!(target)
+    @test only(PF.get_iterations(target)) <= 2
+    @test isapprox(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source); atol = 1e-8)
+end
+
+@testset "a dead-end bus starts at the voltage that makes its current zero" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.01, 0.1, 0.0)
+    _add_simple_load!(sys, b2, 50.0, 20.0)
+    source = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(source)
+    stale = PowerFlowData(ACPowerFlow(), sys)
+    copyto!(PF.get_bus_angles(stale), PF.get_bus_angles(source))
+    copyto!(PF.get_bus_magnitude(stale), PF.get_bus_magnitude(source))
+    ix = PF.get_bus_lookup(stale)[3]
+    PF.get_bus_magnitude(stale)[ix, 1] = 1.2
+    PF._start_from_loaded_voltages!(stale, true)
+    @test isapprox(PF.get_bus_magnitude(stale), PF.get_bus_magnitude(source); atol = 1e-8)
+    @test isapprox(PF.get_bus_angles(stale), PF.get_bus_angles(source); atol = 1e-8)
+end
+
+# Reference: the equations of `N` series bridges in volts and ohms.
+@testset "LCC converters at their tap settings draw the Q of the bridge equations" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 138, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 138, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+    _add_simple_lcc!(sys, b1, b2, 0.0, 0.0, 0.0)
+    lcc = only(get_components(PSY.TwoTerminalLCCLine, sys))
+    (N, Xc, E, ratio, Vdc, P) = (2, 0.633, 138.0, 0.13, 42.2, 150.0)
+    PSY.set_power_transfer_setpoint!(lcc, P / 100 * u"SU")
+    PSY.set_scheduled_dc_voltage!(lcc, Vdc)
+    PSY.set_rectifier_delay_angle_limits!(lcc, (min = deg2rad(5), max = deg2rad(30)))
+    PSY.set_inverter_extinction_angle_limits!(lcc, (min = deg2rad(5), max = deg2rad(30)))
+    for (prefix, tap) in (("rectifier", 1.0), ("inverter", 1.025))
+        set!(name, value) =
+            getproperty(PSY, Symbol("set_$(prefix)_$(name)!"))(lcc, value)
+        set!("bridges", N)
+        set!("xc", Xc)
+        set!("base_voltage", E)
+        set!("transformer_ratio", ratio)
+        set!("tap_setting", tap)
+    end
+    data = PowerFlowData(ACPowerFlow(), sys)
+    PF._set_lcc_angles_from_taps!(data, 1)
+    I = P / Vdc
+    for (converter, tap) in ((data.lcc.rectifier, 1.0), (data.lcc.inverter, 1.025))
+        t, α = converter.tap[1, 1], converter.thyristor_angle[1, 1]
+        @test converter.tap_base[1] / t ≈ tap
+        Vd0 = N * 3 * sqrt(2) / π * E * ratio / tap
+        @test cos(α) ≈ (Vdc + N * 3 / π * Xc * I) / Vd0
+        ϕ = PF._calculate_ϕ_lcc(
+            t, α, data.lcc.i_dc[1, 1], converter.transformer_reactance[1], 1.0)
+        @test cos(ϕ) ≈ Vdc / Vd0
+    end
 end

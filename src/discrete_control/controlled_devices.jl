@@ -50,6 +50,8 @@ mutable struct ControlledBranch{A <: BranchActuator, Q <: ControlledQuantity} <:
     device_name::String
     circuit_index::Int
     transformer_type::DataType       # concrete PSY type of the parent; names are unique per type
+    # Sign of `∂V/∂tap` that the side of the regulated bus gives; 0 when the side is not known.
+    tap_direction::Float64
 end
 
 """Voltage-controlling tap transformer."""
@@ -361,10 +363,11 @@ current_parameter(d::AbstractControlledDevice) = d.current
 # `_measure` is the only quantity-specific seam: the control engine does not know what the
 # device regulates.
 measured_value(d::AbstractControlledDevice, data, ts::Int) =
-    _measure(regulated_quantity(d), d, data, ts)
-_measure(::BusVoltage, d, data, ts::Int) = data.bus_magnitude[controlled_bus_ix(d), ts]
-_measure(q::Union{ReactivePowerFlow, ActivePowerFlow}, d, data, ts::Int) =
-    _flow_component(q, _from_side_flow(d, data, ts))
+    _measure(regulated_quantity(d), d, data, ts, current_parameter(d))
+_measure(::BusVoltage, d, data, ts::Int, ::Float64) =
+    data.bus_magnitude[controlled_bus_ix(d), ts]
+_measure(q::Union{ReactivePowerFlow, ActivePowerFlow}, d, data, ts::Int, u::Float64) =
+    _flow_component(q, _from_side_flow(d, data, ts, u))
 
 _flow_component(::ReactivePowerFlow, S::ComplexF64) = imag(S)
 _flow_component(::ActivePowerFlow, S::ComplexF64) = real(S)
@@ -381,10 +384,6 @@ _shares_bus(::BusVoltage) = true
 _shares_bus(::Union{ReactivePowerFlow, ActivePowerFlow}) = false
 
 """`S_f = V_f·conj(I_f)` terms: the effective `Y_ff` (with the from-side shunt), `Y_ft` and `I_f`."""
-function _from_side_terms(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64)
-    return _from_side_terms(d, Vf, Vt, d.current)
-end
-
 function _from_side_terms(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64, p::Float64)
     Yff, Yft, _ = _branch_terms(d, p)
     Yff += d.y_fr
@@ -394,12 +393,12 @@ end
 _polar_bus_voltage(data, ix::Int, ts::Int) =
     ComplexF64(data.bus_magnitude[ix, ts] * cis(data.bus_angles[ix, ts]))
 
-"""Complex power into the branch at the from bus, at the applied actuator value `d.current`.
-The power is on the system base."""
-function _from_side_flow(d::ControlledBranch, data, ts::Int)
+"""Complex power into the branch at the from bus, at the actuator value `u`. The power is on the
+system base."""
+function _from_side_flow(d::ControlledBranch, data, ts::Int, u::Float64)
     Vf = _polar_bus_voltage(data, d.from_ix, ts)
     Vt = _polar_bus_voltage(data, d.to_ix, ts)
-    _, _, If = _from_side_terms(d, Vf, Vt)
+    _, _, If = _from_side_terms(d, Vf, Vt, u)
     return Vf * conj(If)
 end
 
@@ -558,40 +557,18 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
     best = 0.0
     best_steps = 0
     best_positive = true
-    @inbounds for positive in (true, false)
-        prefix = 0.0
-        steps_taken = 0
-        for k in eachindex(d.block_steps, d.block_dB)
-            dB = d.block_dB[k]
-            on_side = if positive
-                dB > 0.0
-            else
-                dB < 0.0
-            end
-            on_side || continue
-            for s in 1:d.block_steps[k]
-                total = _block_level(prefix, s, dB)
-                steps_taken += 1
-                if abs(total - target) < abs(best - target)
-                    best = total
-                    best_steps = steps_taken
-                    best_positive = positive
-                end
-            end
-            prefix += d.block_steps[k] * dB
+    for (total, positive, steps) in _ShuntLevels(d)
+        if abs(total - target) < abs(best - target)
+            best = total
+            best_steps = steps
+            best_positive = positive
         end
     end
     # Record the winning side's prefix in block_n; the other side's blocks are 0.
     fill!(d.block_n, 0)
     remaining = best_steps
     @inbounds for k in eachindex(d.block_steps)
-        dB = d.block_dB[k]
-        on_winning_side = if best_positive
-            dB > 0.0
-        else
-            dB < 0.0
-        end
-        if on_winning_side
+        if _on_side(d.block_dB[k], best_positive)
             n = min(remaining, d.block_steps[k])
             d.block_n[k] = n
             remaining -= n
@@ -604,6 +581,48 @@ end
 # `prefix`. The last level of a chain equals `b_max` (or `b_min`) bit for bit: enrollment sums
 # `steps .* dB` in the same order.
 _block_level(prefix::Float64, s::Int, dB::Float64) = prefix + s * dB
+
+_on_side(dB::Float64, positive::Bool) = ifelse(positive, dB > 0.0, dB < 0.0)
+
+# The realizable levels of a switched shunt bank other than the all-off level 0, as
+# `(level, positive_chain, steps_taken)`: the capacitor chain first, then the reactor chain.
+# `steps_taken` counts within the chain. Allocation-free.
+struct _ShuntLevels
+    d::ControlledSwitchedShunt
+end
+
+Base.IteratorSize(::Type{_ShuntLevels}) = Base.SizeUnknown()
+
+function Base.iterate(it::_ShuntLevels, state = (true, 0, 0, 0.0, 0))
+    d = it.d
+    positive, k, s, prefix, steps = state
+    n_blocks = length(d.block_steps)
+    while true
+        if k >= 1 && s < d.block_steps[k]
+            s += 1
+            steps += 1
+            return (_block_level(prefix, s, d.block_dB[k]), positive, steps),
+            (positive, k, s, prefix, steps)
+        end
+        if k >= 1
+            prefix += d.block_steps[k] * d.block_dB[k]
+        end
+        k += 1
+        s = 0
+        while k <= n_blocks && !_on_side(d.block_dB[k], positive)
+            k += 1
+        end
+        if k > n_blocks
+            if !positive
+                return nothing
+            end
+            positive = false
+            k = 0
+            prefix = 0.0
+            steps = 0
+        end
+    end
+end
 
 # The two adjacent grid levels around `p`: `lo <= p <= hi`, `lo == hi` when `p` is on the
 # grid. Outside the grid both ends are the nearest level.
@@ -626,26 +645,12 @@ function _bracketing_levels(d::ControlledSwitchedShunt, b::Float64)
     target = clamp(b, d.b_min, d.b_max)
     lo = -Inf
     hi = Inf
-    @inbounds for positive in (true, false)
-        prefix = 0.0
-        for k in eachindex(d.block_steps, d.block_dB)
-            dB = d.block_dB[k]
-            on_side = if positive
-                dB > 0.0
-            else
-                dB < 0.0
-            end
-            on_side || continue
-            for s in 1:d.block_steps[k]
-                total = _block_level(prefix, s, dB)
-                if total <= target && total > lo
-                    lo = total
-                end
-                if total >= target && total < hi
-                    hi = total
-                end
-            end
-            prefix += d.block_steps[k] * dB
+    for (total, _, _) in _ShuntLevels(d)
+        if total <= target && total > lo
+            lo = total
+        end
+        if total >= target && total < hi
+            hi = total
         end
     end
     # The all-off level 0 is always realizable.
@@ -670,16 +675,8 @@ end
 
 function _grid_levels(d::ControlledSwitchedShunt)
     levels = [0.0]
-    for positive in (true, false)
-        prefix = 0.0
-        for k in eachindex(d.block_steps, d.block_dB)
-            dB = d.block_dB[k]
-            (dB > 0.0) == positive && !iszero(dB) || continue
-            for s in 1:d.block_steps[k]
-                push!(levels, _block_level(prefix, s, dB))
-            end
-            prefix += d.block_steps[k] * dB
-        end
+    for (total, _, _) in _ShuntLevels(d)
+        push!(levels, total)
     end
     return levels
 end

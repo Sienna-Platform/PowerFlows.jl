@@ -32,13 +32,6 @@ function _find_shared_buses(set::InnerControlSet)::Vector{Vector{Vector{Int}}}
     ]
 end
 
-"""`true` when a rule of the network holds row `k` at its hold value: the PV-bus rule, a device
-conflict, or another free unit at the regulated bus."""
-function _rule_holds_row(set::InnerControlSet, data, k::Int, ts::Int)::Bool
-    return _hold_device_row(data, set.rows[k], ts) || set.conflict_held[k] ||
-           set.waiting[k, ts]
-end
-
 function _set_waiting!(set::InnerControlSet, unit::Vector{Int}, ts::Int)
     set.waiting[unit, ts] .= true
     set.u[unit, ts] .= view(set.u0, unit, ts)
@@ -71,7 +64,8 @@ function _unit_at_rail(
     Vm = view(data.bus_magnitude, :, ts)
     for k in unit
         row = set.rows[k]
-        if _hold_device_row(data, row, ts) || set.no_authority[k, ts] || set.pinned[k, ts]
+        if _hold_device_row(data, row, ts) || set.hold[k, ts] == ROW_NO_AUTHORITY ||
+           set.pinned[k, ts]
             continue
         end
         d = _row_device(data.controlled_devices, set.offsets, k)
@@ -85,20 +79,13 @@ function _unit_at_rail(
     return true
 end
 
-# The rail of a FACTS device moves with the terminal voltage. A clamp at the present rail could
-# leave the device outside its limit after the next solve, so such a unit stays free at its rail.
-function _has_fixed_rails(set::InnerControlSet, data, unit::Vector{Int}, ts::Int)::Bool
-    Vm = view(data.bus_magnitude, :, ts)
-    for k in unit
-        d = _row_device(data.controlled_devices, set.offsets, k)
-        row = set.rows[k]
-        _, _, dlo, dhi = _effective_rails(d, row, _terminal_vm(d, row, Vm))
-        if !iszero(dlo) || !iszero(dhi)
-            return false
-        end
-    end
-    return true
-end
+# The rail of a FACTS device with a reactive power limit moves with the terminal voltage, also when
+# the current rating binds now. A clamp at the present rail could leave the device outside its limit
+# after the next solve, so such a unit stays free at its rail.
+_has_fixed_rails(::Union{ControlledSwitchedShunt, ControlledBranch}) = true
+_has_fixed_rails(d::ControlledFACTS) = !isfinite(d.q_cap)
+_has_fixed_rails(set::InnerControlSet, cd::ControlledDeviceSet, unit::Vector{Int}) =
+    all(k -> _has_fixed_rails(_row_device(cd, set.offsets, k)), unit)
 
 # `true` when a waiting unit is not at a solution of its row. A solution is `u0` with `y` in the
 # band, or the rail that the unit moves to for this `y`. The direction needs the gain `κ`, so a
@@ -137,7 +124,7 @@ function _update_waiting!(
         end
         next = findfirst(
             u ->
-                _is_waiting(set, u, ts) && !any(k -> set.pinned[k, ts], u) &&
+                _is_waiting(set, u, ts) && !all(k -> set.pinned[k, ts], u) &&
                     _unit_must_act(set, data, u, freed, y, ts),
             units,
         )
@@ -157,7 +144,8 @@ function _update_waiting!(
                 continue
             elseif _unit_at_rail(set, data, unit, 1.0, ts) ||
                    _unit_at_rail(set, data, unit, -1.0, ts)
-                set.waiting[unit, ts] .= _has_fixed_rails(set, data, unit, ts)
+                set.waiting[unit, ts] .=
+                    _has_fixed_rails(set, data.controlled_devices, unit)
             else
                 _set_waiting!(set, unit, ts)
             end
@@ -167,19 +155,19 @@ function _update_waiting!(
     return changed
 end
 
-# Hold every row at its solved value and wait for the next release, which computes `κ` again.
+# Fix every row at its solved value and wait for the next release, which computes `κ` again.
 function _hold_at_solution!(set::InnerControlSet, data, ts::Int)
     for k in eachindex(set.rows)
-        set.pv_held[k, ts] = _rule_holds_row(set, data, k, ts)
-        set.no_authority[k, ts] = false
+        set.hold[k, ts] = _structural_hold(data, set, k, ts)
+        if !set.pinned[k, ts]
+            set.u_fix[k, ts] = set.u[k, ts]
+        end
     end
-    set.u_hold[:, ts] .= view(set.u, :, ts)
-    set.held[:, ts] .= true
-    set.ξ_hold[:, ts] .= view(set.ξ, :, ts)
+    _fix_groups_at_state!(set, ts)
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
     set.f_prev[ts] = Inf
-    set.ε[ts] = _initial_eps(set.kernel)
+    set.ε[ts] = 0.0
     return
 end
 
@@ -219,15 +207,15 @@ function _state_factor!(entry::PolarNRCache{<:PNM.KLULinSolveCache}, Jv, data, t
     c = entry.linSolveCache
     _resume_lean!(c)
     _align_lean_plan!(c, entry.lean, view(data.bus_type, :, ts))
-    _count_numeric_refactor!(data, ts)
+    _count!(data, NUMERIC_REFACTORS, ts)
     try
         PNM.numeric_refactor!(c, Jv)
         PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
         # The pivot order of the last Newton factor can put a zero on a held row.
-        _count_numeric_refactor!(data, ts)
-        _count_repivot!(data, ts)
+        _count!(data, NUMERIC_REFACTORS, ts)
+        _count!(data, REPIVOTS, ts)
         _repivot!(c, Jv)
         PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
     end
@@ -237,7 +225,7 @@ end
 function _local_state_factor!(Jv, data, ts::Int)
     c = make_linear_solver_cache(PNM.KLUSolver(), Jv)
     symbolic_factor!(c, Jv)
-    _count_sensitivity_refactor!(data, ts)
+    _count!(data, SENSITIVITY_REFACTORS, ts)
     numeric_refactor!(c, Jv)
     PNM.is_factored(c) || throw(LinearAlgebra.SingularException(0))
     return c
@@ -260,9 +248,10 @@ function _rows_with_wrong_gain_sign(pf, data, ts::Int)::Vector{Int}
     if isempty(rows)
         return rows
     end
-    held = set.held[:, ts]
+    release_pending = set.release_pending[ts]
     dr = set.dr[:, :, ts]
-    set.held[:, ts] .= true
+    # A pending release makes every row an identity row.
+    set.release_pending[ts] = true
     m = length(rows)
     X = Matrix{Float64}(undef, m, m)
     d = try
@@ -274,7 +263,7 @@ function _rows_with_wrong_gain_sign(pf, data, ts::Int)::Vector{Int}
         e isa LinearAlgebra.SingularException || rethrow()
         return rows
     finally
-        set.held[:, ts] .= held
+        set.release_pending[ts] = release_pending
         set.dr[:, :, ts] .= dr
     end
     return Int[
@@ -320,34 +309,44 @@ function _solve_shared_buses!(
 end
 
 """Check the gain signs of the solution of the Q-limit loop. While one is wrong, run the loop
-again from the solved settings, which computes `κ` there. Return `false` when a loop fails, or when
-a sign is still wrong after `CONTROL_GAIN_SIGN_RETRIES` loops."""
+again from the solved settings, which computes `κ` there. A device whose sign is still wrong after
+`CONTROL_GAIN_SIGN_RETRIES` loops has no consistent effect on its regulated value: it goes back to
+its data setting and the loop runs again. Return `false` when a loop fails."""
 function _settle_gain_signs!(pf, data, ts::Int; kwargs...)::Bool
     if !_engine_active(pf) || !_has_control_rows(data)
         return true
     end
     set = data.inner_control
     chained = _without_x0(kwargs)
-    for retry in 0:CONTROL_GAIN_SIGN_RETRIES
+    for retry in 0:(2 * CONTROL_GAIN_SIGN_RETRIES)
         wrong = _rows_with_wrong_gain_sign(pf, data, ts)
         if isempty(wrong)
             return true
         end
         names = [_control_device_name(data.controlled_devices, set, k) for k in wrong]
-        if retry == CONTROL_GAIN_SIGN_RETRIES
-            @error "engine: the gain of a device changes its sign near the solution; the \
-                control solution is not valid:\n$(_control_table(data, ts))" ts devices =
-                names
-            break
-        end
-        @debug "engine: wrong gain sign at the solution; solve again" ts devices = names
-        if any(k -> set.waiting[k, ts], wrong)
-            _start_waiting!(set, ts)
+        if retry >= CONTROL_GAIN_SIGN_RETRIES
+            @warn "engine: the gain of a device changes its sign near the solution; the device \
+                stays at its data setting" ts devices = names
+            for k in wrong
+                g = set.row_group[k]
+                if iszero(g)
+                    _set_waiting!(set, [k], ts)
+                else
+                    _set_waiting!(set, set.groups[g].members, ts)
+                end
+            end
+        else
+            @debug "engine: wrong gain sign at the solution; solve again" ts devices = names
+            if any(k -> set.waiting[k, ts], wrong)
+                _start_waiting!(set, ts)
+            end
         end
         set.resume[ts] = true
         if !_run_q_limit_rounds!(pf, data, ts; chained...)
-            break
+            return false
         end
     end
+    @error "engine: the gain of a device still changes its sign; the control solution is not \
+        valid:\n$(_control_table(data, ts))" ts
     return false
 end

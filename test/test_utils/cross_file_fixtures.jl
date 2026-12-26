@@ -751,3 +751,18 @@ function _write_case(case::AbstractString)
     )
     return (dir, sys)
 end
+
+function _engine_fixture(; facts_bus = 14, shunt_bus = 9)
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_facts_shunt!(sys, facts_bus)
+    sa = _add_switched_shunt!(sys, shunt_bus; voltage_setpoint = 1.03, deadband = 0.0)
+    PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+    return sys
+end
+
+function _engine_pf(; solver = PF.NewtonRaphsonACPowerFlow, kwargs...)
+    return PF.ACPolarPowerFlow{solver}(;
+        device_control = PF.ContinuousControl(),
+        solution_parameters = PF.SolutionParameters(; kwargs...),
+    )
+end

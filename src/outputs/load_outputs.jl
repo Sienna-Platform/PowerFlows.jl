@@ -2,6 +2,8 @@
 const VOLTAGE_ANGLE_ENTRIES = ("PowerFlowVoltageAngle", "VoltageAngle")
 const VOLTAGE_MAGNITUDE_ENTRIES = ("PowerFlowVoltageMagnitude", "VoltageMagnitude")
 const LOADED_VOLTAGE_TOLERANCE = 1e-9
+# A solved case file gives the reactive power of a generator at a limit within 0.1 Mvar.
+const STORED_POWER_TOLERANCE = 1e-3
 
 # Datasets are found by entry type and component axis, never by name or qualifier: the writers
 # of an artifact (PowerFlows, POM) each name their datasets by their own rule. A component type
@@ -892,7 +894,8 @@ end
 
 # The magnitudes go into the PQ rows, as start values, and into both the magnitude and the
 # voltage setpoint of the rows of `targets` (the buses without a voltage setpoint), as the
-# voltage targets of the solve.
+# voltage targets of the solve. Those of the other PV rows go into `q_limit_start`, from which
+# `_keep_starts_at_q_limits!` takes the ones that count.
 function _push_bus_magnitude!(
     voltages,
     bus_axes::BusAxisCache,
@@ -923,15 +926,158 @@ function _push_bus_magnitude!(
     end
     entry = VOLTAGE_MAGNITUDE_ENTRIES[i]
     writes = seeds .| target_rows
-    (buffer, first_label) =
-        _read_bus_voltage(bus_axes, writes, entry, reader, model_name, data, sys, execution)
+    regulated = get_bus_type(data) .== PSY.ACBusTypes.PV
+    (buffer, first_label) = _read_bus_voltage(
+        bus_axes, writes .| regulated, entry, reader, model_name, data, sys, execution,
+    )
     _check_voltage_targets(targets, first_label, "row in its $entry dataset", model_name,
         data, sys)
     _check_read_rows(first_label, seeds, zeros(Int, size(seeds)), entry, model_name, data,
         sys)
     push!(voltages, (get_bus_magnitude(data), buffer, writes))
+    push!(voltages, (data.q_limit_start, buffer, trues(size(buffer))))
+    buffer[.!writes .& .!regulated] .= 0.0
     if !isempty(targets)
         push!(voltages, (get_bus_voltage_setpoint(data), buffer, target_rows))
+    end
+    return
+end
+
+# Keep the loaded magnitude of a PV bus only when its generators are at a Q limit. The side of the
+# setpoint does not count: a generator that regulates a remote bus can be on each side.
+function _keep_starts_at_q_limits!(data::ACPowerFlowData, ts::Int)
+    for ix in axes(data.q_limit_start, 1)
+        q = data.bus_reactive_power_injections[ix, ts]
+        q_min, q_max = data.bus_reactive_power_bounds[ix, ts]
+        at_limit =
+            q >= q_max - STORED_POWER_TOLERANCE || q <= q_min + STORED_POWER_TOLERANCE
+        if data.bus_type[ix, ts] != PSY.ACBusTypes.PV || !at_limit
+            data.q_limit_start[ix, ts] = 0.0
+        end
+    end
+    return
+end
+
+function _start_magnitude(data::ACPowerFlowData, ix::Int, ts::Int)
+    if iszero(data.q_limit_start[ix, ts])
+        return data.bus_magnitude[ix, ts]
+    end
+    return data.q_limit_start[ix, ts]
+end
+
+# Current from bus `ix` into the network, without the term of its own voltage.
+function _transfer_current(data::ACPowerFlowData, ix::Int, ts::Int)
+    # The Y-bus pattern is symmetric: the entries of column `ix` give the neighbors.
+    Y = data.power_network_matrix.data
+    current = 0.0im
+    for p in SparseArrays.nzrange(Y, ix)
+        j = SparseArrays.rowvals(Y)[p]
+        if j != ix
+            current +=
+                Y[ix, j] * _start_magnitude(data, j, ts) * cis(data.bus_angles[j, ts])
+        end
+    end
+    return current
+end
+
+# A bus with one neighbor and no injection, such as the star point of a transformer with one winding
+# in service, has the voltage that makes its current zero. A case file can hold another value.
+function _set_dead_end_voltages!(data::ACPowerFlowData, ts::Int)
+    Y = data.power_network_matrix.data
+    # A converter or a controlled device injects without an entry in the bus injections.
+    has_device = falses(size(data.bus_type, 1))
+    has_device[data.lcc.rectifier.bus] .= true
+    has_device[data.lcc.inverter.bus] .= true
+    has_device[.!iszero.(view(data.bus_generic_hvdc_power, :, ts))] .= true
+    for row in data.inner_control.rows
+        if !iszero(row.terminal_ix)
+            has_device[row.terminal_ix] = true
+        end
+    end
+    for ix in axes(data.bus_type, 1)
+        injects =
+            has_device[ix] || !iszero(data.bus_active_power_injections[ix, ts]) ||
+            !iszero(data.bus_reactive_power_injections[ix, ts]) ||
+            !iszero(get_bus_active_power_total_withdrawals(data, ix, ts)) ||
+            !iszero(get_bus_reactive_power_total_withdrawals(data, ix, ts))
+        if data.bus_type[ix, ts] != PSY.ACBusTypes.PQ || injects ||
+           count(
+               p ->
+                   SparseArrays.rowvals(Y)[p] != ix && !iszero(SparseArrays.nonzeros(Y)[p]),
+               SparseArrays.nzrange(Y, ix),
+           ) != 1
+            continue
+        end
+        V = -_transfer_current(data, ix, ts) / Y[ix, ix]
+        data.bus_magnitude[ix, ts] = abs(V)
+        data.bus_angles[ix, ts] = angle(V)
+    end
+    return
+end
+
+# Output of FACTS device `d` of row `k` that balances its bus, inside its rating.
+function _balancing_facts_output(data::ACPowerFlowData, d::ControlledFACTS, k::Int, ts::Int)
+    ix = d.bus_ix
+    vm = data.bus_magnitude[ix, ts]
+    V = vm * cis(data.bus_angles[ix, ts])
+    Yii = data.power_network_matrix.data[ix, ix]
+    q =
+        imag(V * conj(_transfer_current(data, ix, ts) + Yii * V)) +
+        get_bus_reactive_power_total_withdrawals(data, ix, ts) -
+        data.bus_reactive_power_injections[ix, ts]
+    u_lo, u_hi, _, _ = _effective_rails(d, data.inner_control.rows[k], vm)
+    return clamp(q / _injection_scale(d, vm), u_lo, u_hi)
+end
+
+# A case file holds no FACTS output. Start each device at the output that balances its bus. The
+# devices of a group start at the mean of their shares.
+function _start_facts_from_balance!(data::ACPowerFlowData, ts::Int)
+    set = data.inner_control
+    if isempty(set.rows)
+        return
+    end
+    _start_waiting!(set, ts)
+    set.ξ[:, ts] .= 0.5
+    for (i, d) in enumerate(data.controlled_devices.facts)
+        k = set.offsets.facts + i
+        if set.waiting[k, ts] || data.bus_type[d.bus_ix, ts] != PSY.ACBusTypes.PQ
+            continue
+        end
+        u = _balancing_facts_output(data, d, k, ts)
+        g = set.row_group[k]
+        if iszero(g)
+            set.u[k, ts] = u
+        else
+            u_lo, u_hi, _, _ =
+                _effective_rails(d, set.rows[k], data.bus_magnitude[d.bus_ix, ts])
+            u0 = set.u0[k, ts]
+            share = 0.0
+            if u > u0
+                share = (u - u0) / (u_hi - u0)
+            elseif u < u0
+                share = (u - u0) / (u0 - u_lo)
+            end
+            set.ξ[g, ts] += share / (2 * length(set.groups[g].members))
+        end
+        set.resume[ts] = true
+    end
+    return
+end
+
+# What a stored voltage solution implies for the states that it does not hold.
+function _start_from_loaded_voltages!(data::ACPowerFlowData, set_lcc_angles::Bool)
+    for ts in axes(data.bus_magnitude, 2)
+        _keep_starts_at_q_limits!(data, ts)
+        _set_dead_end_voltages!(data, ts)
+        if set_lcc_angles
+            _set_lcc_angles_from_taps!(data, ts)
+        else
+            for converter in (data.lcc.rectifier, data.lcc.inverter)
+                converter.thyristor_angle_setpoint[:, ts] .=
+                    view(converter.thyristor_angle, :, ts)
+            end
+        end
+        _start_facts_from_balance!(data, ts)
     end
     return
 end
@@ -1079,7 +1225,8 @@ function load_outputs!(
         _push_bus_magnitude!(loaded, bus_axes, targets, outputs_model, reader, model_name,
             data, sys, execution)
     end
-    append!(loaded, _read_lcc_states(outputs_model, reader, model_name, data, execution))
+    lcc_states = _read_lcc_states(outputs_model, reader, model_name, data, execution)
+    append!(loaded, lcc_states)
     append!(loaded,
         _read_generator_injections(listed, reader, model_name, data, sys, execution))
 
@@ -1090,8 +1237,12 @@ function load_outputs!(
     for bus in targets
         mark_scheduled!(data, bus)
     end
+    if has_output(PowerFlowVoltageMagnitude, data)
+        _start_from_loaded_voltages!(data, isempty(lcc_states))
+    end
     if !isempty(loaded)
         fill!(get_converged(data), false)
+        fill!(get_exit_status(data), ExitStatus.NOT_SOLVED)
         fill!(get_iterations(data), 0)
     end
     if !isempty(targets)

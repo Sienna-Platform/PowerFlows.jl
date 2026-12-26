@@ -715,3 +715,38 @@ end
     # `rcond0` comes from the build matrix's values, so the hash also checks the values.
     @test _lean_plan_hash(slot.plan) == _lean_plan_hash(_KW.build_lean_plan(J.Jv))
 end
+
+@testset "lean LU: control slots last, $(nameof(typeof(mode)))" for mode in (
+    PF.ContinuousControl(), PF.DiscreteControl())
+    pf = ACPolarPowerFlow(;
+        device_control = mode, check_reactive_power_limits = true,
+        correct_bustypes = true,
+        solution_parameters = _LEAN_KLU)
+    data = PowerFlowData(pf, _engine_fixture())
+    pv = findall(==(ACBusTypes.PV), data.bus_type[:, 1])
+    data.bus_reactive_power_bounds[pv, 1] .= Ref((-0.1, 0.3))
+    @test solve_power_flow!(data)
+    plan = _lean_slot(data).plan
+    n_last = PF.control_tail_length(data)
+    @test n_last == PF._n_last_slots(data) == 2
+    @test plan.q[(end - n_last + 1):end] == (plan.n - n_last + 1):(plan.n)
+    # The rows change between held, regulating and at a limit. No state has a zero pivot.
+    withdrawals = copy(data.bus_reactive_power_withdrawals)
+    for scale in (0.6, 0.9, 1.2)
+        data.bus_reactive_power_withdrawals .= scale .* withdrawals
+        @test solve_power_flow!(data)
+    end
+    counts = PF._lean_counts(data)
+    @test counts.attempts > 0
+    @test iszero(counts.rejects)
+end
+
+@testset "lean LU: many control slots keep the AMD order" begin
+    sys = _make_ieee14_scaled_load_system(1.0)
+    for k in 1:(PF.MAX_LAST_SLOTS + 1)
+        _add_facts_shunt!(sys, 14; name = "facts_$k", max_shunt_current = 1.0)
+    end
+    data = PowerFlowData(ACPolarPowerFlow(; device_control = PF.ContinuousControl()), sys)
+    slots = PF.control_tail_length(data)
+    @test PF._n_last_slots(data) == ifelse(slots > PF.MAX_LAST_SLOTS, 0, slots)
+end

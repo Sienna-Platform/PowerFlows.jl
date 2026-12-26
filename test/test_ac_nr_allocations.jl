@@ -257,6 +257,11 @@ end
     PF._update_residual_and_jacobian!(residual, J, x0, pf_data, 1)  # warm
     @test (@allocated residual(pf_data, x0, 1)) < 200
     @test (@allocated PF._update_residual_and_jacobian!(residual, J, x0, pf_data, 1)) < 200
+    PF.get_inner_control(pf_data).ε[1] = 0.0
+    residual(pf_data, x0, 1)    # warm
+    PF._update_residual_and_jacobian!(residual, J, x0, pf_data, 1)  # warm
+    @test (@allocated residual(pf_data, x0, 1)) < 200
+    @test (@allocated PF._update_residual_and_jacobian!(residual, J, x0, pf_data, 1)) < 200
 end
 
 @testset "AC NR allocation regression, inner control engine on, rectangular" begin
@@ -269,6 +274,9 @@ end
     residual = PF.ACRectangularCIResidual(pf_data, 1)
     x0 = Vector{Float64}(undef, length(residual.Rv))
     PF.rect_initial_state!(x0, pf_data, residual.bus_state_offset, 1)
+    residual(pf_data, x0, 1)    # warm
+    @test (@allocated residual(pf_data, x0, 1)) < 200
+    PF.get_inner_control(pf_data).ε[1] = 0.0
     residual(pf_data, x0, 1)    # warm
     @test (@allocated residual(pf_data, x0, 1)) < 200
 end

@@ -24,6 +24,7 @@ struct StateVectorCache
     Δx_nr::Vector{Float64} # Newton-Raphson step
     d::Vector{Float64}
     r_scratch::Vector{Float64} # residual-length scratch for `_dogleg!`'s `Jv * g`
+    x_factor::Vector{Float64} # state of the last Newton factor, see `_save_factor_state!`
     # Persistent regularized singular-Jacobian fallback `-(JᵀJ + λI)`, reused across repeated
     # fallbacks: `fallback_matrix` keeps a fixed pattern so values are refreshed in place and
     # `fallback_cache`'s symbolic factorization is reused; both are rebuilt only on a pattern shift.
@@ -47,6 +48,7 @@ function StateVectorCache(x0::Vector{Float64}, f0::Vector{Float64})
     Δx_nr = copy(x0)
     return StateVectorCache(
         x, r, r_predict, Δx_proposed, Δx_cauchy, Δx_nr, ones(size(x0)), copy(f0),
+        copy(x0),
         Base.RefValue{Union{Nothing, PNM.KLULinSolveCache{Float64, J_INDEX_TYPE}}}(nothing),
         Base.RefValue{Union{Nothing, SparseMatrixCSC{Float64, J_INDEX_TYPE}}}(nothing),
         Base.RefValue(false),
@@ -345,6 +347,23 @@ function _settle_lean_plan!(
     return
 end
 
+# The plan eliminates the control slots last, with the area slots that follow them in the state. A
+# released row can have a zero diagonal, and its pivot then exists only there. Each such slot adds
+# fill: on the Eastern Interconnection, 200 slots add half of the refactor time and 800 add six times.
+# With more slots than this, control and area together, the plan keeps the AMD order.
+const MAX_LAST_SLOTS = 200
+
+function _n_last_slots(data::ACPowerFlowData)::Int
+    if !_has_control_rows(data)
+        return 0
+    end
+    n_last = control_tail_length(data) + area_tail_length(data.area_interchange)
+    if n_last > MAX_LAST_SLOTS
+        return 0
+    end
+    return n_last
+end
+
 """Build the lean plan of the Jacobian structure of `data`, once. The plan uses
 `start_types`, the bus types the step began with, at the voltages the step solved. A Q-limit
 switch during the step changes the types in `data`, and the later steps start on the plan
@@ -367,11 +386,13 @@ function _plan_at_solved!(
     solved_types = copy(column)
     copyto!(column, start_types)
     # A row that the start types hold is an identity row. The solved `dr` holds the released
-    # partials of a row that a Q-limit flip released.
+    # partials of a row that a Q-limit flip released. With the control slots last, every row is
+    # held: an identity row takes its own pivot.
+    n_last = _n_last_slots(data)
     set = data.inner_control
-    saved_dr = copy(set.dr)
+    saved_dr = [set.dr[:, k, time_step] for k in eachindex(set.rows)]
     for k in eachindex(set.rows)
-        if _rule_holds_row(set, data, k, time_step)
+        if n_last > 0 || _structural_hold(data, set, k, time_step) != ROW_FREE
             set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
         end
     end
@@ -385,21 +406,31 @@ function _plan_at_solved!(
         slot = (data.ac_jacobian_structure_cache[]::ACJacobianStructureCache).lean
         slot.tried = true
         slot.bus_types = copy(start_types)
-        _build_lean_plan!(slot, J.Jv, time_step)
+        _build_lean_plan!(slot, J.Jv, time_step, n_last)
     finally
         copyto!(column, solved_types)
-        copyto!(set.dr, saved_dr)
+        for k in eachindex(set.rows)
+            set.dr[:, k, time_step] .= saved_dr[k]
+        end
     end
     return
+end
+
+# AMD, with the last `n_last` slots eliminated last.
+function _elimination_order(Jv::SparseMatrixCSC{Float64}, n_last::Int)
+    n = size(Jv, 1)
+    m = n - n_last
+    return [PNM.KLUWrapper.amd_order(Jv[1:m, 1:m]); (m + 1):n]
 end
 
 function _build_lean_plan!(
     slot::LeanPlanSlot,
     Jv::SparseMatrixCSC{Float64},
     time_step::Int64,
+    n_last::Int = 0,
 )
     try
-        slot.plan = PNM.KLUWrapper.build_lean_plan(Jv)
+        slot.plan = PNM.KLUWrapper.build_lean_plan(Jv, _elimination_order(Jv, n_last))
         slot.valid = true
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
@@ -750,16 +781,16 @@ function _set_Δx_nr!(time_step::Int, stateVector::StateVectorCache,
     solver::ACPowerFlowSolverType,
     refinement_threshold::Float64,
     refinement_eps::Float64)
-    _save_factor_state!(data, stateVector.x, stateVector.r, time_step)
-    _count_numeric_refactor!(data, time_step)
+    _save_factor_state!(data, stateVector, time_step)
+    _count!(data, NUMERIC_REFACTORS, time_step)
     ok = _factor_solve_ok!(
         numeric_refactor!, stateVector, J, linSolveCache,
         refinement_threshold, refinement_eps,
     )
     if !ok && _repivots(linSolveCache)
         @debug "stale KLU pivot order; re-pivoting with a fresh factorization"
-        _count_numeric_refactor!(data, time_step)
-        _count_repivot!(data, time_step)
+        _count!(data, NUMERIC_REFACTORS, time_step)
+        _count!(data, REPIVOTS, time_step)
         ok = _factor_solve_ok!(
             _repivot!, stateVector, J, linSolveCache,
             refinement_threshold, refinement_eps,
@@ -1486,7 +1517,6 @@ function _run_power_flow_method(time_step::Int,
                 Threads.atomic_add!(_CHORD_STEPS, 1)
                 if _after_accepted_step!(
                     data, residual, linSolveCache, stateVector, stateVector.x, time_step,
-                    tol,
                 )
                     _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
                         J(data, time_step)
@@ -1550,7 +1580,7 @@ function _run_power_flow_method(time_step::Int,
         end
         if made_progress
             if _after_accepted_step!(
-                data, residual, linSolveCache, stateVector, stateVector.x, time_step, tol,
+                data, residual, linSolveCache, stateVector, stateVector.x, time_step,
             )
                 _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
                     J(data, time_step)
@@ -1648,7 +1678,6 @@ function _run_power_flow_method(time_step::Int,
         if step_accepted
             changed = _after_accepted_step!(
                 data, residual, linSolveCache, stateVector, stateVector.x, time_step,
-                tol,
             )
             if changed
                 _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
@@ -2010,7 +2039,7 @@ function _fresh_solver_state(
 )
     linSolveCache = _polar_jacobian_cache(backend, J.Jv)
     _symbolic_step!(pf, linSolveCache, J, data, time_step)
-    _count_symbolic_factor!(data, time_step)
+    _count!(data, SYMBOLIC_FACTORS, time_step)
     stateVector = StateVectorCache(x0_init, residual.Rv)
     stateVector.fused_start[] = fused
     return residual, J, x0_init, linSolveCache, stateVector, false
@@ -2038,7 +2067,8 @@ _plan_rejected(cache::RectMixedNRCache) = !iszero(_lean_counts(cache).rejects)
 
 # A rect/mixed solve with control rows starts on held identity rows, so its cache gets no plan at
 # build (`_build_rect_mixed_cache!`). The plan is built after the step converges, on the Jacobian
-# at the solved state with the start bus types: the same rule as `_plan_at_solved!`.
+# at the solved state with the start bus types: the rule of `_plan_at_solved!`
+# without control slots.
 function _settle_lean_plan!(
     pf::Union{ACRectangularPowerFlow, ACMixedPowerFlow},
     ::PNM.LinearSolverType,
@@ -2072,10 +2102,10 @@ function _plan_rect_mixed_at_solved!(
     solved_types = copy(column)
     copyto!(column, start_types)
     set = data.inner_control
-    saved_held = copy(view(set.held, :, time_step))
-    saved_dr = copy(set.dr)
+    saved_hold = copy(view(set.hold, :, time_step))
+    saved_dr = copy(view(set.dr, :, :, time_step))
     for k in eachindex(set.rows)
-        set.held[k, time_step] = _rule_holds_row(set, data, k, time_step)
+        set.hold[k, time_step] = _structural_hold(data, set, k, time_step)
     end
     try
         Jv = last(_sensitivity_residual_jacobian(pf, data, time_step)).Jv
@@ -2093,8 +2123,8 @@ function _plan_rect_mixed_at_solved!(
         end
     finally
         copyto!(column, solved_types)
-        copyto!(set.dr, saved_dr)
-        set.held[:, time_step] .= saved_held
+        set.dr[:, :, time_step] .= saved_dr
+        set.hold[:, time_step] .= saved_hold
     end
     return
 end
@@ -2119,7 +2149,7 @@ function _build_rect_mixed_cache!(
         # A cache rebuilt for a new pattern is not planned: its few steps do not repay the plan.
         lean.tried = !plan
     end
-    _count_symbolic_factor!(data, time_step)
+    _count!(data, SYMBOLIC_FACTORS, time_step)
     stateVector = StateVectorCache(x0, r0)
     data.solver_cache[] = RectMixedNRCache(
         copy(Jv.colptr), copy(Jv.rowval), size(Jv, 1), size(Jv, 2), backend,

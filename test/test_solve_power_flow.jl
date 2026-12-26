@@ -759,12 +759,12 @@ function check_lcc_consistency(
     )
     @test isapprox(
         lcc_results[1, :rectifier_tap],
-        PowerFlows.get_lcc_rectifier_tap(data)[1, 1];
+        data.lcc.rectifier.tap_base[1] / PowerFlows.get_lcc_rectifier_tap(data)[1, 1];
         atol = 1e-8,
     )
     @test isapprox(
         lcc_results[1, :inverter_tap],
-        PowerFlows.get_lcc_inverter_tap(data)[1, 1];
+        data.lcc.inverter.tap_base[1] / PowerFlows.get_lcc_inverter_tap(data)[1, 1];
         atol = 1e-8,
     )
     @test isapprox(

@@ -202,8 +202,8 @@ function homotopy_x0(data::ACPowerFlowData, time_step::Int)
             I_dc = data.lcc.i_dc[i, time_step]
             β_r = data.lcc.rectifier.transformer_reactance[i] * I_dc / sqrt(2)
             β_i = data.lcc.inverter.transformer_reactance[i] * I_dc / sqrt(2)
-            α_r_min = data.lcc.rectifier.min_thyristor_angle[i]
-            α_i_min = data.lcc.inverter.min_thyristor_angle[i]
+            α_r_min = data.lcc.rectifier.thyristor_angle_setpoint[i, time_step]
+            α_i_min = data.lcc.inverter.thyristor_angle_setpoint[i, time_step]
             margin = 0.05
             # Interiority of u_r = cos α_r − β_r/(V·t) ∈ (−1, 1): the −1 side is an UPPER
             # bound α_r < acos(β_r/(V·t) − 1) when β_r ≥ V·t (cos is decreasing); the +1

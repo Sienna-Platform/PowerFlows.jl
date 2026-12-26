@@ -166,6 +166,7 @@ function _run_ptdf_solve!(
     mul!(data.arc_angle_differences, scratch.arc_bus_incidence, data.bus_angles)
     @. data.arc_active_power_losses = scratch.rs * data.arc_active_power_flow_from_to^2
     data.converged .= true
+    data.exit_status .= ExitStatus.CONVERGED
     _adjust_dc_slack_injections!(data, power_injections)
     if get_calculate_loss_factors(data)
         data.loss_factors .= dc_loss_factors(data, scratch.rs)
@@ -201,6 +202,7 @@ function _run_vptdf_solve!(
         data.bus_angles[scratch.fb_ix, :] .- data.bus_angles[scratch.tb_ix, :]
     @. data.arc_active_power_losses = scratch.rs * data.arc_active_power_flow_from_to^2
     data.converged .= true
+    data.exit_status .= ExitStatus.CONVERGED
     _adjust_dc_slack_injections!(data, power_injections)
     if get_calculate_loss_factors(data)
         data.loss_factors .= _vptdf_loss_factors(data, scratch.rs, solver_cache, valid_ix)
@@ -248,6 +250,7 @@ function _run_aba_solve!(
     # in `_compute_arc_angle_differences_from_data!` (~0.38 MB/call).
     mul!(data.arc_angle_differences, scratch.arc_bus_incidence, data.bus_angles)
     data.converged .= true
+    data.exit_status .= ExitStatus.CONVERGED
     _adjust_dc_slack_injections!(data, power_injections)
     return
 end

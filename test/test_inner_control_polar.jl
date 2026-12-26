@@ -23,14 +23,11 @@
             @test PF.control_tail_length(PF.PowerFlowData(pf, sys)) == 0
         end
     end
-    function _engine_data(kernel; facts_bus = 3, shunt_bus = 9)
+    function _engine_data(; facts_bus = 3, shunt_bus = 9)
         sys = _make_ieee14_scaled_load_system(1.4)
         _add_facts_shunt!(sys, facts_bus)
         _add_switched_shunt!(sys, shunt_bus)
-        pf = PF.ACPolarPowerFlow(;
-            device_control = PF.ContinuousControl(),
-            solution_parameters = PF.SolutionParameters(; control_kernel = kernel),
-        )
+        pf = PF.ACPolarPowerFlow(; device_control = PF.ContinuousControl())
         return PF.PowerFlowData(pf, sys)
     end
 
@@ -58,30 +55,30 @@
     end
 
     @testset "engine: Jacobian matches finite differences" begin
-        for kernel in (PF.SmoothedBoxMCP(), PF.SemismoothBoxMCP())
-            data = _engine_data(kernel)
+        for ε in (1e-4, 0.0)
+            data = _engine_data()
             set = PF.get_inner_control(data)
-            set.ε[1] = 1e-4
+            set.ε[1] = ε
             Random.seed!(7)
             x0 = PF.calculate_x0(data, 1)
             x0 .+= 1e-3 .* randn(length(x0))
             @test _fd_jacobian_error(data, x0, 1) <= 1e-6
-            set.held[:, 1] .= true
+            set.release_pending[1] = true
             @test _fd_jacobian_error(data, x0, 1) <= 1e-6
         end
     end
 
     @testset "engine: Jacobian matches finite differences with a binding FACTS rail" begin
-        for kernel in (PF.SmoothedBoxMCP(), PF.SemismoothBoxMCP()),
+        for ε in (1e-4, 0.0),
             svc in (true, false),
             u_facts in (0.25, 0.35)
 
-            data = _engine_data(kernel; facts_bus = 9, shunt_bus = 13)
+            data = _engine_data(; facts_bus = 9, shunt_bus = 13)
             set = PF.get_inner_control(data)
             facts = only(data.controlled_devices.facts)
             facts.svc = svc
             facts.q_cap = 0.3
-            set.ε[1] = 1e-4
+            set.ε[1] = ε
             Random.seed!(7)
             x0 = PF.calculate_x0(data, 1)
             x0 .+= 1e-3 .* randn(length(x0))
@@ -102,33 +99,30 @@
                 ("flow tap", _make_flow_tap_system),
                 ("phase shifter", _make_phase_shifter_system),
             ),
-            kernel in (PF.SmoothedBoxMCP(), PF.SemismoothBoxMCP())
+            ε in (1e-4, 0.0)
 
-            pf = PF.ACPolarPowerFlow(;
-                device_control = PF.ContinuousControl(),
-                solution_parameters = PF.SolutionParameters(; control_kernel = kernel),
-            )
+            pf = PF.ACPolarPowerFlow(; device_control = PF.ContinuousControl())
             data = PF.PowerFlowData(pf, make_sys())
             set = PF.get_inner_control(data)
             @test !isempty(set.rows)
-            set.ε[1] = 1e-4
+            set.ε[1] = ε
             Random.seed!(11)
             x0 = PF.calculate_x0(data, 1)
             x0 .+= 1e-3 .* randn(length(x0))
-            @testset "$label, $(typeof(kernel))" begin
+            @testset "$label, ε = $ε" begin
                 @test _fd_jacobian_error(data, x0, 1) <= 1e-6
                 # A band edge near y gives ∂r/∂y ≈ 1, so the flow terms of the row have weight.
                 set.band_pinned[:, 1] .= true
                 set.band_pin[:, 1] .= set.y[:, 1] .+ 0.03
                 @test _fd_jacobian_error(data, x0, 1) <= 1e-6
-                set.held[:, 1] .= true
+                set.release_pending[1] = true
                 @test _fd_jacobian_error(data, x0, 1) <= 1e-6
             end
         end
     end
 
     @testset "engine: build leaves the withdrawal array unchanged" begin
-        data = _engine_data(PF.SmoothedBoxMCP())
+        data = _engine_data()
         sys = _make_ieee14_scaled_load_system(1.4)
         _add_facts_shunt!(sys, 3)
         _add_switched_shunt!(sys, 9)
@@ -147,22 +141,6 @@
         residual(data, PF.calculate_x0(data, 1), 1)
         @test all(isfinite, residual.Rv)
     end
-end
-
-function _engine_fixture(; facts_bus = 14, shunt_bus = 9)
-    sys = _make_ieee14_scaled_load_system(1.4)
-    _add_facts_shunt!(sys, facts_bus)
-    sa = _add_switched_shunt!(sys, shunt_bus; voltage_setpoint = 1.03, deadband = 0.0)
-    PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
-    return sys
-end
-
-function _engine_pf(; solver = PF.NewtonRaphsonACPowerFlow, kernel = PF.SmoothedBoxMCP(),
-    kwargs...)
-    return PF.ACPolarPowerFlow{solver}(;
-        device_control = PF.ContinuousControl(),
-        solution_parameters = PF.SolutionParameters(; control_kernel = kernel, kwargs...),
-    )
 end
 
 function _engine_vm(sys)
@@ -234,12 +212,12 @@ end
     @testset "engine: a start that solves the held system still regulates" begin
         pf = _engine_pf()
         data = PF.PowerFlowData(pf, _engine_fixture())
-        data.inner_control.held[:, 1] .= true
+        data.inner_control.hold[:, 1] .= PF.ROW_HELD
         @test PF._newton_power_flow(pf, data, 1)
         ok = PF._solve_with_inner_control!(pf, data, 1)
         @test ok
-        @test data.solve_counters.inner_solves[1] == 2
-        @test data.solve_counters.sensitivity_refactors[1] == 1
+        @test PF.get_inner_solve_count(data, 1) == 2
+        @test PF.get_sensitivity_refactor_count(data, 1) == 1
         @test maximum(abs, data.bus_magnitude[:, 1] .- Vm_ref) <= 1e-5
     end
 
@@ -264,7 +242,7 @@ end
         data = PF.PowerFlowData(_engine_pf(), sys)
         @test PF.solve_power_flow!(data)
         set = data.inner_control
-        @test set.pv_held[1, 1]
+        @test PF._is_held(set, 1, 1)
         @test abs(set.u[1, 1] - set.u0[1, 1]) <= 1e-10
         locked = PF.PowerFlowData(PF.ACPolarPowerFlow(), sys)
         @test PF.solve_power_flow!(locked)
@@ -349,15 +327,16 @@ end
         pf, data = _kappa_data()
         c = data.polar_nr_cache[]
         set = data.inner_control
-        rows = Int[k for k in eachindex(set.rows) if !set.pv_held[k, 1]]
+        rows = Int[k for k in eachindex(set.rows) if !PF._is_held(set, k, 1)]
         m = length(rows)
         X_p = Matrix{Float64}(undef, m, m)
-        PF._plain_adjoint!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
+        PF._forward_rows!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
         @test PNM.KLUWrapper.lean_active(c.linSolveCache)
         X_s = Matrix{Float64}(undef, m, m)
         PF._selected_adjoint!(
             X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
         @test diag(X_s) ≈ diag(X_p) rtol = 1e-8
+        PNM.numeric_refactor!(c.linSolveCache, c.J.Jv)
         f = PNM.KLUWrapper.extract_lu_factors!(c.selected.extractor, c.linSolveCache)
         @test Matrix(f.L * f.U) ≈ Matrix(c.J.Jv)[f.p, f.q]
         @test all(==(1.0), f.Rs)
@@ -372,10 +351,10 @@ end
         pf, data = _kappa_data()
         c = data.polar_nr_cache[]
         set = data.inner_control
-        rows = Int[k for k in eachindex(set.rows) if !set.pv_held[k, 1]]
+        rows = Int[k for k in eachindex(set.rows) if !PF._is_held(set, k, 1)]
         m = length(rows)
         X_p = Matrix{Float64}(undef, m, m)
-        PF._plain_adjoint!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
+        PF._forward_rows!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
         X_s = Matrix{Float64}(undef, m, m)
         PF._selected_adjoint!(
             X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
@@ -403,19 +382,16 @@ end
         PF._refresh_u0!(set, data.controlled_devices, 1)
         set.u[:, 1] .= view(set.u0, :, 1)
         for k in eachindex(set.rows)
-            set.pv_held[k, 1] = PF._hold_device_row(data, set.rows[k], 1)
+            set.hold[k, 1] = PF._structural_hold(data, set, k, 1)
         end
-        set.held[:, 1] .= true
         set.release_pending[1] = true
-        set.ε[1] = PF.CONTROL_EPS0
         x0 = PF.calculate_x0(data, 1)
-        held, u = copy(set.held[:, 1]), copy(set.u[:, 1])
+        u = copy(set.u[:, 1])
         ε, pending = set.ε[1], set.release_pending[1]
         PF._save_inner_control_start!(data, 1)
         @test PF._newton_power_flow(pf, data, 1)
         PF._rearm_inner_control!(data, 1)
         PF._write_inner_control_tail!(data, x0, 1)
-        @test set.held[:, 1] == held
         @test set.u[:, 1] == u
         @test set.ε[1] == ε
         @test set.release_pending[1] == pending
@@ -428,20 +404,19 @@ end
     pf = _engine_pf()
     data = PF.PowerFlowData(pf, _engine_fixture())
     set = data.inner_control
-    set.pv_held[:, 1] .= false
-    set.no_authority[:, 1] .= false
-    set.held[:, 1] .= true
-    set.u_hold[:, 1] .= 0.25
+    set.hold[:, 1] .= PF.ROW_HELD
+    set.u_fix[:, 1] .= 0.25
     PF._save_inner_control_start!(data, 1)
-    set.pv_held[:, 1] .= true
-    set.no_authority[:, 1] .= true
-    set.held[:, 1] .= false
-    set.u_hold[:, 1] .= 0.75
+    set.hold[:, 1] .= PF.ROW_NO_AUTHORITY
+    set.u_fix[:, 1] .= 0.75
     PF._rearm_inner_control!(data, 1)
-    @test !any(view(set.pv_held, :, 1))
-    @test !any(view(set.no_authority, :, 1))
-    @test all(view(set.held, :, 1))
-    @test all(==(0.25), view(set.u_hold, :, 1))
+    @test all(==(PF.ROW_HELD), view(set.hold, :, 1))
+    @test all(==(0.25), view(set.u_fix, :, 1))
+    set.pinned[1, 1] = true
+    set.u_fix[1, 1] = 0.5
+    PF._rearm_inner_control!(data, 1)
+    @test set.u_fix[1, 1] == 0.5
+    @test all(==(0.25), view(set.u_fix, 2:size(set.u_fix, 1), 1))
 end
 
 @testset "inner control polar area relax" begin
@@ -470,10 +445,8 @@ end
         @test ok_engine && ok_locked
         @test !isempty(get(data.area_interchange.relaxed, 1, []))
         @test PF.control_tail_length(data) == 1
-        @test !data.inner_control.pv_held[1, 1]
+        @test !PF._is_held(data.inner_control, 1, 1)
         @test data.inner_control.κ[1, 1] != 1.0
-        @test length(data.inner_control.scratch[:, 1]) >=
-              2 * size(data.bus_type, 1) + PF.control_tail_length(data)
     end
 end
 
@@ -493,16 +466,15 @@ end
 function _control_root_violations(pf, data, ts::Int; tol = 1e-6)
     set = data.inner_control
     stored = PF._kkt_rows(data, ts)
-    saved = (copy(set.κ), copy(set.held), copy(set.pv_held), copy(set.no_authority))
-    set.held .= true
+    saved = (copy(set.κ), copy(set.hold), set.release_pending[ts])
+    set.release_pending[ts] = true
     fresh = try
         @test PF._fresh_control_kappa!(pf, data, ts)
         PF._kkt_rows(data, ts)
     finally
         set.κ .= saved[1]
-        set.held .= saved[2]
-        set.pv_held .= saved[3]
-        set.no_authority .= saved[4]
+        set.hold .= saved[2]
+        set.release_pending[ts] = saved[3]
     end
     bad = String[]
     for (s, r) in zip(stored, fresh)
@@ -676,7 +648,7 @@ end
                     u = set.u[k, 1]
                     if row.y_lo == row.y_hi && row.u_lo < u < row.u_hi
                         @test isapprox(
-                            PF._measure(PF.regulated_quantity(d), d, data, 1), row.y_lo;
+                            PF.measured_value(d, data, 1), row.y_lo;
                             atol = 1e-6)
                         n_checked += 1
                     end
@@ -745,22 +717,20 @@ function _two_facts_system()
 end
 
 @testset "inner control polar groups" begin
-    for kernel in (PF.SmoothedBoxMCP(), PF.SemismoothBoxMCP())
-        @testset "engine: two FACTS on one bus share one coordinator ($(nameof(typeof(kernel))))" begin
-            data = PF.PowerFlowData(_engine_pf(; kernel = kernel), _two_facts_system())
-            set = data.inner_control
-            offs = set.offsets
-            r1, r2 = offs.facts + 1, offs.facts + 2
-            @test PF.solve_power_flow!(data)
-            @test PF.control_tail_length(data) == 1
-            @test set.tail_slot[r1] == set.tail_slot[r2]
-            ix13 = PF.get_bus_lookup(data)[13]
-            @test abs(data.bus_magnitude[ix13, 1] - 1.0) <= 1e-6
-            rating1, rating2 = set.rows[r1].u_hi, set.rows[r2].u_hi
-            @test set.u[r1, 1] / set.u[r2, 1] ≈ rating1 / rating2 rtol = 1e-6
-            @test 0.0 <= set.ξ[1, 1] <= 1.0
-            @test !iszero(set.u[r1, 1])
-        end
+    @testset "engine: two FACTS on one bus share one coordinator" begin
+        data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
+        set = data.inner_control
+        offs = set.offsets
+        r1, r2 = offs.facts + 1, offs.facts + 2
+        @test PF.solve_power_flow!(data)
+        @test PF.control_tail_length(data) == 1
+        @test set.tail_slot[r1] == set.tail_slot[r2]
+        ix13 = PF.get_bus_lookup(data)[13]
+        @test abs(data.bus_magnitude[ix13, 1] - 1.0) <= 1e-6
+        rating1, rating2 = set.rows[r1].u_hi, set.rows[r2].u_hi
+        @test set.u[r1, 1] / set.u[r2, 1] ≈ rating1 / rating2 rtol = 1e-6
+        @test 0.0 <= set.ξ[1, 1] <= 1.0
+        @test !iszero(set.u[r1, 1])
     end
 
     @testset "engine: grouped FACTS keep their q_cap rail" begin
@@ -786,7 +756,6 @@ end
         @testset "ξ = $ξ" for ξ in (0.7, 1.05, -0.05)
             data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
             set = data.inner_control
-            set.held[:, 1] .= false
             set.ε[1] = 1e-3
             x0 = PF.calculate_x0(data, 1)
             slot = set.tail_offset + 1
@@ -823,7 +792,6 @@ end
         PSY.set_remote_regulated_bus!(sa, PSY.get_bus(sys, 13))
         data = PF.PowerFlowData(_engine_pf(), sys)
         set = data.inner_control
-        set.held[:, 1] .= false
         set.ε[1] = 1e-3
         lookup = PF.get_bus_lookup(data)
         @test !(lookup[13] in data.neighbors[lookup[10]])
@@ -853,7 +821,7 @@ end
         end
     end
 
-    @testset "engine: _group_member_actuator tiers and held members" begin
+    @testset "engine: group members move in proportion to their range" begin
         sys = _make_ieee14_scaled_load_system(1.4)
         _add_facts_shunt!(sys, 13)
         _add_switched_shunt!(sys, 13; voltage_setpoint = 1.0, deadband = 0.0)
@@ -864,58 +832,23 @@ end
         rs, rf = set.offsets.shunts + 1, set.offsets.facts + 1
         grp = only(set.groups)
         @test grp.members == [rs, rf]
-        @test grp.tiers == [3, 2]
-        ks, kf = 1, 2
-        up_f = set.rows[rf].u_hi - set.u0[rf, 1]
-        up_s = set.rows[rs].u_hi - set.u0[rs, 1]
-        w_f = 0.5 * up_f / (up_f + up_s)
-        @test PF._group_member_actuator(grp, ks, 1.0, set, 1)[1] ≈ set.rows[rs].u_hi
-        @test PF._group_member_actuator(grp, kf, 1.0, set, 1)[1] ≈ set.rows[rf].u_hi
-        @test PF._group_member_actuator(grp, kf, 0.5 + w_f, set, 1)[1] ≈ set.rows[rf].u_hi
-        @test PF._group_member_actuator(grp, ks, 0.5 + w_f, set, 1)[1] ≈ set.u0[rs, 1]
-        for k in (ks, kf)
-            @test PF._group_member_actuator(grp, k, 0.5, set, 1)[1] ≈
-                  set.u0[grp.members[k], 1]
+        actuator(m, ξ) = PF._group_member_actuator(grp, m, ξ, set, 1)
+        for m in (rs, rf)
+            u0, lo, hi = set.u0[m, 1], set.rows[m].u_lo, set.rows[m].u_hi
+            @test hi > u0
+            # The line has one slope on each side of ξ = 0.5 and continues past ξ = 0 and ξ = 1.
+            for ξ in (0.5, 0.7, 1.0, 1.05)
+                @test all(actuator(m, ξ) .≈ (u0 + 2 * (ξ - 0.5) * (hi - u0), 2 * (hi - u0)))
+            end
+            for ξ in (-0.05, 0.0, 0.3)
+                @test all(actuator(m, ξ) .≈ (u0 - 2 * (0.5 - ξ) * (u0 - lo), 2 * (u0 - lo)))
+            end
         end
-        set.pv_held[rf, 1] = true
+        set.hold[rf, 1] = PF.ROW_HELD
         for ξ in (0.0, 0.3, 0.5, 0.9, 1.0)
-            @test PF._group_member_actuator(grp, kf, ξ, set, 1) == (set.u0[rf, 1], 0.0)
+            @test actuator(rf, ξ) == (set.u0[rf, 1], 0.0)
         end
-        @test PF._group_member_actuator(grp, ks, 1.0, set, 1)[1] ≈ set.rows[rs].u_hi
-    end
-
-    @testset "engine: the last tier continues past the ends of ξ" begin
-        sys = _make_ieee14_scaled_load_system(1.4)
-        _add_facts_shunt!(sys, 13)
-        _add_switched_shunt!(sys, 13; voltage_setpoint = 1.0, deadband = 0.0)
-        sa = PSY.get_component(PSY.SwitchedAdmittance, sys, "shunt_13")
-        PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
-        data = PF.PowerFlowData(_engine_pf(), sys)
-        set = data.inner_control
-        rs, rf = set.offsets.shunts + 1, set.offsets.facts + 1
-        grp = only(set.groups)
-        ks, kf = 1, 2
-        up_f = set.rows[rf].u_hi - set.u0[rf, 1]
-        up_s = set.rows[rs].u_hi - set.u0[rs, 1]
-        # The shunt tier moves last: its segment ends at ξ = 1 and continues with its slope.
-        slope_s = up_s / (0.5 * up_s / (up_f + up_s))
-        u_s, du_s = PF._group_member_actuator(grp, ks, 1.0, set, 1)
-        @test u_s ≈ set.rows[rs].u_hi
-        @test du_s ≈ slope_s
-        u_s, du_s = PF._group_member_actuator(grp, ks, 1.05, set, 1)
-        @test u_s ≈ set.rows[rs].u_hi + 0.05 * slope_s
-        @test du_s ≈ slope_s
-        # The FACTS tier ends before ξ = 1, so it stays at its rail.
-        u_f, du_f = PF._group_member_actuator(grp, kf, 1.05, set, 1)
-        @test u_f ≈ set.rows[rf].u_hi
-        @test iszero(du_f)
-        for k in (ks, kf)
-            u_end, du_end = PF._group_member_actuator(grp, k, 0.0, set, 1)
-            u_past, du_past = PF._group_member_actuator(grp, k, -0.05, set, 1)
-            @test du_past ≈ du_end
-            @test u_past ≈ u_end - 0.05 * du_end
-        end
-        @test any(k -> !iszero(PF._group_member_actuator(grp, k, 0.0, set, 1)[2]), (ks, kf))
+        @test first(actuator(rs, 1.0)) ≈ set.rows[rs].u_hi
     end
 
     @testset "engine: a tap that shares a band with a shunt is held" begin
@@ -1027,8 +960,8 @@ end
             @test PF.solve_power_flow!(data; tol = 1e-8)
             set = data.inner_control
             for k in 1:(set.offsets.flow_taps)
-                push!(held, set.pv_held[k, 1])
-                if set.pv_held[k, 1]
+                push!(held, PF._is_held(set, k, 1))
+                if PF._is_held(set, k, 1)
                     continue
                 end
                 at_rail = min(
@@ -1042,7 +975,7 @@ end
             # A tap without authority stays held; the KKT check reports it.
             held_names = [
                 PF._control_device_name(data.controlled_devices, set, k) for
-                k in 1:(set.offsets.flow_taps) if set.pv_held[k, 1]
+                k in 1:(set.offsets.flow_taps) if PF._is_held(set, k, 1)
             ]
             @test issubset(control_residual_violations(data, 1; tol = 1e-8), held_names)
         end
@@ -1059,12 +992,7 @@ end
         sys = _make_ieee14_scaled_load_system(1.4)
         _add_facts_shunt!(sys, 13)
         _add_switched_shunt!(sys, 14)
-        pf = PF.ACPolarPowerFlow(;
-            device_control = PF.ContinuousControl(),
-            solution_parameters = PF.SolutionParameters(;
-                control_kernel = PF.SemismoothBoxMCP(),
-            ),
-        )
+        pf = PF.ACPolarPowerFlow(; device_control = PF.ContinuousControl())
         data = PF.PowerFlowData(pf, sys)
         pre = PF._snapshot_state(data, 1)
         failed = Ref(true)
@@ -1073,26 +1001,25 @@ end
         @test !failed[]
         # A failed continuation leaves the hold start, not a κ-refreshed mid-iterate value.
         @test data.inner_control.u[:, 1] == data.inner_control.u0[:, 1]
-        @test data.inner_control.u_hold[:, 1] == data.inner_control.u0[:, 1]
-        @test !all(view(data.inner_control.pv_held, :, 1))
+        @test data.inner_control.u_fix[:, 1] == data.inner_control.u0[:, 1]
+        @test iszero(PF.get_inner_control(data).ε[1])
+        @test !all(
+            k -> PF._is_held(data.inner_control, k, 1),
+            eachindex(data.inner_control.rows),
+        )
         @test PF._control_epsilon_continuation!(pf, data, 1, pre)
         @test data.inner_control.epsilon_continuations[1] == 2
-        @test !data.inner_control.ε_fixed[1]
         @test isempty(control_residual_violations(data, 1; tol = 1e-8))
     end
 
-    @testset "engine: a solve that fails plain is rescued by the ε-continuation, $(nameof(typeof(kernel)))" for kernel in
-                                                                                                                (
-        PF.SmoothedBoxMCP(),
-        PF.SemismoothBoxMCP(),
-    )
+    @testset "engine: a solve that fails plain is rescued by the ε-continuation" begin
         # Fixture: load scale 1.4, FACTS at bus 13, switched shunt at bus 14. A cap of 5
         # iterations is too tight for the plain solve; the continuation stages start warm.
         function rescued(max_iter)
             sys = _make_ieee14_scaled_load_system(1.4)
             _add_facts_shunt!(sys, 13)
             _add_switched_shunt!(sys, 14)
-            data = PF.PowerFlowData(_engine_pf(; kernel = kernel), sys)
+            data = PF.PowerFlowData(_engine_pf(), sys)
             ok = with_logger(NullLogger()) do
                 PF.solve_power_flow!(data; maxIterations = max_iter)
             end
@@ -1102,7 +1029,6 @@ end
         set = data.inner_control
         @test ok
         @test set.epsilon_continuations[1] == 1
-        @test !set.ε_fixed[1]
         @test iszero(set.ε[1])
         for (k, row) in enumerate(set.rows)
             @test row.u_lo - 1e-9 <= set.u[k, 1] <= row.u_hi + 1e-9
@@ -1131,15 +1057,13 @@ end
         data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
         set = data.inner_control
         pre = PF._snapshot_state(data, 1)
-        set.held[:, 1] .= false
         set.latched[:, 1] .= true
         set.release_pending[1] = false
         PF._reset_control_start!(data, 1, pre)
-        @test all(view(set.held, :, 1))
+        @test all(k -> PF._row_fixed(set, k, 1), eachindex(set.rows))
         @test !any(view(set.latched, :, 1))
         @test set.release_pending[1]
         # A failed solve after the release leaves that state; the continuation must recover.
-        set.held[:, 1] .= false
         set.latched[:, 1] .= true
         set.release_pending[1] = false
         @test PF._control_epsilon_continuation!(_engine_pf(), data, 1, pre)
@@ -1156,34 +1080,42 @@ end
         @test solve_power_flow!(data)
         set = data.inner_control
         # Held at the solved values, every stage converges with 0 iterations.
-        set.u_hold[:, 1] .= set.u[:, 1]
+        set.u_fix[:, 1] .= set.u[:, 1]
         pre = PF._snapshot_state(data, 1)
         PF._reset_control_start!(data, 1, pre)
         set.ε[1] = 1e-2
-        set.ε_fixed[1] = true
         @test PF._newton_power_flow(pf, data, 1)
         @test set.release_pending[1]
-        set.ε_fixed[1] = false
         @test PF._control_epsilon_continuation!(pf, data, 1, pre)
         @test !set.release_pending[1]
-        @test view(set.held, :, 1) == view(set.pv_held, :, 1)
+        @test all(
+            k -> PF._row_fixed(set, k, 1) == PF._is_held(set, k, 1),
+            eachindex(set.rows),
+        )
         @test isempty(control_residual_violations(data, 1; tol = 1e-8))
     end
 
-    @testset "engine: ε-continuation start recomputes pv_held and clears no_authority" begin
+    @testset "engine: ε-continuation start recomputes hold and clears no_authority" begin
         data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
         set = data.inner_control
         pre = PF._snapshot_state(data, 1)
-        expected = [
-            PF._hold_device_row(data, set.rows[k], 1) || set.conflict_held[k] for
-            k in eachindex(set.rows)
-        ]
-        set.pv_held[:, 1] .= .!expected
-        set.no_authority[:, 1] .= true
+        expected = [PF._structural_hold(data, set, k, 1) for k in eachindex(set.rows)]
+        set.hold[:, 1] .= PF.ROW_NO_AUTHORITY
         PF._reset_control_start!(data, 1, pre)
-        @test view(set.pv_held, :, 1) == expected
-        @test !any(view(set.no_authority, :, 1))
+        @test view(set.hold, :, 1) == expected
+        @test !any(==(PF.ROW_NO_AUTHORITY), view(set.hold, :, 1))
     end
+end
+
+@testset "inner control set construction" begin
+    empty_set = PF.InnerControlSet()
+    @test all(f -> isdefined(empty_set, f), fieldnames(PF.InnerControlSet))
+    data = PF.PowerFlowData(_engine_pf(), _engine_fixture())
+    set = data.inner_control
+    @test all(f -> isdefined(set, f), fieldnames(PF.InnerControlSet))
+    @test set.tail_offset == PF.control_tail_offset(data, PF.get_dc_network(data))
+    @test all(==(PF.ROW_FREE), set.hold)
+    @test all(==(0.5), set.ξ_fix)
 end
 
 @testset "inner control polar no authority" begin
@@ -1194,8 +1126,8 @@ end
         )
         @test PF.solve_power_flow!(data)
         set = data.inner_control
-        @test all(view(set.pv_held, :, 1))
-        @test view(set.u, :, 1) == view(set.u_hold, :, 1)
+        @test all(k -> PF._is_held(set, k, 1), eachindex(set.rows))
+        @test view(set.u, :, 1) == view(set.u_fix, :, 1)
     end
 end
 
@@ -1213,12 +1145,13 @@ PF._control_step_ok(::Val{:ok}, _) = true
     data.bus_type[lookup[10], 1] = PSY.ACBusTypes.PV
     pinned = [PF._hold_device_row(data, row, 1) for row in set.rows]
     @test any(pinned) && !all(pinned)
-    set.pv_held[:, 1] .= pinned
+    structural = [PF._structural_hold(data, set, k, 1) for k in eachindex(set.rows)]
+    set.release_pending[1] = true
+    set.hold[:, 1] .= structural
     PF._hold_without_authority!(data, set, findfirst(!, pinned), 0.0, 1)
-    @test all(view(set.no_authority, :, 1))
+    @test all(==(PF.ROW_NO_AUTHORITY), view(set.hold, :, 1))
     @test PF._try_refresh_kappa!(
         data, (; Rv = zeros(1)), nothing, Val(:ok), PF.calculate_x0(data, 1), 1,
     )
-    @test !any(view(set.no_authority, :, 1))
-    @test collect(view(set.pv_held, :, 1)) == pinned
+    @test collect(view(set.hold, :, 1)) == structural
 end

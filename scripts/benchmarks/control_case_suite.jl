@@ -5,7 +5,7 @@ factorizations) next to wall time, because the timer is noisy.
 Usage, from the repository root:
     julia --project=test scripts/benchmarks/control_case_suite.jl
     julia --project=test scripts/benchmarks/control_case_suite.jl qlimit <out.md>
-    julia --project=test scripts/benchmarks/control_case_suite.jl bakeoff <out.md>
+    julia --project=test scripts/benchmarks/control_case_suite.jl comparison <out.md>
     SELF_CHECK=1 julia --project=test -e 'include("scripts/benchmarks/control_case_suite.jl"); run_suite(; cases = ["ieee14_controlled"], reps = 1)'
 
 `q_binding` counts the PV buses that the Q-limit loop turned to PQ. Each count is the median over the reps.
@@ -57,7 +57,7 @@ function build_ieee14_controlled()
     PSY.set_voltage_setpoint!(b13, 1.0)
     facts = FACTSControlDevice(; name = "facts_13", available = true, bus = b13,
         control_mode = PSY.FACTSOperationModes.NML,
-        reactive_power_required = 100.0, input_basis = u"CU")
+        input_basis = u"CU")
     set_max_shunt_current!(facts, 100.0 * u"MVA")
     add_component!(sys, facts)
     return sys
@@ -415,26 +415,22 @@ function qlimit_study(;
     return rows
 end
 
-# ---------- kernel bake-off ----------
-const BAKEOFF_CASES = (
+# ---------- solver comparison ----------
+const COMPARISON_CASES = (
     "ieee14_controlled", "issue562", "psse_ACTIVSg2000_sys",
     "pti_modified_case25_v35_sys", "psse_14_tap_correction_test_system",
 )
-const BAKEOFF_KERNELS = (
-    ("smoothed", PF.SmoothedBoxMCP()),
-    ("semismooth", PF.SemismoothBoxMCP()),
-)
-const BAKEOFF_SOLVERS = (
+const COMPARISON_SOLVERS = (
     ("NR", PF.NewtonRaphsonACPowerFlow),
     ("TR", PF.TrustRegionACPowerFlow),
 )
-const BAKEOFF_FORMULATIONS = (
+const COMPARISON_FORMULATIONS = (
     ("polar", PF.ACPolarPowerFlow),
     ("rectangular", PF.ACRectangularPowerFlow),
     ("mixed", PF.ACMixedPowerFlow),
 )
-const BAKEOFF_COLUMNS = (
-    :case, :kernel, :solver, :formulation, :ok, :nr_iterations, :numeric_refactors,
+const COMPARISON_COLUMNS = (
+    :case, :solver, :formulation, :ok, :nr_iterations, :numeric_refactors,
     :sensitivity_refactors, :factorizations, :repivots, :lean_rejects, :kkt_violations,
     :fallback_ran, :timed_failed, :wall_ms,
 )
@@ -443,18 +439,19 @@ const BAKEOFF_COLUMNS = (
 function kkt_violations(data, ts::Int, tol::Float64)
     n = 0
     for r in PF._kkt_rows(data, ts)
-        res = PF.eval_control_row(PF.SemismoothBoxMCP(), r.u, r.y, r.y_lo,
+        res = PF.eval_control_row(r.u, r.y, r.y_lo,
             r.y_hi, r.u_lo, r.u_hi, r.u0, r.κ, 0.0)[1]
-        n += Int(abs(res) > tol * max(1.0, abs(r.κ)))
+        # A failed solve leaves NaN, which must count.
+        n += Int(!(abs(res) <= tol * max(1.0, abs(r.κ))) || isnan(r.y))
     end
     return n
 end
 
-function _bakeoff_params(kw0, extra, kernel)
-    return merge(kw0, extra, (; solution_parameters = PF.SolutionParameters(; control_kernel = kernel)))
+function _comparison_params(kw0, extra)
+    return merge(kw0, extra)
 end
 
-function _bakeoff_first_run(F, S, sys, kw)
+function _comparison_first_run(F, S, sys, kw)
     pf = F{S}(; kw...)
     data = PF.PowerFlowData(pf, sys)
     ok = PF.solve_power_flow!(data)
@@ -470,25 +467,25 @@ function _bakeoff_first_run(F, S, sys, kw)
     )
 end
 
-function _bakeoff_timed_run(F, S, sys, kw)
+function _comparison_timed_run(F, S, sys, kw)
     data = PF.PowerFlowData(F{S}(; kw...), sys)
     wall = @elapsed ok = PF.solve_power_flow!(data)
     return (; wall_ms = 1e3 * wall, ok)
 end
 
 """
-    kernel_bakeoff(; cases = BAKEOFF_CASES, reps = 5, out = "")
+    solver_comparison(; cases = COMPARISON_CASES, reps = 5, out = "")
 
-Run the `cont+qlim` config of `run_suite` on each case for each kernel, solver (NR, TR, LM) and
+Run the `cont+qlim` config of `run_suite` on each case for each solver (NR, TR, LM) and
 formulation (polar, rectangular, mixed). Return one `NamedTuple` per row with the fields
-`case, kernel, solver, formulation, ok, nr_iterations, numeric_refactors,
+`case, solver, formulation, ok, nr_iterations, numeric_refactors,
 sensitivity_refactors, factorizations, repivots, lean_rejects, kkt_violations, fallback_ran,
 wall_ms`. Counts come from the first run on a fresh `data`; `wall_ms`
 is the median of `reps` runs with ±1% load perturbation. Print the table, and write it as Markdown to
 `out` when `out` is not empty.
 """
-function kernel_bakeoff(;
-    cases = BAKEOFF_CASES,
+function solver_comparison(;
+    cases = COMPARISON_CASES,
     reps = 5,
     out::AbstractString = "",
 )
@@ -502,21 +499,20 @@ function kernel_bakeoff(;
         else
             case_kwargs(String(key))
         end
-        for (kernel_label, kernel) in BAKEOFF_KERNELS,
-            (solver_label, S) in BAKEOFF_SOLVERS,
-            (form_label, F) in BAKEOFF_FORMULATIONS
+        for (solver_label, S) in COMPARISON_SOLVERS,
+            (form_label, F) in COMPARISON_FORMULATIONS
 
-            kw = _bakeoff_params(kw0, extra, kernel)
+            kw = _comparison_params(kw0, extra)
             rng = Random.MersenneTwister(1234)
             row = with_logger(QUIET) do
                 scale_loads!(sys, base, 1.0)
-                first = _bakeoff_first_run(F, S, sys, kw)
+                first = _comparison_first_run(F, S, sys, kw)
                 timed = [begin
                     scale_loads!(sys, base, 1 + 0.01 * (2 * rand(rng) - 1))
-                    _bakeoff_timed_run(F, S, sys, kw)
+                    _comparison_timed_run(F, S, sys, kw)
                 end for _ in 1:reps]
                 merge(
-                    (; case = String(key), kernel = kernel_label, solver = solver_label,
+                    (; case = String(key), solver = solver_label,
                         formulation = form_label),
                     first,
                     (; timed_failed = count(t -> !t.ok, timed),
@@ -524,14 +520,14 @@ function kernel_bakeoff(;
                 )
             end
             push!(rows, row)
-            @printf("%-32s %-10s %-2s %-11s ok=%-5s NRit=%5d fact=%5d repiv=%3d lrej=%3d kkt=%2d fb=%-5s tfail=%d wall=%9.1f ms\n",
-                row.case, row.kernel, row.solver, row.formulation, row.ok, row.nr_iterations,
+            @printf("%-32s %-2s %-11s ok=%-5s NRit=%5d fact=%5d repiv=%3d lrej=%3d kkt=%2d fb=%-5s tfail=%d wall=%9.1f ms\n",
+                row.case, row.solver, row.formulation, row.ok, row.nr_iterations,
                 row.factorizations, row.repivots, row.lean_rejects, row.kkt_violations,
                 row.fallback_ran, row.timed_failed, row.wall_ms)
             flush(stdout)
         end
     end
-    isempty(out) || write_study_markdown(out, rows, BAKEOFF_COLUMNS)
+    isempty(out) || write_study_markdown(out, rows, COMPARISON_COLUMNS)
     return rows
 end
 
@@ -576,9 +572,9 @@ if abspath(PROGRAM_FILE) == @__FILE__
         run_suite()
     elseif first(ARGS) == "qlimit" && length(ARGS) == 2
         qlimit_study(; out = ARGS[2])
-    elseif first(ARGS) == "bakeoff" && length(ARGS) == 2
-        kernel_bakeoff(; out = ARGS[2])
+    elseif first(ARGS) == "comparison" && length(ARGS) == 2
+        solver_comparison(; out = ARGS[2])
     else
-        error("usage: control_case_suite.jl [qlimit|bakeoff <out.md>]; got $(join(ARGS, " "))")
+        error("usage: control_case_suite.jl [qlimit|comparison <out.md>]; got $(join(ARGS, " "))")
     end
 end

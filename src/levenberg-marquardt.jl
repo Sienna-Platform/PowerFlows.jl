@@ -239,7 +239,7 @@ function _run_power_flow_method(
             update_damping_factor!(x, residual, J, data, μ, time_step, ws, step_accepted)
         if step_accepted
             changed = _after_accepted_step!(
-                data, residual, ws, ws, x, time_step, tol,
+                data, residual, ws, ws, x, time_step,
             )
             # The next ratio test needs residualSize and the trial value at one ε.
             if changed

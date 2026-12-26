@@ -4,15 +4,11 @@ abstract type DeviceControlMode end
 "Devices stay at their data settings."
 struct LockedControl <: DeviceControlMode end
 
-"All devices are continuous. No discrete stage runs."
+"Each device that regulates is continuous. No discrete stage runs."
 struct ContinuousControl <: DeviceControlMode end
 
 "A continuous solve runs first, then a discrete stage."
 struct DiscreteControl <: DeviceControlMode end
-
-abstract type InnerControlKernel end
-struct SmoothedBoxMCP <: InnerControlKernel end
-struct SemismoothBoxMCP <: InnerControlKernel end
 
 """Selects the target of a controlled value that starts out of its deadband."""
 abstract type BandTarget end

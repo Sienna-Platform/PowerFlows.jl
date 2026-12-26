@@ -26,50 +26,32 @@ WorkerSlot() = WorkerSlot(
     Base.RefValue{Union{Nothing, AbstractNRCache}}(nothing),
 )
 
-"""Per-time-step solve counts: counts, not wall-clock. Each vector has the time step as its only
-index, so parallel workers write only the entries of their own time steps. `_solve_column!` resets
-an entry only when its time step solves, so after a partial `time_steps` call the one-argument
-accessors sum each step's latest solve. See [`get_inner_solve_count`](@ref) and the other
-accessors."""
+# Row indices of `SolveCounters.counts`.
+const INNER_SOLVES = 1
+const SYMBOLIC_FACTORS = 2
+const NUMERIC_REFACTORS = 3
+const SENSITIVITY_REFACTORS = 4
+const SENSITIVITY_SOLVES = 5
+const REPIVOTS = 6
+const N_SOLVE_COUNTERS = 6
+
+"""Per-time-step solve counts: counts, not wall-clock. `counts[counter, ts]` holds one count, with
+the time step as the column index, so parallel workers write only the columns of their own time
+steps. `_solve_column!` resets a column only when its time step solves, so after a partial
+`time_steps` call the one-argument accessors sum each step's latest solve. See
+[`get_inner_solve_count`](@ref) and the other accessors."""
 struct SolveCounters
-    inner_solves::Vector{Int}
-    symbolic_factors::Vector{Int}
-    numeric_refactors::Vector{Int}
-    sensitivity_refactors::Vector{Int}
-    sensitivity_solves::Vector{Int}
-    repivots::Vector{Int}
+    counts::Matrix{Int}
 end
-function SolveCounters(n_time_steps::Int)
-    return SolveCounters(
-        zeros(Int, n_time_steps), zeros(Int, n_time_steps), zeros(Int, n_time_steps),
-        zeros(Int, n_time_steps), zeros(Int, n_time_steps), zeros(Int, n_time_steps),
-    )
+SolveCounters(n_time_steps::Int) = SolveCounters(zeros(Int, N_SOLVE_COUNTERS, n_time_steps))
+
+@inline function _count!(data, counter::Int, ts::Int)
+    data.solve_counters.counts[counter, ts] += 1
+    return
 end
 
-@inline function _count_inner_solve!(data, ts::Int)
-    data.solve_counters.inner_solves[ts] += 1
-    return
-end
-@inline function _count_symbolic_factor!(data, ts::Int)
-    data.solve_counters.symbolic_factors[ts] += 1
-    return
-end
-@inline function _count_numeric_refactor!(data, ts::Int)
-    data.solve_counters.numeric_refactors[ts] += 1
-    return
-end
-@inline function _count_sensitivity_refactor!(data, ts::Int)
-    data.solve_counters.sensitivity_refactors[ts] += 1
-    return
-end
-@inline function _count_sensitivity_solve!(data, ts::Int)
-    data.solve_counters.sensitivity_solves[ts] += 1
-    return
-end
-@inline function _count_repivot!(data, ts::Int)
-    data.solve_counters.repivots[ts] += 1
-    return
-end
+_solve_count(data, counter::Int) = sum(view(data.solve_counters.counts, counter, :))
+_solve_count(data, counter::Int, ts::Int) = data.solve_counters.counts[counter, ts]
 
 @inline function _count_q_limit_round!(data, ts::Int)
     data.q_limit_rounds[ts] += 1
@@ -84,13 +66,7 @@ function get_q_limit_round_count(data, ts::Int)
 end
 
 function _reset_solve_counters!(data, ts::Int)
-    counters = data.solve_counters
-    counters.inner_solves[ts] = 0
-    counters.symbolic_factors[ts] = 0
-    counters.numeric_refactors[ts] = 0
-    counters.sensitivity_refactors[ts] = 0
-    counters.sensitivity_solves[ts] = 0
-    counters.repivots[ts] = 0
+    data.solve_counters.counts[:, ts] .= 0
     if _has_control_rows(data)
         data.inner_control.epsilon_continuations[ts] = 0
     end
@@ -105,16 +81,10 @@ Number of inner Newton, TR, and LM solves inside `_solve_with_inner_control!` an
 `_control_epsilon_continuation!`, including the discrete-tier solves. 0 when the inner control engine
 does not run.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_inner_solve_count(data)` sums each step's latest solve. `get_inner_solve_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
-function get_inner_solve_count(data)
-    return sum(data.solve_counters.inner_solves)
-end
-function get_inner_solve_count(data, ts::Int)
-    return data.solve_counters.inner_solves[ts]
-end
+get_inner_solve_count(data) = _solve_count(data, INNER_SOLVES)
+get_inner_solve_count(data, ts::Int) = _solve_count(data, INNER_SOLVES, ts)
 
 """
     get_symbolic_factor_count(data)
@@ -124,16 +94,10 @@ Number of symbolic factorizations of the AC Newton cache (polar, rectangular, mi
 the discrete-tier and gain factors. It excludes the singular-Jacobian fallback, Levenberg-Marquardt damped
 factorizations, Fast Decoupled, Generalized Admittance, DC power flow, and diagnostics.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_symbolic_factor_count(data)` sums each step's latest solve. `get_symbolic_factor_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
-function get_symbolic_factor_count(data)
-    return sum(data.solve_counters.symbolic_factors)
-end
-function get_symbolic_factor_count(data, ts::Int)
-    return data.solve_counters.symbolic_factors[ts]
-end
+get_symbolic_factor_count(data) = _solve_count(data, SYMBOLIC_FACTORS)
+get_symbolic_factor_count(data, ts::Int) = _solve_count(data, SYMBOLIC_FACTORS, ts)
 
 """
     get_numeric_refactor_count(data)
@@ -143,16 +107,10 @@ Number of numeric refactorization attempts of the main AC Newton path (`_set_Δx
 `_state_factor!`). It excludes the singular-Jacobian fallback, Levenberg-Marquardt damped
 factorizations, Fast Decoupled, Generalized Admittance, DC power flow, and diagnostics.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_numeric_refactor_count(data)` sums each step's latest solve. `get_numeric_refactor_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
-function get_numeric_refactor_count(data)
-    return sum(data.solve_counters.numeric_refactors)
-end
-function get_numeric_refactor_count(data, ts::Int)
-    return data.solve_counters.numeric_refactors[ts]
-end
+get_numeric_refactor_count(data) = _solve_count(data, NUMERIC_REFACTORS)
+get_numeric_refactor_count(data, ts::Int) = _solve_count(data, NUMERIC_REFACTORS, ts)
 
 """
     get_sensitivity_refactor_count(data)
@@ -160,16 +118,11 @@ end
 
 Number of discrete-tier and gain factorizations.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_sensitivity_refactor_count(data)` sums each step's latest solve. `get_sensitivity_refactor_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
-function get_sensitivity_refactor_count(data)
-    return sum(data.solve_counters.sensitivity_refactors)
-end
-function get_sensitivity_refactor_count(data, ts::Int)
-    return data.solve_counters.sensitivity_refactors[ts]
-end
+get_sensitivity_refactor_count(data) = _solve_count(data, SENSITIVITY_REFACTORS)
+get_sensitivity_refactor_count(data, ts::Int) =
+    _solve_count(data, SENSITIVITY_REFACTORS, ts)
 
 """
     get_sensitivity_solve_count(data)
@@ -177,16 +130,10 @@ end
 
 Number of discrete-tier and gain `solve!` calls.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_sensitivity_solve_count(data)` sums each step's latest solve. `get_sensitivity_solve_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
-function get_sensitivity_solve_count(data)
-    return sum(data.solve_counters.sensitivity_solves)
-end
-function get_sensitivity_solve_count(data, ts::Int)
-    return data.solve_counters.sensitivity_solves[ts]
-end
+get_sensitivity_solve_count(data) = _solve_count(data, SENSITIVITY_SOLVES)
+get_sensitivity_solve_count(data, ts::Int) = _solve_count(data, SENSITIVITY_SOLVES, ts)
 
 """
     get_repivot_count(data)
@@ -194,16 +141,10 @@ end
 
 Number of re-pivot attempts in `_set_Δx_nr!`. Each attempt also counts in the numeric refactor count.
 
-`_solve_column!` resets an entry only when its time step solves. After a partial `time_steps`
-call, `get_repivot_count(data)` sums each step's latest solve. `get_repivot_count(data, ts)` reads
-step `ts` alone.
+See `SolveCounters` for the reset rule.
 """
-function get_repivot_count(data)
-    return sum(data.solve_counters.repivots)
-end
-function get_repivot_count(data, ts::Int)
-    return data.solve_counters.repivots[ts]
-end
+get_repivot_count(data) = _solve_count(data, REPIVOTS)
+get_repivot_count(data, ts::Int) = _solve_count(data, REPIVOTS, ts)
 
 """
     PowerFlowData{M <: PNM.PowerNetworkMatrix, N <: Union{PNM.PowerNetworkMatrix, Nothing}}
@@ -321,6 +262,9 @@ the respective type of power flow evaluations.
         depending on the method considered.
 - `neighbors::Vector{Set{Int}}`: Vector with the sets of adjacent buses.
 - `solve_counters::SolveCounters`: per-time-step counts of solves and factorizations.
+- `q_limit_start::Matrix{Float64}`: per `[bus, ts]`, the `|V|` of a loaded solution at each PV bus that
+        it leaves at a Q limit. Zero at the other buses. A solve that enforces Q
+        limits starts such a bus PQ at that limit.
 - `q_limit_flipped::Matrix{Bool}`: per `[bus, ts]`, the PV buses that the Q-limit check flipped
         to PQ. Their voltage setpoint stays in `bus_voltage_setpoint`. `0 × 0` for DC data.
 - `q_limit_rounds::Vector{Int}`: per time step, the number of inner solves of the Q-limit loop.
@@ -378,11 +322,14 @@ struct PowerFlowData{
     arc_bus_incidence::Union{SparseMatrixCSC{Int8, Int}, Nothing}
     neighbors::Vector{Set{Int}}
     converged::BitVector
+    # Written after the solves, from the results of the workers.
+    exit_status::Vector{ExitStatus.Value}
     iterations::Vector{Int}
     solve_counters::SolveCounters
     # `[bus, ts]`: PV buses flipped to PQ by the Q-limit check.
     # `Matrix{Bool}`, not `BitMatrix`: parallel time steps write neighbouring entries.
     q_limit_flipped::Matrix{Bool}
+    q_limit_start::Matrix{Float64}
     q_limit_rounds::Vector{Int}
     loss_factors::Union{Matrix{Float64}, Nothing}
     voltage_stability_factors::Union{Matrix{Float64}, Nothing}
@@ -630,6 +577,18 @@ get_aux_network_matrix(pfd::PowerFlowData) = pfd.aux_network_matrix
 get_neighbor(pfd::PowerFlowData) = pfd.neighbors
 supports_multi_period(::PowerFlowData) = true
 get_converged(pfd::PowerFlowData) = pfd.converged
+"""
+    get_exit_status(data::PowerFlowData)
+
+Return the [`ExitStatus`](@ref) of each time step of `data`.
+
+The AC solve checks the VSC converter limits, and the generator reactive power limits when
+`check_reactive_power_limits` is true. A violation gives `CONVERGED_OUT_OF_BOUNDS`, and
+`data.converged` stays true. Under [`StrictViolation`](@ref) a generator violation gives the same
+status, `data.converged` is false, and the solve throws. The DC solve checks no limits. A controlled
+device that does not reach its band does not change the status.
+"""
+get_exit_status(pfd::PowerFlowData) = pfd.exit_status
 """Iterations per time step of the latest AC solve, summed over every iterative solve that step
 ran (cold retry, Q-limit and area-interchange passes). 0 for a start already within tolerance and
 for DC power flows."""
@@ -828,9 +787,11 @@ function PowerFlowData(
         arc_bus_incidence,
         neighbors,
         falses(n_time_steps), # converged
+        fill(ExitStatus.NOT_SOLVED, n_time_steps), # exit_status
         zeros(Int, n_time_steps), # iterations
         SolveCounters(n_time_steps), # solve_counters
         _make_q_limit_flipped(pf, n_buses, n_time_steps), # q_limit_flipped
+        zeros(size(_make_q_limit_flipped(pf, n_buses, n_time_steps))), # q_limit_start
         zeros(Int, n_time_steps), # q_limit_rounds
         calculate_loss_factors ? zeros(n_buses, n_time_steps) : nothing, # loss_factors
         calculate_voltage_stability_factors ? zeros(n_buses, n_time_steps) : nothing, # voltage_stability_factors

@@ -147,7 +147,7 @@ end
                 solve_power_flow!(data)
             end
             settings = sort([
-                (d.initial, d.current) for d in data.controlled_devices.shunts
+                (d.b_max, d.initial, d.current) for d in data.controlled_devices.shunts
             ])
             (ok, settings)
         end
@@ -189,7 +189,7 @@ end
             X_p = zeros(m, m)
             PF._selected_adjoint!(
                 X_s, residual, data, set, rows, c, PF._selected_cache(data, c), 1)
-            PF._plain_adjoint!(X_p, residual, data, set, rows, c, 1; full = true)
+            PF._forward_rows!(X_p, residual, data, set, rows, c, 1; full = true)
             @test X_s ≈ X_p rtol = 1e-8
             f = PNM.KLUWrapper.extract_lu_factors!(
                 data.polar_nr_cache[].selected.extractor,
@@ -206,16 +206,15 @@ end
         residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
         m = length(rows)
         G = zeros(m, m)
-        counters = data.solve_counters
-        refactors = counters.sensitivity_refactors[1]
-        solves = counters.sensitivity_solves[1]
+        refactors = PF.get_sensitivity_refactor_count(data, 1)
+        solves = PF.get_sensitivity_solve_count(data, 1)
         @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
         c = data.polar_nr_cache[].linSolveCache
         @test m >= PF.SELECTED_SOLVE_MIN_ROWS
         @test PNM.KLUWrapper.lean_active(c)
         expected = 1
-        @test counters.sensitivity_refactors[1] == refactors
-        @test counters.sensitivity_solves[1] == solves + expected
+        @test PF.get_sensitivity_refactor_count(data, 1) == refactors
+        @test PF.get_sensitivity_solve_count(data, 1) == solves + expected
         first_solve = data.polar_nr_cache[].selected.solve[1]
         @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
         @test data.polar_nr_cache[].selected.solve[1] === first_solve
@@ -232,12 +231,11 @@ end
             residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
             m = length(rows)
             G = zeros(m, m)
-            counters = data.solve_counters
-            refactors = counters.sensitivity_refactors[1]
-            solves = counters.sensitivity_solves[1]
+            refactors = PF.get_sensitivity_refactor_count(data, 1)
+            solves = PF.get_sensitivity_solve_count(data, 1)
             @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
-            @test counters.sensitivity_refactors[1] == refactors + 1
-            @test counters.sensitivity_solves[1] == solves + m
+            @test PF.get_sensitivity_refactor_count(data, 1) == refactors + 1
+            @test PF.get_sensitivity_solve_count(data, 1) == solves + m
         end
     end
 
@@ -266,7 +264,7 @@ end
         @test any(s1.pinned[:, 1])
         @test s1.pinned[:, 1] == s2.pinned[:, 1]
         for k in findall(s1.pinned[:, 1])
-            @test s1.pin_level[k, 1] == s2.pin_level[k, 1]
+            @test s1.u_fix[k, 1] == s2.u_fix[k, 1]
         end
         @test maximum(abs, data.bus_magnitude[:, 1] .- data2.bus_magnitude[:, 1]) < 1e-6
         @test maximum(abs, s1.u[:, 1] .- s2.u[:, 1]) < 1e-6
@@ -323,6 +321,21 @@ end
         PF._restore_tier!(data, 1, saved)
         @test data.bus_magnitude[:, 1] == vm
         @test set.pinned[1, 1]
+    end
+
+    @testset "a restore gives a row pinned after the save its hold value again" begin
+        data = PF.PowerFlowData(_tier_pf(), _q_limited_shunt_system())
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        set = data.inner_control
+        set.pinned[1, 1] = false
+        hold = set.u_fix[1, 1]
+        saved = PF._save_tier(data, 1)
+        PF._pin_row!(set, 1, hold + 0.05, 1)
+        PF._restore_tier!(data, 1, saved)
+        @test !set.pinned[1, 1]
+        @test set.u_fix[1, 1] == hold
     end
 
     @testset "_corrected_level steps one level and stops at the first in-band level" begin
@@ -389,15 +402,14 @@ end
         grid = PF._grid(d)
         set.u0[k, 1] = grid[1]
         set.u[k, 1] = (grid[1] + grid[2]) / 2 + 0.1 * (grid[2] - grid[1])
-        set.pv_held[k, 1] = true
-        set.no_authority[k, 1] = true
+        set.hold[k, 1] = PF.ROW_NO_AUTHORITY
         @test k in PF._discrete_held(set, data, 1)
         PF._clear_pins!(data, 1)
         with_logger(NullLogger()) do
             PF._discrete_tier!(pf, data, 1)
         end
         @test set.pinned[k, 1]
-        @test any(isapprox(set.pin_level[k, 1], lv; atol = 1e-12) for lv in grid)
+        @test any(isapprox(set.u_fix[k, 1], lv; atol = 1e-12) for lv in grid)
     end
 
     @testset "the tier snaps an off-grid row when every discrete row is held" begin
@@ -409,8 +421,7 @@ end
         set = data.inner_control
         ks = PF._discrete_rows(set, data, 1)
         for j in ks
-            set.pv_held[j, 1] = true
-            set.no_authority[j, 1] = true
+            set.hold[j, 1] = PF.ROW_NO_AUTHORITY
         end
         k = first(ks)
         grid = PF._grid(PF._row_device(data.controlled_devices, set.offsets, k))
@@ -547,16 +558,17 @@ end
         data = PF.PowerFlowData(_tier_pf(), sys)
         set = data.inner_control
         ms = collect(set.groups[1].members)
-        set.pv_held[ms, 1] .= false
+        set.hold[ms, 1] .= PF.ROW_FREE
         set.pinned[ms, 1] .= true
         set.group_pinned[1, 1] = true
         PF._refresh_group_pin!(set, 1, 1)
         @test set.group_pinned[1, 1]
-        set.pv_held[ms, 1] .= true
+        set.hold[ms, 1] .= PF.ROW_HELD
         PF._refresh_group_pin!(set, 1, 1)
         @test !set.group_pinned[1, 1]
+        @test set.ξ_fix[1, 1] == 0.5
         # Members freed by a Q-limit round and all pinned: the group is pinned.
-        set.pv_held[ms, 1] .= false
+        set.hold[ms, 1] .= PF.ROW_FREE
         PF._refresh_group_pin!(set, 1, 1)
         @test set.group_pinned[1, 1]
     end
@@ -577,10 +589,10 @@ end
             PF._failure_trials!(pf, data, rows, p, first_levels, pre, pre, 1)
         end
         @test ok
-        @test count(set.pin_level[k, 1] != first_levels[i] for (i, k) in enumerate(rows)) ==
+        @test count(set.u_fix[k, 1] != first_levels[i] for (i, k) in enumerate(rows)) ==
               1
         @test all(
-            set.pin_level[k, 1] in (nearest[i], first_levels[i]) for
+            set.u_fix[k, 1] in (nearest[i], first_levels[i]) for
             (i, k) in enumerate(rows)
         )
     end
@@ -600,13 +612,13 @@ end
         pre = PF._save_tier(data, 1)
         p = Float64[set.u[k, 1] for k in members]
         ok = @test_logs (:error, Regex(name)) PF._failure_trials!(
-            _tier_pf(), data, members, p, set.pin_level[members, 1], pre, pre, 1,
+            _tier_pf(), data, members, p, set.u_fix[members, 1], pre, pre, 1,
         )
         @test !ok
         k = first(members)
         r = set.rows[k]
         PF._pin_row!(set, k, set.u[k, 1], 1)
-        y = PF._row_y(data, set, k, set.pin_level[k, 1], 1)
+        y = PF._row_y(data, set, k, set.u_fix[k, 1], 1)
         set.rows[k] = PF.ControlRow(
             r.device_index, r.terminal_ix, r.regulated_ix, y + 1.0, y + 2.0, r.u_lo,
             r.u_hi,
@@ -616,10 +628,12 @@ end
 
     @testset "one of two discrete shunts at a bus regulates" begin
         for (step_a, step_b, free, held) in (
-            (5.0, 10.0, "shunt_b", "shunt_a"),
-            (10.0, 5.0, "shunt_a", "shunt_b"),
-            (5.0, 5.0, "shunt_a", "shunt_b"),
-        )
+                (5.0, 10.0, "shunt_b", "shunt_a"),
+                (10.0, 5.0, "shunt_a", "shunt_b"),
+                (5.0, 5.0, "shunt_a", "shunt_b"),
+            ),
+            mode in (PF.DiscreteControl(), PF.ContinuousControl())
+
             sys = _make_ieee14_scaled_load_system(1.4)
             for (name, step, deadband) in
                 (("shunt_a", step_a, 0.01), ("shunt_b", step_b, 0.02))
@@ -631,7 +645,7 @@ end
             end
             data =
                 @test_logs (:warn, Regex("$free regulates.*$held", "s")) match_mode = :any begin
-                    PF.PowerFlowData(_tier_pf(), sys)
+                    PF.PowerFlowData(_tier_pf(; device_control = mode), sys)
                 end
             @test isempty(data.inner_control.groups)
             @test isempty(data.inner_control.shared_buses)
@@ -641,7 +655,8 @@ end
             d = Dict(x.name => x for x in data.controlled_devices.shunts)
             @test d[held].current == d[held].initial
             @test d[free].current > d[free].initial
-            @test any(l -> isapprox(l, d[free].current; atol = 1e-9), PF._grid(d[free]))
+            on_grid = any(l -> isapprox(l, d[free].current; atol = 1e-9), PF._grid(d[free]))
+            @test on_grid || mode == PF.ContinuousControl()
             @test isempty(controls_outside_limits(data, 1))
         end
     end
@@ -664,14 +679,14 @@ end
         end
         start = PF._save_tier(data, 1)
         # A failed first solve left a moved level on the held row.
-        set.pin_level[held, 1] = level0 + 0.5
+        set.u_fix[held, 1] = level0 + 0.5
         solves = PF.get_inner_solve_count(data)
         ok = with_logger(NullLogger()) do
             PF._failure_trials!(pf, data, rows, p, first_levels, start, pre, 1)
         end
         @test ok
         @test PF.get_inner_solve_count(data) > solves
-        @test set.pin_level[held, 1] == level0
+        @test set.u_fix[held, 1] == level0
     end
 
     @testset "_failure_trials! restores the pre-tier state when no trial converges" begin
@@ -788,12 +803,12 @@ end
         k = only(rows)
         PF._pin_row!(set, k, set.u[k, 1], 1)
         r = set.rows[k]
-        y = PF._row_y(data, set, k, set.pin_level[k, 1], 1)
+        y = PF._row_y(data, set, k, set.u_fix[k, 1], 1)
         set.rows[k] = PF.ControlRow(
             r.device_index, r.terminal_ix, r.regulated_ix, y + 1.0, y + 2.0, r.u_lo,
             r.u_hi,
         )
-        level0 = set.pin_level[k, 1]
+        level0 = set.u_fix[k, 1]
         vm0 = copy(data.bus_magnitude[:, 1])
         u0 = copy(set.u[:, 1])
         data.bus_active_power_withdrawals .*= 100.0
@@ -802,7 +817,7 @@ end
             PF._correct_pins!(pf, set, rows, [0.1], visited, data, 1)
         end
         @test !ok
-        @test set.pin_level[k, 1] == level0
+        @test set.u_fix[k, 1] == level0
         @test set.pinned[k, 1]
         @test data.bus_magnitude[:, 1] == vm0
         @test set.u[:, 1] == u0
@@ -817,15 +832,15 @@ end
         set = data.inner_control
         rows = PF._discrete_rows(set, data, 1)
         k = only(rows)
-        cur = set.pin_level[k, 1]
+        cur = set.u_fix[k, 1]
         grid = PF._grid(only(data.controlled_devices.shunts))
         other = first(l for l in grid if l != cur)
         PF._settle_brackets!(set, rows, [Dict(cur => 0.2)], data, 1)
-        @test set.pin_level[k, 1] == cur
+        @test set.u_fix[k, 1] == cur
         PF._settle_brackets!(set, rows, [Dict(cur => 0.2, other => 0.1)], data, 1)
-        @test set.pin_level[k, 1] == other
+        @test set.u_fix[k, 1] == other
         PF._settle_brackets!(set, rows, [Dict(cur => 0.1, other => 0.1)], data, 1)
-        @test set.pin_level[k, 1] == other
+        @test set.u_fix[k, 1] == other
     end
 
     @testset "_settle_tier! restores the saved state when the settled pins regulate worse" begin
@@ -837,7 +852,7 @@ end
         set = data.inner_control
         rows = PF._discrete_rows(set, data, 1)
         k = only(rows)
-        cur = set.pin_level[k, 1]
+        cur = set.u_fix[k, 1]
         saved = PF._save_tier(data, 1)
         # Solved violation of each level.
         solved = Dict{Float64, Float64}()
@@ -863,7 +878,7 @@ end
                 1,
             )
         end
-        @test set.pin_level[k, 1] == cur
+        @test set.u_fix[k, 1] == cur
         @test data.bus_magnitude[:, 1] == vm0
         @test only(data.controlled_devices.shunts).current == cur
     end
@@ -872,14 +887,17 @@ end
         pf, data = solved_ieee14()
         set = data.inner_control
         saved = PF._save_tier(data, 1)
-        flags = (:pv_held, :held, :no_authority, :band_pinned)
+        flags = (:band_pinned,)
+        hold0 = copy(set.hold[:, 1])
         before = [copy(getfield(set, f)[:, 1]) for f in flags]
         pin0 = copy(set.band_pin[:, 1])
+        set.hold[:, 1] .= PF.ROW_NO_AUTHORITY
         for f in flags
             getfield(set, f)[:, 1] .= .!getfield(set, f)[:, 1]
         end
         set.band_pin[:, 1] .= 7.0
         PF._restore_tier!(data, 1, saved)
+        @test set.hold[:, 1] == hold0
         for (f, b) in zip(flags, before)
             @test getfield(set, f)[:, 1] == b
         end

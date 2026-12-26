@@ -357,21 +357,11 @@ function add_reactive_power!(
     q::AbstractVector{Float64},
 )
     _check_net_injection_length(data, q)
-    _add_locked_facts_reactive_power!(get_device_control(get_pf(data)), data, fd, q)
-    return
-end
-
-function _add_locked_facts_reactive_power!(
-    ::DeviceControlMode,
-    data::PowerFlowData,
-    fd::PSY.FACTSControlDevice,
-    q::AbstractVector{Float64},
-)
-    PSY.get_name(fd) in _enrolled_facts_names(get_controlled_devices(data)) && return
-    considers_reactive_power(get_pf(data)) || return
-    _is_voltage_mode(fd) || return
-    _with_bus_ix(data, fd) do bus_ix
-        @views get_bus_reactive_power_withdrawals(data)[bus_ix, :] .-= q
+    if considers_reactive_power(get_pf(data)) &&
+       _is_locked_facts(get_device_control(get_pf(data)), get_controlled_devices(data), fd)
+        _with_bus_ix(data, fd) do bus_ix
+            @views get_bus_reactive_power_withdrawals(data)[bus_ix, :] .-= q
+        end
     end
     return
 end

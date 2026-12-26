@@ -89,12 +89,12 @@ function _add_branch_group_injections_rect!(F, R, bus_types, set, x, ts, devs, o
         Vf = _bus_voltage(R, f)
         Vt = _bus_voltage(R, t)
         dYff, dYft, dYtf = _branch_delta_terms(d, p)
+        dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
         _accumulate_dS!(
-            F, _state_offset(R, f), bus_types[f],
-            ComplexF64(Vf * conj(dYff * Vf + dYft * Vt)),
+            F, _state_offset(R, f), bus_types[f], ComplexF64(Vf * conj(dIf)),
         )
         _accumulate_dS!(
-            F, _state_offset(R, t), bus_types[t], ComplexF64(Vt * conj(dYtf * Vf)),
+            F, _state_offset(R, t), bus_types[t], ComplexF64(Vt * conj(dIt)),
         )
     end
     return
@@ -120,40 +120,14 @@ function _add_branch_control_injections_rect!(
     return
 end
 
-"""Write the control rows into the residual `F` and the partials into `data.inner_control.dr`.
-The regulated `y` of a device row is `|V|` at `regulated_ix`. The kernel type is only known at
-run time, so the call passes heap objects only and reads `ε` inside; this keeps the dynamic call
-from allocating."""
-function _add_control_rows_rect!(
-    F, bs::RectBusState, set, x, ts::Int, kernel::InnerControlKernel,
-    cd::ControlledDeviceSet,
-)
-    # The injections of the same evaluation refresh `member_rails` before the rows read them.
-    ε = set.ε[ts]
-    offs = set.offsets
-    _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.voltage_taps, 0)
-    _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.flow_taps, offs.flow_taps)
-    _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.phase_shifters, offs.phase_shifters)
-    _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.shunts, offs.shunts)
-    _add_group_rows!(F, bs, set, x, ts, kernel, ε, cd.facts, offs.facts)
-    return
-end
-
-"""Function barrier of the rectangular residual: the kernel type is only known at run time."""
+"""Add the injections and the control rows to the rectangular residual. The regulated `y` of a
+device row is `|V|` at `regulated_ix`."""
 function _add_control_terms_rect!(F, R::ACRectangularCIResidual, data, x, ts::Int)
     _add_control_injections_rect!(F, R, data, x, ts)
     _add_branch_control_injections_rect!(F, R, data, x, ts)
     set = data.inner_control
     bs = RectBusState(R.e_state, R.f_state)
-    _add_control_rows_rect!(
-        F,
-        bs,
-        set,
-        x,
-        ts,
-        _row_kernel(set, ts),
-        data.controlled_devices,
-    )
+    _add_all_group_rows!(F, bs, set, x, ts, data.controlled_devices)
     return
 end
 
@@ -189,18 +163,10 @@ function _structure_device_control_rect!(rows, cols, residual, set, k::Int)
         push!(cols, c)
         _push_control_pair!(rows, cols, c, og)
         _push_control_pair!(rows, cols, c, ot)
-    else
-        grp = set.groups[g]
-        for mj in grp.members
-            _push_control_pair!(
-                rows, cols, ot + 1, _state_offset(residual, set.rows[mj].terminal_ix),
-            )
-        end
-        if k == first(grp.members)
-            push!(rows, c)
-            push!(cols, c)
-            _push_control_pair!(rows, cols, c, og)
-        end
+    elseif k == first(set.groups[g].members)
+        push!(rows, c)
+        push!(cols, c)
+        _push_control_pair!(rows, cols, c, og)
     end
     return
 end
@@ -381,14 +347,8 @@ function _set_device_control_rect!(
     end
     grp = set.groups[g]
     n = _bump!(Jvnz, nz, n, -qw * sc * set.u_slope[k, ts])
-    n = _bump_vm!(Jvnz, nz, n, bus_types[t], et, ft, -qw * Δu * dsc)
-    kp = _member_position(grp, k)
-    sums = _group_slope_sums(grp, kp, set.ξ_eval[g, ts], set, ts)
-    for (j, mj) in enumerate(grp.members)
-        tj = set.rows[mj].terminal_ix
-        slope = _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts, sums)
-        n = _bump_vm!(Jvnz, nz, n, bus_types[tj], e[tj], f[tj], -qw * sc * slope)
-    end
+    du_dVt = _group_member_voltage_slope(grp, k, set.ξ_eval[g, ts], set, ts)
+    n = _bump_vm!(Jvnz, nz, n, bus_types[t], et, ft, -qw * (Δu * dsc + sc * du_dVt))
     if k == first(grp.members)
         n = _bump!(Jvnz, nz, n, set.dr[1, k, ts])
         n = _bump_vm!(Jvnz, nz, n, bus_types[reg], e[reg], f[reg], set.dr[2, k, ts])
@@ -445,11 +405,13 @@ function _set_branch_control_rect!(
     Vf = complex(e[fb], f[fb])
     Vt = complex(e[tb], f[tb])
     dYff, dYft, dYtf = _branch_delta_terms(d, p)
-    a1, a2, a3, a4 = _flow_partials_rect(Vf, dYff, dYft, dYff * Vf + dYft * Vt)
-    b1, b2, b3, b4 = _flow_partials_rect(Vt, zero(ComplexF64), dYtf, dYtf * Vf)
-    _, _, dYtf_du = _branch_dY(d, p)
-    dSf_du = ComplexF64(_explicit_dSf(d, Vf, Vt, p))
-    dSt_du = ComplexF64(Vt * conj(dYtf_du * Vf))
+    dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
+    a1, a2, a3, a4 = _flow_partials_rect(Vf, dYff, dYft, dIf)
+    b1, b2, b3, b4 = _flow_partials_rect(Vt, zero(ComplexF64), dYtf, dIt)
+    dYff_du, dYft_du, dYtf_du = _branch_dY(d, p)
+    dIf_du, dIt_du = _branch_currents(dYff_du, dYft_du, dYtf_du, Vf, Vt)
+    dSf_du = ComplexF64(Vf * conj(dIf_du))
+    dSt_du = ComplexF64(Vt * conj(dIt_du))
     qf = _q_row_weight(bus_types[fb])
     qt = _q_row_weight(bus_types[tb])
     n = _bump!(Jvnz, nz, n, real(dSf_du))
@@ -583,10 +545,9 @@ function _add_branch_group_injections_mixed!(F, bs, offs, bus_types, set, x, ts,
         Vf = ComplexF64(_bus_voltage(bs, f))
         Vt = ComplexF64(_bus_voltage(bs, t))
         dYff, dYft, dYtf = _branch_delta_terms(d, p)
-        _accumulate_dI_mixed!(
-            F, Int(offs[f]), bus_types[f], Vf, ComplexF64(dYff * Vf + dYft * Vt),
-        )
-        _accumulate_dI_mixed!(F, Int(offs[t]), bus_types[t], Vt, ComplexF64(dYtf * Vf))
+        dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
+        _accumulate_dI_mixed!(F, Int(offs[f]), bus_types[f], Vf, dIf)
+        _accumulate_dI_mixed!(F, Int(offs[t]), bus_types[t], Vt, dIt)
     end
     return
 end
@@ -629,8 +590,7 @@ function _accumulate_branch_dI!(dIr, dIi, e, f, set, x, ts, devs, off)
         Vf = ComplexF64(e[f_ix], f[f_ix])
         Vt = ComplexF64(e[t_ix], f[t_ix])
         dYff, dYft, dYtf = _branch_delta_terms(d, p)
-        dIf = dYff * Vf + dYft * Vt
-        dIt = dYtf * Vf
+        dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
         dIr[f_ix] += real(dIf)
         dIi[f_ix] += imag(dIf)
         dIr[t_ix] += real(dIt)
@@ -660,8 +620,8 @@ function _add_control_delta_currents!(
     return
 end
 
-"""Function barrier of the mixed residual: the kernel type is only known at run time. The control
-rows are the rectangular ones."""
+"""Add the injections and the control rows to the mixed residual. The control rows are the
+rectangular ones."""
 function _add_control_terms_mixed!(
     F, e_state::Vector{Float64}, f_state::Vector{Float64},
     bus_state_offset::Vector{REC_INDEX_TYPE}, data, x, ts::Int,
@@ -670,9 +630,7 @@ function _add_control_terms_mixed!(
     bs = RectBusState(e_state, f_state)
     _add_control_injections_mixed!(F, bs, bus_state_offset, data, x, ts)
     _add_branch_control_injections_mixed!(F, bs, bus_state_offset, data, x, ts)
-    _add_control_rows_rect!(
-        F, bs, set, x, ts, _row_kernel(set, ts), data.controlled_devices,
-    )
+    _add_all_group_rows!(F, bs, set, x, ts, data.controlled_devices)
     return
 end
 
@@ -690,18 +648,10 @@ function _structure_device_control_mixed!(rows, cols, residual, set, k::Int)
         push!(cols, c)
         _push_control_pair!(rows, cols, c, og)
         _push_control_pair!(rows, cols, c, ot)
-    else
-        grp = set.groups[g]
-        for mj in grp.members
-            _push_control_block!(
-                rows, cols, ot, _state_offset(residual, set.rows[mj].terminal_ix),
-            )
-        end
-        if k == first(grp.members)
-            push!(rows, c)
-            push!(cols, c)
-            _push_control_pair!(rows, cols, c, og)
-        end
+    elseif k == first(set.groups[g].members)
+        push!(rows, c)
+        push!(cols, c)
+        _push_control_pair!(rows, cols, c, og)
     end
     return
 end
@@ -860,18 +810,12 @@ function _set_device_control_mixed!(
     end
     grp = set.groups[g]
     n = _bump_dI_col!(Jvnz, nz, n, bt, V, dI, g_u * set.u_slope[k, ts])
-    n = _bump_dI_block!(Jvnz, nz, n, bt, bt, true, V, dI, cIe, cIf)
-    kp = _member_position(grp, k)
-    sums = _group_slope_sums(grp, kp, set.ξ_eval[g, ts], set, ts)
-    for (j, mj) in enumerate(grp.members)
-        tj = set.rows[mj].terminal_ix
-        slope = _group_member_voltage_slope(grp, kp, j, set.ξ_eval[g, ts], set, ts, sums)
-        w = slope * _inv_vm(e[tj], f[tj])
-        n = _bump_dI_block!(
-            Jvnz, nz, n, bt, bus_types[tj], false, V, dI,
-            ComplexF64(g_u * w * e[tj]), ComplexF64(g_u * w * f[tj]),
-        )
-    end
+    du_dVt = _group_member_voltage_slope(grp, k, set.ξ_eval[g, ts], set, ts)
+    w = du_dVt * _inv_vm(e[t], f[t])
+    n = _bump_dI_block!(
+        Jvnz, nz, n, bt, bt, true, V, dI,
+        ComplexF64(cIe + g_u * w * e[t]), ComplexF64(cIf + g_u * w * f[t]),
+    )
     if k == first(grp.members)
         n = _bump!(Jvnz, nz, n, set.dr[1, k, ts])
         n = _bump_vm!(Jvnz, nz, n, bus_types[reg], e[reg], f[reg], set.dr[2, k, ts])
@@ -906,13 +850,11 @@ function _set_branch_control_mixed!(
     Vf = complex(e[fb], f[fb])
     Vt = complex(e[tb], f[tb])
     dYff, dYft, dYtf = _branch_delta_terms(d, p)
-    dIf = ComplexF64(dYff * Vf + dYft * Vt)
-    dIt = ComplexF64(dYtf * Vf)
+    dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
     dYff_du, dYft_du, dYtf_du = _branch_dY(d, p)
-    n = _bump_dI_col!(
-        Jvnz, nz, n, bf, ComplexF64(Vf), dIf, ComplexF64(dYff_du * Vf + dYft_du * Vt),
-    )
-    n = _bump_dI_col!(Jvnz, nz, n, bt, ComplexF64(Vt), dIt, ComplexF64(dYtf_du * Vf))
+    dIf_du, dIt_du = _branch_currents(dYff_du, dYft_du, dYtf_du, Vf, Vt)
+    n = _bump_dI_col!(Jvnz, nz, n, bf, ComplexF64(Vf), dIf, dIf_du)
+    n = _bump_dI_col!(Jvnz, nz, n, bt, ComplexF64(Vt), dIt, dIt_du)
     zero_c = zero(ComplexF64)
     n = _bump_dI_block!(
         Jvnz, nz, n, bf, bf, true, ComplexF64(Vf), dIf, ComplexF64(dYff),
@@ -929,7 +871,7 @@ function _set_branch_control_mixed!(
     )
     Yff, Yft, If = _from_side_terms(d, Vf, Vt, p)
     de_f, df_f, de_t, df_t = _flow_partials_rect(Vf, Yff, Yft, If)
-    dSf_du = ComplexF64(_explicit_dSf(d, Vf, Vt, p))
+    dSf_du = ComplexF64(Vf * conj(dIf_du))
     return _set_branch_row_rect!(
         regulated_quantity(d), Jvnz, nz, n, set, bus_types, k, ts, d, e, f, p,
         (de_f, df_f, de_t, df_t, dSf_du),
@@ -1001,19 +943,7 @@ end
 
 # ── Sensitivities ─────────────────────────────────────────────────────────────────────────
 
-function _row_dydu(
-    ::BusVoltage, d, residual::_RectOrMixedResidual, data, set::InnerControlSet,
-    row::Int, z::AbstractVector{Float64}, ts::Int,
-)::Float64
-    cbus = set.rows[row].regulated_ix
-    if !_has_vm_state(data, cbus, ts)
-        return 0.0
-    end
-    return -_dVm_from_sol(residual, z, cbus)
-end
-
-# `z = dx/du`, so the bus terms add (`_rect_bus_term` subtracts: its `sol` is `−dx/dp`). A REF bus
-# holds `(P, Q)`, not `(e, f)`.
+# `z = dx/du`, so the bus terms add. A REF bus holds `(P, Q)`, not `(e, f)`.
 function _rect_flow_bus_term(
     bt::PSY.ACBusTypes.Value, z::AbstractVector{Float64}, off::Int, ce::ComplexF64,
     cf::ComplexF64,

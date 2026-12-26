@@ -32,6 +32,16 @@ notes.
 
 The complex apparent power for a rectifier or inverter is calculated as $S = V t \frac{\sqrt{6}}{\pi} I_{dc} e^{j \phi}$, where $V$ is the magnitude of AC voltage at the terminal, $I_{dc}$ is the DC current in the LCC system (positive for flow direction rectifier to inverter, and vice versa), and $\phi$ is the angle between AC voltage and current.
 
+The state $t$ is not the tap setting itself. It is the ratio of the no-load DC voltage of the converter to the AC voltage, per unit, and it holds the number of bridges and the transformer ratio:
+
+```math
+t = \frac{\sqrt{3}\, N\, V_{base}\, k}{V_{dc} \, a}, \qquad x = \sqrt{3}\, N\, X_c \frac{S_{base}}{V_{dc}^2}
+```
+
+where $N$ is the number of bridges in series, $V_{base}$ the base voltage of the converter transformer, $k$ its ratio, $a$ the tap setting, $V_{dc}$ the scheduled DC voltage, and $X_c$ the commutating reactance of one bridge in ohms. The results tables report the tap setting $a$.
+
+After [`load_outputs!`](@ref) of a solution without converter states, such as a parsed PSS/E case, each converter starts at its tap setting. The angles that transfer the scheduled power at the loaded voltages, inside their limits, take the place of the minimum angles as the target of the solve.
+
 To allow for the Jacobian implementation, a simplified calculation of the angle between the AC current and voltage at the LCC terminals was used. The equation below represents the calculation used for the angle:
 
 ```math
