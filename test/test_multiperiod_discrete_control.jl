@@ -261,9 +261,12 @@ end
     _set_multiperiod_shunt_loads!(data, time_steps)
     @test solve_power_flow!(data)
     @test all(data.converged)
-    # The Q-limit mechanism genuinely engaged: the PV bus switched to PQ at some step.
-    pv_ix = PF.get_bus_lookup(data)[2]
-    @test any(t -> data.bus_type[pv_ix, t] == PSY.ACBusTypes.PQ, 1:time_steps)
+    # The Q-limit mechanism genuinely engaged: some inner solve needed a second round after a
+    # PV->PQ flip. The final type can be PV again, because a flipped bus can return to PV.
+    @test any(
+        t -> PF.get_q_limit_round_count(data, t) > data.solve_counters.inner_solves[t],
+        1:time_steps,
+    )
     # Gold-standard parity: each step matches an independent single-ts combined-mode solve.
     results = PowerFlows.get_controlled_device_results(data)
     for t in 1:time_steps

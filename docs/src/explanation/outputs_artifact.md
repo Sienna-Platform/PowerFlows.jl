@@ -55,7 +55,8 @@ A `Source` has no active power limits in the power flow, so it is never weighted
 A device regulates the voltage of its bus when it is available, injects reactive power, and has a null `reactive_power_setpoint` or reactive power limits that are absent or have `max > min`.
 A `Source`, a `Storage` and a `SynchronousCondenser` always regulate.
 A `RenewableNonDispatch` with a `reactive_power_setpoint` never does: the power flow takes its reactive power limits from that setpoint.
-A switched admittance also holds its bus voltage, as in PSS/E.
+A switched shunt or a FACTS device does not make its bus PV.
+With `control_discrete_devices = true`, a PV bus whose only voltage control is such a device is solved as PQ, and the device regulates its voltage.
 
 A PV or REF bus with available devices but none that regulates becomes PQ, whatever `correct_bustypes` says.
 No reactive power is unknown there.
@@ -67,7 +68,7 @@ An AC data build logs one warning with the number of these buses and at most fiv
 ```
 
 A DC data build changes the same buses without a warning, since a DC solve ignores voltage.
-A PV or REF bus with no available source, neither a device that injects reactive power nor a switched admittance, is an error, unless `correct_bustypes = true` makes it PQ; a DC build checks only the REF buses.
+A PV or REF bus with no available source, that is, no device that injects reactive power, and no shunt or FACTS device that regulates it under discrete control, is an error, unless `correct_bustypes = true` makes it PQ; a DC build checks only the REF buses.
 A SLACK bus (the area slack, PSS/E ISW) becomes PV when a device there regulates, and PQ otherwise.
 
 ## Buses without a voltage setpoint
@@ -85,7 +86,7 @@ The AC power flow has 1 PV or REF bus without a voltage target: bus 2 (ThermalSt
 ```
 
 The message gives the number of buses and names at most five.
-When a bus it names has no machine (Generator, Storage, Source or SynchronousCondenser), it adds that such a bus is the key bus of an island, made REF, a PV bus held by a switched admittance, or a PV bus that a device of another type regulates, and asks for its `voltage_setpoint`.
+When a bus it names has no machine (Generator, Storage, Source or SynchronousCondenser), it adds that such a bus is the key bus of an island, made REF, or a PV bus that a device of another type regulates, and asks for its `voltage_setpoint`.
 
 [`load_outputs!`](@ref) fills these buses on every call.
 It writes the artifact magnitude of each, at every time step, into both the magnitude and the voltage setpoint of `data`, since the rectangular and mixed solves read the second.

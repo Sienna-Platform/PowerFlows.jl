@@ -945,6 +945,34 @@ function _make_svc_system(;
     return sys
 end
 
+"""Build a 3-bus system with a STATCOM at bus 2 that regulates the remote bus 3 (FCREG), so the
+terminal voltage differs from the regulated voltage. `max_shunt_current` is the MVA rating at
+unity voltage."""
+function _make_remote_statcom_system(; max_shunt_current::Float64 = 25.0)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.10, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.01, 0.15, 0.0)
+    _add_mp_load!(sys, b3, 0.40, 0.35)
+    PSY.set_voltage_setpoint!(b3, 1.02)
+    statcom = FACTSControlDevice(;
+        name = "statcom_2_reg_3",
+        available = true,
+        bus = b2,
+        remote_regulated_bus = b3,
+        control_mode = PSY.FACTSOperationModes.NML,
+        shunt_control_type = PSY.FACTSShuntControlType.STATCOM,
+        input_basis = u"CU",
+    )
+    set_max_shunt_current!(statcom, max_shunt_current * u"MVA")
+    set_max_reactive_power!(statcom, 9999.0 * u"MVA")
+    add_component!(sys, statcom)
+    return sys
+end
+
 """Add a `base_power = 100.0` `PowerLoad` (named `load_<busno>`) to the multiperiod fixtures."""
 function _add_mp_load!(
     sys::System,
@@ -1270,6 +1298,28 @@ function _make_ieee14_scaled_load_system(load_scale::Float64 = 1.4)
     return sys
 end
 
+"""Build the issue 562 reproducer: `matpower_case14_sys` plus a 150 Mvar continuous capacitor at
+each of the PV buses 2, 3 and 6."""
+function _make_issue562_system()
+    sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
+    for b in (2, 3, 6)
+        add_component!(
+            sys,
+            SwitchedAdmittance(;
+                name = "cap$b",
+                available = true,
+                bus = get_bus(sys, b),
+                number_engaged = [1],
+                number_of_steps = [1],
+                Y_increase = [1.5im],
+                voltage_limits = (min = 0.95, max = 1.10),
+                control_mode = PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE,
+            ),
+        )
+    end
+    return sys
+end
+
 """Add a continuous shunt `FACTSControlDevice` (SVC/STATCOM-style) at `bus_number` targeting
 `voltage_setpoint`."""
 function _add_facts_shunt!(
@@ -1325,6 +1375,37 @@ function _add_switched_shunt!(
     )
     add_component!(sys, sa)
     return sa
+end
+
+"""Build a 4-bus system for the snap failure path. REF(1) feeds a Q-limited PV bus (2) that
+feeds a PQ bus with heavy Q load and the culprit shunt (levels `[0, 3]`). REF(1) also feeds a PQ
+bus with the innocent shunt (ten 0.05 steps). Snapping the culprit to level 0 makes the solve
+diverge. `culprit_first` gives the culprit the lower bus number, so its shunt sorts first."""
+function _make_snap_failure_system(; culprit_first::Bool)
+    culprit_number = 4
+    innocent_number = 3
+    if culprit_first
+        culprit_number = 3
+        innocent_number = 4
+    end
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
+    culprit_bus = _add_simple_bus!(sys, culprit_number, ACBusTypes.PQ, 230, 1.0)
+    innocent_bus = _add_simple_bus!(sys, innocent_number, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    gen = _add_simple_thermal_standard!(sys, b2, 0.0, 0.0)
+    set_reactive_power_limits!(gen, (min = -0.5 * u"SU", max = 0.5 * u"SU"))
+    _add_simple_line!(sys, b1, b2, 0.01, 0.4, 0.0)
+    _add_simple_line!(sys, b2, culprit_bus, 0.01, 0.1, 0.0)
+    _add_simple_load!(sys, culprit_bus, 50.0, 150.0)
+    _add_simple_line!(sys, b1, innocent_bus, 0.01, 0.1, 0.0)
+    _add_simple_load!(sys, innocent_bus, 50.0, 35.0)
+    _add_switched_shunt!(
+        sys, culprit_number; n_steps = 1, mvar_per_step = 300.0, deadband = 0.02)
+    _add_switched_shunt!(
+        sys, innocent_number; n_steps = 10, mvar_per_step = 5.0, deadband = 0.005)
+    return sys
 end
 
 """Build a 4-bus system where the transformer's FROM bus is the controlled bus,

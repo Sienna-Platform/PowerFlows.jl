@@ -8,7 +8,7 @@ const NO_SETPOINT_SENTENCE =
 
 const NO_MACHINE_SENTENCE =
     "A bus with no machine (Generator, Storage, Source or SynchronousCondenser) is the key " *
-    "bus of an island, made REF, a PV bus held by a switched admittance, or a PV bus that a " *
+    "bus of an island, made REF, or a PV bus that a " *
     "device of another type regulates; set its `voltage_setpoint`."
 
 function _sys14_without_setpoint(bus_numbers...)
@@ -374,4 +374,21 @@ end
     @test occursin("[2, 101, 102, 103, 104]", message)
     @test !occursin("105", message)
     @test occursin("representative bus", message)
+end
+
+@testset "a new target replaces the one that a Q limit saved" begin
+    data = PowerFlowData(
+        ACPowerFlow(; check_reactive_power_limits = true), _sys14_without_setpoint(2))
+    row = _row(data, 2)
+    data.bus_voltage_setpoint[row, 1] = 1.045
+    PF.mark_scheduled!(data, 2)
+    # The state that a Q limit leaves: the bus is PQ and its target is saved.
+    data.bus_type[row, 1] = ACBusTypes.PQ
+    data.q_limit_flipped[row, 1] = true
+    data.q_limit_vset[row, 1] = 1.045
+    data.bus_voltage_setpoint[row, 1] = 1.03
+    PF.mark_scheduled!(data, 2)
+    PF._reset_q_limit_state!(data, 1)
+    @test data.bus_type[row, 1] == ACBusTypes.PV
+    @test data.bus_magnitude[row, 1] == 1.03
 end

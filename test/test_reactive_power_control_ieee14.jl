@@ -278,3 +278,212 @@ end
         end
     end
 end
+
+@testset "Q-limit check returns a flipped bus to PV" begin
+    data =
+        PowerFlowData(ACPolarPowerFlow(), PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    ix = first(findall(==(ACBusTypes.PV), data.bus_type[:, 1]))
+    data.bus_type[ix, 1] = ACBusTypes.PQ
+    data.q_limit_flipped[ix, 1] = true
+    data.q_limit_vset[ix, 1] = 1.02
+    data.bus_magnitude[ix, 1] = 1.03
+    data.bus_reactive_power_injections[ix, 1] = data.bus_reactive_power_bounds[ix, 1][2]
+    @test !PF._check_q_limit_bounds!(data, 1)
+    @test data.bus_type[ix, 1] == ACBusTypes.PV
+    @test !data.q_limit_flipped[ix, 1]
+    @test data.bus_magnitude[ix, 1] == 1.02
+
+    data.q_limit_rounds[1] = 3
+    data.bus_type[ix, 1] = ACBusTypes.PQ
+    data.q_limit_flipped[ix, 1] = true
+    data.q_limit_vset[ix, 1] = 1.01
+    data.bus_voltage_setpoint[ix, 1] = 1.02
+    PF._reset_q_limit_state!(data, 1)
+    @test !any(view(data.q_limit_flipped, :, 1))
+    @test data.bus_type[ix, 1] == ACBusTypes.PV
+    @test data.bus_magnitude[ix, 1] == 1.02
+    @test PF.get_q_limit_round_count(data, 1) == 3
+    solve_power_flow!(data)
+    @test PF.get_q_limit_round_count(data, 1) == 0
+end
+
+@testset "flipped bus returns to PV in a later inner solve" begin
+    pf = ACPolarPowerFlow(; check_reactive_power_limits = true)
+    data = PowerFlowData(pf, _make_ieee14_scaled_load_system(1.4))
+    @test PF._solve_with_q_limits!(pf, data, 1)
+    flipped = findall(data.q_limit_flipped[:, 1])
+    @test !isempty(flipped)
+    base = PowerFlowData(pf, _make_ieee14_scaled_load_system(1.0))
+    @test PF._solve_with_q_limits!(pf, base, 1)
+    r1 = PF.get_q_limit_round_count(data, 1)
+    @test r1 >= 2
+    data.bus_active_power_withdrawals[:, 1] ./= 1.4
+    data.bus_reactive_power_withdrawals[:, 1] ./= 1.4
+    @test PF._solve_with_q_limits!(pf, data, 1)
+    # Bus 8 exceeds its Q limit even at the base load, so it stays flipped; the others return.
+    @test data.bus_type[:, 1] == base.bus_type[:, 1]
+    @test data.q_limit_flipped[:, 1] == base.q_limit_flipped[:, 1]
+    @test count(data.q_limit_flipped[:, 1]) < length(flipped)
+    @test PF.get_q_limit_round_count(data, 1) > r1
+end
+
+@testset "flipped bus returns to PV in a later solve_power_flow! call" begin
+    pf = ACPolarPowerFlow(; check_reactive_power_limits = true)
+    data = PowerFlowData(pf, _make_ieee14_scaled_load_system(1.4))
+    @test solve_power_flow!(data)
+    flipped = findall(data.q_limit_flipped[:, 1])
+    @test !isempty(flipped)
+    base = PowerFlowData(pf, _make_ieee14_scaled_load_system(1.0))
+    @test solve_power_flow!(base)
+    data.bus_active_power_withdrawals[:, 1] ./= 1.4
+    data.bus_reactive_power_withdrawals[:, 1] ./= 1.4
+    @test solve_power_flow!(data)
+    @test data.bus_type[:, 1] == base.bus_type[:, 1]
+    @test count(data.q_limit_flipped[:, 1]) < length(flipped)
+end
+
+@testset "round-off at the setpoint does not return a flipped bus to PV" begin
+    pf = ACPolarPowerFlow(; check_reactive_power_limits = true)
+    data = PowerFlowData(pf, _make_ieee14_scaled_load_system(1.4))
+    @test solve_power_flow!(data)
+    ix = findfirst(data.q_limit_flipped[:, 1])
+    vset = data.bus_voltage_setpoint[ix, 1]
+    for (side, limit) in ((1, 2), (-1, 1))
+        data.bus_reactive_power_injections[ix, 1] =
+            data.bus_reactive_power_bounds[ix, 1][limit]
+        data.bus_magnitude[ix, 1] = vset + side * 1e-9
+        @test !PF._returns_to_pv(data, ix, 1)
+        data.bus_magnitude[ix, 1] = vset + side * 1e-4
+        @test PF._returns_to_pv(data, ix, 1)
+        data.bus_magnitude[ix, 1] = vset - side * 1e-4
+        @test !PF._returns_to_pv(data, ix, 1)
+    end
+end
+
+@testset "reactive limit policy" begin
+    v = PF.QLimitViolation[
+        (3, 0.6, -0.1, 0.5, "Q outside limits"),
+        (4, 0.5, -0.1, 0.5, "held at a limit on the wrong side of its setpoint"),
+    ]
+    @test_logs @test isempty(PF._on_limit_violation(PF.IgnoreViolation(), v))
+    @test_logs (:warn, r"bus 3") PF._on_limit_violation(PF.WarnViolation(), v)
+    @test isempty(PF._on_limit_violation(PF.WarnViolation(), PF.QLimitViolation[]))
+    @test PF._on_limit_violation(PF.StrictViolation(), v) === v
+    for policy in (PF.IgnoreViolation(), PF.WarnViolation(), PF.StrictViolation())
+        @test_logs @test isempty(PF._on_limit_violation(policy, PF.QLimitViolation[]))
+    end
+end
+
+# Collapsing every generator Q range to its midpoint gives each generator a zero Q band.
+function _make_ieee14_collapsed_q_system()
+    sys = deepcopy(PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys"))
+    for gen in get_components(get_available, ThermalStandard, sys)
+        lim = get_reactive_power_limits(gen, u"SU")
+        mid = (lim.min + lim.max) / 2
+        set_reactive_power_limits!(gen, (min = mid * u"SU", max = mid * u"SU"))
+    end
+    return sys
+end
+
+# A radial chain of PV buses behind a heavy far-end load. Each Q-limit round flips only the
+# buses that violate now, so saturation walks toward the source and outlasts the round cap.
+function _make_qlimit_cascade_system(; n_buses::Int = 16)
+    sys = System(100.0)
+    buses = [
+        _add_simple_bus!(
+            sys, i,
+            i == 1 ? ACBusTypes.REF : (i == n_buses ? ACBusTypes.PQ : ACBusTypes.PV),
+            230, 1.0,
+        ) for i in 1:n_buses
+    ]
+    _add_simple_source!(sys, buses[1], 0.0, 0.0)
+    for i in 2:(n_buses - 1)
+        gen = _add_simple_thermal_standard!(sys, buses[i], 0.0, 0.0)
+        set_reactive_power_limits!(gen, (min = -0.02 * u"SU", max = 0.02 * u"SU"))
+    end
+    for i in 1:(n_buses - 1)
+        _add_simple_line!(sys, buses[i], buses[i + 1], 0.0, 0.02, 0.0)
+    end
+    _add_simple_load!(sys, buses[n_buses], 30.0, 50.0)
+    return sys
+end
+
+@testset "zero Q band stays PQ without oscillation" begin
+    sys = _make_ieee14_collapsed_q_system()
+    data = PowerFlowData(ACPolarPowerFlow(; check_reactive_power_limits = true), sys)
+    @test solve_power_flow!(data)
+    @test PF.get_q_limit_round_count(data, 1) < PF.MAX_REACTIVE_POWER_ITERATIONS
+    @test all(!=(ACBusTypes.PV), data.bus_type[:, 1])
+end
+
+@testset "q-limit violation after the round cap (#557)" begin
+    sys = _make_qlimit_cascade_system()
+    make(policy) = PowerFlowData(
+        ACPolarPowerFlow(;
+            check_reactive_power_limits = true,
+            q_limit_violation = policy,
+        ),
+        sys,
+    )
+    d_ignore = make(PF.IgnoreViolation())
+    logs, ok = Test.collect_test_logs(() -> solve_power_flow!(d_ignore))
+    @test ok
+    @test PF.get_q_limit_round_count(d_ignore, 1) == PF.MAX_REACTIVE_POWER_ITERATIONS + 1
+    @test any(
+        l -> l.level == Logging.Warn && occursin("still oscillating", l.message),
+        logs,
+    )
+    @test !any(
+        l ->
+            l.level == Logging.Warn && occursin(r"Q.*limit", l.message) &&
+                !occursin("still oscillating", l.message), logs)
+
+    d_warn = make(PF.WarnViolation())
+    logs, ok = Test.collect_test_logs(() -> solve_power_flow!(d_warn))
+    @test ok
+    names = [string(v[1]) for v in PF._q_limit_violations(d_warn, 1)]
+    @test !isempty(names)
+    @test any(l -> l.level == Logging.Warn && occursin(first(names), l.message), logs)
+
+    d_strict = make(PF.StrictViolation())
+    d_strict.converged[1] = true
+    # Strict throws and names the buses and the step; it marks the step not converged and
+    # does not fill the column with NaN.
+    @test_throws Regex("time step 1: bus $(first(names))") solve_power_flow!(d_strict)
+    @test !d_strict.converged[1]
+    @test !any(isnan, d_strict.bus_magnitude)
+
+    # Only the violating steps lose `converged`; the other steps keep their state.
+    v = PF.QLimitViolation[(3, 0.6, -0.1, 0.5, "Q outside limits")]
+    d_steps = PowerFlowData(
+        ACPolarPowerFlow(; time_steps = 2, check_reactive_power_limits = true), sys)
+    d_steps.converged .= true
+    @test_throws Regex("time step 2: bus 3") PF._raise_strict_violations!(
+        d_steps, [1, 2], [PF.QLimitViolation[], v])
+    @test d_steps.converged == [true, false]
+
+    # A per-call policy overrides the stored one.
+    d_override = make(PF.WarnViolation())
+    @test_throws Regex(first(names)) solve_power_flow!(
+        d_override; q_limit_violation = PF.StrictViolation())
+end
+
+@testset "a new setpoint applies to a bus that a Q limit switched ($(nameof(F)))" for F in (
+    ACPolarPowerFlow, ACRectangularPowerFlow, ACMixedPowerFlow,
+)
+    pf = F(; check_reactive_power_limits = true)
+    data = PowerFlowData(pf, _make_ieee14_scaled_load_system(1.4))
+    @test solve_power_flow!(data)
+    ix = PF.get_bus_lookup(data)[2]
+    @test data.q_limit_flipped[ix, 1]
+    fresh = PowerFlowData(pf, _make_ieee14_scaled_load_system(1.4))
+    for d in (data, fresh)
+        d.bus_voltage_setpoint[ix, 1] = 0.975
+        d.bus_magnitude[ix, 1] = 0.975
+        @test solve_power_flow!(d)
+    end
+    @test data.bus_type[:, 1] == fresh.bus_type[:, 1]
+    @test data.bus_type[ix, 1] == ACBusTypes.PV
+    @test isapprox(data.bus_magnitude[ix, 1], 0.975; atol = 1e-8)
+    @test isapprox(data.bus_magnitude, fresh.bus_magnitude; rtol = 0, atol = 1e-7)
+end

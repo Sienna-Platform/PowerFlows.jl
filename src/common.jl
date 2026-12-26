@@ -818,9 +818,13 @@ function _start_bus_types(
     main_ref_bus =
         argmax(x -> (x[1] in system_ref_buses, length(x[2]), -x[1]), subnetworks)[1]
     pv_buses = _pv_bus_sets(sys)
+    regulated_PV, unmatched_regulators =
+        _find_voltage_regulators(sys, get_control_discrete_devices(pf))
+    shunt_notes = _switched_shunt_notes(sys)
     demoted = Int[]
     per_bus_types = Dict{Int, PSY.ACBusTypes.Value}()
     bus_names = Dict{Int, String}()
+    unsourced = Dict{Int, String}()
     for bus in PSY.get_components(PSY.ACBus, sys)
         bt = PSY.get_bustype(bus)
         bus_no = PSY.get_number(bus)
@@ -835,21 +839,28 @@ function _start_bus_types(
                     "Treating $(summary(bus)) as REF bus for its subnetwork " *
                     "for the power flow.", maxlog = PF_MAX_LOG
                 )
+        elseif bt == PSY.ACBusTypes.PV && haskey(regulated_PV, bus_no) &&
+               !(bus_no in pv_buses.possible)
+            _considers_bustype(pf, bt) &&
+                @info "No available sources at bus $bus_name of bus type 2 (PV). " *
+                      "$(regulated_PV[bus_no]) regulates it, so it is solved as PQ." maxlog =
+                    PF_MAX_LOG
+            bt = PSY.ACBusTypes.PQ
         elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
                !(bus_no in pv_buses.possible)
+            note = get(unmatched_regulators, bus_no, get(shunt_notes, bus_no, ""))
+            isempty(note) || (note = " " * note)
             if correct_bustypes
                 _considers_bustype(pf, bt) &&
                     @warn "No available sources at bus $bus_name of " *
                           "bus type 2 (PV) or 3 (REF). Treating that bus as PQ for purposes of " *
-                          "the power flow." maxlog = PF_MAX_LOG
+                          "the power flow.$note" maxlog = PF_MAX_LOG
                 bt = PSY.ACBusTypes.PQ
             elseif _considers_bustype(pf, bt)
-                throw(
-                    ArgumentError(
-                        "No available sources at bus $bus_name of bus type 2 (PV) " *
-                        " or 3 (REF). Please change the bus type to PQ.",
-                    ),
-                )
+                # A merge can put the bus with a source bus: decided after the merge.
+                unsourced[bus_no] =
+                    "No available sources at bus $bus_name of bus type 2 " *
+                    "(PV) or 3 (REF). Please change the bus type to PQ.$note"
             end
         elseif (bt == PSY.ACBusTypes.PV || bt == PSY.ACBusTypes.REF) &&
                !(bus_no in pv_buses.regulating) && bus_no != main_ref_bus
@@ -862,6 +873,17 @@ function _start_bus_types(
                   "inputs." maxlog = PF_MAX_LOG
         end
         per_bus_types[bus_no] = bt
+    end
+
+    for (bus_no, message) in unsourced
+        rep = get(reverse_bus_search_map, bus_no, bus_no)
+        members = union(get(bus_reduction_map, rep, Set{Int}()), rep)
+        any(in(pv_buses.possible), members) || throw(ArgumentError(message))
+        # The sources of the node do not regulate, so nothing there holds the voltage.
+        if !any(in(pv_buses.regulating), members) && bus_no != main_ref_bus
+            push!(demoted, bus_no)
+            per_bus_types[bus_no] = PSY.ACBusTypes.PQ
+        end
     end
 
     bus_type = Vector{PSY.ACBusTypes.Value}(undef, length(bus_lookup))

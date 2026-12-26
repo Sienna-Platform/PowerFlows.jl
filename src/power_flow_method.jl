@@ -34,6 +34,8 @@ struct StateVectorCache
     # Whether the fused kernel evaluated F and J at the start. `_restart_from!` reads it to
     # evaluate the same way.
     fused_start::Base.RefValue{Bool}
+    # Whether `linSolveCache` holds an accepted factorization of the last `_set_Δx_nr!` step.
+    last_step_ok::Base.RefValue{Bool}
 end
 
 function StateVectorCache(x0::Vector{Float64}, f0::Vector{Float64})
@@ -48,6 +50,7 @@ function StateVectorCache(x0::Vector{Float64}, f0::Vector{Float64})
         Base.RefValue{Union{Nothing, PNM.KLULinSolveCache{Float64, J_INDEX_TYPE}}}(nothing),
         Base.RefValue{Union{Nothing, SparseMatrixCSC{Float64, J_INDEX_TYPE}}}(nothing),
         Base.RefValue(false),
+        Base.RefValue(false),
     )
 end
 
@@ -55,6 +58,7 @@ end
 # `d` (TR autoscale recomputes it; NR leaves it untouched) and the singular-Jacobian fallback.
 function _reset_for_reuse!(stateVector::StateVectorCache)
     fill!(stateVector.d, 1.0)
+    stateVector.last_step_ok[] = false
     stateVector.fallback_cache[] = nothing
     stateVector.fallback_matrix[] = nothing
     return
@@ -123,6 +127,7 @@ function _copy_for_task(
     substitutes = IdDict{Any, Any}(
         sv.fallback_cache => typeof(sv.fallback_cache)(nothing),
         sv.fallback_matrix => typeof(sv.fallback_matrix)(nothing),
+        sv.last_step_ok => Ref(false),
     )
     for a in (J.od_ptr, J.od_to, J.od_ybus_nz, J.od_jnz, J.diag_jnz, J.diag_ybus_nz,
         af.arcs, af.fb_ix, af.tb_ix)
@@ -265,6 +270,31 @@ function _restore_partition!(entry::PolarNRCache, snap::PartitionSnapshot)
     copyto!(entry.bus_type_snapshot, snap.bus_type)
     _drop_numeric!(entry.linSolveCache)
     return
+end
+
+# The Newton factor is reusable when the last solve converged on the current bus types and the
+# numeric factor is alive.
+function _newton_factor_usable(cache::PolarNRCache, data, ts::Int)
+    return cache.stateVector.last_step_ok[] &&
+           PNM.is_factored(cache.linSolveCache) &&
+           cache.bus_type_snapshot == view(data.bus_type, :, ts)
+end
+
+_invalidate_newton_factor!(::Nothing) = nothing
+function _invalidate_newton_factor!(cache::PolarNRCache)
+    cache.stateVector.last_step_ok[] = false
+    return
+end
+
+function _wrap_newton_cache(cache::PolarNRCache)
+    n = length(cache.residual.Rv)
+    return _NewtonSensitivityContext(
+        cache.linSolveCache, cache.residual, cache.J, zeros(n), zeros(n),
+    )
+end
+
+function _wraps_newton_cache(ctx::_NewtonSensitivityContext, cache::PolarNRCache)
+    return ctx.lin_cache === cache.linSolveCache && ctx.residual === cache.residual
 end
 
 # Test-only switch: `false` keeps every polar NR cache on plain KLU, for comparing against it.
@@ -705,21 +735,22 @@ end
 """Sets the Newton-Raphson step. Usually, this is just `J.Jv \\ stateVector.r`, but
 `J.Jv` might be singular. Returns whether `linSolveCache` holds a factorization of `J.Jv` (`false`
 when the step came from the regularized fallback)."""
-function _set_Δx_nr!(stateVector::StateVectorCache,
+function _set_Δx_nr!(time_step::Int, stateVector::StateVectorCache,
     J::Union{ACPowerFlowJacobian, ACRectangularCIJacobian, ACMixedCPBJacobian},
     data::ACPowerFlowData,
     linSolveCache::PNM.LinearSolverCache,
     solver::ACPowerFlowSolverType,
     refinement_threshold::Float64,
     refinement_eps::Float64)
-    _count_numeric_refactor!(data)
+    _count_numeric_refactor!(data, time_step)
     ok = _factor_solve_ok!(
         numeric_refactor!, stateVector, J, linSolveCache,
         refinement_threshold, refinement_eps,
     )
     if !ok && _repivots(linSolveCache)
         @debug "stale KLU pivot order; re-pivoting with a fresh factorization"
-        _count_numeric_refactor!(data)
+        _count_numeric_refactor!(data, time_step)
+        _count_repivot!(data, time_step)
         ok = _factor_solve_ok!(
             _repivot!, stateVector, J, linSolveCache,
             refinement_threshold, refinement_eps,
@@ -750,6 +781,7 @@ function _set_Δx_nr!(stateVector::StateVectorCache,
     # Not rmul!: BLAS dscal wakes OpenBLAS's thread pool every Newton step, which then spins on
     # the cores that threaded callers run their workers on.
     stateVector.Δx_nr .= .-stateVector.Δx_nr
+    stateVector.last_step_ok[] = ok
     return ok
 end
 
@@ -929,6 +961,7 @@ function _trust_region_step(time_step::Int,
 )
     old_delta = delta
     _set_Δx_nr!(
+        time_step,
         stateVector,
         J,
         data,
@@ -1185,6 +1218,7 @@ function _simple_step(time_step::Int,
 )
     copyto!(stateVector.r, residual.Rv)
     factored = _set_Δx_nr!(
+        time_step,
         stateVector,
         J,
         data,
@@ -1288,6 +1322,7 @@ function _iwamoto_step(time_step::Int,
     copyto!(stateVector.r, residual.Rv)
     # Compute Newton step Δx_nr = -J⁻¹f
     _set_Δx_nr!(
+        time_step,
         stateVector,
         J,
         data,
@@ -1933,7 +1968,7 @@ function _fresh_solver_state(
 )
     linSolveCache = _polar_jacobian_cache(backend, J.Jv)
     _symbolic_step!(pf, linSolveCache, J, data, time_step)
-    _count_symbolic_factor!(data)
+    _count_symbolic_factor!(data, time_step)
     stateVector = StateVectorCache(x0_init, residual.Rv)
     stateVector.fused_start[] = fused
     return residual, J, x0_init, linSolveCache, stateVector, false
@@ -1976,7 +2011,7 @@ function _build_rect_mixed_cache!(
     else
         symbolic_factor!(linSolveCache, Jv)
     end
-    _count_symbolic_factor!(data)
+    _count_symbolic_factor!(data, time_step)
     stateVector = StateVectorCache(x0, r0)
     data.solver_cache[] = RectMixedNRCache(
         copy(Jv.colptr), copy(Jv.rowval), size(Jv, 1), size(Jv, 2), backend,
@@ -2219,7 +2254,10 @@ function _polar_newton_workspace!(
     converged = norm(residual.Rv, Inf) < tol
     # Off the fused path, defer the Jacobian fill past the convergence check: a 0-iteration
     # warm start must not pay for it. `nothing` lets the caller rebuild only if it needs J.
-    converged && return residual, nothing, x0_init, nothing, nothing, true
+    if converged
+        entry.stateVector.last_step_ok[] = false
+        return residual, nothing, x0_init, nothing, nothing, true
+    end
     fused || J(data, time_step)
     # Reuse the linear-solver cache (the Symbolic holds: the pattern is bus-type-agnostic) and the
     # state-vector buffers; refresh only the per-solve values.
@@ -2374,6 +2412,8 @@ function _newton_power_flow(
             converged, i_cold = run_method()
             i += i_cold
         end
+        # A solve that fails after accepted steps leaves a factor of a diverged iterate.
+        converged || (stateVector.last_step_ok[] = false)
         x_final = stateVector.x
         _finalize_formulation!(pf, data, x_final, residual, time_step)
         return _finalize_power_flow(

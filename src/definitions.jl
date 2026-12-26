@@ -3,6 +3,9 @@ const BOUNDS_TOLERANCE = 1e-6
 const INFINITE_BOUND = 1e6 # used as default when a branch has rating 0.0, as implied by the PSSE Manual
 const MAX_REACTIVE_POWER_ITERATIONS = 10
 
+# (bus number, Q, Qmin, Qmax, reason)
+const QLimitViolation = Tuple{Int, Float64, Float64, Float64, String}
+
 # Discrete control device λ-continuation outer loop.
 # Pass budget PER STEEPNESS STAGE (each of the ~7 stages settles independently; one
 # global budget let a slow early stage starve the stiff later ones).
@@ -17,6 +20,11 @@ const CONTROL_GAIN_FLOOR = 1e-4
 # Inner-solve tolerance for intermediate steepness stages (full accuracy only matters at
 # the final stage and in snap/restore); a tighter user tolerance is respected there.
 const CONTROL_STAGE_TOL = 1e-6
+const CONTROL_RELEASE_TOL = 1e-9
+# Relative singular-value cutoff of the joint-step pseudo-inverse.
+const JOINT_PINV_RTOL = 1e-8
+# Sweep cap of the joint-step coordinate-descent polish; a cap exit marks the step unsettled.
+const JOINT_POLISH_MAX_SWEEPS = 200
 # |Δy| below this is solver noise (intermediate stages converge only to
 # CONTROL_STAGE_TOL=1e-6): skip the secant gain refresh — a noise-signed sample must not
 # trip the reverse-action freeze.
@@ -27,6 +35,11 @@ const CONTROL_STEP_GROWTH = 1.5
 const INITIAL_CONTROL_STEEPNESS = 1.0e2   # paper eq.10: start (S−λ_S)≈100
 const MAX_CONTROL_STEEPNESS = 5.0e3       # paper: full S≈5000
 const CONTROL_STEEPNESS_GROWTH = 2.0
+const CONTROL_SNAP_MAX_TRIALS = 4
+# Clamp-and-solve passes that enforce the voltage-dependent FACTS bound after a snap.
+const CONTROL_FACTS_CLAMP_PASSES = 5
+# Iteration cap of a trial solve inside the regulation passes.
+const CONTROL_TRIAL_MAX_ITERATIONS = 10
 const CONTROL_OSCILLATION_LIMIT = 3
 # Post-solve saturation classification band for a continuous FACTS device: |V−vset| within
 # this is "at setpoint". A device pinned at its V-dependent susceptance bound with |V−vset|
