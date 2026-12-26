@@ -1350,6 +1350,17 @@ function _hold_rows_at_start!(
     return
 end
 
+# The rows start held, so the control slots of a start are the hold values. Other values, such as
+# those of a solution, give a first step that releases the rows at a wrong gain.
+_hold_x0_controls(::InnerControlSet, ::Nothing, ::Int, kwargs) = kwargs
+function _hold_x0_controls(set::InnerControlSet, x0::Vector{Float64}, ts::Int, kwargs)
+    # The solver setup reports a wrong length.
+    length(x0) < set.tail_offset + maximum(set.tail_slot; init = 0) && return kwargs
+    held = copy(x0)
+    _fill_control_tail!(held, set, ts)
+    return merge(NamedTuple(kwargs), (; x0 = held))
+end
+
 """Solve one time step with the inner control engine. The rows start held at `u0`, or at the
 values of the last round in a later Q-limit round. The Newton hook releases them once a usable
 factor gives `κ`."""
@@ -1381,7 +1392,8 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     # The κ refresh rewrites `u_fix` in the Newton loop. The continuation starts from the
     # rewritten holds. A failed solve restores `hold_start`.
     hold_start = set.u_fix[:, ts]
-    ok = _solve_shared_buses!(pf, data, ts, pre; kwargs...)
+    held_kwargs = _hold_x0_controls(set, get(kwargs, :x0, nothing), ts, kwargs)
+    ok = _solve_shared_buses!(pf, data, ts, pre; held_kwargs...)
     if !ok
         # A κ refresh in the continuation rewrote `u_fix` with mid-iterate values.
         set.u_fix[:, ts] .= hold_start

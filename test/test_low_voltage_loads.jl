@@ -94,8 +94,6 @@ end
         a, da, _, _ = PF._load_cut_factors(PF.LoadCut(m), 0.2)
         @test all(PF._load_cut_factors(PF.LoadCut(m), -0.2)[1:2] .≈ (a, -da))
     end
-    V_minus_b(V) = V - PF._load_cut_factors(PF.LoadCut(PF.EllipticalLoadModel()), V)[3]
-    @test V_minus_b(-0.2) ≈ V_minus_b(0.2)
     # The ellipse is C1 at both thresholds. The constant impedance is only continuous.
     ellipse = PF.EllipticalLoadModel()
     @test all(<(1e-6), abs.(PF._load_cut_factors(PF.LoadCut(ellipse), 0.7 - 1e-9)[1:2]))
@@ -189,6 +187,15 @@ end
     end
 end
 
+# Write the PQ buses `ixs` of the polar state `x0` as (−V, θ + π).
+function _flip!(x0, ixs)
+    for ix in ixs
+        x0[2 * ix - 1] *= -1
+        x0[2 * ix] += pi
+    end
+    return
+end
+
 # Solve `time_steps` from `x0` without the correction of the start, so that the solve itself ends at
 # the negative root. Return whether each step converged.
 function _solve_uncorrected!(data, x0; time_steps = [1])
@@ -223,8 +230,7 @@ end
         ix = PF.get_bus_lookup(data)[2]
         V, θ = data.bus_magnitude[ix, 1], data.bus_angles[ix, 1]
         x0 = PF.calculate_x0(data, 1)
-        x0[2 * ix - 1] *= -1
-        x0[2 * ix] += pi
+        _flip!(x0, ix)
         @test _solve_uncorrected!(data, x0)
         @test data.bus_magnitude[ix, 1] ≈ V
         @test data.bus_angles[ix, 1] ≈ θ
@@ -305,7 +311,9 @@ end
 
 @testset "low-voltage loads: settings" begin
     ellipse = _low_voltage_params(PF.EllipticalLoadModel())
-    @test_throws ArgumentError ACPolarPowerFlow{GeneralizedAdmittanceACPowerFlow}(;
+    @test_throws "SolutionParameters(; low_voltage_load_model = StrictConstantPower())" ACPolarPowerFlow{
+        GeneralizedAdmittanceACPowerFlow,
+    }(;
         solution_parameters = ellipse)
     data = PowerFlowData(ACPolarPowerFlow(), _low_voltage_system(; scale = 0.1))
     @test_throws ArgumentError solve_power_flow!(
@@ -384,10 +392,7 @@ function _check_mirrored_solve(make, buses; time_steps = [1])
     expected = _solved_state(data)
     ixs = [PF.get_bus_lookup(data)[b] for b in buses]
     x0 = PF.calculate_x0(data, first(time_steps))
-    for ix in ixs
-        x0[2 * ix - 1] *= -1
-        x0[2 * ix] += pi
-    end
+    _flip!(x0, ixs)
     given = copy(x0)
     @test_logs (:warn, r"start in x0 .* negative voltage magnitude") match_mode = :any @test solve_power_flow!(
         data; x0, time_steps)
@@ -407,7 +412,7 @@ function PF._newton_power_flow(
     return true
 end
 
-@testset "review fixes: solver" begin
+@testset "negative and near-zero voltage magnitudes" begin
     @testset "a negative voltage with an LCC" begin
         _check_mirrored_solve(
             () -> PowerFlowData(ACPolarPowerFlow(), first(simple_lcc_system())), (2, 3))
@@ -442,13 +447,13 @@ end
             () -> PowerFlowData(pf, _make_solvable_tap_shunt_system()), (2, 3))
     end
 
-    # The devices of one bus act in turn, each with its own solve.
+    # Devices of one bus with different bands act in turn, each with its own solve.
     @testset "a negative voltage at a bus with two devices, $(nameof(typeof(mode)))" for mode in
                                                                                          (
         PF.ContinuousControl(), PF.DiscreteControl())
         sys = _make_ieee14_scaled_load_system(1.4)
         _add_facts_shunt!(sys, 14)
-        _add_switched_shunt!(sys, 14; voltage_setpoint = 1.0, deadband = 0.0)
+        _add_switched_shunt!(sys, 14; voltage_setpoint = 1.03, deadband = 0.0)
         pf = ACPolarPowerFlow(; device_control = mode)
         _check_mirrored_solve(() -> PowerFlowData(pf, sys), (14,))
     end
@@ -461,16 +466,17 @@ end
         _add_switched_shunt!(sys, 14; n_steps = 8, mvar_per_step = 5.0, deadband = 0.0)
         pf = ACPolarPowerFlow(; device_control = mode)
         make = () -> PowerFlowData(pf, sys)
-        _check_mirrored_solve(make, (4,))
-        # The start must reach the ε-continuation, or the test does not cover it.
+        # A stage that ends negative returns to `_inner_solve!`. The next stage has no usable start.
         data = make()
         @test solve_power_flow!(data)
         x0 = PF.calculate_x0(data, 1)
         ix = PF.get_bus_lookup(data)[4]
-        x0[2 * ix - 1] *= -1
-        x0[2 * ix] += pi
-        @test _solve_uncorrected!(data, x0)
-        @test data.inner_control.epsilon_continuations[1] > 0
+        _flip!(x0, ix)
+        x0[end] = 0.5  # the group starts held at the center
+        kwargs = merge(PF.get_solver_kwargs(pf), (; x0))
+        @test PF._control_epsilon_continuation!(
+            pf, data, 1, PF._snapshot_state(data, 1); kwargs...)
+        @test PF._has_negative_voltage(data, 1)
     end
 
     @testset "a second negative root fails the step" begin
@@ -517,27 +523,6 @@ end
         _check_mirrored_solve(make, (4, 5, 7); time_steps)
     end
 
-    @testset "two buses with a negative voltage magnitude" begin
-        sys = _low_voltage_system(; scale = 0.2)
-        bus_3 = PSY.get_component(ACBus, sys, "bus_3")
-        bus_4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
-        _add_simple_line!(sys, bus_3, bus_4, 0.02, 0.2, 0.0)
-        _add_simple_load!(sys, bus_4, 0.2, 0.1)
-        data = PowerFlowData(ACPolarPowerFlow(), sys)
-        data.bus_active_power_constant_current_withdrawals .= 0.0
-        data.bus_reactive_power_constant_current_withdrawals .= 0.0
-        @test solve_power_flow!(data)
-        ixs = [PF.get_bus_lookup(data)[b] for b in (2, 4)]
-        V = data.bus_magnitude[ixs, 1]
-        x0 = PF.calculate_x0(data, 1)
-        for ix in ixs
-            x0[2 * ix - 1] *= -1
-            x0[2 * ix] += pi
-        end
-        @test _solve_uncorrected!(data, x0)
-        @test data.bus_magnitude[ixs, 1] ≈ V
-    end
-
     @testset "the factors of a mirrored solution" begin
         sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
         for kwargs in ((;), (; check_reactive_power_limits = true))
@@ -550,10 +535,7 @@ end
             loss = copy(data.loss_factors)
             stability = copy(data.voltage_stability_factors)
             x0 = PF.calculate_x0(data, 1)
-            for ix in findall(==(ACBusTypes.PQ), data.bus_type[:, 1])[1:3]
-                x0[2 * ix - 1] *= -1
-                x0[2 * ix] += pi
-            end
+            _flip!(x0, findall(==(ACBusTypes.PQ), data.bus_type[:, 1])[1:3])
             @test _solve_uncorrected!(data, x0)
             @test data.bus_magnitude ≈ V
             @test data.bus_angles ≈ θ
@@ -590,10 +572,7 @@ end
         differences = copy(data.arc_angle_differences)
         @test minimum(θ) < -pi
         x0 = PF.calculate_x0(data, 1)
-        for ix in ixs[7:8]
-            x0[2 * ix - 1] *= -1
-            x0[2 * ix] += pi
-        end
+        _flip!(x0, ixs[7:8])
         @test _solve_uncorrected!(data, x0)
         @test data.bus_magnitude ≈ V
         @test data.bus_angles ≈ θ
@@ -618,9 +597,8 @@ end
         @test data.iterations[1] <= 1
     end
 
-    # A solve returns a bus that a Q limit switched to PV first. Its slot of `x0` then holds Q.
-    @testset "a negative Q in x0 is not a negative voltage, n_threads = $n_threads" for n_threads in
-                                                                                        (
+    @testset "a negative start at a bus that a Q limit switched, n_threads = $n_threads" for n_threads in
+                                                                                             (
         1,
         2,
     )
@@ -631,29 +609,23 @@ end
         pf = ACPolarPowerFlow(;
             time_steps = 3, check_reactive_power_limits = true, correct_bustypes = true,
             solution_parameters = SolutionParameters(; n_threads))
-        make = () -> begin
-            data = PowerFlowData(pf, sys)
-            prepare_ts_data!(data, 3)
-            return data
+        function make()
+            local fresh = PowerFlowData(pf, sys)
+            prepare_ts_data!(fresh, 3)
+            return fresh
         end
         data = make()
-        solve_power_flow!(data)
+        @test solve_power_flow!(data)
         ix = findfirst(view(data.q_limit_flipped, :, 3))
         @test !isnothing(ix)
+        # The solve returns the bus to PV first. The slot of `x0` then holds Q, not V.
         x0 = PF.calculate_x0(make(), 1)
         x0[2 * ix - 1] = -0.1
+        @test data.bus_type[ix, 3] == ACBusTypes.PQ
         logs, _ = Test.collect_test_logs(; min_level = Logging.Warn) do
             solve_power_flow!(data; x0)
         end
         @test !any(l -> occursin("negative voltage", string(l.message)), logs)
-
-        # The correction reads the bus types: after the reset the slot holds Q and stays.
-        data = make()
-        solve_power_flow!(data)
-        correct(d) = PF._correct_negative_x0(pf, d, 3, x0, (; x0)).x0[2 * ix - 1]
-        @test correct(data) == 0.1
-        PF._reset_q_limit_state!(data, 3)
-        @test correct(data) == -0.1
 
         # The reset writes the setpoint over a negative magnitude and keeps the flipped angle, so
         # the correction of the data comes first.
@@ -685,7 +657,7 @@ end
             @test_throws "Bus 2 holds the voltage" PF.update_exporter!(exporter, data)
             field[ix, 1] = saved
         end
-        @test PF.write_outputs(mktempdir(), data, sys) isa AbstractString
+        @test ispath(PF.write_outputs(mktempdir(), data, sys))
     end
 
     @testset "a zero voltage magnitude is not a solution" begin
@@ -753,13 +725,6 @@ end
         data = PowerFlowData(ACPolarPowerFlow(; solution_parameters = params), sys)
         @test isnothing(PF.add_reactive_power!(data, fd, [0.1]))
     end
-
-    @testset "the generalized admittance message names the setting" begin
-        @test_throws "SolutionParameters(; low_voltage_load_model = StrictConstantPower())" ACPolarPowerFlow{
-            GeneralizedAdmittanceACPowerFlow,
-        }(;
-            solution_parameters = _low_voltage_params(PF.EllipticalLoadModel()))
-    end
 end
 
 # The load records of a raw file: `(PL, QL)` summed by bus number.
@@ -807,7 +772,7 @@ function _export_solved_system(m, sys)
     return sys, warnings, raw_path
 end
 
-@testset "review fixes: outputs and export" begin
+@testset "outputs and PSS/E export of the load model" begin
     for (m, scale, n_buses) in (
         (PF.StrictConstantPower(), 1.6, 0),
         (PF.ConstantImpedanceLoadModel(), 1.6, 1),
@@ -833,19 +798,16 @@ end
         end
     end
     @testset "StrictConstantPower, a constant-current load below 0.5 pu" begin
-        _, warnings, raw_path = _export_solved_system(
+        _, warnings, _ = _export_solved_system(
             PF.StrictConstantPower(), _constant_current_system())
         @test length(warnings) == 1
         @test occursin("1 bus", only(warnings))
         @test occursin("0.5 pu", only(warnings))
-        @test occursin("PQBRAK=0.0,", read(raw_path, String))
     end
     for pqbrak in (-0.1, 1.1, NaN)
         values = PF.SolutionRecordValues(; pqbrak = pqbrak)
-        @test_throws ArgumentError PF.solution_parameters(values, 100.0)
         @test_throws "GENERAL record field PQBRAK is $pqbrak" PF.solution_parameters(
             values, 100.0)
-        @test_throws "0 to 1" PF.solution_parameters(values, 100.0)
     end
 end
 

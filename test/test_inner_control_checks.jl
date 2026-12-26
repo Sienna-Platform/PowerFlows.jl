@@ -401,6 +401,27 @@ end
     @test d.current == d.initial
 end
 
+@testset "a solve from the solution as x0 converges, load $scale, $(nameof(typeof(mode)))" for scale in
+                                                                                               (
+        1.0, 1.1),
+    mode in (PF.ContinuousControl(), PF.DiscreteControl())
+
+    # The two devices share a bus, so one variable ξ moves both.
+    sys = _make_ieee14_scaled_load_system(scale)
+    _add_facts_shunt!(sys, 14; max_shunt_current = 5.0)
+    _add_switched_shunt!(sys, 14; n_steps = 8, mvar_per_step = 5.0, deadband = 0.0)
+    data = PowerFlowData(ACPolarPowerFlow(; device_control = mode), sys)
+    @test solve_power_flow!(data)
+    V, u = copy(data.bus_magnitude), copy(data.inner_control.u)
+    x0 = PF.calculate_x0(data, 1)
+    given = copy(x0)
+    @test solve_power_flow!(data; x0)
+    @test x0 == given
+    @test data.bus_magnitude ≈ V
+    @test data.inner_control.u ≈ u atol = 1e-8
+    @test iszero(data.inner_control.epsilon_continuations[1])
+end
+
 @testset "a tap that responds against its direction stays at its setting" begin
     data = PowerFlowData(
         ACPolarPowerFlow(; device_control = PF.ContinuousControl()),
