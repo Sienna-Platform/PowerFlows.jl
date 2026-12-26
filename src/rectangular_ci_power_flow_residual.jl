@@ -286,6 +286,8 @@ function _update_rect_ci_residual_values!(
         end
     end
 
+    _subtract_load_cut_rect!(F, bus_state_offset, e_state, f_state, data, time_step)
+
     # 5) LCC tail residuals with |V_state| from (e, f).
     if n_lccs > 0
         _set_lcc_tail_residuals!(

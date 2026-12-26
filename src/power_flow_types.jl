@@ -435,11 +435,21 @@ function _validate_q_limits_supported(::Type{GeneralizedAdmittanceACPowerFlow}, 
     return
 end
 
+_reject_low_voltage_loads(::StrictConstantPower) = nothing
+_reject_low_voltage_loads(m::ThresholdLoadModel) = throw(
+    ArgumentError(
+        "GeneralizedAdmittanceACPowerFlow does not support $(nameof(typeof(m))): its fixed point " *
+        "reads the nominal loads. Use another solver, or set " *
+        "SolutionParameters(; low_voltage_load_model = StrictConstantPower()).",
+    ),
+)
+
 function _validate_solver_specific_settings(::Type{GeneralizedAdmittanceACPowerFlow},
     params::SolutionParameters, generator_slack_participation_factors,
     distribute_slack_proportional_to_headroom::Bool)
     _validate_q_limits_supported(
         GeneralizedAdmittanceACPowerFlow, params.check_reactive_power_limits)
+    _reject_low_voltage_loads(params.low_voltage_load_model)
     if !isnothing(generator_slack_participation_factors) ||
        distribute_slack_proportional_to_headroom
         throw(
@@ -708,6 +718,9 @@ get_log_solver_diagnostics(pf::AbstractACPowerFlow) = pf.log_solver_diagnostics
 
 get_device_control(pf::AbstractACPowerFlow) = get_solution_parameters(pf).device_control
 get_device_control(::PowerFlowEvaluationModel) = LockedControl()
+get_low_voltage_load_model(pf::AbstractACPowerFlow) =
+    get_solution_parameters(pf).low_voltage_load_model
+get_low_voltage_load_model(::PowerFlowEvaluationModel) = StrictConstantPower()
 get_band_target(pf::AbstractACPowerFlow) = get_solution_parameters(pf).band_target
 
 get_net_interchange_control(pf::AbstractACPowerFlow) =

@@ -225,6 +225,9 @@ mutable struct PSSEExporter <: SystemPowerFlowContainer
     # bus records read them from here. DC data has no magnitudes and fills only the angles.
     solved_angles::Dict{Int, Float64}
     solved_magnitudes::Dict{Int, Float64}
+    # For each bus of the solved data: its magnitude if it has a constant-power load, and if it has
+    # a constant-current load. Inf without that load.
+    load_voltages::Vector{NTuple{2, Float64}}
 
     function PSSEExporter(
         base_system::PSY.System,
@@ -261,6 +264,7 @@ mutable struct PSSEExporter <: SystemPowerFlowContainer
             nothing,
             Dict{Int, Float64}(),
             Dict{Int, Float64}(),
+            NTuple{2, Float64}[],
         )
     end
 end
@@ -343,8 +347,10 @@ end
 # the only bus without an entry is an ISOLATED one, which PNM records as removed; its record
 # falls back to its setpoint.
 function _store_solved_voltages!(exporter::PSSEExporter, data::PowerFlowData)
+    _check_solved_voltages(data, 1)
     empty!(exporter.solved_angles)
     empty!(exporter.solved_magnitudes)
+    _store_load_voltages!(exporter, data)
     nrd = get_network_reduction_data(data)
     removed_buses = PNM.get_removed_buses(nrd)
     bus_lookup = get_bus_lookup(data)
@@ -375,6 +381,63 @@ _store_solved_magnitude!(
     ::Int,
     ::Int,
 ) = nothing
+
+function _store_load_voltages!(exporter::PSSEExporter, data::ACPowerFlowData)
+    resize!(exporter.load_voltages, size(data.bus_magnitude, 1))
+    for ix in eachindex(exporter.load_voltages)
+        V = data.bus_magnitude[ix, 1]
+        exporter.load_voltages[ix] = (
+            _voltage_of_load(
+                V,
+                data.bus_active_power_withdrawals[ix, 1],
+                data.bus_reactive_power_withdrawals[ix, 1],
+            ),
+            _voltage_of_load(
+                V,
+                data.bus_active_power_constant_current_withdrawals[ix, 1],
+                data.bus_reactive_power_constant_current_withdrawals[ix, 1],
+            ),
+        )
+    end
+    return
+end
+
+# A DC solve has no load model.
+_store_load_voltages!(
+    exporter::PSSEExporter,
+    ::PowerFlowData{<:AbstractDCPowerFlow},
+) = empty!(exporter.load_voltages)
+
+function _voltage_of_load(V::Float64, P::Float64, Q::Float64)
+    if iszero(P) && iszero(Q)
+        return Inf
+    end
+    return V
+end
+
+# The number of buses where the load of the file differs from the load of the solve. The reader of
+# the file reduces a constant-power load below PQBRAK and a constant-current load below 0.5 pu.
+function _count_export_mismatch(m::LowVoltageLoadModel, loads)
+    pqbrak = _pqbrak(m)
+    return count(
+        v -> first(v) < pqbrak || last(v) < CONSTANT_CURRENT_BREAK_VOLTAGE,
+        loads,
+    )
+end
+_count_export_mismatch(::EllipticalLoadModel, loads) = 0
+
+function _warn_export_load_model(exporter::PSSEExporter)
+    params = exporter.source_parameters
+    isnothing(params) && return
+    m = params.low_voltage_load_model
+    n_buses = _count_export_mismatch(m, exporter.load_voltages)
+    iszero(n_buses) && return
+    @warn "The PSS/E file does not give the result of the solve at $n_buses bus(es). The file \
+        holds the nominal load. PSS/E reduces a constant-power load below PQBRAK = $(_pqbrak(m)) \
+        pu and a constant-current load below $CONSTANT_CURRENT_BREAK_VOLTAGE pu. The solve used \
+        $(nameof(typeof(m)))."
+    return
+end
 
 # VM and VA (degrees) of a bus record: the solved magnitude and angle after a solve, otherwise
 # the voltage setpoint (1.0 without one) and angle 0.
@@ -478,6 +541,7 @@ function update_exporter!(exporter::PSSEExporter, data::PSY.System)
     exporter.system = PSY.fast_deepcopy_system(data)
     empty!(exporter.solved_angles)
     empty!(exporter.solved_magnitudes)
+    empty!(exporter.load_voltages)
     reset_caches(exporter)
     return
 end
@@ -3432,6 +3496,7 @@ function write_export(
     )
     dir_exists || mkdir(export_subdir)
     @info "Exporting $name to $export_subdir"
+    _warn_export_load_model(exporter)
     raw_path, md_path = get_psse_export_paths(export_subdir)
 
     # Build export files in buffers

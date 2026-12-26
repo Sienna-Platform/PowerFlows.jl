@@ -2202,6 +2202,24 @@ function _add_solved_shunt_withdrawals!(Q_load_total::Vector{Float64}, data, tim
     return
 end
 
+# Total withdrawal less the load cut, not the constant-power bucket alone: switched shunts and
+# StandardLoad's constant-current/impedance terms live in the ZIP withdrawal buckets and are in the
+# solved injections.
+function _bus_load_powers(data::ACPowerFlowData, time_step::Int)
+    load_cuts = _load_cuts(data, time_step)
+    buses = axes(data.bus_magnitude, 1)
+    P = [
+        get_bus_active_power_total_withdrawals(data, ix, time_step) - first(load_cuts[ix])
+        for ix in buses
+    ]
+    Q = [
+        get_bus_reactive_power_total_withdrawals(data, ix, time_step) - last(load_cuts[ix])
+        for ix in buses
+    ]
+    _add_solved_shunt_withdrawals!(Q, data, time_step)
+    return P, Q
+end
+
 """
     write_results(
         ::AbstractACPowerFlow{<:ACPowerFlowSolverType},
@@ -2234,6 +2252,7 @@ function write_results(
     time_step::Int64,
     flow_reporting::FlowReporting.Value,
 )
+    _check_solved_voltages(data, time_step)
     @info("Voltages are exported in pu. Powers are exported in MW/MVAr.")
     # NOTE: this may be different than get_bus_numbers(sys) if there's a network reduction!
     bus_numbers = PNM.get_bus_axis(data.power_network_matrix)
@@ -2264,24 +2283,12 @@ function write_results(
         time_step = time_step,
     )
 
-    # Total withdrawal, not the constant-power bucket alone: switched shunts and
-    # StandardLoad's constant-current/impedance terms live in the ZIP withdrawal buckets and
-    # are otherwise left out of P_load/Q_load, though they are in the solved injections.
-    P_load_total = [
-        get_bus_active_power_total_withdrawals(data, ix, time_step) for
-        ix in eachindex(bus_numbers)
-    ]
-    Q_load_total = [
-        get_bus_reactive_power_total_withdrawals(data, ix, time_step) for
-        ix in eachindex(bus_numbers)
-    ]
+    P_load_total, Q_load_total = _bus_load_powers(data, time_step)
     # Add to the local totals only: a write to `data` changes a later solve.
     for (bus_ix, fa_power) in _calculate_fixed_admittance_powers(sys, data, time_step)
         P_load_total[bus_ix] += fa_power[1]
         Q_load_total[bus_ix] += fa_power[2]
     end
-
-    _add_solved_shunt_withdrawals!(Q_load_total, data, time_step)
 
     results = _allocate_results_data(
         data,

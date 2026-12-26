@@ -1350,6 +1350,17 @@ function _hold_rows_at_start!(
     return
 end
 
+# The rows start held, so the control slots of a start are the hold values. Other values, such as
+# those of a solution, give a first step that releases the rows at a wrong gain.
+_hold_x0_controls(::InnerControlSet, ::Nothing, ::Int, kwargs) = kwargs
+function _hold_x0_controls(set::InnerControlSet, x0::Vector{Float64}, ts::Int, kwargs)
+    # The solver setup reports a wrong length.
+    length(x0) < set.tail_offset + maximum(set.tail_slot; init = 0) && return kwargs
+    held = copy(x0)
+    _fill_control_tail!(held, set, ts)
+    return merge(NamedTuple(kwargs), (; x0 = held))
+end
+
 """Solve one time step with the inner control engine. The rows start held at `u0`, or at the
 values of the last round in a later Q-limit round. The Newton hook releases them once a usable
 factor gives `κ`."""
@@ -1358,6 +1369,8 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     cd = data.controlled_devices
     _refresh_u0!(set, cd, ts)
     carry = !iszero(data.q_limit_rounds[ts]) || set.resume[ts]
+    keep_gains = carry && !set.resume[ts] && !set.release_pending[ts]
+    last_hold = set.hold[:, ts]
     set.resume[ts] = false
     if !carry
         _start_waiting!(set, ts)
@@ -1373,7 +1386,14 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
         set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
     set.latched[:, ts] .= false
-    set.release_pending[ts] = true
+    # A row that was free in the last round has its gain. `_settle_gain_signs!` checks the sign of
+    # each gain at the solution.
+    if keep_gains
+        keep_gains = all(eachindex(set.rows)) do k
+            set.hold[k, ts] != ROW_FREE || last_hold[k] == ROW_FREE
+        end
+    end
+    set.release_pending[ts] = !keep_gains
     set.kappa_refresh[ts] = false
     set.f_prev[ts] = Inf
     set.ε[ts] = 0.0
@@ -1381,7 +1401,8 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     # The κ refresh rewrites `u_fix` in the Newton loop. The continuation starts from the
     # rewritten holds. A failed solve restores `hold_start`.
     hold_start = set.u_fix[:, ts]
-    ok = _solve_shared_buses!(pf, data, ts, pre; kwargs...)
+    held_kwargs = _hold_x0_controls(set, get(kwargs, :x0, nothing), ts, kwargs)
+    ok = _solve_shared_buses!(pf, data, ts, pre; held_kwargs...)
     if !ok
         # A κ refresh in the continuation rewrote `u_fix` with mid-iterate values.
         set.u_fix[:, ts] .= hold_start
@@ -1391,8 +1412,21 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     return ok
 end
 
-"""Run one Newton solve: through the engine when it is active and has rows, else plain."""
+"""Run one Newton solve: through the engine when it is active and has rows, else plain.
+A polar solve can end at a voltage `V < 0` at `θ`, which is the phasor `|V|` at `θ − π`. Then solve
+once more from that form. The Q-limit checks, the factors and the outputs read `|V|`."""
 function _inner_solve!(pf, data, ts::Int; kwargs...)::Bool
+    ok = _solve_engine_or_plain!(pf, data, ts; kwargs...)
+    if ok && _mirror_negative_voltages!(data, ts)
+        @debug "Time step $ts ended with a negative voltage magnitude"
+        # A second negative root fails here. The next Q-limit round cannot start from it.
+        return _solve_engine_or_plain!(pf, data, ts; _without_x0(kwargs)...) &&
+               _voltages_above_floor(data, ts)
+    end
+    return ok
+end
+
+function _solve_engine_or_plain!(pf, data, ts::Int; kwargs...)::Bool
     if _engine_active(pf) && control_tail_length(data) > 0
         return _solve_with_inner_control!(pf, data, ts; kwargs...)
     end

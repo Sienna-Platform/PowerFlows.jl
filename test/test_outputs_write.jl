@@ -156,6 +156,8 @@ end
     @test _dataset_entries(reader) == Set([
         "PowerFlowVoltageMagnitude",
         "PowerFlowVoltageAngle",
+        "PowerFlowLoadActivePower",
+        "PowerFlowLoadReactivePower",
         "PowerFlowBranchActivePowerFromTo",
         "PowerFlowBranchActivePowerToFrom",
         "PowerFlowBranchActivePowerLoss",
@@ -668,4 +670,160 @@ end
     written = row_value(
         PF.PowerFlowBranchActivePowerFromTo, PSY.TwoWindingTransformer, "tap_1_2")
     @test abs(at_psy_tap.P_from_to - written) > 1e-3
+end
+
+# REF 1 ── PQ 2 with a ZIP load at bus 2. At `scale = 1.6` the ellipse solves below 0.7 pu, and a
+# constant power has no solution.
+function _low_voltage_load_system(scale)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_line!(sys, b1, b2, 0.02, 0.25, 0.02)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_zip_load!(sys, b2;
+        constant_power_active_power = 8.0 * scale,
+        constant_power_reactive_power = 4.0 * scale,
+        constant_current_active_power = 2.4 * scale,
+        constant_current_reactive_power = 1.6 * scale,
+        constant_impedance_active_power = 0.1,
+        constant_impedance_reactive_power = 0.05)
+    return sys
+end
+
+_read_bus_datasets(dir, types) = map(
+    T -> first(
+        IS.read_dataset(
+            IS.open_outputs_reader(dir), "model", _dataset_name(T, "ACBus")),
+    ),
+    types,
+)
+
+const LOAD_TYPES = (PF.PowerFlowLoadActivePower, PF.PowerFlowLoadReactivePower)
+
+@testset "write_outputs writes the load that each bus draws" begin
+    for (m, scale, reduced) in (
+        (PF.EllipticalLoadModel(), 1.6, true),
+        (PF.StrictConstantPower(), 0.5, false),
+    )
+        sys = _low_voltage_load_system(scale)
+        params = PF.SolutionParameters(;
+            low_voltage_load_model = m, vm_validation_range = (min = 0.0, max = 2.0))
+        pf = ACPolarPowerFlow(; solution_parameters = params, time_steps = 2)
+        data = PowerFlowData(pf, sys)
+        PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 0.5
+        @test solve_power_flow!(data)
+        P_before = copy(PF.get_bus_active_power_withdrawals(data))
+        dir = write_outputs(mktempdir(), data, sys)
+        @test PF.get_bus_active_power_withdrawals(data) == P_before
+        @test isnothing(_check_power_convention(dir))
+        P, Q = _read_bus_datasets(dir, LOAD_TYPES)
+        ix = PF.get_bus_lookup(data)[2]
+        nominal_P = PF.get_bus_active_power_total_withdrawals(data, ix, 1)
+        nominal_Q = PF.get_bus_reactive_power_total_withdrawals(data, ix, 1)
+        if reduced
+            @test data.bus_magnitude[ix, 1] < 0.7
+            @test P[ix, 1] < nominal_P
+            @test Q[ix, 1] < nominal_Q
+        else
+            @test P[ix, 1] == nominal_P
+            @test Q[ix, 1] == nominal_Q
+        end
+        for t in 1:2
+            res = PF.write_results(
+                pf, sys, data, t, PF.FlowReporting.ARC_FLOWS)["bus_results"]
+            @test 100 .* P[:, t] ≈ res.P_load
+            @test 100 .* Q[:, t] ≈ res.Q_load
+        end
+
+        loaded = PowerFlowData(pf, sys)
+        load_outputs!(loaded, dir, sys)
+        @test loaded.bus_magnitude ≈ data.bus_magnitude
+        @test PF.get_bus_active_power_withdrawals(loaded) ==
+              PF.get_bus_active_power_withdrawals(PowerFlowData(pf, sys))
+    end
+end
+
+const LOAD_REDUCTION_TYPES =
+    (PF.PowerFlowLoadActivePowerReduction, PF.PowerFlowLoadReactivePowerReduction)
+
+# Solve with `scales[t]` on the constant-power load of time step `t`, and write the artifact.
+function _written_reductions(m, scale; scales = [1.0, 1.0])
+    sys = _low_voltage_load_system(scale)
+    params = PF.SolutionParameters(;
+        low_voltage_load_model = m, vm_validation_range = (min = 0.0, max = 2.0))
+    pf = ACPolarPowerFlow(; solution_parameters = params, time_steps = length(scales))
+    data = PowerFlowData(pf, sys)
+    PF.get_bus_active_power_withdrawals(data) .*= scales'
+    PF.get_bus_reactive_power_withdrawals(data) .*= scales'
+    # A failed time step logs errors.
+    @test_logs min_level = Logging.Error match_mode = :any solve_power_flow!(data)
+    dir = write_outputs(mktempdir(), data, sys)
+    @test isnothing(_check_power_convention(dir))
+    return data, dir, sys
+end
+
+# The bus magnitudes that `load_outputs!` reads from the artifact.
+function _loaded_magnitudes(data, dir, sys)
+    loaded = PowerFlowData(PF.get_pf(data), sys)
+    load_outputs!(loaded, dir, sys)
+    return loaded.bus_magnitude
+end
+
+_has_reduction_datasets(dir) = count(
+    in(string.(nameof.(LOAD_REDUCTION_TYPES))),
+    _dataset_entries(IS.open_outputs_reader(dir)),
+)
+
+@testset "write_outputs writes the load reduction of each bus" begin
+    data, dir, sys = _written_reductions(PF.EllipticalLoadModel(), 1.6)
+    @test all(data.converged)
+    @test _loaded_magnitudes(data, dir, sys) ≈ data.bus_magnitude
+    @test _has_reduction_datasets(dir) == 2
+    ix = PF.get_bus_lookup(data)[2]
+    for (drawn, reduction, total) in zip(
+        _read_bus_datasets(dir, LOAD_TYPES),
+        _read_bus_datasets(dir, LOAD_REDUCTION_TYPES),
+        (
+            PF.get_bus_active_power_total_withdrawals,
+            PF.get_bus_reactive_power_total_withdrawals,
+        ),
+    )
+        @test all(>(0), reduction[ix, :])
+        @test iszero(reduction[setdiff(axes(reduction, 1), ix), :])
+        for t in 1:2, i in axes(reduction, 1)
+            @test drawn[i, t] + reduction[i, t] ≈ total(data, i, t)
+        end
+    end
+
+    @testset "only one time step has a reduction" begin
+        data, dir, _ =
+            _written_reductions(PF.EllipticalLoadModel(), 1.6; scales = [1.0, 0.2])
+        ix = PF.get_bus_lookup(data)[2]
+        for reduction in _read_bus_datasets(dir, LOAD_REDUCTION_TYPES)
+            @test reduction[ix, 1] > 0
+            @test iszero(reduction[:, 2])
+        end
+    end
+
+    @testset "a failed time step holds NaN" begin
+        data, dir, _ =
+            _written_reductions(PF.EllipticalLoadModel(), 1.6; scales = [1.0, 10.0])
+        @test data.converged == [true, false]
+        for reduction in _read_bus_datasets(dir, LOAD_REDUCTION_TYPES)
+            @test all(isnan, reduction[:, 2])
+            @test !any(isnan, reduction[:, 1])
+        end
+    end
+
+    @testset "no reduction, no dataset: $(nameof(typeof(m)))" for m in (
+        PF.EllipticalLoadModel(), PF.StrictConstantPower(),
+    )
+        data, dir, sys = _written_reductions(m, 1.0)
+        @test all(data.converged)
+        @test iszero(_has_reduction_datasets(dir))
+        @test _loaded_magnitudes(data, dir, sys) ≈ data.bus_magnitude
+    end
+
+    dc = PowerFlowData(DCPowerFlow(), _low_voltage_load_system(1.6))
+    @test !any(T -> PF.has_output(T, dc), (LOAD_TYPES..., LOAD_REDUCTION_TYPES...))
 end

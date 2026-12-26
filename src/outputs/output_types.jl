@@ -26,6 +26,12 @@ Outputs with one value per bus and time step.
 abstract type PowerFlowBusOutputType <: PowerFlowOutputType end
 
 """
+The part of the load that the low-voltage load model removes. The artifact holds these datasets
+only when a converged time step has a reduction.
+"""
+abstract type PowerFlowLoadReductionOutputType <: PowerFlowBusOutputType end
+
+"""
 Outputs with one value per branch and time step. A `ThreeWindingTransformer` has one dataset
 with a `winding` axis (primary, secondary, tertiary).
 """
@@ -53,6 +59,29 @@ struct PowerFlowVoltageMagnitude <: PowerFlowBusOutputType end
 struct PowerFlowVoltageAngle <: PowerFlowBusOutputType end
 struct PowerFlowLossFactors <: PowerFlowBusOutputType end
 struct PowerFlowVoltageStabilityFactors <: PowerFlowBusOutputType end
+"""
+Active power that the load of each bus draws at the solved voltage, per unit on the system base.
+A positive value is a withdrawal. It includes each withdrawal that the data holds: the ZIP loads,
+the switched admittances and their change under device control, and other fixed withdrawals. It
+applies the reduction of the low-voltage load model. It does not include a fixed admittance. AC
+data only. A time step whose solve failed holds NaN.
+"""
+struct PowerFlowLoadActivePower <: PowerFlowBusOutputType end
+"""
+Reactive counterpart of [`PowerFlowLoadActivePower`](@ref). It also includes the reactive power of
+a locked FACTS device, with the sign of a withdrawal.
+"""
+struct PowerFlowLoadReactivePower <: PowerFlowBusOutputType end
+"""
+Active power that the low-voltage load model removes from the load of each bus at the solved
+voltage, per unit on the system base. A positive value is a reduction: the nominal load is
+[`PowerFlowLoadActivePower`](@ref) plus this value. A time step whose solve failed holds NaN.
+"""
+struct PowerFlowLoadActivePowerReduction <: PowerFlowLoadReductionOutputType end
+"""
+Reactive counterpart of [`PowerFlowLoadActivePowerReduction`](@ref).
+"""
+struct PowerFlowLoadReactivePowerReduction <: PowerFlowLoadReductionOutputType end
 
 struct PowerFlowBranchActivePowerFromTo <: PowerFlowBranchOutputType end
 struct PowerFlowBranchActivePowerToFrom <: PowerFlowBranchOutputType end
@@ -86,6 +115,10 @@ output_dtype(::Type{PowerFlowConverged}) = "bool"
 
 quantity_kind(::Type{PowerFlowVoltageMagnitude}) = "Voltage"
 quantity_kind(::Type{PowerFlowVoltageAngle}) = "Angle"
+quantity_kind(::Type{PowerFlowLoadActivePower}) = "ActivePower"
+quantity_kind(::Type{PowerFlowLoadReactivePower}) = "ReactivePower"
+quantity_kind(::Type{PowerFlowLoadActivePowerReduction}) = "ActivePower"
+quantity_kind(::Type{PowerFlowLoadReactivePowerReduction}) = "ReactivePower"
 quantity_kind(::Type{PowerFlowBranchActivePowerFromTo}) = "ActivePower"
 quantity_kind(::Type{PowerFlowBranchActivePowerToFrom}) = "ActivePower"
 quantity_kind(::Type{PowerFlowBranchActivePowerLoss}) = "ActivePower"
@@ -103,6 +136,9 @@ quantity_kind(::Type{PowerFlowConverged}) = "Dimensionless"
 
 output_unit_system(::Type{<:PowerFlowBranchOutputType}) = IS.SU
 output_unit_system(::Type{<:PowerFlowGeneratorOutputType}) = IS.SU
+output_unit_system(::Type{PowerFlowLoadActivePower}) = IS.SU
+output_unit_system(::Type{PowerFlowLoadReactivePower}) = IS.SU
+output_unit_system(::Type{<:PowerFlowLoadReductionOutputType}) = IS.SU
 output_unit_system(::Type{PowerFlowVoltageMagnitude}) = IS.CU
 output_unit_system(::Type{PowerFlowVoltageAngle}) = IS.NU
 output_unit_system(::Type{PowerFlowLossFactors}) = IS.NU
@@ -122,6 +158,38 @@ natural_units(::Type{PowerFlowLCCInverterThyristorAngle}) = "rad"
 output_array(::Type{PowerFlowVoltageMagnitude}, data::PowerFlowData) =
     get_bus_magnitude(data)
 output_array(::Type{PowerFlowVoltageAngle}, data::PowerFlowData) = get_bus_angles(data)
+output_array(::Type{PowerFlowLoadActivePower}, data::ACPowerFlowData) =
+    first(_bus_load_powers(data))
+output_array(::Type{PowerFlowLoadReactivePower}, data::ACPowerFlowData) =
+    last(_bus_load_powers(data))
+
+# `(P, Q)` load matrices, bus × time step.
+function _bus_load_powers(data::ACPowerFlowData)
+    P = similar(get_bus_magnitude(data))
+    Q = similar(P)
+    for t in axes(P, 2)
+        P[:, t], Q[:, t] = _bus_load_powers(data, t)
+    end
+    return P, Q
+end
+output_array(::Type{PowerFlowLoadActivePowerReduction}, data::ACPowerFlowData) =
+    first(_load_reductions(data))
+output_array(::Type{PowerFlowLoadReactivePowerReduction}, data::ACPowerFlowData) =
+    last(_load_reductions(data))
+
+# `(δP, δQ)` matrices, bus × time step. A time step without a converged solve holds NaN.
+function _load_reductions(data::ACPowerFlowData)
+    δP = fill(NaN, size(get_bus_magnitude(data)))
+    δQ = copy(δP)
+    for t in axes(δP, 2)
+        get_converged(data)[t] || continue
+        cuts = _load_cuts(data, t)
+        δP[:, t] .= first.(cuts)
+        δQ[:, t] .= last.(cuts)
+    end
+    return δP, δQ
+end
+
 output_array(::Type{PowerFlowLCCRectifierTap}, data::PowerFlowData) =
     get_lcc_rectifier_tap(data)
 output_array(::Type{PowerFlowLCCInverterTap}, data::PowerFlowData) =
@@ -151,6 +219,10 @@ _holds_values(::Type{PowerFlowLossFactors}, data::PowerFlowData) =
     _is_stored(get_loss_factors(data))
 _holds_values(::Type{PowerFlowVoltageStabilityFactors}, data::PowerFlowData) =
     _is_stored(get_voltage_stability_factors(data))
+# A DC solve has no load model. A NaN of a failed step does not count as a reduction.
+_holds_values(::Type{<:PowerFlowLoadReductionOutputType}, ::PowerFlowData) = false
+_holds_values(::Type{<:PowerFlowLoadReductionOutputType}, data::ACPowerFlowData) =
+    any(x -> abs(x) > 0, Iterators.flatten(_load_reductions(data)))
 _holds_values(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData) =
     get_lcc_count(data) > 0
 
@@ -158,6 +230,9 @@ _holds_values(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData) =
 # and thyristor angles).
 _needs_ac(::Type{<:PowerFlowOutputType}) = false
 _needs_ac(::Type{PowerFlowVoltageMagnitude}) = true
+_needs_ac(::Type{PowerFlowLoadActivePower}) = true
+_needs_ac(::Type{PowerFlowLoadReactivePower}) = true
+_needs_ac(::Type{<:PowerFlowLoadReductionOutputType}) = true
 _needs_ac(::Type{PowerFlowBranchReactivePowerFromTo}) = true
 _needs_ac(::Type{PowerFlowBranchReactivePowerToFrom}) = true
 _needs_ac(::Type{PowerFlowGeneratorReactivePower}) = true

@@ -346,6 +346,7 @@ function solve_power_flow!(
     # Written after the solves: `improve_x0` reads `converged` as of entry.
     data.converged[sorted_time_steps] .= ts_converged
     data.exit_status[sorted_time_steps] .= [r.status for r in results]
+    _warn_load_cut(data, sorted_time_steps[ts_converged])
     if !all(ts_converged)
         failed = sorted_time_steps[.!ts_converged]
         @error "AC power flow did not converge in $(length(failed)) of $(length(ts_converged)) time step(s): $failed"
@@ -407,11 +408,14 @@ function _solve_columns!(
     try
         for pos in positions
             t = steps[pos]
-            if build_plan
-                _reset_q_limit_state!(data, t)
-                _snapshot_start_types!(start_types, data, t)
-            end
-            results[pos] = _solve_column!(data, pf, t, flows, cd, merged_kwargs)
+            # The reset writes the setpoint over a negative magnitude, so correct `data` first. The
+            # layout of `x0` follows the bus types after the reset.
+            _correct_negative_start!(data, t)
+            _reset_q_limit_state!(data, t)
+            build_plan && _snapshot_start_types!(start_types, data, t)
+            kwargs = _correct_negative_x0(
+                pf, data, t, get(merged_kwargs, :x0, nothing), merged_kwargs)
+            results[pos] = _solve_column!(data, pf, t, flows, cd, kwargs)
             build_plan && _settle_lean_plan!(
                 pf, backend, data, t, _is_converged(results[pos].status), start_types)
         end
@@ -432,6 +436,134 @@ function _column_arc_flows!(slot::Base.RefValue, data::ACPowerFlowData)
         slot[] = _arc_flow_scratch(data.polar_nr_cache[], data)
     end
     return slot[]
+end
+
+_has_negative_voltage(data::ACPowerFlowData, time_step::Int)::Bool =
+    any(<(0.0), view(data.bus_magnitude, :, time_step))
+
+"""Write each bus with `V < 0` as `|V|` at `θ − π`, the same phasor. Return whether there was one.
+The result is a start point and not yet a solution: a constant-current load is not even in `V`."""
+function _mirror_negative_voltages!(
+    Vm::AbstractVector{Float64}, θ::AbstractVector{Float64}, data::ACPowerFlowData,
+)::Bool
+    any(<(0.0), Vm) || return false
+    negative = Vm .< 0.0
+    Vm[negative] .*= -1
+    θ[negative] .= rem2pi.(θ[negative] .- pi, RoundNearest)
+    _align_angles_to_neighbors!(θ, negative, data)
+    return true
+end
+
+function _mirror_negative_voltages!(data::ACPowerFlowData, time_step::Int)::Bool
+    return _mirror_negative_voltages!(
+        view(data.bus_magnitude, :, time_step), view(data.bus_angles, :, time_step), data)
+end
+
+"""Correct negative voltage magnitudes in the start that `data` holds, with a warning."""
+function _correct_negative_start!(data::ACPowerFlowData, time_step::Int)
+    _has_negative_voltage(data, time_step) || return
+    _warn_negative_start(
+        data, view(data.bus_magnitude, :, time_step), "PowerFlowData", time_step)
+    _mirror_negative_voltages!(data, time_step)
+    return
+end
+
+# Return the solver keywords with a corrected copy of `x0`.
+# A rectangular or mixed `x0` holds `(e, f)`, which has no sign to correct.
+_correct_negative_x0(::AbstractACPowerFlow, data, ::Int, x0, kwargs::NamedTuple) = kwargs
+
+function _correct_negative_x0(
+    ::ACPolarPowerFlow, data::ACPowerFlowData, time_step::Int, x0::Vector{Float64},
+    kwargs::NamedTuple,
+)
+    bus_types = view(data.bus_type, :, time_step)
+    # The solver setup reports a wrong length.
+    length(x0) < 2 * length(bus_types) && return kwargs
+    # Only a PQ bus holds `(V, θ)`. A PV bus holds `(Q, θ)` and a REF bus holds `(P, Q)`.
+    any(
+        ix -> bus_types[ix] == PSY.ACBusTypes.PQ && x0[2 * ix - 1] < 0.0,
+        eachindex(bus_types),
+    ) || return kwargs
+    Vm = ones(length(bus_types))
+    θ = data.bus_angles[:, time_step]
+    for (ix, bt) in enumerate(bus_types)
+        if bt == PSY.ACBusTypes.PQ
+            Vm[ix] = x0[2 * ix - 1]
+        end
+        if bt != PSY.ACBusTypes.REF
+            θ[ix] = x0[2 * ix]
+        end
+    end
+    negative = findall(<(0.0), Vm)
+    _warn_negative_start(data, Vm, "x0", time_step)
+    _mirror_negative_voltages!(Vm, θ, data)
+    corrected = copy(x0)
+    for ix in negative
+        corrected[2 * ix - 1] = Vm[ix]
+        corrected[2 * ix] = θ[ix]
+    end
+    return merge(kwargs, (; x0 = corrected))
+end
+
+function _warn_negative_start(
+    data::ACPowerFlowData, Vm::AbstractVector{Float64}, source::String, time_step::Int,
+)
+    negative = findall(<(0.0), Vm)
+    buses = get_bus_axis(data)[first(negative, PF_MAX_LOG)]
+    @warn "The start in $source for time step $time_step has a negative voltage magnitude at \
+        $(length(negative)) bus(es), starting with $buses. The solve starts from the same \
+        voltages with a positive magnitude and the angle moved by π." maxlog = PF_MAX_LOG
+    return
+end
+
+# An angle can be past ±π in a large system. Take the turn of 2π that puts each bus of `pending`
+# within π of a neighbor, so the angle difference of each arc stays right.
+function _align_angles_to_neighbors!(θ, pending::BitVector, data::ACPowerFlowData)
+    lookup = get_bus_lookup(data)
+    ends = [(lookup[from], lookup[to]) for (from, to) in get_arc_axis(data)]
+    aligned = true
+    while aligned
+        aligned = false
+        for (f, t) in ends
+            pending[f] == pending[t] && continue
+            ix, neighbor = f, t
+            if pending[t]
+                ix, neighbor = t, f
+            end
+            θ[ix] = θ[neighbor] + rem2pi(θ[ix] - θ[neighbor], RoundNearest)
+            pending[ix] = false
+            aligned = true
+        end
+    end
+    return
+end
+
+"""Throw when a converged step of `data` holds a voltage magnitude that is not positive, or an angle
+that is not finite. The solve rejects both, so `data` then changed after the solve."""
+function _check_solved_voltages(data::ACPowerFlowData, time_step::Int)
+    get_converged(data)[time_step] || return
+    for (ix, bus) in enumerate(get_bus_axis(data))
+        V, θ = data.bus_magnitude[ix, time_step], data.bus_angles[ix, time_step]
+        V > 0.0 && isfinite(V) && isfinite(θ) || error(
+            "Bus $bus holds the voltage $V pu at $θ rad in the converged time step $time_step. " *
+            "An output needs a positive magnitude and a finite angle.",
+        )
+    end
+    return
+end
+_check_solved_voltages(::PowerFlowData, ::Int) = nothing
+
+"""Whether every |V| of the step is at least `MIN_VOLTAGE_MAGNITUDE`. No setting turns
+this check off."""
+function _voltages_above_floor(data::ACPowerFlowData, time_step::Int)::Bool
+    Vm = view(data.bus_magnitude, :, time_step)
+    any(<(MIN_VOLTAGE_MAGNITUDE), Vm) || return true
+    low = findall(<(MIN_VOLTAGE_MAGNITUDE), Vm)
+    buses = get_bus_axis(data)[first(low, PF_MAX_LOG)]
+    @error "Time step $time_step met the tolerance with a voltage magnitude below the floor of " *
+           "$MIN_VOLTAGE_MAGNITUDE pu and is reported not converged: $(length(low)) bus(es), " *
+           "starting with $buses."
+    return false
 end
 
 """
@@ -565,7 +697,9 @@ function _solve_column!(
     data.q_limit_rounds[time_step] = 0
     newton_converged =
         _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)
-    converged = newton_converged && _voltages_in_band(pf, data, time_step, merged_kwargs)
+    converged =
+        newton_converged && _voltages_above_floor(data, time_step) &&
+        _voltages_in_band(pf, data, time_step, merged_kwargs)
     status = ExitStatus.FAILED
     if converged
         status = ExitStatus.CONVERGED

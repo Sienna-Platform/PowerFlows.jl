@@ -105,7 +105,11 @@ A DC build records no such bus: a DC solve never reads magnitudes.
 
 [`write_outputs`](@ref) writes `PowerFlowGeneratorReactivePower` (QG) and `PowerFlowGeneratorActivePower` (PG), one dataset per machine type, in per unit on the system base.
 Both list every available `Generator`, `Storage`, `Source` and `SynchronousCondenser` at a bus that the power flow network keeps.
-The artifact holds no bus injection or withdrawal rows.
+The artifact holds no bus injection rows.
+For AC data it holds the load that each bus draws at the solved voltage, in `PowerFlowLoadActivePower__ACBus` and `PowerFlowLoadReactivePower__ACBus` ([`write_outputs`](@ref)).
+A drawn load is a result and not an input, so [`load_outputs!`](@ref) does not read it.
+When the low-voltage load model reduced a load in a converged time step, the artifact also holds the reduction, in `PowerFlowLoadActivePowerReduction__ACBus` and `PowerFlowLoadReactivePowerReduction__ACBus` ([Loads at Low Voltage](@ref)).
+[`load_outputs!`](@ref) does not read them.
 
 The row of a machine holds its share of the solved power where that power is a state of its bus at the time step, and the setpoint it gave the injections elsewhere.
 P is a state at a REF bus, at the slack bus of an area whose schedule the solve enforces at the time step, and at a bus where a device has a nonzero slack participation factor at the time step.

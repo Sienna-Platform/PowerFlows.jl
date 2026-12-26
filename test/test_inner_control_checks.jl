@@ -401,6 +401,27 @@ end
     @test d.current == d.initial
 end
 
+@testset "a solve from the solution as x0 converges, load $scale, $(nameof(typeof(mode)))" for scale in
+                                                                                               (
+        1.0, 1.1),
+    mode in (PF.ContinuousControl(), PF.DiscreteControl())
+
+    # The two devices share a bus, so one variable ξ moves both.
+    sys = _make_ieee14_scaled_load_system(scale)
+    _add_facts_shunt!(sys, 14; max_shunt_current = 5.0)
+    _add_switched_shunt!(sys, 14; n_steps = 8, mvar_per_step = 5.0, deadband = 0.0)
+    data = PowerFlowData(ACPolarPowerFlow(; device_control = mode), sys)
+    @test solve_power_flow!(data)
+    V, u = copy(data.bus_magnitude), copy(data.inner_control.u)
+    x0 = PF.calculate_x0(data, 1)
+    given = copy(x0)
+    @test solve_power_flow!(data; x0)
+    @test x0 == given
+    @test data.bus_magnitude ≈ V
+    @test data.inner_control.u ≈ u atol = 1e-8
+    @test iszero(data.inner_control.epsilon_continuations[1])
+end
+
 @testset "a tap that responds against its direction stays at its setting" begin
     data = PowerFlowData(
         ACPolarPowerFlow(; device_control = PF.ContinuousControl()),
@@ -486,4 +507,23 @@ end
     @test (tap.current == 1.0) == !regulates
     @test any(l -> occursin("against the tap direction", string(l.message)), logs) ==
           !regulates
+end
+
+@testset "a later Q-limit round keeps the gains, $(nameof(typeof(mode)))" for mode in (
+    PF.ContinuousControl(), PF.DiscreteControl())
+    sensitivity_solves = map(((0.1, 2), (0.3, 3))) do (q_max, rounds)
+        data = PowerFlowData(
+            ACPolarPowerFlow(;
+                device_control = mode, check_reactive_power_limits = true,
+                correct_bustypes = true),
+            _engine_fixture())
+        pv = findall(==(ACBusTypes.PV), data.bus_type[:, 1])
+        data.bus_reactive_power_bounds[pv, 1] .= Ref((-0.1, q_max))
+        @test solve_power_flow!(data)
+        @test data.q_limit_rounds[1] == rounds
+        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+        return data.solve_counters.counts[PF.SENSITIVITY_SOLVES, 1]
+    end
+    # Only the first round and the final sign check calculate gains.
+    @test sensitivity_solves[1] == sensitivity_solves[2] == 6
 end
