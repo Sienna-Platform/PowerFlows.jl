@@ -566,7 +566,9 @@ end
     end
     thr = solve_three(2)
     ref = solve_three(1)
-    _test_threaded_parity(ref, thr)
+    # The tasks take the steps in any order. If the first worker takes none in the second call, its
+    # cache keeps the old memo, and the head step of the third call factors once more.
+    _test_threaded_parity(ref, thr; warm_start_parity = false)
     # The second call's tasks rebuilt the memo for the new slack slots but could not plan it.
     # The third call's head step planned it, and every worker now uses that plan.
     memo = thr.ac_jacobian_structure_cache[]
