@@ -378,6 +378,15 @@ function _check_mirrored_solve(make, buses; time_steps = [1])
     return
 end
 
+# Each solve of this solver converges to a negative voltage.
+struct _NegativeRootSolver <: PF.ACPowerFlowSolverType end
+function PF._newton_power_flow(
+    ::ACPolarPowerFlow{_NegativeRootSolver}, data::PF.ACPowerFlowData, ts::Int; kwargs...,
+)
+    data.bus_magnitude[findfirst(==(ACBusTypes.PQ), data.bus_type[:, ts]), ts] = -1.0
+    return true
+end
+
 @testset "review fixes: solver" begin
     @testset "a negative voltage with an LCC" begin
         _check_mirrored_solve(
@@ -422,6 +431,34 @@ end
         _add_switched_shunt!(sys, 14; voltage_setpoint = 1.0, deadband = 0.0)
         pf = ACPolarPowerFlow(; device_control = mode)
         _check_mirrored_solve(() -> PowerFlowData(pf, sys), (14,))
+    end
+
+    @testset "a negative voltage in a stage of the ε-continuation, $(nameof(typeof(mode)))" for mode in
+                                                                                                (
+        PF.ContinuousControl(), PF.DiscreteControl())
+        sys = _make_ieee14_scaled_load_system(1.1)
+        _add_facts_shunt!(sys, 14; max_shunt_current = 5.0)
+        _add_switched_shunt!(sys, 14; n_steps = 8, mvar_per_step = 5.0, deadband = 0.0)
+        pf = ACPolarPowerFlow(; device_control = mode)
+        make = () -> PowerFlowData(pf, sys)
+        _check_mirrored_solve(make, (4,))
+        # The start must reach the ε-continuation, or the test does not cover it.
+        data = make()
+        @test solve_power_flow!(data)
+        x0 = PF.calculate_x0(data, 1)
+        ix = PF.get_bus_lookup(data)[4]
+        x0[2 * ix - 1] *= -1
+        x0[2 * ix] += pi
+        @test solve_power_flow!(data; x0)
+        @test data.inner_control.epsilon_continuations[1] > 0
+    end
+
+    @testset "a second negative root fails the step" begin
+        sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
+        pf = ACPolarPowerFlow{_NegativeRootSolver}()
+        data = PowerFlowData(pf, sys)
+        @test_logs (:error, r"below the floor") match_mode = :any @test !PF._inner_solve!(
+            pf, data, 1)
     end
 
     @testset "a negative voltage with distributed slack" begin

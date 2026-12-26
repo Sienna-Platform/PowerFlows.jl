@@ -123,6 +123,11 @@ function _control_epsilon_continuation!(
         if !_newton_with_release!(pf, data, ts; stage_kwargs...)
             return _fail_epsilon_continuation!(data, ts, pre, ε)
         end
+        # Not a start point for the next stage: `_inner_solve!` then starts the whole solve again
+        # from the positive form.
+        if _has_negative_voltage(data, ts)
+            return true
+        end
         stage_kwargs = chained
     end
     set.ε[ts] = 0.0
