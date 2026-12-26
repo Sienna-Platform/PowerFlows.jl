@@ -235,8 +235,8 @@ end
 end
 
 @testset "Discrete-control symbolic factorization count is honest" begin
-    # Each real symbolic factorization is counted once. The polar sensitivity context reuses the
-    # Newton factor, so only the first `_ctrl_solve!` counts.
+    # Each real symbolic factorization is counted once. The control solve reuses the
+    # Newton factor, so only the first factorization counts.
     sys = _make_solvable_tap_shunt_system()
     pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
@@ -550,38 +550,4 @@ end
     rv = copy(residual.Rv)
     residual(data, x0, 1)
     @test residual.Rv == rv
-end
-
-@testset "Newton factor is unusable after a failed solve or a bus-type change" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}()
-    data = PowerFlows.PowerFlowData(pf, sys)
-    @test PowerFlows._newton_power_flow(pf, data, 1)
-    cache = data.polar_nr_cache[]
-    @test PowerFlows._newton_factor_usable(cache, data, 1)
-    data.bus_active_power_withdrawals[:, 1] .*= 3.0
-    data.bus_reactive_power_withdrawals[:, 1] .*= 3.0
-    @test !PowerFlows._newton_power_flow(pf, data, 1; maxIterations = 1)
-    @test !PowerFlows._newton_factor_usable(data.polar_nr_cache[], data, 1)
-    @test PowerFlows._newton_power_flow(pf, data, 1)
-    cache = data.polar_nr_cache[]
-    @test PowerFlows._newton_factor_usable(cache, data, 1)
-    PowerFlows._invalidate_newton_factor!(cache)
-    @test !PowerFlows._newton_factor_usable(cache, data, 1)
-end
-
-@testset "A borrowed Newton factor is replaced after a rollback" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}()
-    data = PowerFlows.PowerFlowData(pf, sys)
-    @test PowerFlows._newton_power_flow(pf, data, 1)
-    ctx = PowerFlows._wrap_newton_cache(data.polar_nr_cache[])
-    @test PowerFlows._context_alive(ctx, data, 1)
-    @test PowerFlows._usable_context(ctx, pf, data, 1) === ctx
-    snap = PowerFlows._snapshot_state(data, 1)
-    PowerFlows._restore_state!(data, 1, snap)
-    @test !PowerFlows._context_alive(ctx, data, 1)
-    fresh = PowerFlows._usable_context(ctx, pf, data, 1)
-    @test fresh !== ctx
-    @test PowerFlows._context_alive(fresh, data, 1)
 end

@@ -32,7 +32,7 @@ the gain check holds because `∂y/∂u` is zero; the refresh checks them again.
 releases the rows. `ε_start` and `release_start` save the engine state at the start
 of a Newton call, for the cold restart. `groups[g]` is a set of co-located rows (see
 `ControlGroup`) and `ξ[g, ts]` is its coordinator. `row_group[row]` is the group of `row`, or 0.
-`tap_held[row]` marks a voltage tap that a conflict holds at `u0`. `u_slope[row, ts]` is
+`conflict_held[row]` marks a voltage tap or a discrete shunt that a conflict holds at `u0`. `u_slope[row, ts]` is
 `∂u/∂ξ` of a group member at the last residual evaluation. `member_rails[:, row, ts]` holds
 `(u_lo, u_hi, ∂u_lo/∂Vt, ∂u_hi/∂Vt)` of a group member at that evaluation, and `ξ_eval[g, ts]`
 holds the `ξ` of that evaluation. `epsilon_continuations[ts]` counts the ε-continuation
@@ -45,11 +45,14 @@ point `band_pin[row, ts]`, the generator setpoint. `u_hold[row, ts]` is the valu
 solution, and `refresh_start` saves it for the cold restart. `pv_held_start`,
 `no_authority_start`, `held_start` and `u_hold_start` save the row hold state for the cold
 restart. `f_prev[ts]` is the lowest residual norm of the solve, while the rows wait for release.
+`pinned[row, ts]` and `pin_level[row, ts]` pin a row to a level for the discrete tier, and
+`group_pinned[g, ts]` and `group_pin[g, ts]` pin the coordinator of a group. A pinned row
+has `r = u - level`. A pinned group member stays at its pin level.
 `shared_buses` lists the units of each bus that more than one unit regulates, and
 `waiting[row, ts]` marks a row that waits for another unit of its bus (see `_find_shared_buses`).
 `ξ_hold[g, ts]` is the coordinator value that a held group keeps, and `ξ_hold_start` saves it for
 the cold restart. `resume[ts]` makes the next engine solve start at the settings of the last one.
-`tail_slot`, `groups`, `row_group`, `tap_held` and `shared_buses` are fixed at build time."""
+`tail_slot`, `groups`, `row_group`, `conflict_held` and `shared_buses` are fixed at build time."""
 mutable struct InnerControlSet
     rows::Vector{ControlRow}
     offsets::GroupOffsets
@@ -73,7 +76,7 @@ mutable struct InnerControlSet
     release_start::Vector{Bool}
     groups::Vector{ControlGroup}
     ξ::Matrix{Float64}
-    tap_held::Vector{Bool}
+    conflict_held::Vector{Bool}
     row_group::Vector{Int}
     u_slope::Matrix{Float64}
     member_rails::Array{Float64, 3}
@@ -93,6 +96,10 @@ mutable struct InnerControlSet
     no_authority_start::Matrix{Bool}
     held_start::Matrix{Bool}
     u_hold_start::Matrix{Float64}
+    pinned::Matrix{Bool}
+    pin_level::Matrix{Float64}
+    group_pinned::Matrix{Bool}
+    group_pin::Matrix{Float64}
     shared_buses::Vector{Vector{Vector{Int}}}
     waiting::Matrix{Bool}
     resume::Vector{Bool}
@@ -145,6 +152,10 @@ function InnerControlSet()
         zeros(Bool, 0, 0),
         zeros(Bool, 0, 0),
         zeros(0, 0),
+        zeros(Bool, 0, 0),
+        zeros(0, 0),
+        zeros(Bool, 0, 0),
+        zeros(0, 0),
         Vector{Vector{Int}}[],
         zeros(Bool, 0, 0),
         Bool[],
@@ -153,28 +164,18 @@ function InnerControlSet()
     )
 end
 
-"""`true` when the solve of `pf` runs the inner control engine. Every other combination of
-formulation, solver and control mode keeps the legacy path."""
+"""`true` when the solve of `pf` runs the inner control engine: a device control mode on a
+Newton, trust-region or Levenberg-Marquardt solver."""
 _engine_active(::PowerFlowEvaluationModel) = false
 _engine_active(pf::AbstractACPowerFlow) = _engine_active(pf, get_device_control(pf))
-_engine_active(::AbstractACPowerFlow, ::DeviceControlMode) = false
-_engine_active(::ACPolarPowerFlow{NewtonRaphsonACPowerFlow}, ::ContinuousControl) = true
-_engine_active(::ACPolarPowerFlow{TrustRegionACPowerFlow}, ::ContinuousControl) = true
-_engine_active(::ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}, ::ContinuousControl) =
-    true
-_engine_active(::ACRectangularPowerFlow{TrustRegionACPowerFlow}, ::ContinuousControl) = true
-_engine_active(::ACMixedPowerFlow{NewtonRaphsonACPowerFlow}, ::ContinuousControl) = true
-_engine_active(::ACMixedPowerFlow{TrustRegionACPowerFlow}, ::ContinuousControl) = true
-_engine_active(::ACPolarPowerFlow{LevenbergMarquardtACPowerFlow}, ::ContinuousControl) =
-    true
-_engine_active(
-    ::ACRectangularPowerFlow{LevenbergMarquardtACPowerFlow},
-    ::ContinuousControl,
-) =
-    true
-_engine_active(::ACMixedPowerFlow{LevenbergMarquardtACPowerFlow}, ::ContinuousControl) =
-    true
-_engine_device_set(::DeviceControlMode, cd::Union{Nothing, ControlledDeviceSet}) = cd
+function _engine_active(pf::AbstractACPowerFlow, mode::DeviceControlMode)
+    return _controls_devices(mode) && _engine_solver(pf)
+end
+
+_engine_solver(::AbstractACPowerFlow) = false
+_engine_solver(::AbstractACPowerFlow{NewtonRaphsonACPowerFlow}) = true
+_engine_solver(::AbstractACPowerFlow{TrustRegionACPowerFlow}) = true
+_engine_solver(::AbstractACPowerFlow{LevenbergMarquardtACPowerFlow}) = true
 
 # A voltage tap regulates a bus; a flow tap or phase shifter regulates a branch flow.
 _regulated_bus_ix(::BusVoltage, d::ControlledBranch) = d.controlled_ix
@@ -277,7 +278,7 @@ function _size_inner_control_set!(
     set.release_start = zeros(Bool, n_ts)
     set.groups = ControlGroup[]
     set.ξ = zeros(0, n_ts)
-    set.tap_held = zeros(Bool, n_rows)
+    set.conflict_held = zeros(Bool, n_rows)
     set.row_group = zeros(Int, n_rows)
     set.u_slope = zeros(n_rows, n_ts)
     set.member_rails = zeros(4, n_rows, n_ts)
@@ -299,6 +300,8 @@ function _size_inner_control_set!(
     set.no_authority_start = zeros(Bool, n_rows, n_ts)
     set.held_start = zeros(Bool, n_rows, n_ts)
     set.u_hold_start = zeros(n_rows, n_ts)
+    set.pinned = zeros(Bool, n_rows, n_ts)
+    set.pin_level = zeros(n_rows, n_ts)
     set.waiting = zeros(Bool, n_rows, n_ts)
     set.ξ_hold = zeros(0, n_ts)
     set.ξ_hold_start = zeros(0, n_ts)
@@ -334,16 +337,40 @@ function _resolve_conflict!(groups, set::InnerControlSet, cd, cluster::Vector{In
         free = taps[argmin([cd.voltage_taps[k].name for k in taps])]
     end
     for k in taps
-        set.tap_held[k] = k != free
+        set.conflict_held[k] = k != free
     end
     return
 end
 
+# One discrete shunt per regulated bus. The shunt with the largest range regulates, then the first
+# name. The others keep their data setting. Return the rows of `ks` that stay.
+function _hold_extra_discrete_shunts!(set::InnerControlSet, data, ks::Vector{Int}, bus::Int)
+    cd = data.controlled_devices
+    offs = set.offsets
+    shunts = Int[
+        k for k in ks if
+        offs.shunts < k <= offs.facts && !_is_continuous(cd.shunts[k - offs.shunts])
+    ]
+    if length(shunts) < 2
+        return ks
+    end
+    shunt(k) = cd.shunts[k - offs.shunts]
+    free =
+        shunts[argmin([(shunt(k).b_min - shunt(k).b_max, shunt(k).name) for k in shunts])]
+    held = filter(!=(free), shunts)
+    set.conflict_held[held] .= true
+    @warn "Bus $(get_bus_axis(data)[bus]) has more than one discrete switched shunt that \
+        regulates it. $(shunt(free).name) regulates; the others keep their data setting: \
+        $(join((shunt(k).name for k in held), ", "))."
+    return setdiff(ks, held)
+end
+
 """Find the groups of co-located rows. Two rows conflict when they regulate the same bus with
-the same band. Flow rows never conflict. Set `set.tap_held`."""
+the same band. Two discrete shunts at one regulated bus always conflict, and only one regulates.
+Flow rows never conflict. Set `set.conflict_held`."""
 function _find_control_groups(set::InnerControlSet, data)::Vector{ControlGroup}
     cd = data.controlled_devices
-    fill!(set.tap_held, false)
+    fill!(set.conflict_held, false)
     by_bus = Dict{Int, Vector{Int}}()
     for (k, row) in enumerate(set.rows)
         if !iszero(row.regulated_ix)
@@ -352,7 +379,7 @@ function _find_control_groups(set::InnerControlSet, data)::Vector{ControlGroup}
     end
     groups = ControlGroup[]
     for b in sort!(collect(keys(by_bus)))
-        ks = by_bus[b]
+        ks = _hold_extra_discrete_shunts!(set, data, by_bus[b], b)
         taken = zeros(Bool, length(ks))
         for i in eachindex(ks)
             if taken[i]
@@ -403,6 +430,8 @@ function _set_control_groups!(set::InnerControlSet, data)
     end
     set.ξ = fill(0.5, length(set.groups), size(set.u0, 2))
     set.ξ_eval = fill(0.5, length(set.groups), size(set.u0, 2))
+    set.group_pinned = zeros(Bool, length(set.groups), size(set.u0, 2))
+    set.group_pin = zeros(length(set.groups), size(set.u0, 2))
     set.ξ_hold = fill(0.5, length(set.groups), size(set.u0, 2))
     set.ξ_hold_start = fill(0.5, length(set.groups), size(set.u0, 2))
     _assign_tail_slots!(set)
@@ -444,7 +473,7 @@ function build_inner_control_set!(data, pf)
         _fill_inner_control_set!(
             data.inner_control,
             data,
-            _engine_device_set(get_device_control(pf), data.controlled_devices),
+            data.controlled_devices,
             get_control_kernel(pf),
         )
         data.inner_control.band_target = get_band_target(pf)

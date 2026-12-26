@@ -55,7 +55,7 @@ Pages = [
 ]
 ```
 
-## Discrete Control via λ-Continuation
+## Discrete Control Devices
 
 ```@autodocs
 Modules = [PowerFlows]
@@ -65,6 +65,7 @@ Pages = [
     "discrete_control/controlled_devices.jl",
     "discrete_control/control_metadata.jl",
     "discrete_control/control_continuation.jl",
+    "inner_control/results.jl",
 ]
 ```
 
@@ -83,6 +84,7 @@ Pages = [
     "inner_control/epsilon_continuation.jl",
     "inner_control/solution_checks.jl",
     "inner_control/rect_mixed_terms.jl",
+    "inner_control/discrete_tier.jl",
 ]
 ```
 

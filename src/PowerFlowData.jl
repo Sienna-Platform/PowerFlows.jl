@@ -95,14 +95,14 @@ function _reset_solve_counters!(data, ts::Int)
     return
 end
 
-"""Number of inner `_solve_with_q_limits!` calls of the discrete-control continuation: the sum
-over time steps of each step's latest solve. 0 without a continuation."""
+"""Number of inner-engine and ε-continuation Newton solves: the sum over time steps of each
+step's latest solve. 0 without control rows."""
 function get_control_inner_solve_count(data)
     return sum(data.solve_counters.inner_solves)
 end
 
 """Number of KLU/AA SYMBOLIC factorizations counted: the sum over time steps of each step's
-latest solve. With `PolarNRCache` symbolic reuse this stays O(1) per continuation even as
+latest solve. With `PolarNRCache` symbolic reuse this stays O(1) per solve even as
 `inner_solves` grows. Counts with or without device control."""
 function get_control_symbolic_factor_count(data)
     return sum(data.solve_counters.symbolic_factors)
@@ -114,7 +114,7 @@ function get_control_numeric_refactor_count(data)
     return sum(data.solve_counters.numeric_refactors)
 end
 
-"""Number of sensitivity-context factorizations: the sum over time steps of each step's latest
+"""Number of discrete-tier and gain factorizations: the sum over time steps of each step's latest
 solve. Counts with or without device control."""
 function get_control_sensitivity_refactor_count(data)
     return sum(data.solve_counters.sensitivity_refactors)

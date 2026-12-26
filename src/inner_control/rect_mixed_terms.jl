@@ -521,7 +521,7 @@ end
 # ── Mixed formulation ─────────────────────────────────────────────────────────────────────
 # The state layout is the rectangular one, so the control rows and the tail entries are shared.
 # Only the bus rows differ. An actuator adds the network current `ΔI` at a bus, and each row
-# convention takes it its own way, as `_stamp_dI!` does: a PQ bus has the divided current balance,
+# convention takes it its own way: a PQ bus has the divided current balance,
 # imaginary part first; a REF bus has the current balance, real part first; a PV bus has the
 # real-power row `real(V·conj(ΔI))` and nothing in its `|V|²` row.
 
@@ -1009,7 +1009,7 @@ function _row_dydu(
     if !_has_vm_state(data, cbus, ts)
         return 0.0
     end
-    return -_dVm_from_sol(residual, z, cbus, data, ts)
+    return -_dVm_from_sol(residual, z, cbus)
 end
 
 # `z = dx/du`, so the bus terms add (`_rect_bus_term` subtracts: its `sol` is `−dx/dp`). A REF bus

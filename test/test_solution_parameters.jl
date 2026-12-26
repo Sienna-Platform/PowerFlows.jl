@@ -81,8 +81,8 @@ end
 end
 
 @testset "Parameter validation still runs against the solver type" begin
-    # Discrete control is NR/TR only.
-    @test_throws ArgumentError ACPolarPowerFlow{LevenbergMarquardtACPowerFlow}(;
+    # Discrete control is NR/TR/LM only.
+    @test_throws ArgumentError ACPolarPowerFlow{PF.FastDecoupledACPowerFlow}(;
         solution_parameters = SolutionParameters(; device_control = PF.DiscreteControl()),
     )
     # Area interchange is polar only.

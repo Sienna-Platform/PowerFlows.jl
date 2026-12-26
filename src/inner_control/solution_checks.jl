@@ -13,7 +13,7 @@ has a zero-width band, so it leads. Units of equal width stay in row order."""
 function _find_shared_buses(set::InnerControlSet)::Vector{Vector{Vector{Int}}}
     by_bus = Dict{Int, Vector{Vector{Int}}}()
     for (k, row) in enumerate(set.rows)
-        if iszero(row.regulated_ix) || set.tap_held[k]
+        if iszero(row.regulated_ix) || set.conflict_held[k]
             continue
         end
         unit = [k]
@@ -32,10 +32,10 @@ function _find_shared_buses(set::InnerControlSet)::Vector{Vector{Vector{Int}}}
     ]
 end
 
-"""`true` when a rule of the network holds row `k` at its hold value: the PV-bus rule, a tap
+"""`true` when a rule of the network holds row `k` at its hold value: the PV-bus rule, a device
 conflict, or another free unit at the regulated bus."""
 function _rule_holds_row(set::InnerControlSet, data, k::Int, ts::Int)::Bool
-    return _hold_device_row(data, set.rows[k], ts) || set.tap_held[k] ||
+    return _hold_device_row(data, set.rows[k], ts) || set.conflict_held[k] ||
            set.waiting[k, ts]
 end
 
@@ -71,7 +71,7 @@ function _unit_at_rail(
     Vm = view(data.bus_magnitude, :, ts)
     for k in unit
         row = set.rows[k]
-        if _hold_device_row(data, row, ts) || set.no_authority[k, ts]
+        if _hold_device_row(data, row, ts) || set.no_authority[k, ts] || set.pinned[k, ts]
             continue
         end
         d = _row_device(data.controlled_devices, set.offsets, k)
@@ -137,7 +137,7 @@ function _update_waiting!(
         end
         next = findfirst(
             u ->
-                _is_waiting(set, u, ts) &&
+                _is_waiting(set, u, ts) && !any(k -> set.pinned[k, ts], u) &&
                     _unit_must_act(set, data, u, freed, y, ts),
             units,
         )

@@ -378,12 +378,6 @@ end
             end
         end
     end
-
-    @testset "LM with discrete control is rejected" begin
-        @test_throws ArgumentError PF.ACPolarPowerFlow{PF.LevenbergMarquardtACPowerFlow}(;
-            device_control = PF.DiscreteControl(),
-        )
-    end
 end
 
 function _band_target_system(setpoint::Float64, deadband::Float64)

@@ -234,14 +234,12 @@ function _run_power_flow_method(
     # J is fresh from initialize_power_flow_variables, so the first iteration
     # must not re-fill it.
     step_accepted = false
-    n_accepted = 0
     while i < maxIterations && !converged && isfinite(λ) && μ < DEFAULT_μ_MAX
         λ, μ, step_accepted =
             update_damping_factor!(x, residual, J, data, μ, time_step, ws, step_accepted)
         if step_accepted
-            n_accepted += 1
             changed = _after_accepted_step!(
-                data, residual, ws, ws, x, time_step, n_accepted, tol,
+                data, residual, ws, ws, x, time_step, tol,
             )
             # The next ratio test needs residualSize and the trial value at one ε.
             if changed
