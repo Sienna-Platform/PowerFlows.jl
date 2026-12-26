@@ -248,3 +248,21 @@ end
     @test isapprox(data.bus_active_power_injections[1, 1], 0.4; atol = 1e-9)
     @test isapprox(data.bus_reactive_power_injections[1, 1], 0.1; atol = 1e-9)
 end
+
+@testset "the DC start counts constant-current and constant-impedance loads" begin
+    function dc_start_angles(; kwargs...)
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_source!(sys, b1, 0.0, 0.0)
+        _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+        _add_simple_zip_load!(sys, b2; kwargs...)
+        data = PowerFlowData(ACPowerFlow(), sys)
+        @test PF._dc_power_flow_fallback!(data, 1)
+        return data.bus_angles[:, 1]
+    end
+    expected = dc_start_angles(; constant_power_active_power = 60.0)
+    @test minimum(expected) < -0.05
+    @test dc_start_angles(; constant_current_active_power = 60.0) ≈ expected
+    @test dc_start_angles(; constant_impedance_active_power = 60.0) ≈ expected
+end
