@@ -126,7 +126,7 @@ function get_active_and_reactive_power_from_generator(gen, units = u"SU")
 end
 
 # A switched shunt or a FACTS device does not make its bus PV: under discrete control it regulates
-# a PQ bus (`_find_voltage_regulators`).
+# a PQ bus (`_enrolled_bus_regulators`).
 _must_be_pv(::PSY.StaticInjection) = false
 _must_be_pv(::PSY.Generator) = true
 _must_be_pv(::PSY.SynchronousCondenser) = true
@@ -190,9 +190,6 @@ with an available device is PQ in the power flow, unless it is the key bus of an
 """
 regulating_buses(sys::System) = _available_device_buses(_regulates_bus, sys)
 
-_voltage_band_contains(::Nothing, ::Float64) = false
-_voltage_band_contains(band, v::Float64) = band.min <= v <= band.max
-
 _is_voltage_mode(sa::PSY.SwitchedAdmittance) =
     PSY.get_control_mode(sa) in (
         PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
@@ -210,84 +207,11 @@ function _is_local_regulation(device, remote::PSY.ACBus)
     return PSY.get_number(remote) == PSY.get_number(PSY.get_bus(device))
 end
 
-_target_matches(sa::PSY.SwitchedAdmittance, bus_vset::Float64) =
-    _voltage_band_contains(PSY.get_voltage_limits(sa), bus_vset)
-# A FACTS device has no setpoint of its own: its target is the voltage setpoint of its bus.
-_target_matches(::PSY.FACTSControlDevice, ::Float64) = true
-
-_can_move_reactive_power(sa::PSY.SwitchedAdmittance) =
-    any(!iszero, imag.(PSY.get_Y_increase(sa)) .* PSY.get_number_of_steps(sa))
-_can_move_reactive_power(fd::PSY.FACTSControlDevice) =
-    PSY.get_max_shunt_current(fd, u"SU") > 0.0 &&
-    PSY.get_max_reactive_power(fd, u"SU") > 0.0
-
 _target_description(sa::PSY.SwitchedAdmittance) =
     "voltage band $(PSY.get_voltage_limits(sa))"
 _target_description(::PSY.FACTSControlDevice) = "the bus voltage setpoint as its target"
 
-"""Return `true` if `device` is the voltage regulator of its own bus: voltage control mode,
-device control on, local regulation, a target that matches `bus_vset`, and a reactive range
-that is not zero."""
-function _regulates_own_bus(
-    device::PSY.StaticInjection,
-    bus_vset::Float64,
-    control_on::Bool,
-)
-    return control_on &&
-           _is_voltage_mode(device) &&
-           _is_local_regulation(device) &&
-           _target_matches(device, bus_vset) &&
-           _can_move_reactive_power(device)
-end
-
 _bus_voltage_setpoint(bus::PSY.ACBus) = something(PSY.get_voltage_setpoint(bus), 1.0)
-
-"""Return the buses that have a voltage regulator (`_regulates_own_bus`) among the switched
-shunts and FACTS devices, each with its device, and a description of each device that is in voltage
-mode with control on but does not match its bus."""
-function _find_voltage_regulators(sys::System, control_on::Bool)
-    regulated = Dict{Int, String}()
-    unmatched = Dict{Int, String}()
-    _scan_voltage_regulators!(regulated, unmatched, PSY.SwitchedAdmittance, sys, control_on)
-    _scan_voltage_regulators!(regulated, unmatched, PSY.FACTSControlDevice, sys, control_on)
-    return regulated, unmatched
-end
-
-function _scan_voltage_regulators!(
-    regulated::Dict{Int, String},
-    unmatched::Dict{Int, String},
-    ::Type{T},
-    sys::System,
-    control_on::Bool,
-) where {T}
-    for device in PSY.get_available_components(T, sys)
-        bus = PSY.get_bus(device)
-        bus_vset = _bus_voltage_setpoint(bus)
-        if _regulates_own_bus(device, bus_vset, control_on)
-            regulated[PSY.get_number(bus)] = "$(typeof(device)) $(PSY.get_name(device))"
-        elseif control_on && _is_voltage_mode(device) && _is_local_regulation(device)
-            unmatched[PSY.get_number(bus)] =
-                "$(typeof(device)) $(PSY.get_name(device)) has $(_target_description(device)), " *
-                "but the bus voltage setpoint is $bus_vset, or the device has no reactive range."
-        end
-    end
-    return
-end
-
-"""Return, for each bus with an available switched shunt, a note that names the shunts and
-the rule under which they count as a voltage control device. Used in the no-source bus type messages."""
-function _switched_shunt_notes(sys::System)
-    names = Dict{Int, Vector{String}}()
-    for sa in PSY.get_available_components(PSY.SwitchedAdmittance, sys)
-        push!(get!(names, PSY.get_number(PSY.get_bus(sa)), String[]), PSY.get_name(sa))
-    end
-    return Dict(
-        bus_no =>
-            "The bus has no enabled voltage control device. Switched shunt(s) $(join(shunts, ", ")) " *
-            "regulate only when device_control is not LockedControl() and the shunt regulates voltage."
-        for (bus_no, shunts) in names
-    )
-end
 
 # The bus numbers of `must_be_PV`, `can_be_PV` and `regulating_buses`, in one pass over the
 # available devices.

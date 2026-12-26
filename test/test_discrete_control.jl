@@ -1049,12 +1049,12 @@ end
     data = PowerFlowData(pf, sys)
     solve_power_flow!(data)
     @test all(data.converged)
-    n = PowerFlows.get_control_inner_solve_count(data)
+    n = PowerFlows.get_inner_solve_count(data)
     @test 0 < n <= 40
     # Disabled path reports zero.
     data_off = PowerFlowData(ACPolarPowerFlow(), sys)
     solve_power_flow!(data_off)
-    @test PowerFlows.get_control_inner_solve_count(data_off) == 0
+    @test PowerFlows.get_inner_solve_count(data_off) == 0
 end
 
 @testset "discrete control: solved tap moves to a discrete level" begin
@@ -1144,8 +1144,8 @@ end
     data = PowerFlowData(pf, sys)
     solve_power_flow!(data)
     @test all(data.converged)
-    @test PowerFlows.get_control_symbolic_factor_count(data) == 1
-    @test PowerFlows.get_control_inner_solve_count(data) > 1
+    @test PowerFlows.get_symbolic_factor_count(data) == 1
+    @test PowerFlows.get_inner_solve_count(data) > 1
 end
 
 @testset "discrete control: batched passes keep inner solves ~flat in device count" begin
@@ -1201,7 +1201,7 @@ end
         data = PowerFlowData(pf, _feeders(K))
         solve_power_flow!(data)
         @test all(data.converged)
-        return PowerFlows.get_control_inner_solve_count(data)
+        return PowerFlows.get_inner_solve_count(data)
     end
     n1, n8 = _inner(1), _inner(8)   # 2 vs 16 devices
     # Batched: n8 ≈ n1 (one solve/pass, flat). Sequential would give n8 ≳ 8·n1. Allow generous
@@ -1219,14 +1219,14 @@ end
 end
 
 @testset "discrete control reuses symbolic factorization and bounds inner solves" begin
-    # `get_control_symbolic_factor_count` is the regression metric: the control solve must not
+    # `get_symbolic_factor_count` is the regression metric: the control solve must not
     # rebuild the symbolic factorization on every pass.
     sys = _make_tap_shunt_system()
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
     @test PowerFlows.solve_power_flow!(data)
-    @test PowerFlows.get_control_symbolic_factor_count(data) <= 2
-    n_inner = PowerFlows.get_control_inner_solve_count(data)
+    @test PowerFlows.get_symbolic_factor_count(data) <= 2
+    n_inner = PowerFlows.get_inner_solve_count(data)
     @test 0 < n_inner < 200
 end
 
@@ -1590,7 +1590,7 @@ end
         pf, sys, data, d = _solve_flow_fixture(
             ACPolarPowerFlow{NewtonRaphsonACPowerFlow}, build)
         @test all(data.converged)
-        @test PowerFlows.get_control_inner_solve_count(data) <= 40
+        @test PowerFlows.get_inner_solve_count(data) <= 40
         dydp = 1 / data.inner_control.κ[1, 1]
         spacing = (d.p_max - d.p_min) / (length(d.levels) - 1)
         y = PowerFlows.measured_value(d, data, 1)
@@ -1657,8 +1657,8 @@ end
     )
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
-    @test PF.get_control_sensitivity_solve_count(data) > 0
-    @test PF.get_control_repivot_count(data) <= PF.get_control_numeric_refactor_count(data)
+    @test PF.get_sensitivity_solve_count(data) > 0
+    @test PF.get_repivot_count(data) <= PF.get_numeric_refactor_count(data)
 
     # Rectangular factors a Jacobian of its own for the sensitivities.
     sys_rect = _make_ieee14_scaled_load_system(1.4)
@@ -1670,9 +1670,9 @@ end
     )
     data_rect = PowerFlowData(pf_rect, sys_rect)
     @test solve_power_flow!(data_rect)
-    @test PF.get_control_sensitivity_refactor_count(data_rect) > 0
-    @test PF.get_control_sensitivity_refactor_count(data_rect) <=
-          PF.get_control_inner_solve_count(data_rect)
+    @test PF.get_sensitivity_refactor_count(data_rect) > 0
+    @test PF.get_sensitivity_refactor_count(data_rect) <=
+          PF.get_inner_solve_count(data_rect)
 end
 
 @testset "polar sensitivities reuse the Newton factorization" begin
@@ -1683,7 +1683,7 @@ end
     )
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
-    @test PF.get_control_sensitivity_refactor_count(data) == 0
+    @test PF.get_sensitivity_refactor_count(data) == 0
 end
 
 @testset "solve counters count without device control and reset per time step" begin
@@ -1691,11 +1691,11 @@ end
     pf = ACPolarPowerFlow()
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
-    @test PF.get_control_numeric_refactor_count(data) > 0
-    @test PF.get_control_inner_solve_count(data) == 0
+    @test PF.get_numeric_refactor_count(data) > 0
+    @test PF.get_inner_solve_count(data) == 0
     data.solve_counters.numeric_refactors[1] = 10^6
     solve_power_flow!(data)
-    @test PF.get_control_numeric_refactor_count(data) < 10^6
+    @test PF.get_numeric_refactor_count(data) < 10^6
 end
 
 @testset "coupled continuous devices settle in few passes" begin
@@ -1710,7 +1710,7 @@ end
     set = data.controlled_devices
     @test solve_power_flow!(data)
     # The Newton factor is one step before the converged state: allow one more pass than an exact factor.
-    @test PF.get_control_inner_solve_count(data) <= 6
+    @test PF.get_inner_solve_count(data) <= 6
     @test all(
         abs(data.bus_magnitude[d.controlled_ix, 1] - d.vset) <= 1e-6 for d in set.facts
     )
@@ -2077,6 +2077,13 @@ end
             @test isapprox(row.Q_net, q_br; atol = 1e-3)
         end
     end
+end
+
+@testset "set_bus_voltage_setpoint! rejects a FACTS-regulated bus" begin
+    sys = build_ieee14_facts_system()
+    data = PowerFlows.PowerFlowData(
+        ACPowerFlow(; device_control = PF.DiscreteControl()), sys)
+    @test_throws ArgumentError PF.set_bus_voltage_setpoint!(data, get_bus(sys, 14), [1.03])
 end
 
 @testset "discrete control: a shunt with BINIT and no block range stays locked" begin

@@ -173,7 +173,9 @@ end
         vm in (NaN, 0.0)
 
         data = PowerFlowData(F{NewtonRaphsonACPowerFlow}(), sys)
-        data.bus_magnitude[2, 1] = vm
+        # The polar solve takes the magnitude of a PV bus from its setpoint, so use a PQ bus.
+        row = findfirst(==(ACBusTypes.PQ), data.bus_type[:, 1])
+        data.bus_magnitude[row, 1] = vm
         @test_throws ArgumentError solve_power_flow!(data)
     end
 end

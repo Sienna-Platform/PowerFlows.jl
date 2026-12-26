@@ -179,15 +179,15 @@ function one_run(sys, kw)
     pv0 = data.bus_type[:, 1] .== PSY.ACBusTypes.PV
     wall = @elapsed ok = PF.solve_power_flow!(data)
     q_binding = count(pv0 .& (data.bus_type[:, 1] .== PSY.ACBusTypes.PQ))
-    num = PF.get_control_numeric_refactor_count(data)
-    sens = PF.get_control_sensitivity_refactor_count(data)
+    num = PF.get_numeric_refactor_count(data)
+    sens = PF.get_sensitivity_refactor_count(data)
     return (;
         ok, q_binding, wall_ms = 1e3 * wall,
-        inner_solves = PF.get_control_inner_solve_count(data),
+        inner_solves = PF.get_inner_solve_count(data),
         nr_iterations = sum(data.iterations),
         numeric_refactors = num, sensitivity_refactors = sens, factorizations = num + sens,
-        sensitivity_solves = PF.get_control_sensitivity_solve_count(data),
-        repivots = PF.get_control_repivot_count(data),
+        sensitivity_solves = PF.get_sensitivity_solve_count(data),
+        repivots = PF.get_repivot_count(data),
     )
 end
 
@@ -309,8 +309,8 @@ end
 function _first_run(sys, kw)
     data = _study_data(sys, kw)
     ok = PF.solve_power_flow!(data)
-    num = PF.get_control_numeric_refactor_count(data)
-    sens = PF.get_control_sensitivity_refactor_count(data)
+    num = PF.get_numeric_refactor_count(data)
+    sens = PF.get_sensitivity_refactor_count(data)
     fill = if ok
         Jv = _final_jacobian(data, 1)
         merge((; jac_nnz = nnz(Jv)), _factor_fill(Jv))
@@ -321,10 +321,10 @@ function _first_run(sys, kw)
         (;
             ok, q_binding = _count_q_binding(data),
             outer_rounds = PF.get_q_limit_round_count(data, 1),
-            inner_solves = PF.get_control_inner_solve_count(data),
+            inner_solves = PF.get_inner_solve_count(data),
             nr_iterations = sum(data.iterations),
             numeric_refactors = num, sensitivity_refactors = sens, factorizations = num + sens,
-            repivots = PF.get_control_repivot_count(data),
+            repivots = PF.get_repivot_count(data),
         ),
         fill,
     )
@@ -458,12 +458,12 @@ function _bakeoff_first_run(F, S, sys, kw)
     pf = F{S}(; kw...)
     data = PF.PowerFlowData(pf, sys)
     ok = PF.solve_power_flow!(data)
-    num = PF.get_control_numeric_refactor_count(data)
-    sens = PF.get_control_sensitivity_refactor_count(data)
+    num = PF.get_numeric_refactor_count(data)
+    sens = PF.get_sensitivity_refactor_count(data)
     return (;
         ok, nr_iterations = sum(data.iterations),
         numeric_refactors = num, sensitivity_refactors = sens, factorizations = num + sens,
-        repivots = PF.get_control_repivot_count(data),
+        repivots = PF.get_repivot_count(data),
         lean_rejects = PF._lean_counts(data).rejects,
         kkt_violations = kkt_violations(data, 1, PF.get_solution_parameters(pf).tol),
         fallback_ran = any(>(0), data.inner_control.epsilon_continuations),

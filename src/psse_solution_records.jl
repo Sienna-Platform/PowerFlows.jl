@@ -106,8 +106,6 @@ _is_fast_decoupled(::Type{<:ACPowerFlowSolverType}) = false
 _solver_code(::Type{<:FastDecoupledACPowerFlow}) = SOLUTION_RECORD_SOLVER_DECOUPLED
 _solver_code(::Type{<:ACPowerFlowSolverType}) = SOLUTION_RECORD_SOLVER_FULL_NEWTON
 
-_solver_type(::AbstractACPowerFlow{S}) where {S} = S
-
 _areain_code(::LinesOnly) = 1
 _areain_code(::LinesAndLoads) = 2
 

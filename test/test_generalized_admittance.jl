@@ -261,6 +261,13 @@ end
         ).maxIterations == 7
     end
 
+    @testset "per-call Q-limit check is rejected" begin
+        data = PF.PowerFlowData(ACPowerFlow{GA}(), GA_SYS14)
+        @test_throws ArgumentError PF.solve_power_flow!(
+            data; check_reactive_power_limits = true)
+        @test PF.solve_power_flow!(data; check_reactive_power_limits = false)
+    end
+
     @testset "partition and blocks on c_sys14" begin
         data, part, _ = ga_setup(GA_SYS14)
         ref, pv, pq = PF.bus_type_idx(data, 1)

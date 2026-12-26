@@ -417,6 +417,62 @@ end
     @test !any(l -> occursin("Active generators found", l.message), logs)
 end
 
+@testset "a regulated generator-free PV bus merged with a sourced bus stays PV" begin
+    DV = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE
+    pf_on = PF.ACPolarPowerFlow(; device_control = PF.DiscreteControl())
+    sys = _shunt_only_pv_system(; band = (min = 1.0, max = 1.04), mode = DV)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0)
+    _add_simple_thermal_standard!(sys, b3, 0.3, 0.0)
+    _add_simple_line!(sys, PSY.get_component(PSY.ACBus, sys, "b2"), b3, 0.0, 0.0, 0.0)
+    data = PF.PowerFlowData(pf_on, sys)
+    reduction = PF.get_network_reduction_data(data)
+    @test PNM.get_mapped_bus_number(reduction, 2) == PNM.get_mapped_bus_number(reduction, 3)
+    ix = PF.get_bus_lookup(data)[PNM.get_mapped_bus_number(reduction, 2)]
+    @test data.bus_type[ix, 1] == PSY.ACBusTypes.PV
+end
+
+@testset "an enrollment-rejected regulator does not hold a generator-free PV bus" begin
+    DV = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE
+    pf_on = PF.ACPolarPowerFlow(; device_control = PF.DiscreteControl())
+    pf_nc = PF.ACPolarPowerFlow(; device_control = PF.DiscreteControl(),
+        correct_bustypes = false)
+    band_ok = (min = 1.0, max = 1.04)
+
+    # _validate_shunt rejects a susceptance range that excludes 0.0.
+    sys = _shunt_only_pv_system(; band = band_ok, mode = DV)
+    sa = PSY.get_component(PSY.SwitchedAdmittance, sys, "sa2")
+    PSY.set_Y_increase!(sa, [0.0 + 0.1im])
+    PSY.set_number_of_steps!(sa, [0])
+    @test_throws ArgumentError PF.PowerFlowData(pf_nc, sys)
+
+    # _validate_vset rejects an implausible setpoint.
+    sys_v = _shunt_only_pv_system(; band = (min = 2.0, max = 2.1), mode = DV)
+    PSY.set_voltage_setpoint!(PSY.get_component(PSY.ACBus, sys_v, "b2"), 2.05)
+    @test_throws ArgumentError PF.PowerFlowData(pf_nc, sys_v)
+
+    # A FACTS device with no reactive capacity is not enrolled.
+    sys_f = _shunt_only_pv_system(; band = nothing,
+        mode = PSY.SwitchedAdmittanceControlMode.FIXED)
+    PSY.add_component!(
+        sys_f,
+        PSY.FACTSControlDevice(;
+            name = "f2", available = true,
+            bus = PSY.get_component(PSY.ACBus, sys_f, "b2"),
+            control_mode = PSY.FACTSOperationModes.NML,
+            max_shunt_current = 0.0, max_reactive_power = 0.0,
+            input_basis = u"CU",
+        ),
+    )
+    @test_throws ArgumentError PF.PowerFlowData(pf_nc, sys_f)
+
+    # No ControlledDeviceSet: no regulator will run.
+    sys_n = _shunt_only_pv_system(; band = band_ok, mode = DV)
+    @test_throws ArgumentError PF.make_and_initialize_power_flow_data(
+        pf_nc, sys_n, PNM.Ybus(sys_n; make_arc_admittance_matrices = true), nothing;
+        controlled_devices = nothing,
+    )
+end
+
 function _c_sys14_with_facts(bus_number::Int = 13)
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     PSY.set_voltage_setpoint!(PSY.get_bus(sys, bus_number), 1.0)
@@ -485,6 +541,30 @@ end
     PF.clear_injection_data!(data)
     PF.add_reactive_power!(data, facts, [0.5])
     @test iszero(data.bus_reactive_power_withdrawals[ix, 1])
+end
+
+@testset "solve counters: per-step accessors and the old names" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(ACPowerFlow(; correct_bustypes = true, time_steps = 2), sys)
+    @test solve_power_flow!(data; time_steps = [1, 2])
+    total = PF.get_numeric_refactor_count(data)
+    @test total > 0
+    @test total ==
+          PF.get_numeric_refactor_count(data, 1) + PF.get_numeric_refactor_count(data, 2)
+    n2 = PF.get_numeric_refactor_count(data, 2)
+    @test solve_power_flow!(data; time_steps = [1])
+    @test PF.get_numeric_refactor_count(data, 2) == n2
+    for name in (
+        :inner_solve,
+        :symbolic_factor,
+        :numeric_refactor,
+        :sensitivity_refactor,
+        :sensitivity_solve,
+        :repivot,
+    )
+        @test !isdefined(PF, Symbol("get_control_", name, "_count"))
+        @test isdefined(PF, Symbol("get_", name, "_count"))
+    end
 end
 
 @testset "a shunt beside a source that does not regulate leaves the PV bus PQ" begin

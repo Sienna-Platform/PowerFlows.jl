@@ -175,8 +175,7 @@ function rect_update_data!(
         off = Int(bus_state_offset[i])
         bt = bus_types[i]
         if bt == PSY.ACBusTypes.REF
-            # REF voltage is fixed (V_set, θ_set); bus_magnitude/bus_angles
-            # were initialized at PowerFlowData construction and stay constant.
+            data.bus_magnitude[i, time_step] = data.bus_voltage_setpoint[i, time_step]
         else
             e = x[off]
             f = x[off + 1]

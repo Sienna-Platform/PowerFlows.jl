@@ -45,6 +45,7 @@ function initialize_power_flow_data!(
         sys,
         correct_bustypes;
         subnetworks = subnetworks,
+        controlled_devices = get_controlled_devices(data),
     )
     # initialize for all time steps, or just the first?
     data.bus_type[:, :] .= bus_type
@@ -57,6 +58,7 @@ function initialize_power_flow_data!(
     for bus in keys(data.unscheduled_buses)
         data.bus_voltage_setpoint[bus_lookup[bus], :] .= NaN
     end
+    fill!(data.q_limit_flipped, false)
 
     # active, reactive power injections, withdrawals
     bus_active_power_injections = zeros(Float64, n_buses)

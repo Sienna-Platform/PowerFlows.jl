@@ -571,3 +571,110 @@ function _enroll_facts!(
     end
     return
 end
+
+const RegulatorEntry = Tuple{String, Float64, Float64}
+
+"""Map each reduced bus index to the `(label, lo, hi)` of the enrolled devices that regulate
+that bus from that bus. An empty map when device control is off or no device set exists."""
+_enrolled_bus_regulators(::Nothing, ::Bool) = Dict{Int, Vector{RegulatorEntry}}()
+function _enrolled_bus_regulators(cd::ControlledDeviceSet, control_on::Bool)
+    regulators = Dict{Int, Vector{RegulatorEntry}}()
+    control_on || return regulators
+    for d in cd.shunts
+        d.bus_ix == d.controlled_ix || continue
+        push!(
+            get!(() -> RegulatorEntry[], regulators, d.bus_ix),
+            ("PowerSystems.SwitchedAdmittance $(d.name)", d.vset_lo, d.vset_hi),
+        )
+    end
+    for d in cd.facts
+        d.bus_ix == d.controlled_ix || continue
+        push!(
+            get!(() -> RegulatorEntry[], regulators, d.bus_ix),
+            ("PowerSystems.FACTSControlDevice $(d.name)", d.vset, d.vset),
+        )
+    end
+    return regulators
+end
+
+const NO_REGULATORS = RegulatorEntry[]
+_regulators_at(::Dict{Int, Vector{RegulatorEntry}}, ::Nothing) = NO_REGULATORS
+function _regulators_at(regulators::Dict{Int, Vector{RegulatorEntry}}, ix::Int)
+    return get(regulators, ix, NO_REGULATORS)
+end
+
+function _regulator_matches(entry::RegulatorEntry, bus_vset::Float64)
+    return entry[2] - BOUNDS_TOLERANCE <= bus_vset <= entry[3] + BOUNDS_TOLERANCE
+end
+
+function _has_matching_regulator(entries::Vector{RegulatorEntry}, bus_vset::Float64)
+    return any(e -> _regulator_matches(e, bus_vset), entries)
+end
+
+"""Label of the first entry that matches `bus_vset`. Call only when `_has_matching_regulator`."""
+function _matching_regulator_label(entries::Vector{RegulatorEntry}, bus_vset::Float64)
+    return entries[findfirst(e -> _regulator_matches(e, bus_vset), entries)][1]
+end
+
+_is_enrolled(::Nothing, ::PSY.StaticInjection) = false
+function _is_enrolled(cd::ControlledDeviceSet, sa::PSY.SwitchedAdmittance)
+    return any(d -> d.name == PSY.get_name(sa), cd.shunts)
+end
+function _is_enrolled(cd::ControlledDeviceSet, fd::PSY.FACTSControlDevice)
+    return any(d -> d.name == PSY.get_name(fd), cd.facts)
+end
+
+function _unmatched_device_note(
+    ::Nothing,
+    device::PSY.StaticInjection,
+    ::Float64,
+)
+    return "$(typeof(device)) $(PSY.get_name(device)) regulates voltage, but it is not \
+        enrolled: enrollment rejected it (see the earlier warning) or no ControlledDeviceSet \
+        reached make_and_initialize_power_flow_data. It does not run."
+end
+function _unmatched_device_note(
+    cd::ControlledDeviceSet,
+    device::PSY.StaticInjection,
+    bus_vset::Float64,
+)
+    name = PSY.get_name(device)
+    if !_is_enrolled(cd, device)
+        return "$(typeof(device)) $name was not enrolled as a regulator: its control \
+            data was rejected (see the earlier warning)."
+    end
+    return "$(typeof(device)) $name has $(_target_description(device)), but the bus \
+        voltage setpoint is $bus_vset."
+end
+
+"""Explain why no regulator holds an unsourced `PV` or `REF` bus. Build it only on the
+warning or error path."""
+function _unsourced_regulator_note(
+    sys::System,
+    control_on::Bool,
+    cd::Union{Nothing, ControlledDeviceSet},
+    bus_no::Int,
+    bus_vset::Float64,
+)
+    if !control_on
+        names = [
+            PSY.get_name(sa) for
+            sa in PSY.get_available_components(PSY.SwitchedAdmittance, sys) if
+            PSY.get_number(PSY.get_bus(sa)) == bus_no
+        ]
+        isempty(names) && return ""
+        return " The bus has no enabled voltage control device. Switched shunt(s) \
+            $(join(names, ", ")) regulate only when device_control is not LockedControl() \
+            and the shunt regulates voltage."
+    end
+    notes = String[]
+    for T in (PSY.SwitchedAdmittance, PSY.FACTSControlDevice)
+        for device in PSY.get_available_components(T, sys)
+            PSY.get_number(PSY.get_bus(device)) == bus_no || continue
+            _is_voltage_mode(device) && _is_local_regulation(device) || continue
+            push!(notes, _unmatched_device_note(cd, device, bus_vset))
+        end
+    end
+    isempty(notes) && return ""
+    return " " * join(notes, " ")
+end

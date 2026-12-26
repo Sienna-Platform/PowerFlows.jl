@@ -27,19 +27,27 @@ end
 
 # One bus rule for every writer, the same rule as the System build. A bus that the network
 # reduction removed is skipped. A bus that is not in the power flow and not removed is an error.
-function _with_bus_ix(f, data::PowerFlowData, component::PSY.StaticInjection)
+_with_bus_ix(f, data::PowerFlowData, component::PSY.StaticInjection) =
+    _with_bus_ix(f, data, PSY.get_bus(component), component)
+
+_with_bus_ix(f, data::PowerFlowData, bus::PSY.ACBus) = _with_bus_ix(f, data, bus, bus)
+
+_not_in_power_flow_message(component::PSY.StaticInjection, bus_number::Int) =
+    "$(typeof(component)) $(PSY.get_name(component)) is at bus $(bus_number), " *
+    "which is not in the power flow."
+_not_in_power_flow_message(::PSY.ACBus, bus_number::Int) =
+    "Bus $(bus_number) is not in the power flow."
+
+function _with_bus_ix(f, data::PowerFlowData, bus::PSY.ACBus, owner)
     nrd = get_network_reduction_data(data)
-    bus_number = PSY.get_number(PSY.get_bus(component))
+    bus_number = PSY.get_number(bus)
     if bus_number in PNM.get_removed_buses(nrd)
         return
     end
     key = get(PNM.get_reverse_bus_search_map(nrd), bus_number, bus_number)
     bus_lookup = get_bus_lookup(data)
     if !haskey(bus_lookup, key)
-        error(
-            "$(typeof(component)) $(PSY.get_name(component)) is at bus $(bus_number), " *
-            "which is not in the power flow.",
-        )
+        error(_not_in_power_flow_message(owner, bus_number))
     end
     f(bus_lookup[key])
     return
@@ -580,4 +588,119 @@ function exponential_load_reactive_parts(
     values::AbstractVector{Float64},
 )
     return _exponential_load_parts(data, load, PSY.get_beta(load), values)
+end
+
+_check_not_facts_regulated(::Nothing, ::PSY.ACBus, ::Int) = nothing
+
+function _check_not_facts_regulated(set::ControlledDeviceSet, bus::PSY.ACBus, bus_ix::Int)
+    for d in set.facts
+        if d.controlled_ix == bus_ix
+            throw(
+                ArgumentError(
+                    "Bus $(PSY.get_number(bus)) is regulated by FACTS device $(d.name), " *
+                    "which holds its enrolled setpoint. set_bus_voltage_setpoint! cannot change it.",
+                ),
+            )
+        end
+    end
+    return
+end
+
+function _check_not_vsc_regulated(dcn::DCNetwork, bus::PSY.ACBus, bus_ix::Int)
+    for c in eachindex(dcn.converter_ac_bus_ix, dcn.converter_mode)
+        if dcn.converter_ac_bus_ix[c] == bus_ix &&
+           controls_ac_voltage(dcn.converter_mode[c])
+            throw(
+                ArgumentError(
+                    "Bus $(PSY.get_number(bus)) is regulated by VSC converter " *
+                    "$(dcn.converter_name[c]), which holds its setpoint from the build. " *
+                    "set_bus_voltage_setpoint! cannot change it.",
+                ),
+            )
+        end
+    end
+    return
+end
+
+function _check_voltage_setpoint(bus::PSY.ACBus, vset::AbstractVector{Float64})
+    t = findfirst(v -> !(isfinite(v) && v > 0.0), vset)
+    isnothing(t) || throw(
+        ArgumentError(
+            "The voltage setpoint $(vset[t]) p.u. of bus $(PSY.get_number(bus)) at time " *
+            "step $t is not finite and positive.",
+        ),
+    )
+    return
+end
+
+# A bus that had no voltage setpoint at the build has its target now.
+function _mark_supplied_target!(data::PowerFlowData, bus::PSY.ACBus)
+    nrd = get_network_reduction_data(data)
+    number = PNM.get_mapped_bus_number(nrd, PSY.get_number(bus))
+    if haskey(data.unscheduled_buses, number)
+        mark_scheduled!(data, number)
+    end
+    return
+end
+
+"""
+    set_bus_voltage_setpoint!(data::PowerFlowData, bus::PSY.ACBus, vset::AbstractVector{Float64})
+    set_bus_voltage_setpoint!(data::PowerFlowData, component::PSY.StaticInjection, vset::AbstractVector{Float64})
+
+Set the voltage setpoint of a bus for every time step of AC `data`. The `StaticInjection` method
+uses the bus of the component.
+
+The function throws `DimensionMismatch` when the length of `vset` is not the number of time steps
+of `data`. The bus rule of [`add_active_power!`](@ref) applies. The function writes
+`bus_voltage_setpoint`. At each time step where the bus is `PV` or `REF`, it also writes
+`bus_magnitude`. A `PV` bus that the Q-limit check holds as `PQ` returns to `PV` at the new
+setpoint on the next solve. For a bus without a voltage setpoint in the `System`, `vset` is the
+voltage target that an AC solve needs ([`get_unscheduled_buses`](@ref)). On DC data the function validates the arguments and writes nothing.
+
+The function throws `ArgumentError` for a value that is not finite and positive, and for a bus that
+a FACTS device or a VSC converter regulates.
+
+Call the function only for the bus that sets the voltage of its node: `PV` or `REF` in the
+`System`. Buses that a network reduction merges share one setpoint, so the last write applies. For
+a `PQ` bus, write the start value to `bus_magnitude`.
+"""
+function set_bus_voltage_setpoint!(
+    data::PowerFlowData{<:AbstractACPowerFlow},
+    bus::PSY.ACBus,
+    vset::AbstractVector{Float64},
+)
+    _check_net_injection_length(data, vset, "vset")
+    _check_voltage_setpoint(bus, vset)
+    _with_bus_ix(data, bus) do bus_ix
+        _check_not_facts_regulated(get_controlled_devices(data), bus, bus_ix)
+        _check_not_vsc_regulated(get_dc_network(data), bus, bus_ix)
+        for t in eachindex(vset)
+            data.bus_voltage_setpoint[bus_ix, t] = vset[t]
+            if data.bus_type[bus_ix, t] in (PSY.ACBusTypes.PV, PSY.ACBusTypes.REF)
+                data.bus_magnitude[bus_ix, t] = vset[t]
+            end
+        end
+        _mark_supplied_target!(data, bus)
+    end
+    return
+end
+
+function set_bus_voltage_setpoint!(
+    data::PowerFlowData{<:AbstractDCPowerFlow},
+    bus::PSY.ACBus,
+    vset::AbstractVector{Float64},
+)
+    _check_net_injection_length(data, vset, "vset")
+    _check_voltage_setpoint(bus, vset)
+    _with_bus_ix(data, bus) do _
+    end
+    return
+end
+
+function set_bus_voltage_setpoint!(
+    data::PowerFlowData,
+    component::PSY.StaticInjection,
+    vset::AbstractVector{Float64},
+)
+    return set_bus_voltage_setpoint!(data, PSY.get_bus(component), vset)
 end

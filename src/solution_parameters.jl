@@ -58,14 +58,12 @@ pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
 Every solver-facing field name matches the keyword the corresponding solver already
 accepts, so a parameter may also be overridden per call — `solve_power_flow!(data; tol =
 1e-8)` wins over the stored value for that solve only. The network-control fields
-(`check_reactive_power_limits`, `dc_warm_start`, `device_control`, `control_kernel`,
-`band_target`,
+(`dc_warm_start`, `device_control`, `control_kernel`, `band_target`,
 `net_interchange_control`, `interchange_tolerance`, `tie_definition`,
-`model_dc_network`, `n_threads`) are read from the stored parameters, not from a per-call
-keyword, because most of them shape `PowerFlowData` at construction time — a keyword passed
-to `solve_power_flow!` after that has nothing left to change. `check_reactive_power_limits`
-is the one exception: it is re-read on every Q-limit retry, so a per-call override does
-take effect.
+`model_dc_network`, `n_threads`) are read from the stored parameters. Most of them shape
+`PowerFlowData` at construction time, so `solve_power_flow!` throws `ArgumentError` when a
+call passes one of them. `check_reactive_power_limits` and `q_limit_violation` are re-read
+on every Q-limit retry, so a per-call override takes effect.
 
 # Convergence
 - `tol::Float64`: the convergence threshold on the ∞-norm of the per-unit mismatch. If you do

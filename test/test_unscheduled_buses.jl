@@ -382,13 +382,24 @@ end
     row = _row(data, 2)
     data.bus_voltage_setpoint[row, 1] = 1.045
     PF.mark_scheduled!(data, 2)
-    # The state that a Q limit leaves: the bus is PQ and its target is saved.
+    # The state that a Q limit leaves: the bus is PQ and its target stays in the setpoint store.
     data.bus_type[row, 1] = ACBusTypes.PQ
     data.q_limit_flipped[row, 1] = true
-    data.q_limit_vset[row, 1] = 1.045
     data.bus_voltage_setpoint[row, 1] = 1.03
     PF.mark_scheduled!(data, 2)
     PF._reset_q_limit_state!(data, 1)
     @test data.bus_type[row, 1] == ACBusTypes.PV
     @test data.bus_magnitude[row, 1] == 1.03
+end
+
+@testset "set_bus_voltage_setpoint! supplies the target of a bus without a setpoint" begin
+    for pf in AC_FORMULATIONS
+        sys = _sys14_without_setpoint(2)
+        data = PowerFlowData(pf, sys)
+        @test PF.get_unscheduled_buses(data) == [2]
+        PF.set_bus_voltage_setpoint!(data, get_bus(sys, 2), [1.045])
+        @test isempty(PF.get_unscheduled_buses(data))
+        @test solve_power_flow!(data)
+        @test isapprox(data.bus_magnitude[_row(data, 2), 1], 1.045; atol = 1e-9)
+    end
 end
