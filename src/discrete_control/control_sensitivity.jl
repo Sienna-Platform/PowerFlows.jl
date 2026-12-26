@@ -79,7 +79,7 @@ function _sensitivity_x0(r::ACRectangularCIResidual, data::ACPowerFlowData, ts::
     rect_initial_state!(x, data, r.bus_state_offset, ts)
     return x
 end
-function _sensitivity_x0(r::ACMixedCPBResidual, data, ts::Int)
+function _sensitivity_x0(r::ACMixedCPBResidual, data::ACPowerFlowData, ts::Int)
     x = zeros(length(r.Rv))
     mixed_initial_state!(x, data, r.bus_state_offset, ts)
     return x
@@ -116,7 +116,7 @@ function _sensitivity_residual_jacobian(
     return residual, J
 end
 
-function _sensitivity_residual_jacobian(::ACMixedPowerFlow, data, ts::Int)
+function _sensitivity_residual_jacobian(::ACMixedPowerFlow, data::ACPowerFlowData, ts::Int)
     residual = ACMixedCPBResidual(data, ts)
     x = _sensitivity_x0(residual, data, ts)
     residual(data, x, ts)

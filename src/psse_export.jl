@@ -417,14 +417,14 @@ end
 
 # The number of buses where the load of the file differs from the load of the solve. The reader of
 # the file reduces a constant-power load below PQBRAK and a constant-current load below 0.5 pu.
-function _count_export_mismatch(m::LowVoltageLoadModel, loads)
+function _count_export_mismatch(m::LowVoltageLoadModel, loads::Vector{NTuple{2, Float64}})
     pqbrak = _pqbrak(m)
     return count(
         v -> first(v) < pqbrak || last(v) < CONSTANT_CURRENT_BREAK_VOLTAGE,
         loads,
     )
 end
-_count_export_mismatch(::EllipticalLoadModel, loads) = 0
+_count_export_mismatch(::EllipticalLoadModel, loads::Vector{NTuple{2, Float64}}) = 0
 
 function _warn_export_load_model(exporter::PSSEExporter)
     params = exporter.source_parameters

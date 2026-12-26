@@ -19,14 +19,14 @@ struct ControlStateSnapshot
     area_dp::Vector{Float64}
 end
 
-@inline function _dc_state_cols(data, ts::Int)
+@inline function _dc_state_cols(data::ACPowerFlowData, ts::Int)
     dcn = get_dc_network(data)
     if has_dc_network(dcn)
         return dcn.p_c[:, ts], dcn.q_c[:, ts], dcn.node_vdc[:, ts]
     end
     return Float64[], Float64[], Float64[]
 end
-@inline function _lcc_state_cols(data, ts::Int)
+@inline function _lcc_state_cols(data::ACPowerFlowData, ts::Int)
     if get_lcc_count(data) > 0
         lcc = data.lcc
         return lcc.rectifier.tap[:, ts], lcc.inverter.tap[:, ts],
@@ -35,7 +35,7 @@ end
     end
     return Float64[], Float64[], Float64[], Float64[], Float64[]
 end
-@inline function _snapshot_state(data, ts::Int)
+@inline function _snapshot_state(data::ACPowerFlowData, ts::Int)
     dc_p, dc_q, dc_v = _dc_state_cols(data, ts)
     lcc_rt, lcc_it, lcc_ra, lcc_ia, lcc_idc = _lcc_state_cols(data, ts)
     return ControlStateSnapshot(
@@ -50,7 +50,7 @@ end
         data.area_interchange.delta_p[:, ts],
     )
 end
-@inline function _restore_state!(data, ts::Int, snap::ControlStateSnapshot)
+@inline function _restore_state!(data::ACPowerFlowData, ts::Int, snap::ControlStateSnapshot)
     data.bus_magnitude[:, ts] .= snap.vmag
     data.bus_angles[:, ts] .= snap.vang
     data.bus_type[:, ts] .= snap.btype
@@ -80,7 +80,7 @@ end
 
 const CONTROL_EPS_SCHEDULE = (1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8)
 
-function _reset_control_start!(data, ts::Int, pre::ControlStateSnapshot)
+function _reset_control_start!(data::ACPowerFlowData, ts::Int, pre::ControlStateSnapshot)
     set = data.inner_control
     _restore_state!(data, ts, pre)
     for k in eachindex(set.rows)
@@ -106,8 +106,8 @@ row at a fixed `ε` that falls from 1e-2 to 1e-8, each solve warm-started from t
 solve once at `ε = 0`. On failure, log the control table of the last
 iterate, restore `pre` and return `false`."""
 function _control_epsilon_continuation!(
-    pf,
-    data,
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
     ts::Int,
     pre::ControlStateSnapshot;
     kwargs...,
@@ -137,7 +137,12 @@ function _control_epsilon_continuation!(
     return true
 end
 
-function _fail_epsilon_continuation!(data, ts::Int, pre::ControlStateSnapshot, ε::Float64)
+function _fail_epsilon_continuation!(
+    data::ACPowerFlowData,
+    ts::Int,
+    pre::ControlStateSnapshot,
+    ε::Float64,
+)
     set = data.inner_control
     @error "engine: ε-continuation failed; control rows at the last iterate:\n$(_control_table(data, ts))" ts ε
     _reset_control_start!(data, ts, pre)

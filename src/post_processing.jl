@@ -2180,7 +2180,11 @@ end
 # The engine solves each shunt and FACTS row at a value that differs from the base Y-bus by
 # `u − u0`. The device withdraws `−(u − u0)·scale` of reactive power on top of the base withdrawals.
 # This reads `data` and does not change it.
-function _add_solved_shunt_withdrawals!(Q_load_total::Vector{Float64}, data, time_step::Int)
+function _add_solved_shunt_withdrawals!(
+    Q_load_total::Vector{Float64},
+    data::ACPowerFlowData,
+    time_step::Int,
+)
     if !_has_control_rows(data)
         return
     end

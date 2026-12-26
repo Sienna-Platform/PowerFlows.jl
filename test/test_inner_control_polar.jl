@@ -1132,8 +1132,6 @@ end
     end
 end
 
-PF._control_step_ok(::Val{:ok}, _) = true
-
 @testset "inner control polar midpoint latches a group whose first member is held" begin
     sys = _make_ieee14_scaled_load_system(1.4)
     # Bus 3 is a PV bus, so its shunt is held. Its name makes it the first member.
@@ -1161,7 +1159,11 @@ end
     PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
     PSY.set_remote_regulated_bus!(sa, PSY.get_bus(sys, 13))
     data = PF.PowerFlowData(_engine_pf(), sys)
+    @test PF.solve_power_flow!(data)
+    c = data.polar_nr_cache[]
     set = data.inner_control
+    set.waiting .= false
+    set.hold .= set.hold_start
     lookup = PF.get_bus_lookup(data)
     data.bus_type[lookup[10], 1] = PSY.ACBusTypes.PV
     pinned = [PF._hold_device_row(data, row, 1) for row in set.rows]
@@ -1171,8 +1173,10 @@ end
     set.hold[:, 1] .= structural
     PF._hold_without_authority!(data, set, findfirst(!, pinned), 0.0, 1)
     @test all(==(PF.ROW_NO_AUTHORITY), view(set.hold, :, 1))
+    c.stateVector.last_step_ok[] = true
+    fill!(c.residual.Rv, 0.0)
     @test PF._try_refresh_kappa!(
-        data, (; Rv = zeros(1)), nothing, Val(:ok), PF.calculate_x0(data, 1), 1,
+        data, c.residual, c.linSolveCache, c.stateVector, PF.calculate_x0(data, 1), 1,
     )
     @test collect(view(set.hold, :, 1)) == structural
 end

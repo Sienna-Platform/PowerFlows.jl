@@ -32,7 +32,12 @@ function _q_row_weight(bt::PSY.ACBusTypes.Value)::Float64
 end
 
 # Add `dS` to the power rows of the bus at `off`, with the weight of its second row.
-function _accumulate_dS!(F, off::Int, bt::PSY.ACBusTypes.Value, dS::ComplexF64)
+function _accumulate_dS!(
+    F::Vector{Float64},
+    off::Int,
+    bt::PSY.ACBusTypes.Value,
+    dS::ComplexF64,
+)
     F[off] += real(dS)
     F[off + 1] += _q_row_weight(bt) * imag(dS)
     return
@@ -41,7 +46,8 @@ end
 _bus_state(R::ACRectangularCIResidual) = RectBusState(R.e_state, R.f_state)
 
 function _add_power!(
-    F, R::ACRectangularCIResidual, data, b::Int, ts::Int, dS::ComplexF64,
+    F::Vector{Float64}, R::ACRectangularCIResidual, data::ACPowerFlowData, b::Int, ts::Int,
+    dS::ComplexF64,
 )
     _accumulate_dS!(F, _state_offset(R, b), data.bus_type[b, ts], dS)
     return
@@ -49,7 +55,10 @@ end
 
 """Add the injections and the control rows to the rectangular residual. The regulated `y` of a
 device row is `|V|` at `regulated_ix`."""
-function _add_control_terms_rect!(F, R::ACRectangularCIResidual, data, x, ts::Int)
+function _add_control_terms_rect!(
+    F::Vector{Float64}, R::ACRectangularCIResidual, data::ACPowerFlowData,
+    x::Vector{Float64}, ts::Int,
+)
     _add_control_injections!(F, R, data, x, ts)
     _add_branch_control_injections!(F, R, data, x, ts)
     set = data.inner_control
@@ -62,20 +71,26 @@ end
 # first, then the voltage taps, flow taps and phase shifters. Each emits its entries in the same
 # sequence, and the setter reads `control_nz` with a cursor.
 
-function _push_control_pair!(rows, cols, r::Int, c0::Int)
+function _push_control_pair!(rows::Vector{Int}, cols::Vector{Int}, r::Int, c0::Int)
     append!(rows, (r, r))
     append!(cols, (c0, c0 + 1))
     return
 end
 
 # `(P,e) (P,f) (Q,e) (Q,f)`, the order of `_bump_block!`.
-function _push_control_block!(rows, cols, r0::Int, c0::Int)
+function _push_control_block!(rows::Vector{Int}, cols::Vector{Int}, r0::Int, c0::Int)
     _push_control_pair!(rows, cols, r0, c0)
     _push_control_pair!(rows, cols, r0 + 1, c0)
     return
 end
 
-function _structure_device_control_rect!(rows, cols, residual, set, k::Int)
+function _structure_device_control_rect!(
+    rows::Vector{Int},
+    cols::Vector{Int},
+    residual::ACRectangularCIResidual,
+    set::InnerControlSet,
+    k::Int,
+)
     row = set.rows[k]
     c = set.tail_offset + set.tail_slot[k]
     ot = _state_offset(residual, row.terminal_ix)
@@ -97,7 +112,16 @@ function _structure_device_control_rect!(rows, cols, residual, set, k::Int)
     return
 end
 
-function _structure_control_row_rect!(::BusVoltage, rows, cols, residual, c, row, of, ot)
+function _structure_control_row_rect!(
+    ::BusVoltage,
+    rows::Vector{Int},
+    cols::Vector{Int},
+    residual::Union{ACRectangularCIResidual, ACMixedCPBResidual},
+    c::Int,
+    row::ControlRow,
+    of::Int,
+    ot::Int,
+)
     push!(rows, c)
     push!(cols, c)
     _push_control_pair!(rows, cols, c, _state_offset(residual, row.regulated_ix))
@@ -105,7 +129,9 @@ function _structure_control_row_rect!(::BusVoltage, rows, cols, residual, c, row
 end
 
 function _structure_control_row_rect!(
-    ::Union{ReactivePowerFlow, ActivePowerFlow}, rows, cols, residual, c, row, of, ot,
+    ::Union{ReactivePowerFlow, ActivePowerFlow}, rows::Vector{Int}, cols::Vector{Int},
+    residual::Union{ACRectangularCIResidual, ACMixedCPBResidual}, c::Int, row::ControlRow,
+    of::Int, ot::Int,
 )
     push!(rows, c)
     push!(cols, c)
@@ -114,7 +140,14 @@ function _structure_control_row_rect!(
     return
 end
 
-function _structure_branch_control_rect!(rows, cols, residual, set, devs, off)
+function _structure_branch_control_rect!(
+    rows::Vector{Int},
+    cols::Vector{Int},
+    residual::Union{ACRectangularCIResidual, ACMixedCPBResidual},
+    set::InnerControlSet,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)
     for (i, d) in enumerate(devs)
         k = off + i
         c = set.tail_offset + set.tail_slot[k]
@@ -135,7 +168,10 @@ end
 
 """Triplets `(rows, cols)` of the control entries of the rectangular Jacobian. The `u` column of
 a row is `set.tail_offset + set.tail_slot[row]`."""
-function _create_jacobian_matrix_structure_control_rect(data, residual)
+function _create_jacobian_matrix_structure_control_rect(
+    data::ACPowerFlowData,
+    residual::ACRectangularCIResidual,
+)
     set = data.inner_control
     rows = Int[]
     cols = Int[]
@@ -238,15 +274,15 @@ end
 end
 
 function _set_device_control_rect!(
-    Jvnz,
-    nz,
+    Jvnz::Vector{Float64},
+    nz::Vector{Int},
     n::Int,
-    set,
-    bus_types,
-    e,
-    f,
-    ts,
-    d,
+    set::InnerControlSet,
+    bus_types::AbstractVector{PSY.ACBusTypes.Value},
+    e::Vector{Float64},
+    f::Vector{Float64},
+    ts::Int,
+    d::AbstractControlledDevice,
     k::Int,
 )::Int
     row = set.rows[k]
@@ -282,7 +318,18 @@ function _set_device_control_rect!(
     return n
 end
 
-function _set_device_group_rect!(Jvnz, nz, n::Int, set, bus_types, e, f, ts, devs, off)::Int
+function _set_device_group_rect!(
+    Jvnz::Vector{Float64},
+    nz::Vector{Int},
+    n::Int,
+    set::InnerControlSet,
+    bus_types::AbstractVector{PSY.ACBusTypes.Value},
+    e::Vector{Float64},
+    f::Vector{Float64},
+    ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)::Int
     for (i, d) in enumerate(devs)
         n = _set_device_control_rect!(Jvnz, nz, n, set, bus_types, e, f, ts, d, off + i)
     end
@@ -290,7 +337,9 @@ function _set_device_group_rect!(Jvnz, nz, n::Int, set, bus_types, e, f, ts, dev
 end
 
 function _set_branch_row_rect!(
-    ::BusVoltage, Jvnz, nz, n::Int, set, bus_types, k::Int, ts, d, e, f, partials,
+    ::BusVoltage, Jvnz::Vector{Float64}, nz::Vector{Int}, n::Int, set::InnerControlSet,
+    bus_types::AbstractVector{PSY.ACBusTypes.Value}, k::Int, ts::Int,
+    d::AbstractControlledDevice, e::Vector{Float64}, f::Vector{Float64}, partials::NTuple,
 )::Int
     reg = set.rows[k].regulated_ix
     n = _bump!(Jvnz, nz, n, set.dr[1, k, ts])
@@ -298,8 +347,11 @@ function _set_branch_row_rect!(
 end
 
 function _set_branch_row_rect!(
-    q::Union{ReactivePowerFlow, ActivePowerFlow}, Jvnz, nz, n::Int, set, bus_types, k::Int,
-    ts, d, e, f, partials,
+    q::Union{ReactivePowerFlow, ActivePowerFlow}, Jvnz::Vector{Float64}, nz::Vector{Int},
+    n::Int, set::InnerControlSet,
+    bus_types::AbstractVector{PSY.ACBusTypes.Value}, k::Int,
+    ts::Int, d::AbstractControlledDevice, e::Vector{Float64}, f::Vector{Float64},
+    partials::NTuple,
 )::Int
     de_f, df_f, de_t, df_t, dSf_du = partials
     dr_dy = set.dr[2, k, ts]
@@ -315,15 +367,15 @@ function _set_branch_row_rect!(
 end
 
 function _set_branch_control_rect!(
-    Jvnz,
-    nz,
+    Jvnz::Vector{Float64},
+    nz::Vector{Int},
     n::Int,
-    set,
-    bus_types,
-    e,
-    f,
-    ts,
-    d,
+    set::InnerControlSet,
+    bus_types::AbstractVector{PSY.ACBusTypes.Value},
+    e::Vector{Float64},
+    f::Vector{Float64},
+    ts::Int,
+    d::AbstractControlledDevice,
     k::Int,
 )::Int
     p = set.u_eval[k, ts]
@@ -356,7 +408,18 @@ function _set_branch_control_rect!(
     )
 end
 
-function _set_branch_group_rect!(Jvnz, nz, n::Int, set, bus_types, e, f, ts, devs, off)::Int
+function _set_branch_group_rect!(
+    Jvnz::Vector{Float64},
+    nz::Vector{Int},
+    n::Int,
+    set::InnerControlSet,
+    bus_types::AbstractVector{PSY.ACBusTypes.Value},
+    e::Vector{Float64},
+    f::Vector{Float64},
+    ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)::Int
     for (i, d) in enumerate(devs)
         n = _set_branch_control_rect!(Jvnz, nz, n, set, bus_types, e, f, ts, d, off + i)
     end
@@ -370,7 +433,7 @@ function _set_entries_for_control_rect!(
     Jvnz::Vector{Float64},
     control_nz::Vector{Int},
     control_own::Vector{Bool},
-    data,
+    data::ACPowerFlowData,
     e_state::Vector{Float64},
     f_state::Vector{Float64},
     ts::Int,
@@ -414,7 +477,7 @@ end
 # real-power row `real(V·conj(ΔI))` and nothing in its `|V|²` row.
 
 function _accumulate_dI_mixed!(
-    F, off::Int, bt::PSY.ACBusTypes.Value, V::ComplexF64, dI::ComplexF64,
+    F::Vector{Float64}, off::Int, bt::PSY.ACBusTypes.Value, V::ComplexF64, dI::ComplexF64,
 )
     if bt == PSY.ACBusTypes.PV
         F[off] += real(V * conj(dI))
@@ -429,15 +492,25 @@ function _accumulate_dI_mixed!(
 end
 
 # `w = scale/|V|²`: the current of the reactive injection `−Δu·scale` is `ΔI = j·Δu·w·V`.
-function _injection_weight(d, V::ComplexF64)::Float64
+function _injection_weight(d::AbstractControlledDevice, V::ComplexF64)::Float64
     return _injection_scale(d, abs(V)) / max(abs2(V), V_FLOOR2)
 end
 
-function _device_dI(d, V::ComplexF64, Δu::Float64)::ComplexF64
+function _device_dI(d::AbstractControlledDevice, V::ComplexF64, Δu::Float64)::ComplexF64
     return im * Δu * _injection_weight(d, V) * V
 end
 
-function _add_group_injections_mixed!(F, bs, offs, bus_types, set, x, ts, devs, off)
+function _add_group_injections_mixed!(
+    F::Vector{Float64},
+    bs::RectBusState,
+    offs::Vector{REC_INDEX_TYPE},
+    bus_types::AbstractVector{PSY.ACBusTypes.Value},
+    set::InnerControlSet,
+    x::Vector{Float64},
+    ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)
     for (i, d) in enumerate(devs)
         k = off + i
         t = set.rows[k].terminal_ix
@@ -450,7 +523,14 @@ end
 
 """Add the change `u − u0` of each shunt and FACTS actuator to the rows of its terminal bus, as
 the current `ΔI = j(u − u0)·V` (SVC, shunt) or `j(u − u0)·V/|V|` (STATCOM)."""
-function _add_control_injections_mixed!(F, bs::RectBusState, offs, data, x, ts::Int)
+function _add_control_injections_mixed!(
+    F::Vector{Float64},
+    bs::RectBusState,
+    offs::Vector{REC_INDEX_TYPE},
+    data::ACPowerFlowData,
+    x::Vector{Float64},
+    ts::Int,
+)
     set = data.inner_control
     cd = data.controlled_devices
     bus_types = view(data.bus_type, :, ts)
@@ -464,7 +544,17 @@ function _add_control_injections_mixed!(F, bs::RectBusState, offs, data, x, ts::
     return
 end
 
-function _add_branch_group_injections_mixed!(F, bs, offs, bus_types, set, x, ts, devs, off)
+function _add_branch_group_injections_mixed!(
+    F::Vector{Float64},
+    bs::RectBusState,
+    offs::Vector{REC_INDEX_TYPE},
+    bus_types::AbstractVector{PSY.ACBusTypes.Value},
+    set::InnerControlSet,
+    x::Vector{Float64},
+    ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)
     for (i, d) in enumerate(devs)
         p = x[set.tail_offset + set.tail_slot[off + i]]
         f, t = d.from_ix, d.to_ix
@@ -481,7 +571,14 @@ end
 """Add the change of each controlled branch from the base Y-bus to the rows of its from and to
 buses: `ΔI_f = ΔY_ff·V_f + ΔY_ft·V_t`, `ΔI_t = ΔY_tf·V_f`. The Y-bus is never written during a
 solve."""
-function _add_branch_control_injections_mixed!(F, bs::RectBusState, offs, data, x, ts::Int)
+function _add_branch_control_injections_mixed!(
+    F::Vector{Float64},
+    bs::RectBusState,
+    offs::Vector{REC_INDEX_TYPE},
+    data::ACPowerFlowData,
+    x::Vector{Float64},
+    ts::Int,
+)
     set = data.inner_control
     cd = data.controlled_devices
     bus_types = view(data.bus_type, :, ts)
@@ -497,7 +594,17 @@ function _add_branch_control_injections_mixed!(F, bs::RectBusState, offs, data, 
     return
 end
 
-function _accumulate_device_dI!(dIr, dIi, e, f, set, x, ts, devs, off)
+function _accumulate_device_dI!(
+    dIr::Vector{Float64},
+    dIi::Vector{Float64},
+    e::Vector{Float64},
+    f::Vector{Float64},
+    set::InnerControlSet,
+    x::Vector{Float64},
+    ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)
     for (i, d) in enumerate(devs)
         k = off + i
         t = set.rows[k].terminal_ix
@@ -509,7 +616,17 @@ function _accumulate_device_dI!(dIr, dIi, e, f, set, x, ts, devs, off)
     return
 end
 
-function _accumulate_branch_dI!(dIr, dIi, e, f, set, x, ts, devs, off)
+function _accumulate_branch_dI!(
+    dIr::Vector{Float64},
+    dIi::Vector{Float64},
+    e::Vector{Float64},
+    f::Vector{Float64},
+    set::InnerControlSet,
+    x::Vector{Float64},
+    ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)
     for (i, d) in enumerate(devs)
         p = x[set.tail_offset + set.tail_slot[off + i]]
         f_ix, t_ix = d.from_ix, d.to_ix
@@ -530,7 +647,8 @@ convention of the residual rows: `ΔI = Y_bus-delta·V` for a branch, `ΔI = j(u
 for a shunt or FACTS device. The finalizers add it to `Y·V` before they recover the bus power."""
 function _add_control_delta_currents!(
     dIr::Vector{Float64}, dIi::Vector{Float64},
-    data, e::Vector{Float64}, f::Vector{Float64}, x::Vector{Float64}, ts::Int,
+    data::ACPowerFlowData, e::Vector{Float64}, f::Vector{Float64}, x::Vector{Float64},
+    ts::Int,
 )
     set = data.inner_control
     cd = data.controlled_devices
@@ -549,8 +667,9 @@ end
 """Add the injections and the control rows to the mixed residual. The control rows are the
 rectangular ones."""
 function _add_control_terms_mixed!(
-    F, e_state::Vector{Float64}, f_state::Vector{Float64},
-    bus_state_offset::Vector{REC_INDEX_TYPE}, data, x, ts::Int,
+    F::Vector{Float64}, e_state::Vector{Float64}, f_state::Vector{Float64},
+    bus_state_offset::Vector{REC_INDEX_TYPE}, data::ACPowerFlowData, x::Vector{Float64},
+    ts::Int,
 )
     set = data.inner_control
     bs = RectBusState(e_state, f_state)
@@ -560,7 +679,13 @@ function _add_control_terms_mixed!(
     return
 end
 
-function _structure_device_control_mixed!(rows, cols, residual, set, k::Int)
+function _structure_device_control_mixed!(
+    rows::Vector{Int},
+    cols::Vector{Int},
+    residual::ACMixedCPBResidual,
+    set::InnerControlSet,
+    k::Int,
+)
     row = set.rows[k]
     c = set.tail_offset + set.tail_slot[k]
     ot = _state_offset(residual, row.terminal_ix)
@@ -584,7 +709,10 @@ end
 
 """Triplets `(rows, cols)` of the control entries of the mixed Jacobian. The `u` column of a row
 is `set.tail_offset + set.tail_slot[row]`. The branch and tail entries are the rectangular ones."""
-function _create_jacobian_matrix_structure_control_mixed(data, residual)
+function _create_jacobian_matrix_structure_control_mixed(
+    data::ACPowerFlowData,
+    residual::ACMixedCPBResidual,
+)
     set = data.inner_control
     rows = Int[]
     cols = Int[]
@@ -694,7 +822,7 @@ end
 
 # `∂(w·V)/∂e` and `∂(w·V)/∂f` at a terminal, with `w = scale/max(|V|², V_FLOOR2)`. Below the
 # floor the denominator is constant.
-function _weighted_voltage_partials(d, e::Float64, f::Float64)
+function _weighted_voltage_partials(d::AbstractControlledDevice, e::Float64, f::Float64)
     V = complex(e, f)
     Vm = hypot(e, f)
     raw = e * e + f * f
@@ -710,7 +838,9 @@ function _weighted_voltage_partials(d, e::Float64, f::Float64)
 end
 
 function _set_device_control_mixed!(
-    Jvnz, nz, n::Int, set, bus_types, e, f, ts, d, k::Int,
+    Jvnz::Vector{Float64}, nz::Vector{Int}, n::Int, set::InnerControlSet,
+    bus_types::AbstractVector{PSY.ACBusTypes.Value}, e::Vector{Float64}, f::Vector{Float64},
+    ts::Int, d::AbstractControlledDevice, k::Int,
 )::Int
     row = set.rows[k]
     t = row.terminal_ix
@@ -750,16 +880,16 @@ function _set_device_control_mixed!(
 end
 
 function _set_device_group_mixed!(
-    Jvnz,
-    nz,
+    Jvnz::Vector{Float64},
+    nz::Vector{Int},
     n::Int,
-    set,
-    bus_types,
-    e,
-    f,
-    ts,
-    devs,
-    off,
+    set::InnerControlSet,
+    bus_types::AbstractVector{PSY.ACBusTypes.Value},
+    e::Vector{Float64},
+    f::Vector{Float64},
+    ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
 )::Int
     for (i, d) in enumerate(devs)
         n = _set_device_control_mixed!(Jvnz, nz, n, set, bus_types, e, f, ts, d, off + i)
@@ -768,7 +898,9 @@ function _set_device_group_mixed!(
 end
 
 function _set_branch_control_mixed!(
-    Jvnz, nz, n::Int, set, bus_types, e, f, ts, d, k::Int,
+    Jvnz::Vector{Float64}, nz::Vector{Int}, n::Int, set::InnerControlSet,
+    bus_types::AbstractVector{PSY.ACBusTypes.Value}, e::Vector{Float64}, f::Vector{Float64},
+    ts::Int, d::AbstractControlledDevice, k::Int,
 )::Int
     p = set.u_eval[k, ts]
     fb, tb = d.from_ix, d.to_ix
@@ -805,16 +937,16 @@ function _set_branch_control_mixed!(
 end
 
 function _set_branch_group_mixed!(
-    Jvnz,
-    nz,
+    Jvnz::Vector{Float64},
+    nz::Vector{Int},
     n::Int,
-    set,
-    bus_types,
-    e,
-    f,
-    ts,
-    devs,
-    off,
+    set::InnerControlSet,
+    bus_types::AbstractVector{PSY.ACBusTypes.Value},
+    e::Vector{Float64},
+    f::Vector{Float64},
+    ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
 )::Int
     for (i, d) in enumerate(devs)
         n = _set_branch_control_mixed!(Jvnz, nz, n, set, bus_types, e, f, ts, d, off + i)
@@ -831,7 +963,7 @@ function _set_entries_for_control_mixed!(
     control_nz::Vector{Int},
     control_reset::Vector{Bool},
     control_base::Vector{Float64},
-    data,
+    data::ACPowerFlowData,
     e_state::Vector{Float64},
     f_state::Vector{Float64},
     ts::Int,
@@ -882,7 +1014,7 @@ end
 
 function _row_dydu(
     q::Union{ReactivePowerFlow, ActivePowerFlow}, d::ControlledBranch,
-    residual::_RectOrMixedResidual, data, set::InnerControlSet, row::Int,
+    residual::_RectOrMixedResidual, data::ACPowerFlowData, set::InnerControlSet, row::Int,
     z::AbstractVector{Float64}, ts::Int,
 )::Float64
     p = set.u[row, ts]

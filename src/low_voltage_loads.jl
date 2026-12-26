@@ -67,7 +67,12 @@ _load_cut_at(data::ACPowerFlowData, ix::Int, ts::Int) =
 
 # Polar: rows (ΔP, ΔQ) at every bus. At PV and REF buses the P and Q states are net of the nominal
 # load too, so the injections that the solve writes back need no correction.
-function _subtract_load_cut!(F, Vm, data::ACPowerFlowData, ts::Int)
+function _subtract_load_cut!(
+    F::AbstractVector{Float64},
+    Vm::AbstractVector{Float64},
+    data::ACPowerFlowData,
+    ts::Int,
+)
     v_max = _threshold(data.load_cut)
     iszero(v_max) && return
     @inbounds for ix in eachindex(Vm)
@@ -81,7 +86,8 @@ function _subtract_load_cut!(F, Vm, data::ACPowerFlowData, ts::Int)
 end
 
 function _subtract_load_cut_slope!(
-    Jvnz, diag_jnz, Vm, data::ACPowerFlowData, ts::Int,
+    Jvnz::AbstractVector{Float64}, diag_jnz::AbstractMatrix{<:Integer},
+    Vm::AbstractVector{Float64}, data::ACPowerFlowData, ts::Int,
 )
     v_max = _threshold(data.load_cut)
     iszero(v_max) && return
@@ -97,7 +103,8 @@ end
 
 # Rectangular: a PV bus has no ΔQ row.
 function _subtract_load_cut_rect!(
-    F, offsets, e, f, data::ACPowerFlowData, ts::Int,
+    F::AbstractVector{Float64}, offsets::AbstractVector{<:Integer},
+    e::AbstractVector{Float64}, f::AbstractVector{Float64}, data::ACPowerFlowData, ts::Int,
 )
     v_max = _threshold(data.load_cut)
     iszero(v_max) && return
@@ -115,7 +122,8 @@ function _subtract_load_cut_rect!(
 end
 
 function _subtract_load_cut_slope_rect!(
-    Jvnz, diag_nz, e, f, data::ACPowerFlowData, ts::Int,
+    Jvnz::AbstractVector{Float64}, diag_nz::AbstractMatrix{<:Integer},
+    e::AbstractVector{Float64}, f::AbstractVector{Float64}, data::ACPowerFlowData, ts::Int,
 )
     v_max = _threshold(data.load_cut)
     iszero(v_max) && return
@@ -136,7 +144,8 @@ end
 
 # Mixed: the PQ and PV rows, and their Jacobian blocks, read the net power from `P_eff`, `Q_eff`.
 function _add_load_cut_mixed!(
-    P_eff, Q_eff, e, f, data::ACPowerFlowData, ts::Int,
+    P_eff::AbstractVector{Float64}, Q_eff::AbstractVector{Float64},
+    e::AbstractVector{Float64}, f::AbstractVector{Float64}, data::ACPowerFlowData, ts::Int,
 )
     v_max = _threshold(data.load_cut)
     iszero(v_max) && return
@@ -153,7 +162,8 @@ end
 
 # Mixed: a REF bus takes its net power from the state, so its current rows get the cut directly.
 function _add_ref_load_cut_mixed!(
-    F, offsets, e, f, data::ACPowerFlowData, ts::Int,
+    F::AbstractVector{Float64}, offsets::AbstractVector{<:Integer},
+    e::AbstractVector{Float64}, f::AbstractVector{Float64}, data::ACPowerFlowData, ts::Int,
 )
     v_max = _threshold(data.load_cut)
     iszero(v_max) && return
@@ -173,7 +183,8 @@ end
 # Mixed: `∂P_eff/∂V` of the cut enters the same entries as the constant-current load. The PQ rows are
 # imaginary first.
 function _add_load_cut_slope_mixed!(
-    Jvnz, diag_nz, e, f, data::ACPowerFlowData, ts::Int,
+    Jvnz::AbstractVector{Float64}, diag_nz::AbstractMatrix{<:Integer},
+    e::AbstractVector{Float64}, f::AbstractVector{Float64}, data::ACPowerFlowData, ts::Int,
 )
     v_max = _threshold(data.load_cut)
     iszero(v_max) && return

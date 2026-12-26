@@ -470,7 +470,13 @@ end
 
 # Return the solver keywords with a corrected copy of `x0`.
 # A rectangular or mixed `x0` holds `(e, f)`, which has no sign to correct.
-_correct_negative_x0(::AbstractACPowerFlow, data, ::Int, x0, kwargs::NamedTuple) = kwargs
+_correct_negative_x0(
+    ::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ::Int,
+    x0,
+    kwargs::NamedTuple,
+) = kwargs
 
 function _correct_negative_x0(
     ::ACPolarPowerFlow, data::ACPowerFlowData, time_step::Int, x0::Vector{Float64},
@@ -518,7 +524,11 @@ end
 
 # An angle can be past ±π in a large system. Take the turn of 2π that puts each bus of `pending`
 # within π of a neighbor, so the angle difference of each arc stays right.
-function _align_angles_to_neighbors!(θ, pending::BitVector, data::ACPowerFlowData)
+function _align_angles_to_neighbors!(
+    θ::AbstractVector{Float64},
+    pending::BitVector,
+    data::ACPowerFlowData,
+)
     lookup = get_bus_lookup(data)
     ends = [(lookup[from], lookup[to]) for (from, to) in get_arc_axis(data)]
     aligned = true
@@ -1055,12 +1065,15 @@ end
 regulates its own PV bus until the generator Q of the bus is inside its limits, clamped to the row
 rails. The bus holds `|V|`, so the generator Q changes by `Δu·|V|²` and no other bus changes. The
 next Q-limit round carries the moved value as the held value of the row. Returns whether a row moved."""
-_backoff_level(::ContinuousControl, d, data, ts::Int, u_old::Float64, u_new::Float64) =
+_backoff_level(
+    ::ContinuousControl, d::AbstractControlledDevice, data::ACPowerFlowData, ts::Int,
+    u_old::Float64, u_new::Float64,
+) =
     u_new
 function _backoff_level(
     ::DiscreteControl,
     d::ControlledSwitchedShunt,
-    data,
+    data::ACPowerFlowData,
     ts::Int,
     u_old::Float64,
     u_new::Float64,
@@ -1070,7 +1083,11 @@ function _backoff_level(
     return _pick_level_in_q_limits(d, data, ts, u_new)
 end
 
-function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
+function _back_off_engine_shunts!(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int,
+)::Bool
     (_engine_active(pf) && control_tail_length(data) > 0) || return false
     set = data.inner_control
     cd = data.controlled_devices
@@ -1135,7 +1152,7 @@ function _q_limit_violations(data::ACPowerFlowData, ts::Int)
     return violations
 end
 
-function _format_q_limit_violations(violations)
+function _format_q_limit_violations(violations::Vector{QLimitViolation})
     shown = join(
         (
             "bus $(v[1]): $(v[5]), Q = $(v[2]), limits [$(v[3]), $(v[4])]" for
@@ -1148,16 +1165,18 @@ function _format_q_limit_violations(violations)
     return shown
 end
 
-_on_limit_violation(::IgnoreViolation, violations, ::Int) = QLimitViolation[]
+_on_limit_violation(::IgnoreViolation, violations::Vector{QLimitViolation}, ::Int) =
+    QLimitViolation[]
 
-function _on_limit_violation(::WarnViolation, violations, ts::Int)
+function _on_limit_violation(::WarnViolation, violations::Vector{QLimitViolation}, ts::Int)
     isempty(violations) && return QLimitViolation[]
     @warn "Generator Q limit violation after the final solve of time step $ts: " *
           _format_q_limit_violations(violations)
     return QLimitViolation[]
 end
 
-_on_limit_violation(::StrictViolation, violations, ::Int) = violations
+_on_limit_violation(::StrictViolation, violations::Vector{QLimitViolation}, ::Int) =
+    violations
 
 # Runs after the solve and the merge, so a strict violation marks its steps not converged
 # and leaves the saved state of every column intact.

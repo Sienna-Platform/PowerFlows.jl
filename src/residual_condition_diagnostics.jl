@@ -404,7 +404,7 @@ function setup_solver_diagnostics(
 end
 
 # `true` when a factor of `A` with a new pivot order exists. KLU throws for a singular `A`.
-function _factors_with_new_pivots!(cache::PNM.LinearSolverCache, A)::Bool
+function _factors_with_new_pivots!(cache::PNM.LinearSolverCache, A::SparseMatrixCSC)::Bool
     try
         _repivot!(cache, A)
     catch e

@@ -241,7 +241,8 @@ end
 # tap gives way: it is held when any other row conflicts with it, and among taps only the tap
 # with the first name stays free.
 function _resolve_conflict!(
-    groups, conflict_held, offs::GroupOffsets, cd, cluster::Vector{Int},
+    groups::Vector{ControlGroup}, conflict_held::Vector{Bool}, offs::GroupOffsets,
+    cd::ControlledDeviceSet, cluster::Vector{Int},
 )
     taps = Int[k for k in cluster if k <= offs.flow_taps]
     devs = Int[k for k in cluster if k > offs.shunts]
@@ -261,7 +262,8 @@ end
 # One discrete shunt per regulated bus. The shunt with the largest range regulates, then the first
 # name. The others keep their data setting. Return the rows of `ks` that stay.
 function _hold_extra_discrete_shunts!(
-    conflict_held::Vector{Bool}, offs::GroupOffsets, cd, ks::Vector{Int}, bus_number::Int,
+    conflict_held::Vector{Bool}, offs::GroupOffsets, cd::ControlledDeviceSet,
+    ks::Vector{Int}, bus_number::Int,
 )
     shunts = Int[
         k for k in ks if
@@ -285,7 +287,8 @@ end
 the same band. Two discrete shunts at one regulated bus always conflict, and only one regulates.
 Flow rows never conflict. Return the groups and `conflict_held`."""
 function _find_control_groups(
-    rows::Vector{ControlRow}, offsets::GroupOffsets, cd, bus_axis,
+    rows::Vector{ControlRow}, offsets::GroupOffsets, cd::ControlledDeviceSet,
+    bus_axis::Vector{Int},
 )::Tuple{Vector{ControlGroup}, Vector{Bool}}
     conflict_held = zeros(Bool, length(rows))
     by_bus = Dict{Int, Vector{Int}}()
@@ -445,7 +448,7 @@ _fill_inner_control_set!(::InnerControlSet, data, ::Nothing, ::Bool) = nothing
 
 """Fill `data.inner_control` from the controlled devices when the engine is active for `pf`. Call it after the DC network is built, because the tail offset
 depends on it."""
-function build_inner_control_set!(data, pf)
+function build_inner_control_set!(data, pf::PowerFlowEvaluationModel)
     if _engine_active(pf)
         _fill_inner_control_set!(
             data.inner_control,
@@ -492,6 +495,6 @@ end
 control_tail_length(data) = maximum(data.inner_control.tail_slot; init = 0)
 
 """`x`-index offset of the control band: `[bus block][LCC][VSC]` come first."""
-function control_tail_offset(data, dcn)
+function control_tail_offset(data, dcn::DCNetwork)
     return 2 * size(data.bus_type, 1) + 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn)
 end

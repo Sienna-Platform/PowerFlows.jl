@@ -59,7 +59,7 @@ _is_waiting(set::InnerControlSet, unit::Vector{Int}, ts::Int) = set.waiting[firs
 # `true` when no row of the unit can move further: up for `dir > 0`, down for `dir < 0`. A row that
 # another rule holds cannot move.
 function _unit_at_rail(
-    set::InnerControlSet, data, unit::Vector{Int}, dir::Float64, ts::Int,
+    set::InnerControlSet, data::ACPowerFlowData, unit::Vector{Int}, dir::Float64, ts::Int,
 )::Bool
     Vm = view(data.bus_magnitude, :, ts)
     for k in unit
@@ -91,7 +91,8 @@ _has_fixed_rails(set::InnerControlSet, cd::ControlledDeviceSet, unit::Vector{Int
 # band, or the rail that the unit moves to for this `y`. The direction needs the gain `κ`, so a
 # unit that was never free in this solve must act when `y` is outside its band.
 function _unit_must_act(
-    set::InnerControlSet, data, unit::Vector{Int}, freed::Vector{Bool}, y::Float64, ts::Int,
+    set::InnerControlSet, data::ACPowerFlowData, unit::Vector{Int}, freed::Vector{Bool},
+    y::Float64, ts::Int,
 )::Bool
     y_lo, y_hi = _row_band(set, first(unit), ts)
     κ = set.κ[first(unit), ts]
@@ -112,7 +113,8 @@ without a common value can repeat the changes, so after `2n` changes for `n` uni
 free and the kernel selects the solution. `moves[i]` counts the changes at bus `i`. `freed` marks the
 rows that were free. Return `true` when a row changed."""
 function _update_waiting!(
-    set::InnerControlSet, data, moves::Vector{Int}, freed::Vector{Bool}, ts::Int,
+    set::InnerControlSet, data::ACPowerFlowData, moves::Vector{Int}, freed::Vector{Bool},
+    ts::Int,
 )::Bool
     changed = false
     for (i, units) in enumerate(set.shared_buses)
@@ -156,7 +158,7 @@ function _update_waiting!(
 end
 
 # Fix every row at its solved value and wait for the next release, which computes `κ` again.
-function _hold_at_solution!(set::InnerControlSet, data, ts::Int)
+function _hold_at_solution!(set::InnerControlSet, data::ACPowerFlowData, ts::Int)
     for k in eachindex(set.rows)
         set.hold[k, ts] = _structural_hold(data, set, k, ts)
         if !set.pinned[k, ts]
@@ -186,10 +188,20 @@ function _needs_gain_sign(set::InnerControlSet, k::Int, ts::Int)::Bool
 end
 
 # Residual and Jacobian at the solved state. A polar solve lends those of its Newton cache.
-_state_residual_jacobian(pf, data, ts::Int, ::Nothing) =
+_state_residual_jacobian(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int,
+    ::Nothing,
+) =
     _sensitivity_residual_jacobian(pf, data, ts)
 
-function _state_residual_jacobian(pf, data, ts::Int, entry::PolarNRCache)
+function _state_residual_jacobian(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int,
+    entry::PolarNRCache,
+)
     entry.residual(data, _sensitivity_x0(entry.residual, data, ts), ts)
     entry.J(data, ts)
     return entry.residual, entry.J
@@ -198,12 +210,23 @@ end
 """Factor of `Jv`, the Jacobian at the solved state with other control rows than the last Newton
 factor. The Newton cache of a polar KLU solve refactors in place. Throw `SingularException` when
 the factor is singular."""
-_state_factor!(Jv, data, ts::Int) = _state_factor!(data.polar_nr_cache[], Jv, data, ts)
+_state_factor!(Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE}, data::ACPowerFlowData, ts::Int) =
+    _state_factor!(data.polar_nr_cache[], Jv, data, ts)
 
-_state_factor!(::Union{Nothing, PolarNRCache}, Jv, data, ts::Int) =
+_state_factor!(
+    ::Union{Nothing, PolarNRCache},
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    data::ACPowerFlowData,
+    ts::Int,
+) =
     _local_state_factor!(Jv, data, ts)
 
-function _state_factor!(entry::PolarNRCache{<:PNM.KLULinSolveCache}, Jv, data, ts::Int)
+function _state_factor!(
+    entry::PolarNRCache{<:PNM.KLULinSolveCache},
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    data::ACPowerFlowData,
+    ts::Int,
+)
     c = entry.linSolveCache
     _resume_lean!(c)
     _align_lean_plan!(c, entry.lean, view(data.bus_type, :, ts))
@@ -222,7 +245,11 @@ function _state_factor!(entry::PolarNRCache{<:PNM.KLULinSolveCache}, Jv, data, t
     return c
 end
 
-function _local_state_factor!(Jv, data, ts::Int)
+function _local_state_factor!(
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    data::ACPowerFlowData,
+    ts::Int,
+)
     c = make_linear_solver_cache(PNM.KLUSolver(), Jv)
     symbolic_factor!(c, Jv)
     _count!(data, SENSITIVITY_REFACTORS, ts)
@@ -235,7 +262,11 @@ end
 `_compute_control_kappa!`: every row held. A gain below
 `CONTROL_KAPPA_FLOOR` has no usable sign. All rows
 that need a sign are returned when the Jacobian is singular."""
-function _rows_with_wrong_gain_sign(pf, data, ts::Int)::Vector{Int}
+function _rows_with_wrong_gain_sign(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int,
+)::Vector{Int}
     set = data.inner_control
     rows = Int[k for k in _kappa_rows(set, ts) if _needs_gain_sign(set, k, ts)]
     append!(
@@ -275,7 +306,8 @@ end
 
 # `stop_at_fold` selects an early failure, so a failed Newton solve does not start the continuation.
 function _newton_or_continuation!(
-    pf, data, ts::Int, pre::ControlStateSnapshot; stop_at_fold::Bool = false, kwargs...,
+    pf::AbstractACPowerFlow, data::ACPowerFlowData, ts::Int, pre::ControlStateSnapshot;
+    stop_at_fold::Bool = false, kwargs...,
 )::Bool
     if _newton_with_release!(pf, data, ts; stop_at_fold = stop_at_fold, kwargs...)
         return true
@@ -292,7 +324,8 @@ _without_x0(kwargs) = Base.structdiff(NamedTuple(kwargs), NamedTuple{(:x0,)})
 """Solve, and solve again while a waiting unit of a shared bus must act. Return `false` when a
 solve fails."""
 function _solve_shared_buses!(
-    pf, data, ts::Int, pre::ControlStateSnapshot; kwargs...,
+    pf::AbstractACPowerFlow, data::ACPowerFlowData, ts::Int, pre::ControlStateSnapshot;
+    kwargs...,
 )::Bool
     set = data.inner_control
     # A row that an earlier Q-limit round clamped has its gain already.
@@ -315,7 +348,12 @@ end
 again from the solved settings, which computes `κ` there. A device whose sign is still wrong after
 `CONTROL_GAIN_SIGN_RETRIES` loops has no consistent effect on its regulated value: it goes back to
 its data setting and the loop runs again. Return `false` when a loop fails."""
-function _settle_gain_signs!(pf, data, ts::Int; kwargs...)::Bool
+function _settle_gain_signs!(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int;
+    kwargs...,
+)::Bool
     if !_engine_active(pf) || !_has_control_rows(data)
         return true
     end
