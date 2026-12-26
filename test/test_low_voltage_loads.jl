@@ -189,6 +189,28 @@ end
     end
 end
 
+# Solve `time_steps` from `x0` without the correction of the start, so that the solve itself ends at
+# the negative root. Return whether each step converged.
+function _solve_uncorrected!(data, x0; time_steps = [1])
+    pf = PF.get_pf(data)
+    kwargs = merge(PF.get_solver_kwargs(pf), (; x0))
+    flows = Base.RefValue{PF.ArcFlowScratch}()
+    logs, ok = Test.collect_test_logs(; min_level = Logging.Debug) do
+        all(time_steps) do t
+            PF._reset_q_limit_state!(data, t)
+            result = PF._solve_column!(
+                data, pf, t, flows, PF.get_controlled_devices(data), kwargs)
+            data.exit_status[t] = result.status
+            return PF._is_converged(result.status)
+        end
+    end
+    # Each step must end negative before the last solve.
+    @test all(time_steps) do t
+        any(l -> l.message == "Time step $t ended with a negative voltage magnitude", logs)
+    end
+    return ok
+end
+
 @testset "a root with a negative voltage magnitude is written as its mirror" begin
     sys = _low_voltage_system(; scale = 0.2)
     for m in (PF.StrictConstantPower(), LOW_VOLTAGE_MODELS...)
@@ -203,7 +225,7 @@ end
         x0 = PF.calculate_x0(data, 1)
         x0[2 * ix - 1] *= -1
         x0[2 * ix] += pi
-        @test solve_power_flow!(data; x0 = x0)
+        @test _solve_uncorrected!(data, x0)
         @test data.bus_magnitude[ix, 1] ≈ V
         @test data.bus_angles[ix, 1] ≈ θ
     end
@@ -218,7 +240,7 @@ end
         x0 = PF.calculate_x0(data, 1)
         x0[2 * ix - 1] = -0.95
         x0[2 * ix] = pi
-        @test solve_power_flow!(data; x0 = x0)
+        @test _solve_uncorrected!(data, x0)
         @test data.bus_magnitude[ix, 1] ≈ V
         @test data.bus_angles[ix, 1] ≈ θ
     end
@@ -353,8 +375,9 @@ function _check_same_state(data, expected)
     return
 end
 
-# Solve the data of `make`, then solve `time_steps` again from a start with `buses` at (−V, θ + π).
-# The start is that of the first of the `time_steps`, and each of them must end negative.
+# Solve the data of `make`, then solve `time_steps` again from a start with `buses` at (−V, θ + π):
+# once with the correction of the start, and once without it. The start is that of the first of the
+# `time_steps`.
 function _check_mirrored_solve(make, buses; time_steps = [1])
     data = make()
     @test solve_power_flow!(data)
@@ -365,15 +388,12 @@ function _check_mirrored_solve(make, buses; time_steps = [1])
         x0[2 * ix - 1] *= -1
         x0[2 * ix] += pi
     end
-    logs, ok = Test.collect_test_logs(; min_level = Logging.Debug) do
-        solve_power_flow!(data; x0, time_steps)
-    end
-    @test ok
-    # Each step must end negative before the last solve.
-    @test all(time_steps) do t
-        any(l -> startswith(l.message, "Time step $t ended with $(length(ixs)) negative"),
-            filter(l -> l.message isa AbstractString, logs))
-    end
+    given = copy(x0)
+    @test_logs (:warn, r"start in x0 .* negative voltage magnitude") match_mode = :any @test solve_power_flow!(
+        data; x0, time_steps)
+    @test x0 == given
+    _check_same_state(data, expected)
+    @test _solve_uncorrected!(data, x0; time_steps)
     _check_same_state(data, expected)
     return
 end
@@ -449,7 +469,7 @@ end
         ix = PF.get_bus_lookup(data)[4]
         x0[2 * ix - 1] *= -1
         x0[2 * ix] += pi
-        @test solve_power_flow!(data; x0)
+        @test _solve_uncorrected!(data, x0)
         @test data.inner_control.epsilon_continuations[1] > 0
     end
 
@@ -514,7 +534,7 @@ end
             x0[2 * ix - 1] *= -1
             x0[2 * ix] += pi
         end
-        @test solve_power_flow!(data; x0 = x0)
+        @test _solve_uncorrected!(data, x0)
         @test data.bus_magnitude[ixs, 1] ≈ V
     end
 
@@ -534,7 +554,7 @@ end
                 x0[2 * ix - 1] *= -1
                 x0[2 * ix] += pi
             end
-            @test solve_power_flow!(data; x0 = x0)
+            @test _solve_uncorrected!(data, x0)
             @test data.bus_magnitude ≈ V
             @test data.bus_angles ≈ θ
             @test data.loss_factors ≈ loss
@@ -574,10 +594,79 @@ end
             x0[2 * ix - 1] *= -1
             x0[2 * ix] += pi
         end
-        @test solve_power_flow!(data; x0 = x0)
+        @test _solve_uncorrected!(data, x0)
         @test data.bus_magnitude ≈ V
         @test data.bus_angles ≈ θ
         @test data.arc_angle_differences ≈ differences
+    end
+
+    @testset "a start with a negative voltage in the data, $F" for F in (
+        ACPolarPowerFlow, ACRectangularPowerFlow{NewtonRaphsonACPowerFlow})
+        sys = PSB.build_system(PSB.MatpowerTestSystems, "matpower_case14_sys")
+        data = PowerFlowData(F(), sys)
+        @test solve_power_flow!(data)
+        V, θ = copy(data.bus_magnitude), copy(data.bus_angles)
+        ixs = [PF.get_bus_lookup(data)[b] for b in (2, 4, 5)]
+        data.bus_magnitude[ixs, 1] .*= -1
+        data.bus_angles[ixs, 1] .+= pi
+        @test_logs (:warn, r"start in PowerFlowData .*negative voltage magnitude at 3 bus") match_mode =
+            :any @test solve_power_flow!(
+            data)
+        @test data.bus_magnitude ≈ V
+        @test data.bus_angles ≈ θ
+        # The corrected start is the solution.
+        @test data.iterations[1] <= 1
+    end
+
+    # A solve returns a bus that a Q limit switched to PV first. Its slot of `x0` then holds Q.
+    @testset "a negative Q in x0 is not a negative voltage, n_threads = $n_threads" for n_threads in
+                                                                                        (
+        1,
+        2,
+    )
+        sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+        for g in PSY.get_components(PSY.ThermalStandard, sys)
+            PSY.set_reactive_power_limits!(g, (min = -0.01u"SU", max = 0.05u"SU"))
+        end
+        pf = ACPolarPowerFlow(;
+            time_steps = 3, check_reactive_power_limits = true, correct_bustypes = true,
+            solution_parameters = SolutionParameters(; n_threads))
+        make = () -> begin
+            data = PowerFlowData(pf, sys)
+            prepare_ts_data!(data, 3)
+            return data
+        end
+        data = make()
+        solve_power_flow!(data)
+        ix = findfirst(view(data.q_limit_flipped, :, 3))
+        @test !isnothing(ix)
+        x0 = PF.calculate_x0(make(), 1)
+        x0[2 * ix - 1] = -0.1
+        logs, _ = Test.collect_test_logs(; min_level = Logging.Warn) do
+            solve_power_flow!(data; x0)
+        end
+        @test !any(l -> occursin("negative voltage", string(l.message)), logs)
+
+        # The correction reads the bus types: after the reset the slot holds Q and stays.
+        data = make()
+        solve_power_flow!(data)
+        correct(d) = PF._correct_negative_x0(pf, d, 3, x0, (; x0)).x0[2 * ix - 1]
+        @test correct(data) == 0.1
+        PF._reset_q_limit_state!(data, 3)
+        @test correct(data) == -0.1
+
+        # The reset writes the setpoint over a negative magnitude and keeps the flipped angle, so
+        # the correction of the data comes first.
+        data = make()
+        @test solve_power_flow!(data)
+        V, θ = copy(data.bus_magnitude), copy(data.bus_angles)
+        data.bus_magnitude[ix, 3] *= -1
+        data.bus_angles[ix, 3] += pi
+        @test_logs (:warn, r"start in PowerFlowData for time step 3 has a negative") match_mode =
+            :any @test solve_power_flow!(
+            data)
+        @test data.bus_magnitude ≈ V
+        @test data.bus_angles ≈ θ
     end
 
     @testset "an output rejects a negative voltage magnitude" begin

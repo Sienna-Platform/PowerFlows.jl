@@ -1397,6 +1397,7 @@ once more from that form. The Q-limit checks, the factors and the outputs read `
 function _inner_solve!(pf, data, ts::Int; kwargs...)::Bool
     ok = _solve_engine_or_plain!(pf, data, ts; kwargs...)
     if ok && _mirror_negative_voltages!(data, ts)
+        @debug "Time step $ts ended with a negative voltage magnitude"
         # A second negative root fails here. The next Q-limit round cannot start from it.
         return _solve_engine_or_plain!(pf, data, ts; _without_x0(kwargs)...) &&
                _voltages_above_floor(data, ts)
