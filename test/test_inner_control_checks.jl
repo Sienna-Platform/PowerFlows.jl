@@ -508,3 +508,22 @@ end
     @test any(l -> occursin("against the tap direction", string(l.message)), logs) ==
           !regulates
 end
+
+@testset "a later Q-limit round keeps the gains, $(nameof(typeof(mode)))" for mode in (
+    PF.ContinuousControl(), PF.DiscreteControl())
+    sensitivity_solves = map(((0.1, 2), (0.3, 3))) do (q_max, rounds)
+        data = PowerFlowData(
+            ACPolarPowerFlow(;
+                device_control = mode, check_reactive_power_limits = true,
+                correct_bustypes = true),
+            _engine_fixture())
+        pv = findall(==(ACBusTypes.PV), data.bus_type[:, 1])
+        data.bus_reactive_power_bounds[pv, 1] .= Ref((-0.1, q_max))
+        @test solve_power_flow!(data)
+        @test data.q_limit_rounds[1] == rounds
+        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+        return data.solve_counters.counts[PF.SENSITIVITY_SOLVES, 1]
+    end
+    # Only the first round and the final sign check calculate gains.
+    @test sensitivity_solves[1] == sensitivity_solves[2] == 6
+end

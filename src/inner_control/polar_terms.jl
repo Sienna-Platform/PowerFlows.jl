@@ -1369,6 +1369,8 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     cd = data.controlled_devices
     _refresh_u0!(set, cd, ts)
     carry = !iszero(data.q_limit_rounds[ts]) || set.resume[ts]
+    keep_gains = carry && !set.resume[ts] && !set.release_pending[ts]
+    last_hold = set.hold[:, ts]
     set.resume[ts] = false
     if !carry
         _start_waiting!(set, ts)
@@ -1384,7 +1386,14 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
         set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
     set.latched[:, ts] .= false
-    set.release_pending[ts] = true
+    # A row that was free in the last round has its gain. `_settle_gain_signs!` checks the sign of
+    # each gain at the solution.
+    if keep_gains
+        keep_gains = all(eachindex(set.rows)) do k
+            set.hold[k, ts] != ROW_FREE || last_hold[k] == ROW_FREE
+        end
+    end
+    set.release_pending[ts] = !keep_gains
     set.kappa_refresh[ts] = false
     set.f_prev[ts] = Inf
     set.ε[ts] = 0.0
