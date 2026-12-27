@@ -1269,7 +1269,8 @@ and re-solve, warm-started with surviving areas' `ΔP_a` re-seeded from the `del
 mirror; repeat until convergence or exhaustion. Exhaustion while still failing is genuine
 network non-convergence plus a terminal diagnostic (`_report_area_interchange_failure`).
 Relaxation is never silent: an `@error` at each de-enrollment and a solve-end summary;
-converging after a relax still returns `true`.
+converging after a relax still returns `true`. The solved state then starts one more solve with all
+areas: when it converges, no area is relaxed. Otherwise the relaxed solve is repeated.
 
 Resets to the full pristine enrollment at the end of the time step
 (`_restore_pristine_area_set!`), and puts back the Jacobian-structure memo saved before the
@@ -1312,6 +1313,22 @@ function _ac_power_flow_with_area_relax!(
             data.q_limit_rounds[time_step] = 0
             # A failed solve leaves its last iterate, which is no start for the next one.
             _restore_solve_start!(data, start, time_step)
+        end
+        if converged && !isempty(relaxed_this_step)
+            _restore_pristine_area_set!(data, full_memo)
+            # The solved voltages can start a solve that failed from the first start.
+            map(copyto!, _start_columns(data, time_step)[3:4], start[3:4])
+            data.q_limit_rounds[time_step] = 0
+            if _ac_power_flow(data, pf, time_step; kwargs...)
+                empty!(relaxed_this_step)
+            else
+                for record in relaxed_this_step
+                    _deenroll_area!(data, findfirst(a -> a.name == record.name, aid.areas))
+                end
+                data.q_limit_rounds[time_step] = 0
+                _restore_solve_start!(data, start, time_step)
+                converged = _ac_power_flow(data, pf, time_step; kwargs...)
+            end
         end
         if !converged
             _report_area_interchange_failure(data, time_step)

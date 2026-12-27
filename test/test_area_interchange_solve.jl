@@ -917,6 +917,25 @@ end
     @test PF.get_q_limit_round_count(data, 1) == 1
 end
 
+# Three iterations are too few from a flat start and enough from the relaxed solution.
+@testset "area interchange enforces a feasible schedule again after a relax" begin
+    sys = _weak_tie_three_area_fixture(; x_weak = 0.02, pdes2 = 0.05, pdes3 = 0.2)
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
+        solution_parameters = PF.SolutionParameters(;
+            net_interchange_control = true, maxIterations = 3, tol = 1e-8),
+    )
+    data = PowerFlowData(pf, sys)
+    @test_logs(
+        (:error, r"Area interchange:.*de-enrolling"),
+        match_mode = :any,
+        min_level = Logging.Warn,
+        solve_power_flow!(data)
+    )
+    @test only(data.converged)
+    @test isempty(data.area_interchange.relaxed)
+    @test maximum(abs, PF._area_residual_gaps(data, 1)) < 1e-8
+end
+
 # SAME strong-tie topology as `_weak_tie_three_area_fixture` -- the schedule is achievable,
 # `maxIterations = 1` from a flat start is what fails.
 function _normal_two_area_fixture(; pdes2::Float64 = 0.05, pdes3::Float64 = 0.02)
