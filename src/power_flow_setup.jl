@@ -24,9 +24,6 @@ function improve_x0!(x0::Vector{Float64},
         newx0 = _previous_solution_start(x0, data, prev)
         _pick_better_x0(x0, newx0, time_step, residual, data, "previous converged solution")
     end
-    if _ga_restarts_after_limits(pf, data, time_step)
-        _ga_step!(x0, pf, data, residual, time_step)
-    end
     # Warn on the given start: the start stage may replace it.
     _large_residual(residual) && _warn_large_initial_residual(residual, data, time_step)
     _dc_warm_start!(x0, pf, data, residual, time_step, prev)
@@ -129,14 +126,6 @@ function _ga_start!(
     return
 end
 
-# After a change of bus types at the reactive limits, GA absorbs the step before Newton starts.
-_ga_restarts_after_limits(
-    pf::AbstractACPowerFlow,
-    data::ACPowerFlowData,
-    time_step::Int64,
-) =
-    get_ga_flat_start(pf) && data.q_limit_rounds[time_step] > 0
-
 # One GA stage from `x0`. `x0` takes the result if it lowers the residual.
 function _ga_step!(
     x0::Vector{Float64},
@@ -174,14 +163,6 @@ function _start_lcc_state!(
     return
 end
 
-function _find_root!(parent::Vector{Int}, i::Int)
-    while parent[i] != i
-        parent[i] = parent[parent[i]]
-        i = parent[i]
-    end
-    return i
-end
-
 # Buses belong to one block when the drift of their angle from `θ_dc` differs by at most 90° across
 # a branch. Turn each block to the drift of its larger neighbor, the strongest branch first, then
 # shift each island so that its REF bus keeps its angle. Return the number of blocks.
@@ -203,20 +184,23 @@ function _turn_flipped_blocks!(
         i = rows[k]
         (i < j && !iszero(values_y[k])) || continue
         if cos(drift[i] - drift[j]) >= 0.0
-            parent[_find_root!(parent, i)] = _find_root!(parent, j)
+            PNM.union_sets!(parent, j, i)
         else
             push!(cuts, (Float64(abs(values_y[k])), i, j))
         end
     end
-    filter!(c -> _find_root!(parent, c[2]) != _find_root!(parent, c[3]), cuts)
+    filter!(
+        c -> PNM.get_representative(parent, c[2]) != PNM.get_representative(parent, c[3]),
+        cuts,
+    )
     isempty(cuts) && return 0
     members = [Int[] for _ in 1:n]
     for i in 1:n
-        push!(members[_find_root!(parent, i)], i)
+        push!(members[PNM.get_representative(parent, i)], i)
     end
     n_blocks = 0
     for (_, i, j) in sort!(cuts; by = first, rev = true)
-        a, b = _find_root!(parent, i), _find_root!(parent, j)
+        a, b = PNM.get_representative(parent, i), PNM.get_representative(parent, j)
         a == b && continue
         turn = rem2pi(drift[i] - drift[j], RoundNearest)
         if length(members[a]) < length(members[b])
@@ -609,10 +593,7 @@ function _add_converter_power!(
 )
     lcc = data.lcc
     for (i, (from_ix, to_ix)) in enumerate(lcc.bus_indices)
-        p_from, p_to = _ga_lcc_powers(
-            lcc.setpoint_at_rectifier[i], lcc.p_set[i, time_step],
-            lcc.dc_line_resistance[i], lcc.i_dc[i, time_step],
-        )
+        p_from, p_to = _ga_lcc_powers(lcc, i, time_step)
         p_bus[from_ix] -= p_from
         p_bus[to_ix] -= p_to
     end

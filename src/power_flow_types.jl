@@ -496,9 +496,8 @@ with the specified solver type.
     mean setpoint of the island) and the DC angles, and a warm start with a large residual tries
     both. Without the stored factor, the stage factors the ABA for that solve. Default is `true`.
 - `ga_flat_start::Bool`: Whether to run a [`GeneralizedAdmittanceACPowerFlow`](@ref) stage
-    to `handoff_tol` after the DC angles of a flat start, and after each change of bus types at
-    the reactive power limits, when the mismatch exceeds it. It helps large systems whose flat
-    start fails. Implies `dc_warm_start`. Default is `false`.
+    to `handoff_tol` after the DC angles of a flat start, when the mismatch exceeds it. It helps
+    large systems whose flat start fails. Implies `dc_warm_start`. Default is `false`.
 - `network_reductions::Vector{PNM.NetworkReduction}`: Network reductions to apply.
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge

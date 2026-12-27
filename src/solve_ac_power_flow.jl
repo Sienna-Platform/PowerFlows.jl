@@ -1269,8 +1269,7 @@ and re-solve, warm-started with surviving areas' `ΔP_a` re-seeded from the `del
 mirror; repeat until convergence or exhaustion. Exhaustion while still failing is genuine
 network non-convergence plus a terminal diagnostic (`_report_area_interchange_failure`).
 Relaxation is never silent: an `@error` at each de-enrollment and a solve-end summary;
-converging after a relax still returns `true`. The solved state then starts one more solve with all
-areas: when it converges, no area is relaxed. Otherwise the relaxed solve is repeated.
+converging after a relax still returns `true`.
 
 Resets to the full pristine enrollment at the end of the time step
 (`_restore_pristine_area_set!`), and puts back the Jacobian-structure memo saved before the
@@ -1313,22 +1312,6 @@ function _ac_power_flow_with_area_relax!(
             data.q_limit_rounds[time_step] = 0
             # A failed solve leaves its last iterate, which is no start for the next one.
             _restore_solve_start!(data, start, time_step)
-        end
-        if converged && !isempty(relaxed_this_step)
-            _restore_pristine_area_set!(data, full_memo)
-            # The solved voltages can start a solve that failed from the first start.
-            map(copyto!, _start_columns(data, time_step)[3:4], start[3:4])
-            data.q_limit_rounds[time_step] = 0
-            if _ac_power_flow(data, pf, time_step; kwargs...)
-                empty!(relaxed_this_step)
-            else
-                for record in relaxed_this_step
-                    _deenroll_area!(data, findfirst(a -> a.name == record.name, aid.areas))
-                end
-                data.q_limit_rounds[time_step] = 0
-                _restore_solve_start!(data, start, time_step)
-                converged = _ac_power_flow(data, pf, time_step; kwargs...)
-            end
         end
         if !converged
             _report_area_interchange_failure(data, time_step)
@@ -1451,6 +1434,17 @@ function _sync_fixed_magnitudes!(
     return
 end
 
+function _any_pv_below_q_min(data::ACPowerFlowData, time_step::Int)::Bool
+    for ix in axes(data.bus_type, 1)
+        if data.bus_type[ix, time_step] == PSY.ACBusTypes.PV &&
+           data.bus_reactive_power_injections[ix, time_step] <
+           first(data.bus_reactive_power_bounds[ix, time_step]) - BOUNDS_TOLERANCE
+            return true
+        end
+    end
+    return false
+end
+
 """Two-sided Q-limit check. A PV bus outside its Q range flips to PQ with Q clamped, and the flip is
 recorded in `q_limit_flipped`. A flipped PQ bus returns to PV when its voltage moved past the
 setpoint in the direction that its binding limit cannot hold, unless `allow_return` is false or
@@ -1465,6 +1459,10 @@ function _check_q_limit_bounds!(
     returns::Vector{Int} = zeros(Int, size(data.bus_type, 1)),
 )
     within_limits = true
+    # Two generators close to each other with different setpoints exchange a large reactive power in
+    # a solve without limits. When both take their limits, the voltage can collapse. So the first
+    # round changes only the buses below Q_min, and the exchange stops.
+    only_low = data.q_limit_rounds[time_step] == 1 && _any_pv_below_q_min(data, time_step)
     for ix in axes(data.bus_type, 1)
         bt = data.bus_type[ix, time_step]
         Q_gen = data.bus_reactive_power_injections[ix, time_step]
@@ -1472,6 +1470,9 @@ function _check_q_limit_bounds!(
         if bt == PSY.ACBusTypes.PV
             if !(Q_min - BOUNDS_TOLERANCE <= Q_gen <= Q_max + BOUNDS_TOLERANCE)
                 within_limits = false
+                if only_low && Q_gen > Q_max
+                    continue
+                end
                 data.bus_type[ix, time_step] = PSY.ACBusTypes.PQ
                 data.q_limit_flipped[ix, time_step] = true
                 data.bus_reactive_power_injections[ix, time_step] =

@@ -287,6 +287,60 @@ end
     end
 end
 
+# Each DC line carries 0.5 pu from bus 2 to bus 3. The LCC line has no DC resistance.
+_add_dc_line!(sys, b2, b3, ::Type{TwoTerminalLCCLine}) =
+    _add_simple_lcc!(sys, b2, b3, 0.0, 0.05, 0.08)
+
+function _add_dc_line!(sys, b2, b3, ::Type{TwoTerminalVSCLine})
+    vsc = TwoTerminalVSCLine(;
+        name = "vsc",
+        available = true,
+        arc = Arc(b2, b3),
+        rating = 1.0,
+        g = 1 / 32, # 50 pu on 400 kV and 100 MVA
+        rated_dc_voltage = 400.0,
+        reactive_power_setpoint_from = 0.0,
+        dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
+        ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
+        dc_voltage_setpoint_from = 1.0,
+        power_factor_setpoint_from = 1.0,
+        reactive_power_setpoint_to = 0.0,
+        dc_control_to = PSY.VSCDCControlModes.DC_POWER,
+        ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
+        dc_power_setpoint_to = 0.5,
+        power_factor_setpoint_to = 1.0, input_basis = u"CU",
+    )
+    add_component!(sys, vsc)
+    return vsc
+end
+
+# Active power that each converter takes from bus 2 and gives to bus 3.
+_dc_line_powers(::Type{TwoTerminalLCCLine}) = (0.5, 0.5)
+# The DC line loses power: v (the far DC voltage) solves v * 50 * (1 - v) = 0.5.
+_dc_line_powers(::Type{TwoTerminalVSCLine}) = (50 * (1 - (1 + sqrt(0.96)) / 2), 0.5)
+
+@testset "the DC start includes the power of a $(nameof(L))" for L in (
+    TwoTerminalLCCLine, TwoTerminalVSCLine,
+)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.0, 0.1, 0.0)
+    _add_simple_line!(sys, b1, b3, 0.0, 0.2, 0.0)
+    _add_simple_load!(sys, b2, 20.0, 0.0)
+    _add_simple_load!(sys, b3, 30.0, 0.0)
+    _add_dc_line!(sys, b2, b3, L)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test PF._dc_power_flow_fallback!(data, 1)
+    p_from, p_to = _dc_line_powers(L)
+    B = [10.0 0.0; 0.0 5.0]
+    θ = B \ [-0.2 - p_from, -0.3 + p_to]
+    rows = [_row(data, 2), _row(data, 3)]
+    @test data.bus_angles[rows, 1] ≈ θ atol = 1e-9
+end
+
 @testset "GA start: a flipped block turns back to the DC angles" begin
     sys = PSB.build_system(PSITestSystems, "c_sys14"; add_forecasts = false)
     data = PowerFlowData(ACPowerFlow(), sys)
@@ -305,4 +359,29 @@ end
     @test cis.(x_flipped[2 .* block]) ≈ cis.(x[2 .* block]) atol = 1e-9
     residual(data, x, 1)
     @test PF._turn_flipped_blocks!(copy(x), data, residual, θ, 1) == 0
+end
+
+# A series capacitor (x < 0) joins the REF bus to the rest. GA puts that block on the wrong side.
+@testset "GA start: the solve turns a flipped block back" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 0.95)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.1)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.1)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_source!(sys, b2, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.0, -0.13)
+    _add_simple_line!(sys, b2, b3, 0.0, 0.03)
+    _add_simple_line!(sys, b3, b4, 0.0, 0.08)
+    pf = ACPowerFlow(; ga_flat_start = true)
+    data = PowerFlowData(pf, sys)
+    rows = [_row(data, i) for i in 2:4]
+    data.bus_active_power_injections[rows[2], 1] = 2.0
+    data.bus_active_power_withdrawals[rows[3], 1] = 0.6
+    data.bus_reactive_power_withdrawals[rows[3], 1] = -0.4
+    @test_logs (:info, r"turned 1 block") match_mode = :any min_level = Logging.Info @test(
+        solve_power_flow!(data)
+    )
+    # The angle across the capacitor is near -0.13 * 1.4 rad, not that angle minus pi.
+    @test all(θ -> -0.25 < θ < -0.1, data.bus_angles[rows, 1])
 end

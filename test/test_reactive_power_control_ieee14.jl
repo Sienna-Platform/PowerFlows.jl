@@ -279,6 +279,22 @@ end
     end
 end
 
+@testset "the first Q-limit round changes the buses below Q_min before those above Q_max" begin
+    data =
+        PowerFlowData(ACPolarPowerFlow(), PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    low, high = findall(==(ACBusTypes.PV), data.bus_type[:, 1])[1:2]
+    data.bus_reactive_power_injections[low, 1] =
+        data.bus_reactive_power_bounds[low, 1][1] - 1
+    data.bus_reactive_power_injections[high, 1] =
+        data.bus_reactive_power_bounds[high, 1][2] + 1
+    data.q_limit_rounds[1] = 1
+    @test !PF._check_q_limit_bounds!(data, 1)
+    @test data.bus_type[[low, high], 1] == [ACBusTypes.PQ, ACBusTypes.PV]
+    data.q_limit_rounds[1] = 2
+    @test !PF._check_q_limit_bounds!(data, 1)
+    @test data.bus_type[high, 1] == ACBusTypes.PQ
+end
+
 @testset "Q-limit check returns a flipped bus to PV" begin
     data =
         PowerFlowData(ACPolarPowerFlow(), PSB.build_system(PSB.PSITestSystems, "c_sys14"))
