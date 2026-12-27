@@ -30,6 +30,9 @@ const SOLUTION_RECORD_RATING_LABELS = [
 
 # Format defaults for the fields PowerFlows does map, used when no solve is attached.
 const SOLUTION_RECORD_DEFAULT_THRSHZ = 0.0001
+# Case files also give bus jumpers an R of 1e-7 p.u. The single precision Y-bus cannot hold such a
+# branch: its rounding error is a false power of many MW.
+const SOLUTION_RECORD_ZERO_RESISTANCE = 0.9e-6
 const SOLUTION_RECORD_DEFAULT_PQBRAK = DEFAULT_LOAD_BREAK_VOLTAGE
 const SOLUTION_RECORD_DEFAULT_BLOWUP = 5.0
 const SOLUTION_RECORD_DEFAULT_ITMXN = 20
@@ -586,8 +589,8 @@ end
 """
     read_zero_impedance_reduction(path) -> PNM.ZeroImpedanceBranchReduction
 
-The zero-impedance rule of a PSS/E case file. A line with `R = 0` and `|X| <= THRSHZ` joins its
-two buses:
+The zero-impedance rule of a PSS/E case file. A line with `|X| <= THRSHZ` and an `R` of zero
+(below 1e-6 p.u.) joins its two buses:
 
 ```julia
 pf = ACPowerFlow(;
@@ -602,5 +605,6 @@ function read_zero_impedance_reduction(path::AbstractString)
     # The factor keeps a line with |X| = THRSHZ inside the limit after rounding.
     return PNM.ZeroImpedanceBranchReduction(;
         susceptance_threshold = (1 - 1e-9) / max(values.thrshz, 0.0),
+        resistance_tolerance = SOLUTION_RECORD_ZERO_RESISTANCE,
     )
 end
