@@ -55,7 +55,7 @@ In the equation above, the variable $\alpha$ represents the thyristor angle. The
 ```math
 \begin{aligned}
 P &= V t \frac{\sqrt{6}}{\pi} I_{dc} \cos(\phi) = V t \frac{\sqrt{6}}{\pi} I_{dc} \cos(\alpha) - \frac{\sqrt{6}}{\pi} x I_{dc}^2 \\
-Q &= P \tan(\phi_o), \qquad \tan(\phi_o) = \frac{2u + \sin 2\alpha - \sin 2(\alpha + u)}{\cos 2\alpha - \cos 2(\alpha + u)}
+Q &= |P| \tan(\phi_o), \qquad \tan(\phi_o) = \frac{2u + \sin 2\alpha - \sin 2(\alpha + u)}{\cos 2\alpha - \cos 2(\alpha + u)}
 \end{aligned}
 ```
 

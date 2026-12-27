@@ -76,7 +76,7 @@ end
 """
     _calculate_Q_lcc(t, I_dc, x_t, Vm, α) -> Float64
 
-Reactive power that a converter absorbs, `Q = P·tan ϕ_o` with the commutation overlap of
+Reactive power that a converter absorbs, `Q = |P|·tan ϕ_o` with the commutation overlap of
 [`_lcc_overlap`](@ref). It is positive at the rectifier (`α`) and at the inverter (`α` is the
 extinction angle).
 """

@@ -1016,7 +1016,13 @@ function _set_dead_end_voltages!(data::ACPowerFlowData, ts::Int)
     return
 end
 
-# Output of FACTS device `d` of row `k` that balances its bus, inside its rating.
+function _facts_reactive_range(d::ControlledFACTS, row::ControlRow, vm::Float64)::Float64
+    u_lo, u_hi, _, _ = _effective_rails(d, row, vm)
+    return (u_hi - u_lo) * _injection_scale(d, vm)
+end
+
+# Output of FACTS device `d` of row `k` that balances its bus, inside its rating. The devices at
+# one bus share the balance in proportion to their ranges.
 function _balancing_facts_output(data::ACPowerFlowData, d::ControlledFACTS, k::Int, ts::Int)
     ix = d.bus_ix
     vm = data.bus_magnitude[ix, ts]
@@ -1026,8 +1032,20 @@ function _balancing_facts_output(data::ACPowerFlowData, d::ControlledFACTS, k::I
         imag(V * conj(_transfer_current(data, ix, ts) + Yii * V)) +
         get_bus_reactive_power_total_withdrawals(data, ix, ts) -
         data.bus_reactive_power_injections[ix, ts]
-    u_lo, u_hi, _, _ = _effective_rails(d, data.inner_control.rows[k], vm)
-    return clamp(q / _injection_scale(d, vm), u_lo, u_hi)
+    set = data.inner_control
+    total = 0.0
+    for (i, other) in enumerate(data.controlled_devices.facts)
+        j = set.offsets.facts + i
+        if other.bus_ix == ix && !set.waiting[j, ts]
+            total += _facts_reactive_range(other, set.rows[j], vm)
+        end
+    end
+    u_lo, u_hi, _, _ = _effective_rails(d, set.rows[k], vm)
+    if iszero(total)
+        return u_lo
+    end
+    share = _facts_reactive_range(d, set.rows[k], vm) / total
+    return clamp(share * q / _injection_scale(d, vm), u_lo, u_hi)
 end
 
 # A case file holds no FACTS output. Start each device at the output that balances its bus. The

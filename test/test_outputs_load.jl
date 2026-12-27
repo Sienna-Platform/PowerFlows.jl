@@ -1230,12 +1230,17 @@ end
     @test isapprox(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source); atol = 1e-8)
 end
 
-@testset "FACTS devices that share a regulated bus start at their common share" begin
+@testset "FACTS devices that share a regulated bus start at their common share, same bus = $same" for same in
+                                                                                                      (
+    false, true)
     pf = ACPowerFlow(; device_control = PF.ContinuousControl())
     sys = _make_remote_statcom_system(; max_shunt_current = 100.0)
     b3 = PSY.get_bus(sys, 3)
     b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
     _add_simple_line!(sys, b4, b3, 0.01, 0.15, 0.0)
+    if same
+        b4 = PSY.get_bus(only(get_components(FACTSControlDevice, sys)))
+    end
     second = FACTSControlDevice(;
         name = "statcom_4_reg_3",
         available = true,
