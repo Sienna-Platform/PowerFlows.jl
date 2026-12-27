@@ -909,20 +909,16 @@ function _row_coefficients(
     return sparse(I, J, V, n, length(rows))
 end
 
-"""Fill `X[j, i] = c_iᵀ z_j` with `z_j = A⁻¹ e_{t_j}`, one forward solve per row,
-`KLU_RHS_PER_PASS` rows at a time. With `full = false` fill only the diagonal, which is all the κ
-computation reads. The discrete tier uses `full = true`."""
+"""Fill the gains `dy/du` of `rows`, one forward solve per row, `KLU_RHS_PER_PASS` rows at a time."""
 function _forward_rows!(
-    X::Matrix{Float64},
+    gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData,
     set::InnerControlSet,
     rows::Vector{Int},
     cache,
-    ts::Int;
-    full::Bool = false,
-)::Vector{Float64}
-    d = _row_direct_terms(residual, data, set, rows, ts)
+    ts::Int,
+)::Nothing
     buffer =
         Matrix{Float64}(undef, length(residual.Rv), min(length(rows), KLU_RHS_PER_PASS))
     for block in Iterators.partition(eachindex(rows), KLU_RHS_PER_PASS)
@@ -934,23 +930,16 @@ function _forward_rows!(
         solve!(cache, Z)
         for (c, j) in enumerate(block)
             _count!(data, SENSITIVITY_SOLVES, ts)
-            z = view(Z, :, c)
-            columns = j:j
-            if full
-                columns = 1:length(rows)
-            end
-            for i in columns
-                X[j, i] = _row_dydu(residual, data, set, rows[i], z, ts) - d[i]
-            end
+            gains[j] = _row_dydu(residual, data, set, rows[j], view(Z, :, c), ts)
         end
     end
-    return d
+    return
 end
 
-"""Fill all of `X` from one selected-rows transpose solve on the lean LU factors. Its diagonal
-equals that of `_forward_rows!`. The factors are extracted, not recomputed."""
+"""Fill `gains` as `_forward_rows!` does, from half solves on the LU factors. The factors are
+extracted, not recomputed."""
 function _selected_adjoint!(
-    X::Matrix{Float64},
+    gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData,
     set::InnerControlSet,
@@ -958,50 +947,45 @@ function _selected_adjoint!(
     cache::PNM.KLULinSolveCache{Float64, J_INDEX_TYPE},
     sel::SelectedSolveCache,
     ts::Int,
-)::Vector{Float64}
+)::Nothing
     d = _row_direct_terms(residual, data, set, rows, ts)
-    B = _row_coefficients(residual, data, set, rows, d, ts)
-    f = PNM.KLUWrapper.extract_lu_factors!(sel.extractor, cache)
+    C = _row_coefficients(residual, data, set, rows, d, ts)
+    m = length(rows)
     t = Int[set.tail_offset + set.tail_slot[k] for k in rows]
-    if isempty(sel.solve) || sel.solve[1].f !== f || sel.rows != t
-        s = PNM.KLUWrapper.SelectedRowsSolve(f, t)
-        ws = PNM.KLUWrapper.SelectedRowsWorkspace(s)
-        empty!(sel.solve)
-        empty!(sel.workspace)
-        push!(sel.solve, s)
-        push!(sel.workspace, ws)
-        resize!(sel.rows, length(t))
-        copyto!(sel.rows, t)
+    _load_factors!(sel, cache)
+    # Rows with near pivots reach almost the same pivots, so a block of them costs less.
+    order = sortperm(sel.pinv[t])
+    B = sparse(t[order], 1:m, ones(m), size(C, 1), m)
+    C = C[:, order]
+    for block in Iterators.partition(1:m, HALF_SOLVE_BLOCK)
+        nu = _upper_half_solve!(sel, C, block)
+        nl = _lower_half_solve!(sel, B, block)
+        for (c, i) in enumerate(view(order, block))
+            gains[i] = d[i] + _half_dot(sel, nu, c, view(sel.V, c, :))
+        end
+        _clear_half_solves!(sel, nu, nl)
     end
-    PNM.KLUWrapper.selected_tsolve!(X, sel.solve[1], B, sel.workspace[1])
     _count!(data, SENSITIVITY_SOLVES, ts)
-    return d
+    return
 end
 
-function _adjoint_rows!(
-    X::Matrix{Float64},
-    residual::ACPowerFlowResidual,
-    data::ACPowerFlowData,
-    set::InnerControlSet,
-    rows::Vector{Int},
-    cache::PNM.KLULinSolveCache{Float64, J_INDEX_TYPE},
-    sel::SelectedSolveCache,
-    ts::Int;
-    full::Bool = false,
-)::Vector{Float64}
-    if length(rows) >= SELECTED_SOLVE_MIN_ROWS && PNM.KLUWrapper.lean_active(cache)
-        return _selected_adjoint!(X, residual, data, set, rows, cache, sel, ts)
+function _selected_min_rows(cache::PNM.KLULinSolveCache)::Int
+    if PNM.KLUWrapper.lean_active(cache)
+        return SELECTED_SOLVE_MIN_ROWS
     end
-    return _forward_rows!(X, residual, data, set, rows, cache, ts; full = full)
+    return SELECTED_SOLVE_COLD_MIN_ROWS
 end
 
 function _adjoint_rows!(
-    X::Matrix{Float64},
+    gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData, set::InnerControlSet, rows::Vector{Int},
-    cache, ::SelectedSolveCache, ts::Int; full::Bool = false,
-)::Vector{Float64}
-    return _forward_rows!(X, residual, data, set, rows, cache, ts; full = full)
+    cache, sel::SelectedSolveCache, ts::Int,
+)::Nothing
+    if _has_one_block(cache) && length(rows) >= _selected_min_rows(cache)
+        return _selected_adjoint!(gains, residual, data, set, rows, cache, sel, ts)
+    end
+    return _forward_rows!(gains, residual, data, set, rows, cache, ts)
 end
 
 # Rows that need a gain: each free row outside a group, and the first member of each group
@@ -1102,13 +1086,13 @@ function _compute_control_kappa!(
     if iszero(m)
         return true
     end
-    X = Matrix{Float64}(undef, m, m)
-    d = _adjoint_rows!(
-        X, residual, data, set, rows, linSolveCache,
+    gains = zeros(m)
+    _adjoint_rows!(
+        gains, residual, data, set, rows, linSolveCache,
         _selected_cache(data, linSolveCache), ts,
     )
     for i in 1:m
-        dydu = X[i, i] + d[i]
+        dydu = gains[i]
         if abs(dydu) < CONTROL_KAPPA_FLOOR ||
            _against_tap_direction(data, set, rows[i], dydu)
             _hold_without_authority!(data, set, rows[i], dydu, ts)

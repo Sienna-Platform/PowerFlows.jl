@@ -51,7 +51,7 @@ const MIN_VOLTAGE_MAGNITUDE = 1e-4
 # FIXME really belongs in PowerFlowFileParser
 const PSSE_EXPORT_METADATA_EXTENSION = "_export_metadata.json"
 
-const LCC_sinϕ_TOLERANCE = 1e-8 # if sin(ϕ) < this, treat dQ/dV as zero to avoid singularity in Jacobian
+const LCC_sinϕ_TOLERANCE = 1e-8 # below this sin(ϕ), the chain terms of dP and d2P are zero
 const LCC_SMALL_ANGLE_THRESHOLD = deg2rad(5) # warn if converged LCC thyristor angle α_r/α_i falls outside (this, π/2 − this)
 
 # Fixed-point iteration for the sending-end DC power of a VSC line ordered at its receiving end.
@@ -284,6 +284,10 @@ const CONTROL_RELEASE_GROWTH = 1e3
 const CONTROL_GROUP_BAND_TOL = 1e-9
 # Plain `solve!` wins only for k <= ~3 rows; see `perf/selected_solve_microbench.md`.
 const SELECTED_SOLVE_MIN_ROWS = 4
+# Without a lean plan, the extraction of the factors costs more than the forward solves of fewer rows.
+const SELECTED_SOLVE_COLD_MIN_ROWS = 64
+# Right-hand sides of one half solve. The gains do not depend on it.
+const HALF_SOLVE_BLOCK = 16
 
 # Discrete tier: passes of the pin correction, moves per device in one pass, and the band
 # tolerance of the final check.

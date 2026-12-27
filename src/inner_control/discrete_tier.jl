@@ -132,38 +132,49 @@ function _tier_solve!(
     return _solve_with_q_limits!(pf, data, ts; kwargs...)
 end
 
-# The tail slot of a grouped row holds `ξ`, not the level of the row. So its column of `G` solves
-# for the derivative of the residual in the pin level. The residual is linear in that level.
-function _level_column!(
-    G::Matrix{Float64},
+"""Gains `G[i, j] = dy_i/du_j` of the rows of the tier, as factors: `G[i, j] = c_iᵀ A⁻¹ b_j`, plus
+`d[i]` for `i == j`. `C` and `B` hold the columns `c_i` and `b_j`, and `sel` the LU factors of `A`."""
+struct TierGains
+    C::SparseMatrixCSC{Float64, Int}
+    B::SparseMatrixCSC{Float64, Int}
+    d::Vector{Float64}
+    sel::SelectedSolveCache
+end
+
+# Columns `b_j = -∂r/∂level_j`. The tail slot of a grouped row holds `ξ`, not the level of the row,
+# so its column is the change of the residual, which is linear in the level.
+function _level_columns(
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData,
     set::InnerControlSet,
     rows::Vector{Int},
-    j::Int,
-    cache,
-    d::Vector{Float64},
     ts::Int,
-)::Nothing
-    k = rows[j]
-    level = set.u_fix[k, ts]
+)::SparseMatrixCSC{Float64, Int}
+    I, J, V = Int[], Int[], Float64[]
     x = _sensitivity_x0(residual, data, ts)
     residual(data, x, ts)
-    z = reshape(copy(residual.Rv), :, 1)
-    set.u_fix[k, ts] = level + 1.0
-    residual(data, x, ts)
-    z .-= residual.Rv
-    set.u_fix[k, ts] = level
-    residual(data, x, ts)
-    solve!(cache, z)
-    _count!(data, SENSITIVITY_SOLVES, ts)
-    for i in eachindex(rows)
-        G[i, j] = _row_dydu(residual, data, set, rows[i], vec(z), ts)
-        if i != j
-            G[i, j] -= d[i]
+    r0 = copy(residual.Rv)
+    for (j, k) in enumerate(rows)
+        if iszero(set.row_group[k])
+            push!(I, set.tail_offset + set.tail_slot[k])
+            push!(J, j)
+            push!(V, 1.0)
+            continue
+        end
+        level = set.u_fix[k, ts]
+        set.u_fix[k, ts] = level + 1.0
+        residual(data, x, ts)
+        set.u_fix[k, ts] = level
+        for i in eachindex(r0)
+            if r0[i] != residual.Rv[i]
+                push!(I, i)
+                push!(J, j)
+                push!(V, r0[i] - residual.Rv[i])
+            end
         end
     end
-    return
+    residual(data, x, ts)
+    return sparse(I, J, V, length(r0), length(rows))
 end
 
 # Hold the coordinator of each group of `rows` at its solved value, so that `G` holds the gain of a
@@ -179,37 +190,26 @@ function _freeze_groups!(set::InnerControlSet, rows::Vector{Int}, ts::Int)::Noth
     return
 end
 
-"""Fill `G[i, j] = dy_i/du_j` for the rows of `G` from one factor of `Jv`. Return `false` when
-the factor is singular."""
-function _discrete_sensitivities!(
-    G::Matrix{Float64},
+"""Gains of `rows` from one factor of `Jv`. Throw `SingularException` when the factor is singular."""
+function _discrete_sensitivities(
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     Jv::SparseMatrixCSC{Float64},
     data::ACPowerFlowData,
     set::InnerControlSet,
     rows::Vector{Int},
     ts::Int,
-)::Bool
-    m = length(rows)
-    X = Matrix{Float64}(undef, m, m)
-    try
-        c = _state_factor!(Jv, data, ts)
-        d = _adjoint_rows!(
-            X, residual, data, set, rows, c, _selected_cache(data, c), ts; full = true)
-        G .= transpose(X)
-        for i in 1:m
-            G[i, i] += d[i]
-        end
-        for (j, k) in enumerate(rows)
-            if !iszero(set.row_group[k])
-                _level_column!(G, residual, data, set, rows, j, c, d, ts)
-            end
-        end
-    catch e
-        e isa LinearAlgebra.SingularException || rethrow()
-        return false
+)::TierGains
+    c = _state_factor!(Jv, data, ts)
+    if !_has_one_block(c)
+        c = _local_state_factor!(Jv, data, ts)
     end
-    return true
+    sel = _selected_cache(data, c)
+    _load_factors!(sel, c)
+    _count!(data, SENSITIVITY_SOLVES, ts)
+    B = _level_columns(residual, data, set, rows, ts)
+    d = _row_direct_terms(residual, data, set, rows, ts)
+    C = _row_coefficients(residual, data, set, rows, d, ts)
+    return TierGains(C, B, d, sel)
 end
 
 function _band_violation_at(y::Float64, y_lo::Float64, y_hi::Float64)::Float64
@@ -242,18 +242,37 @@ function _tier_order(
     return sortperm(collect(zip(-gap, names, rows)))
 end
 
+# The level of `bracket` for row `k`, solved at `p`, where `y_now` is its predicted value at `p`.
+function _first_level(
+    set::InnerControlSet, d::AbstractControlledDevice, k::Int, p::Float64,
+    bracket::Tuple{Float64, Float64}, y_now::Float64, gain::Float64, ts::Int,
+)::Float64
+    if abs(p - set.u0[k, ts]) < _param_tol(d)
+        # A device that barely moved keeps its data setting, also when it is off the grid.
+        return set.u0[k, ts]
+    end
+    lo, hi = bracket
+    y_lo, y_hi = _row_band(set, k, ts)
+    v_lo = _band_violation_at(y_now + gain * (lo - p), y_lo, y_hi)
+    v_hi = _band_violation_at(y_now + gain * (hi - p), y_lo, y_hi)
+    if v_lo < v_hi || (v_lo == v_hi && abs(lo - p) <= abs(hi - p))
+        return lo
+    end
+    return hi
+end
+
 """Pin each row at one of the two levels around its solved value. Take the levels in sorted
 order. Predict `y = y_now + Σ_j G[i, j]·(level_j − p_j)` for the levels chosen so far. A level
-in the band beats one outside it, then the nearer level wins, else the smaller violation."""
+in the band beats one outside it, then the nearer level wins, else the smaller violation. `shift`
+holds the sum over `j` as one lower half solve. Return the diagonal of `G`."""
 function _first_pin!(
     set::InnerControlSet,
-    G::Matrix{Float64},
+    G::TierGains,
     rows::Vector{Int},
     data::ACPowerFlowData,
     ts::Int,
-)::Nothing
+)::Vector{Float64}
     cd = data.controlled_devices
-    m = length(rows)
     p = Float64[set.u[k, ts] for k in rows]
     y = Float64[_row_y(data, set, k, p[i], ts) for (i, k) in enumerate(rows)]
     brackets = [
@@ -262,31 +281,29 @@ function _first_pin!(
     ]
     gap = Float64[min(abs(p[i] - b[1]), abs(p[i] - b[2])) for (i, b) in enumerate(brackets)]
     chosen = copy(p)
-    for i in _tier_order(set, data, rows, gap)
-        lo, hi = brackets[i]
-        if abs(p[i] - set.u0[rows[i], ts]) <
-           _param_tol(_row_device(cd, set.offsets, rows[i]))
-            # A device that barely moved keeps its data setting, also when it is off the grid.
-            chosen[i] = set.u0[rows[i], ts]
-            continue
+    gains = copy(G.d)
+    shift = zeros(size(G.C, 1))
+    order = _tier_order(set, data, rows, gap)
+    C, B, sel = G.C[:, order], G.B[:, order], G.sel
+    for block in Iterators.partition(eachindex(order), HALF_SOLVE_BLOCK)
+        nu = _upper_half_solve!(sel, C, block)
+        nl = _lower_half_solve!(sel, B, block)
+        for (c, i) in enumerate(view(order, block))
+            gains[i] += _half_dot(sel, nu, c, view(sel.V, c, :))
+            y_now = y[i] + _half_dot(sel, nu, c, shift)
+            chosen[i] = _first_level(
+                set, _row_device(cd, set.offsets, rows[i]), rows[i], p[i], brackets[i],
+                y_now, gains[i], ts)
+            for k in view(sel.reach[2].post_f, 1:nl)
+                shift[k] += sel.V[c, k] * (chosen[i] - p[i])
+            end
         end
-        y_lo, y_hi = _row_band(set, rows[i], ts)
-        y_now = y[i]
-        for j in 1:m
-            y_now += G[i, j] * (chosen[j] - p[j])
-        end
-        v_lo = _band_violation_at(y_now + G[i, i] * (lo - p[i]), y_lo, y_hi)
-        v_hi = _band_violation_at(y_now + G[i, i] * (hi - p[i]), y_lo, y_hi)
-        level = hi
-        if v_lo < v_hi || (v_lo == v_hi && abs(lo - p[i]) <= abs(hi - p[i]))
-            level = lo
-        end
-        chosen[i] = level
+        _clear_half_solves!(sel, nu, nl)
     end
     for (i, k) in enumerate(rows)
         _pin_row!(set, k, chosen[i], ts)
     end
-    return
+    return gains
 end
 
 function _other_level(d::AbstractControlledDevice, p::Float64, level::Float64)::Float64
@@ -552,19 +569,20 @@ function _discrete_tier!(
     for k in held
         _pin_row!(set, k, _held_level(set, data, k, ts), ts)
     end
-    gains = zeros(length(rows))
+    gains = Float64[]
     if !isempty(rows)
         _freeze_groups!(set, rows, ts)
         residual, J = _sensitivity_residual_jacobian(pf, data, ts)
-        G = Matrix{Float64}(undef, length(rows), length(rows))
-        if !_discrete_sensitivities!(G, residual, J.Jv, data, set, rows, ts)
+        G = try
+            _discrete_sensitivities(residual, J.Jv, data, set, rows, ts)
+        catch e
+            e isa LinearAlgebra.SingularException || rethrow()
             _restore_tier!(data, ts, pre)
             _log_tier_failure(data, rows, p, "singular Jacobian at the pinned state", ts)
             return false
         end
         foreach(g -> _refresh_group_pin!(set, g, ts), eachindex(set.groups))
-        gains .= view(G, LinearAlgebra.diagind(G))
-        _first_pin!(set, G, rows, data, ts)
+        gains = _first_pin!(set, G, rows, data, ts)
     end
     first_levels = Float64[set.u_fix[k, ts] for k in rows]
     start = _save_tier(data, ts)

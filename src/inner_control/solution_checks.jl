@@ -250,7 +250,7 @@ function _local_state_factor!(
     data::ACPowerFlowData,
     ts::Int,
 )
-    c = make_linear_solver_cache(PNM.KLUSolver(), Jv)
+    c = _polar_jacobian_cache(PNM.KLUSolver(), Jv, true)
     symbolic_factor!(c, Jv)
     _count!(data, SENSITIVITY_REFACTORS, ts)
     numeric_refactor!(c, Jv)
@@ -283,13 +283,12 @@ function _rows_with_wrong_gain_sign(
     dr = set.dr[:, :, ts]
     # A pending release makes every row an identity row.
     set.release_pending[ts] = true
-    m = length(rows)
-    X = Matrix{Float64}(undef, m, m)
-    d = try
+    gains = zeros(length(rows))
+    try
         residual, J = _state_residual_jacobian(pf, data, ts, data.polar_nr_cache[])
         cache = _state_factor!(J.Jv, data, ts)
         _adjoint_rows!(
-            X, residual, data, set, rows, cache, _selected_cache(data, cache), ts)
+            gains, residual, data, set, rows, cache, _selected_cache(data, cache), ts)
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
         return rows
@@ -299,8 +298,7 @@ function _rows_with_wrong_gain_sign(
     end
     return Int[
         k for (i, k) in enumerate(rows) if
-        abs(X[i, i] + d[i]) >= CONTROL_KAPPA_FLOOR &&
-        (X[i, i] + d[i]) * set.κ[k, ts] < 0.0
+        abs(gains[i]) >= CONTROL_KAPPA_FLOOR && gains[i] * set.κ[k, ts] < 0.0
     ]
 end
 

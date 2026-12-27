@@ -329,13 +329,13 @@ end
         set = data.inner_control
         rows = Int[k for k in eachindex(set.rows) if !PF._is_held(set, k, 1)]
         m = length(rows)
-        X_p = Matrix{Float64}(undef, m, m)
+        X_p = zeros(m)
         PF._forward_rows!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
         @test PNM.KLUWrapper.lean_active(c.linSolveCache)
-        X_s = Matrix{Float64}(undef, m, m)
+        X_s = zeros(m)
         PF._selected_adjoint!(
             X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
-        @test diag(X_s) ≈ diag(X_p) rtol = 1e-8
+        @test X_s ≈ X_p rtol = 1e-8
         PNM.numeric_refactor!(c.linSolveCache, c.J.Jv)
         f = PNM.KLUWrapper.extract_lu_factors!(c.selected.extractor, c.linSolveCache)
         @test Matrix(f.L * f.U) ≈ Matrix(c.J.Jv)[f.p, f.q]
@@ -353,9 +353,9 @@ end
         set = data.inner_control
         rows = Int[k for k in eachindex(set.rows) if !PF._is_held(set, k, 1)]
         m = length(rows)
-        X_p = Matrix{Float64}(undef, m, m)
+        X_p = zeros(m)
         PF._forward_rows!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
-        X_s = Matrix{Float64}(undef, m, m)
+        X_s = zeros(m)
         PF._selected_adjoint!(
             X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
         old_f = c.selected.solve[1].f
@@ -369,7 +369,7 @@ end
             X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
         @test c.selected.solve[1].f === c.selected.extractor.factors
         @test c.selected.solve[1].f !== old_f
-        @test diag(X_s) ≈ diag(X_p) rtol = 1e-8
+        @test X_s ≈ X_p rtol = 1e-8
     end
 end
 

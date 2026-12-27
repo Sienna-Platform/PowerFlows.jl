@@ -58,6 +58,27 @@ function _pinned_tier_state(data)
     return set, rows
 end
 
+# Dense `G` from the half solves of the tier. Return `false` when the factor is singular.
+function _gain_matrix!(G, residual, Jv, data, set, rows, ts)
+    gains = try
+        PF._discrete_sensitivities(residual, Jv, data, set, rows, ts)
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return false
+    end
+    sel = gains.sel
+    for i in eachindex(rows), j in eachindex(rows)
+        nu = PF._upper_half_solve!(sel, gains.C, i:i)
+        nl = PF._lower_half_solve!(sel, gains.B, j:j)
+        G[i, j] = PF._half_dot(sel, nu, 1, view(sel.V, 1, :))
+        PF._clear_half_solves!(sel, nu, nl)
+        if i == j
+            G[i, i] += gains.d[i]
+        end
+    end
+    return true
+end
+
 @testset "discrete tier" begin
     @testset "LM: Q-limited shunt on grid, generator inside its limits" begin
         pf = PF.ACPolarPowerFlow{PF.LevenbergMarquardtACPowerFlow}(;
@@ -163,7 +184,7 @@ end
         m = length(rows)
         @test m >= PF.SELECTED_SOLVE_MIN_ROWS
         G = zeros(m, m)
-        @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+        @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
         F = lu(SparseMatrixCSC{Float64, Int}(J.Jv))
         n = length(residual.Rv)
         t = [set.tail_offset + set.tail_slot[k] for k in rows]
@@ -185,12 +206,13 @@ end
         c = PF._state_factor!(J.Jv, data, 1)
         @test PNM.KLUWrapper.lean_active(c)
         if PNM.KLUWrapper.lean_active(c)
-            X_s = zeros(m, m)
-            X_p = zeros(m, m)
+            X_s = zeros(m)
+            X_p = zeros(m)
             PF._selected_adjoint!(
                 X_s, residual, data, set, rows, c, PF._selected_cache(data, c), 1)
-            PF._forward_rows!(X_p, residual, data, set, rows, c, 1; full = true)
+            PF._forward_rows!(X_p, residual, data, set, rows, c, 1)
             @test X_s ≈ X_p rtol = 1e-8
+            @test X_s ≈ diag(G_ref) rtol = 1e-8
             f = PNM.KLUWrapper.extract_lu_factors!(
                 data.polar_nr_cache[].selected.extractor,
                 c,
@@ -208,7 +230,7 @@ end
         G = zeros(m, m)
         refactors = PF.get_sensitivity_refactor_count(data, 1)
         solves = PF.get_sensitivity_solve_count(data, 1)
-        @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+        @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
         c = data.polar_nr_cache[].linSolveCache
         @test m >= PF.SELECTED_SOLVE_MIN_ROWS
         @test PNM.KLUWrapper.lean_active(c)
@@ -216,7 +238,7 @@ end
         @test PF.get_sensitivity_refactor_count(data, 1) == refactors
         @test PF.get_sensitivity_solve_count(data, 1) == solves + expected
         first_solve = data.polar_nr_cache[].selected.solve[1]
-        @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+        @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
         @test data.polar_nr_cache[].selected.solve[1] === first_solve
     end
 
@@ -233,9 +255,9 @@ end
             G = zeros(m, m)
             refactors = PF.get_sensitivity_refactor_count(data, 1)
             solves = PF.get_sensitivity_solve_count(data, 1)
-            @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+            @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
             @test PF.get_sensitivity_refactor_count(data, 1) == refactors + 1
-            @test PF.get_sensitivity_solve_count(data, 1) == solves + m
+            @test PF.get_sensitivity_solve_count(data, 1) == solves + 1
         end
     end
 
@@ -504,7 +526,7 @@ end
             PF._freeze_groups!(set, rows, 1)
             residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
             G = zeros(1, 1)
-            @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+            @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
             # dV/db of this bus, independent of the range of the continuous shunt.
             @test G[1, 1] ≈ 0.213 atol = 1e-3
         end
@@ -549,7 +571,7 @@ end
     residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
     m = length(rows)
     G = zeros(m, m)
-    @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+    @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
 
     # Reference: chord Newton with the groups held, so only the pin level moves.
     x0 = PF._sensitivity_x0(residual, data, 1)
@@ -972,7 +994,7 @@ end
         @test set.band_pin[:, 1] == pin0
     end
 
-    @testset "a numerically singular local factor returns false from _discrete_sensitivities!" begin
+    @testset "a numerically singular local factor is an error of _discrete_sensitivities" begin
         pf = PF.ACRectangularPowerFlow(; device_control = PF.DiscreteControl())
         data = _tier_ieee14_data(pf)
         @test with_logger(NullLogger()) do
@@ -983,6 +1005,6 @@ end
         Jv = copy(J.Jv)
         fill!(Jv.nzval, 0.0)
         G = zeros(length(rows), length(rows))
-        @test !PF._discrete_sensitivities!(G, residual, Jv, data, set, rows, 1)
+        @test !_gain_matrix!(G, residual, Jv, data, set, rows, 1)
     end
 end

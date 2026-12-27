@@ -280,15 +280,22 @@ end
         residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
         cache = PF._local_state_factor!(J.Jv, data, 1)
         function gain(rows)
-            X = zeros(length(rows), length(rows))
-            PF._forward_rows!(X, residual, data, set, rows, cache, 1)
-            return diag(X)
+            gains = zeros(length(rows))
+            PF._forward_rows!(gains, residual, data, set, rows, cache, 1)
+            return gains
         end
         one_by_one = [only(gain([k])) for k in eachindex(set.rows)]
         @test all(!iszero, one_by_one)
         for m in (PF.KLU_RHS_PER_PASS - 1):length(set.rows)
             @test gain(collect(1:m)) ≈ one_by_one[1:m] rtol = 1e-12
         end
+        # The half solves on the LU factors of plain KLU give the same gains.
+        @test !PNM.KLUWrapper.lean_active(cache)
+        gains = zeros(length(set.rows))
+        PF._selected_adjoint!(
+            gains, residual, data, set, collect(eachindex(set.rows)), cache,
+            PF.SelectedSolveCache(), 1)
+        @test gains ≈ one_by_one rtol = 1e-12
     end
 end
 
