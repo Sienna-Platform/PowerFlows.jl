@@ -705,26 +705,14 @@ end
 _add_tie_fixture_leg!(sys, ::String, from, to, ::Nothing, band) =
     _add_simple_line!(sys, from, to, 1e-2, 5e-2, 0.0)
 function _add_tie_fixture_leg!(sys, name::String, from, to, objective, band)
-    tx = TwoWindingTransformer(;
-        name = name,
-        circuit = TransformerCircuit(;
-            available = true,
-            arc = Arc(; from = from, to = to),
-            r = 0.01,
-            x = 0.10,
-            tap = 1.0,
-            rating = 1.0,
-            base_power = 100.0,
-            control_objective = objective,
-            tap_ratio_limits = (min = 0.9, max = 1.1),
-            phase_angle_limits = (min = -pi / 6, max = pi / 6),
-            controlled_active_power_flow_limits = band,
-            controlled_reactive_power_flow_limits = band,
-            input_basis = u"CU",
-        ), input_basis = u"CU",
+    control = (
+        control_objective = objective,
+        tap = 1.0,
+        alpha = 0.0,
+        controlled_active_power_flow_limits = band,
+        controlled_reactive_power_flow_limits = band,
     )
-    add_component!(sys, tx)
-    return tx
+    return _add_controlled_tie!(sys, name, from, to, control)
 end
 
 # REF(1, AreaA) ─"tie"─ SLACK(2, AreaB) ─"inner"─ PQ(3, AreaB). Each leg is a line (`nothing`)

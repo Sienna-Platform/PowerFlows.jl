@@ -48,29 +48,18 @@ so it stays smooth at an iterate with a negative tap. The half-sum
     end
     δ = d - a
     sin_m, cos_m = sincos((a + d) / 2)
-    if iszero(sin_m)
-        return (
-            M = 0.0,
-            cot_m = 0.0,
-            a = a,
-            d = d,
-            sin_m = sin_m,
-            δ = δ,
-            ε = ε,
-            full = full,
-        )
+    M, cot_m = 0.0, 0.0
+    if !iszero(sin_m)
+        # g = (δ − sin δ)/sin(δ/2). The series replaces the difference at a small overlap.
+        if δ < 1e-2
+            g = δ^2 / 3 * (1.0 - δ^2 / 120)
+        else
+            g = (δ - sin(δ)) / sin(δ / 2)
+        end
+        M = ρ * (cos(δ / 2) * sin_m + g / (4 * sin_m))
+        cot_m = ρ * cos_m / sin_m
     end
-    # g = (δ − sin δ)/sin(δ/2). The series replaces the difference at a small overlap.
-    if δ < 1e-2
-        g = δ^2 / 3 * (1.0 - δ^2 / 120)
-    else
-        g = (δ - sin(δ)) / sin(δ / 2)
-    end
-    M = ρ * (cos(δ / 2) * sin_m + g / (4 * sin_m))
-    return (
-        M = M, cot_m = ρ * cos_m / sin_m, a = a, d = d, sin_m = sin_m, δ = δ, ε = ε,
-        full = full,
-    )
+    return (; M, cot_m, a, d, sin_m, δ, ε, full)
 end
 
 """
@@ -883,10 +872,7 @@ function _set_lcc_angles_from_taps!(data::ACPowerFlowData, ts::Int)
         if iszero(i_dc)
             continue
         end
-        P_r, P_i = _ga_lcc_powers(
-            data.lcc.setpoint_at_rectifier[i], data.lcc.p_set[i, ts],
-            data.lcc.dc_line_resistance[i], i_dc,
-        )
+        P_r, P_i = _ga_lcc_powers(data.lcc, i, ts)
         for (converter, p) in ((data.lcc.rectifier, P_r), (data.lcc.inverter, -P_i))
             vt = data.bus_magnitude[converter.bus[i], ts] * converter.tap_setpoint[i]
             x = converter.transformer_reactance[i]
@@ -912,10 +898,7 @@ function _start_lcc_taps!(data::ACPowerFlowData, ts::Int)
         if iszero(i_dc)
             continue
         end
-        P_r, P_i = _ga_lcc_powers(
-            data.lcc.setpoint_at_rectifier[i], data.lcc.p_set[i, ts],
-            data.lcc.dc_line_resistance[i], i_dc,
-        )
+        P_r, P_i = _ga_lcc_powers(data.lcc, i, ts)
         for (converter, p) in ((data.lcc.rectifier, P_r), (data.lcc.inverter, -P_i))
             vt =
                 p / (SQRT6_DIV_PI * i_dc) +

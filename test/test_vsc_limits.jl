@@ -258,6 +258,18 @@ end
     _test_same_vsc_solution(data, reference)
 end
 
+@testset "VSC Q limits: an explicit (0, 0) range of an interconnecting converter is a limit" begin
+    sys = _build_mtdc_system()
+    ic = PSY.get_component(PSY.InterconnectingConverter, sys, "ic2")
+    PSY.set_ac_control!(ic, PSY.VSCACControlModes.AC_VOLTAGE)
+    PSY.set_voltage_setpoint!(PSY.get_bus(ic), 1.05)
+    PSY.set_reactive_power_limits!(ic, (min = 0.0 * u"SU", max = 0.0 * u"SU"))
+    data = _solved_vsc_data(_vsc_limit_model(ACPowerFlow), sys)
+    dcn = PF.get_dc_network(data)
+    c = only(findall(!iszero, dcn.q_limit_side[:, 1]))
+    @test abs(dcn.q_c[c, 1]) < 1e-7
+end
+
 @testset "VSC Q limits: multi-terminal network with a droop converter" begin
     sys = _build_mtdc_system()
     ics = [PSY.get_component(PSY.InterconnectingConverter, sys, "ic$k") for k in 1:3]

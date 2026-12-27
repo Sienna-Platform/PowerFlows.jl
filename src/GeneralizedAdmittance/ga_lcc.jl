@@ -12,6 +12,11 @@ function _ga_lcc_powers(setpoint_at_rectifier::Bool, p_set::Float64, R::Float64,
     return (p_set + R * I^2, -p_set)
 end
 
+function _ga_lcc_powers(lcc::LCCParameters, l::Int, time_step::Int)
+    return _ga_lcc_powers(lcc.setpoint_at_rectifier[l], lcc.p_set[l, time_step],
+        lcc.dc_line_resistance[l], lcc.i_dc[l, time_step])
+end
+
 function _ga_lcc_q(vt::Float64, I::Float64, x_t::Float64, α::Float64, P::Float64, l::Int,
     side::String)
     S = vt * SQRT6_DIV_PI * I
@@ -31,12 +36,7 @@ function _ga_add_lcc_terms!(conv::GAConverterTerms, data::ACPowerFlowData, time_
         if iszero(I)
             continue
         end
-        P_r, P_i = _ga_lcc_powers(
-            get_lcc_setpoint_at_rectifier(data)[l],
-            get_lcc_p_set(data)[l, time_step],
-            get_lcc_dc_line_resistance(data)[l],
-            I,
-        )
+        P_r, P_i = _ga_lcc_powers(data.lcc, l, time_step)
         KI = SQRT6_DIV_PI * I
         x_r = get_lcc_rectifier_transformer_reactance(data)[l]
         x_i = get_lcc_inverter_transformer_reactance(data)[l]

@@ -272,9 +272,9 @@ end
         @test length(PF.get_bus_lookup(PowerFlowData(pf, sys))) == n_buses
     end
     write_case("")
-    for (r, n_buses) in ((1e-7, 2), (1e-6, 3))
+    for (r, x, n_buses) in ((1e-7, 4e-7, 2), (1e-7, 1e-4, 2), (1e-6, 4e-7, 3))
         line = first(l for l in get_components(Line, sys) if PSY.get_x(l, u"SU") < 0.01)
-        PSY.set_x!(line, 4e-7 * u"SU")
+        PSY.set_x!(line, x * u"SU")
         PSY.set_r!(line, r * u"SU")
         pf = ACPowerFlow(;
             network_reductions = PNM.NetworkReduction[read_zero_impedance_reduction(path)],

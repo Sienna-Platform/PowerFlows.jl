@@ -444,12 +444,7 @@ function _set_entries_for_area(
         t = tie.to_bus_ix
         (dPm_dVf, dPm_dθf, dPm_dVt, dPm_dθt) =
             _tie_metered_active_power_partials(tie, Vm[f], θ[f], Vm[t], θ[t], ybus_nzval)
-        metered_tail = tie.from_area_tail
-        other_tail = tie.to_area_tail
-        if !tie.metered_from
-            metered_tail = tie.to_area_tail
-            other_tail = tie.from_area_tail
-        end
+        metered_tail, other_tail = _tie_tails(tie)
         iszero(metered_tail) || _accumulate_area_row!(
             Jv, area_off + metered_tail, tie, bus_type,
             dPm_dVf, dPm_dθf, dPm_dVt, dPm_dθt, 1.0,
@@ -474,12 +469,7 @@ function _set_entries_for_area(
 
     if dc_present
         @inbounds for tie in aid.dc_ties
-            metered_tail = tie.from_area_tail
-            other_tail = tie.to_area_tail
-            if !tie.metered_from
-                metered_tail = tie.to_area_tail
-                other_tail = tie.from_area_tail
-            end
+            metered_tail, other_tail = _tie_tails(tie)
             iszero(metered_tail) || _accumulate_area_dc_row!(
                 Jv, area_off + metered_tail, tie, bus_type, data, Vm,
                 num_buses, num_lcc, time_step, 1.0,

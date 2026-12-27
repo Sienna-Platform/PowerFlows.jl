@@ -55,7 +55,7 @@ function _tie_metered_active_power(
 end
 
 # Tails of the metered area and of the other area.
-function _tie_tails(tie::AreaTie)
+function _tie_tails(tie::Union{AreaTie, DCTie})
     if tie.metered_from
         return tie.from_area_tail, tie.to_area_tail
     end
@@ -204,13 +204,7 @@ function _set_area_tail_residuals!(
         f = tie.from_bus_ix
         t = tie.to_bus_ix
         P_m = _tie_metered_active_power(tie, Vm[f], θ[f], Vm[t], θ[t], ybus_nzval)
-        if tie.metered_from
-            metered_tail = tie.from_area_tail
-            other_tail = tie.to_area_tail
-        else
-            metered_tail = tie.to_area_tail
-            other_tail = tie.from_area_tail
-        end
+        metered_tail, other_tail = _tie_tails(tie)
         iszero(metered_tail) || (ni[metered_tail] += P_m)
         iszero(other_tail) || (ni[other_tail] -= P_m)
     end
@@ -219,13 +213,7 @@ function _set_area_tail_residuals!(
         dcn = get_dc_network(data)
         @inbounds for tie in aid.dc_ties
             P_conv = _dc_tie_metered_active_power(data, dcn, tie, Vm, time_step)
-            if tie.metered_from
-                metered_tail = tie.from_area_tail
-                other_tail = tie.to_area_tail
-            else
-                metered_tail = tie.to_area_tail
-                other_tail = tie.from_area_tail
-            end
+            metered_tail, other_tail = _tie_tails(tie)
             iszero(metered_tail) || (ni[metered_tail] += P_conv)
             iszero(other_tail) || (ni[other_tail] -= P_conv)
         end
@@ -286,12 +274,7 @@ function _area_net_interchange(
         f = tie.from_bus_ix
         t = tie.to_bus_ix
         P_m = _tie_metered_active_power(tie, Vm[f], θ[f], Vm[t], θ[t], ybus_nzval)
-        metered_tail = tie.from_area_tail
-        other_tail = tie.to_area_tail
-        if !tie.metered_from
-            metered_tail = tie.to_area_tail
-            other_tail = tie.from_area_tail
-        end
+        metered_tail, other_tail = _tie_tails(tie)
         metered_tail == tail_ix && (ni += P_m)
         other_tail == tail_ix && (ni -= P_m)
     end
@@ -305,12 +288,7 @@ function _area_net_interchange(
         @inbounds for tie in dc_ties
             (tie.from_area_tail == tail_ix || tie.to_area_tail == tail_ix) || continue
             P_conv = _dc_tie_metered_active_power(data, dcn, tie, Vm, time_step)
-            metered_tail = tie.from_area_tail
-            other_tail = tie.to_area_tail
-            if !tie.metered_from
-                metered_tail = tie.to_area_tail
-                other_tail = tie.from_area_tail
-            end
+            metered_tail, other_tail = _tie_tails(tie)
             metered_tail == tail_ix && (ni += P_conv)
             other_tail == tail_ix && (ni -= P_conv)
         end

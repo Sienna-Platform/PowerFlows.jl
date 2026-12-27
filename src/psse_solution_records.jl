@@ -602,9 +602,14 @@ A file without a `THRSHZ` gives the PSS/E default, 0.0001 p.u. `THRSHZ = 0` join
 """
 function read_zero_impedance_reduction(path::AbstractString)
     values = something(read_solution_records(path), SolutionRecordValues())
-    # The factor keeps a line with |X| = THRSHZ inside the limit after rounding.
+    susceptance_threshold = Inf
+    if values.thrshz > 0.0
+        # The rule of the reduction uses |R + jX|. The factor is for the rounding of the inverse.
+        susceptance_threshold =
+            (1 - 1e-9) / hypot(values.thrshz, SOLUTION_RECORD_ZERO_RESISTANCE)
+    end
     return PNM.ZeroImpedanceBranchReduction(;
-        susceptance_threshold = (1 - 1e-9) / max(values.thrshz, 0.0),
+        susceptance_threshold = susceptance_threshold,
         resistance_tolerance = SOLUTION_RECORD_ZERO_RESISTANCE,
     )
 end

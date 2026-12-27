@@ -218,14 +218,9 @@ function _validate_ic_ac_buses(sys::PSY.System, removed_buses::Set{Int})
     return
 end
 
-# (0.0, 0.0) is PSY's "unspecified" default for TwoTerminalVSCLine limits — not a real range.
-_is_unspecified_range(lo::Float64, hi::Float64) = iszero(lo) && iszero(hi)
-
 # The limit that Q of converter `c` exceeds, as in `DCNetwork.q_limit_side`.
 function _exceeded_q_limit(dcn::DCNetwork, c::Int, t::Int)
-    if _is_unspecified_range(dcn.q_min[c], dcn.q_max[c])
-        return Int8(0)
-    elseif dcn.q_c[c, t] > dcn.q_max[c] + BOUNDS_TOLERANCE
+    if dcn.q_c[c, t] > dcn.q_max[c] + BOUNDS_TOLERANCE
         return Int8(1)
     elseif dcn.q_c[c, t] < dcn.q_min[c] - BOUNDS_TOLERANCE
         return Int8(-1)
@@ -319,9 +314,6 @@ function _push_vsc_range_violation!(
     lo::Float64,
     hi::Float64,
 )
-    if _is_unspecified_range(lo, hi)
-        return
-    end
     if value < lo - BOUNDS_TOLERANCE || value > hi + BOUNDS_TOLERANCE
         push!(violations, "converter at bus $bus: $quantity = $value outside [$lo, $hi]")
     end
@@ -366,6 +358,14 @@ end
 # Reactive-power limits: `InterconnectingConverter` carries them as `Union{Nothing, MinMax}`.
 _q_limits(x) = (x.min, x.max)
 _q_limits(::Nothing) = (-Inf, Inf)
+
+# (0.0, 0.0) is the "unspecified" default of `TwoTerminalVSCLine`, not a real range.
+function _line_q_limits(x::NamedTuple)
+    if iszero(x.min) && iszero(x.max)
+        return (min = -Inf, max = Inf)
+    end
+    return x
+end
 
 # Mutable accumulator for the converters/nodes/branches discovered while scanning the system.
 # Setpoints are scalar (time-invariant) here and expanded to (n_conv, n_time) matrices at the end.
@@ -642,7 +642,7 @@ function _lower_vsc_lines!(
             ),
             PSY.get_rating_from(line, u"SU"),
             _symmetric_limits(PSY.get_rating_from(line, u"SU")),
-            PSY.get_reactive_power_limits_from(line, u"SU"),
+            _line_q_limits(PSY.get_reactive_power_limits_from(line, u"SU")),
             _vsc_dc_set_from(line),
             _vsc_ac_set_from(line),
             _vsc_q_set_from(line),
@@ -661,7 +661,8 @@ function _lower_vsc_lines!(
             ),
             PSY.get_rating_to(line, u"SU"),
             _symmetric_limits(PSY.get_rating_to(line, u"SU")),
-            PSY.get_reactive_power_limits_to(line, u"SU"), _vsc_dc_set_to(line),
+            _line_q_limits(PSY.get_reactive_power_limits_to(line, u"SU")),
+            _vsc_dc_set_to(line),
             _vsc_ac_set_to(line),
             _vsc_q_set_to(line),
         )
