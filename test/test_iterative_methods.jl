@@ -379,9 +379,13 @@ end
     PF._dc_power_flow_fallback!(data, 1)
     valid_ix = PF.get_valid_ix(data)
     ABA_angles = data.bus_angles[valid_ix, 1]
-    p_inj =
-        data.bus_active_power_injections[valid_ix, 1] -
-        data.bus_active_power_withdrawals[valid_ix, 1]
+    # The REF bus would absorb the surplus of the schedule: the loads take it in proportion.
+    load = data.bus_active_power_withdrawals[:, 1]
+    p_bus = data.bus_active_power_injections[:, 1] - load
+    ref = findfirst(==(PSY.ACBusTypes.REF), data.bus_type[:, 1])
+    p_bus[ref] = -load[ref]
+    @test sum(p_bus) > 0.0
+    p_inj = (p_bus - sum(p_bus) * load / sum(load))[valid_ix]
     @test data.aux_network_matrix.data * ABA_angles ≈ p_inj
 
     # check behavior of improved_x0 via creating bogus awful starting point.

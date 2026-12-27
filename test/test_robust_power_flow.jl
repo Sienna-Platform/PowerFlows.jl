@@ -132,15 +132,13 @@ end
     @test isapprox(data.bus_magnitude, data_off.bus_magnitude; atol = 1e-8)
     @test isapprox(data.bus_angles, data_off.bus_angles; atol = 1e-8)
 
-    # `ga_flat_start` implies the DC warm start. GA runs first; a GA start at `handoff_tol`
-    # skips the DC angles.
+    # `ga_flat_start` implies the DC warm start. GA runs once, from the DC angles.
     pf_ga_only = ACPowerFlow(; dc_warm_start = false, ga_flat_start = true)
     @test PF.get_dc_warm_start(pf_ga_only)
     logs, ok = solve_logged!(flat_data(pf_ga_only), pf_ga_only)
     @test ok
     @test count_logs(logs, ga_ran) == 1
-    # A GA start that improved the cold start is not replaced by the DC angles.
-    @test count_logs(logs, "DC power flow angles: cold start") == 0
+    @test count_logs(logs, "DC power flow angles: cold start") == 1
 
     # `converged` is read as of entry, so a first multi-period solve starts every step flat.
     pf_ga = ACPowerFlow(; ga_flat_start = true, time_steps = 3)
@@ -267,4 +265,44 @@ end
     @test minimum(expected) < -0.05
     @test dc_start_angles(; constant_current_active_power = 60.0) ≈ expected
     @test dc_start_angles(; constant_impedance_active_power = 60.0) ≈ expected
+end
+
+@testset "the DC start adds a schedule surplus to the loads" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.0, 0.5, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.0, 0.1, 0.0)
+    _add_simple_load!(sys, b3, 100.0, 0.0)
+    gen = _add_simple_thermal_standard!(sys, b2, 1.0, 0.0)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    row = PF.get_bus_lookup(data)
+    for (p_gen, θ_3) in ((1.2, -0.12), (0.7, -0.15 - 0.1))
+        data.bus_active_power_injections[row[2], 1] = p_gen
+        @test PF._dc_power_flow_fallback!(data, 1)
+        θ = data.bus_angles[:, 1]
+        @test θ[row[3]] ≈ θ_3 atol = 1e-9
+    end
+end
+
+@testset "GA start: a flipped block turns back to the DC angles" begin
+    sys = PSB.build_system(PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(data)
+    x = PF.calculate_x0(data, 1)
+    residual = PF.ACPowerFlowResidual(data, 1)
+    residual(data, x, 1)
+    θ = copy(residual.bus_state.θ)
+    row = PF.get_bus_lookup(data)
+    # Buses 6 and 9 to 14 hang on the transformers at buses 4 and 5.
+    block = [row[b] for b in (6, 9, 10, 11, 12, 13, 14)]
+    x_flipped = copy(x)
+    x_flipped[2 .* block] .+= π
+    residual(data, x_flipped, 1)
+    @test PF._turn_flipped_blocks!(x_flipped, data, residual, θ, 1) == 1
+    @test cis.(x_flipped[2 .* block]) ≈ cis.(x[2 .* block]) atol = 1e-9
+    residual(data, x, 1)
+    @test PF._turn_flipped_blocks!(copy(x), data, residual, θ, 1) == 0
 end

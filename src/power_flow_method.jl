@@ -1866,7 +1866,8 @@ function _polar_start!(
     time_step::Int64,
     init_kwargs::NamedTuple,
 )
-    if _x0_has_no_candidates(pf, data, time_step)
+    if _x0_has_no_candidates(pf, data, time_step) &&
+       !_ga_restarts_after_limits(pf, data, time_step)
         fused = _fused_x0!(x0, pf, data, residual, J, time_step)
     else
         improve_x0!(x0, pf, data, residual, time_step)
