@@ -743,12 +743,6 @@ function _set_entries_for_lcc(data::ACPowerFlowData,
         Jv[idx_angle_from, idx_angle_from] = 1.0
         Jv[idx_angle_to, idx_angle_to] = 1.0
 
-        alpha_r = data.lcc.rectifier.thyristor_angle[i, time_step]
-        alpha_i = data.lcc.inverter.thyristor_angle[i, time_step]
-        phi_r = data.lcc.rectifier.phi[i, time_step]
-        phi_i = data.lcc.inverter.phi[i, time_step]
-        xtr_r = data.lcc.rectifier.transformer_reactance[i]
-        xtr_i = data.lcc.inverter.transformer_reactance[i]
         Vm_fb = data.bus_magnitude[fb, time_step]
         Vm_tb = data.bus_magnitude[tb, time_step]
         bus_type_fb = data.bus_type[fb, time_step]
@@ -793,24 +787,16 @@ function _set_entries_for_lcc(data::ACPowerFlowData,
         # likewise the tail × bus-V chain rule.
         Jv[idx_p_fb, idx_tap_from] = dP_dt_fb # ∂P_fb/∂t_fb
         Jv[idx_p_fb, idx_angle_from] = s.dP_dα_fb # ∂P_fb/∂α_fb
-        Jv[idx_q_fb, idx_tap_from] =
-            _calculate_dQ_dt_lcc(s.tap_r, s.i_dc, xtr_r, Vm_fb, phi_r) # ∂Q_fb/∂t_fb
-        Jv[idx_q_fb, idx_angle_from] =
-            _calculate_dQ_dα_lcc(s.tap_r, s.i_dc, xtr_r, Vm_fb, phi_r, alpha_r) # ∂Q_fb/∂α_fb
+        Jv[idx_q_fb, idx_tap_from] = s.dQ_dt_fb # ∂Q_fb/∂t_fb
+        Jv[idx_q_fb, idx_angle_from] = s.dQ_dα_fb # ∂Q_fb/∂α_fb
         Jv[idx_p_tb, idx_tap_to] = dP_dt_tb # ∂P_tb/∂t_tb
         Jv[idx_p_tb, idx_angle_to] = s.dP_dα_tb # ∂P_tb/∂α_tb
-        # Inverter dQ: −xtr_i flips the commutation-chain term to the inverter sign
-        # (see _lcc_jacobian_scalars); the leading sin ϕ_i term is x_t-free.
-        Jv[idx_q_tb, idx_tap_to] =
-            _calculate_dQ_dt_lcc(s.tap_i, s.i_dc, -xtr_i, Vm_tb, phi_i) # ∂Q_tb/∂t_tb
-        # φ_i convention flips sign of ∂φ_i/∂α_i vs the rectifier; negate helper output.
-        Jv[idx_q_tb, idx_angle_to] =
-            -_calculate_dQ_dα_lcc(s.tap_i, s.i_dc, xtr_i, Vm_tb, phi_i, alpha_i) # ∂Q_tb/∂α_tb
+        Jv[idx_q_tb, idx_tap_to] = s.dQ_dt_tb # ∂Q_tb/∂t_tb
+        Jv[idx_q_tb, idx_angle_to] = s.dQ_dα_tb # ∂Q_tb/∂α_tb
 
         if bus_type_fb == PSY.ACBusTypes.PQ
             Jv[idx_p_fb, idx_p_fb] += dP_dV_fb # ∂P_fb/∂V_fb
-            Jv[idx_q_fb, idx_p_fb] +=
-                _calculate_dQ_dV_lcc(s.tap_r, s.i_dc, xtr_r, Vm_fb, phi_r) # ∂Q_fb/∂V_fb
+            Jv[idx_q_fb, idx_p_fb] += s.dQ_dV_fb # ∂Q_fb/∂V_fb
             # ∂F_t_fb/∂V_fb is nonzero only with a rectifier-side set point;
             # the scalar is pre-zeroed otherwise.
             Jv[idx_tap_from, idx_p_fb] += s.d_Ft_fb_d_V_fb # ∂F_t_fb/∂V_fb
@@ -819,8 +805,7 @@ function _set_entries_for_lcc(data::ACPowerFlowData,
 
         if bus_type_tb == PSY.ACBusTypes.PQ
             Jv[idx_p_tb, idx_p_tb] += dP_dV_tb # ∂P_tb/∂V_tb
-            Jv[idx_q_tb, idx_p_tb] +=
-                _calculate_dQ_dV_lcc(s.tap_i, s.i_dc, -xtr_i, Vm_tb, phi_i) # ∂Q_tb/∂V_tb (−xtr_i: inverter commutation sign)
+            Jv[idx_q_tb, idx_p_tb] += s.dQ_dV_tb # ∂Q_tb/∂V_tb
             # ∂F_t_fb/∂V_tb is nonzero only with an inverter-side set point.
             Jv[idx_tap_from, idx_p_tb] += s.d_Ft_fb_d_V_tb # ∂F_t_fb/∂V_tb
             Jv[idx_tap_to, idx_p_tb] += dP_dV_tb # ∂F_t_tb/∂V_tb

@@ -426,28 +426,14 @@ function _set_entries_for_lcc_rect!(
         f_tb = f_state[tb]
         Vm_tb = sqrt(e_tb^2 + f_tb^2)
         s = _lcc_jacobian_scalars(data, i, time_step, Vm_fb, Vm_tb)
-        phi_r = data.lcc.rectifier.phi[i, time_step]
-        phi_i = data.lcc.inverter.phi[i, time_step]
-        xtr_r = data.lcc.rectifier.transformer_reactance[i]
-        xtr_i = data.lcc.inverter.transformer_reactance[i]
-        alpha_r = data.lcc.rectifier.thyristor_angle[i, time_step]
-        alpha_i = data.lcc.inverter.thyristor_angle[i, time_step]
         y_fb, y_tb = data.lcc.branch_admittances[i]
-        # Inverter: −xtr_i flips the commutation-chain terms (see _lcc_jacobian_scalars), and
-        # its ϕ_i convention flips ∂Q/∂α_i, exactly as in the polar `_set_entries_for_lcc`.
         _lcc_terminal_entries_rect!(
             Jvnz, diag_nz, lcc_nz, i, 0, fb, bus_type_fb, e_fb, f_fb, Vm_fb, y_fb,
-            s.dP_dV_fb, _calculate_dQ_dV_lcc(s.tap_r, s.i_dc, xtr_r, Vm_fb, phi_r),
-            s.dP_dt_fb, s.dP_dα_fb,
-            _calculate_dQ_dt_lcc(s.tap_r, s.i_dc, xtr_r, Vm_fb, phi_r),
-            _calculate_dQ_dα_lcc(s.tap_r, s.i_dc, xtr_r, Vm_fb, phi_r, alpha_r),
+            s.dP_dV_fb, s.dQ_dV_fb, s.dP_dt_fb, s.dP_dα_fb, s.dQ_dt_fb, s.dQ_dα_fb,
         )
         _lcc_terminal_entries_rect!(
             Jvnz, diag_nz, lcc_nz, i, 4, tb, bus_type_tb, e_tb, f_tb, Vm_tb, y_tb,
-            s.dP_dV_tb, _calculate_dQ_dV_lcc(s.tap_i, s.i_dc, -xtr_i, Vm_tb, phi_i),
-            s.dP_dt_tb, s.dP_dα_tb,
-            _calculate_dQ_dt_lcc(s.tap_i, s.i_dc, -xtr_i, Vm_tb, phi_i),
-            -_calculate_dQ_dα_lcc(s.tap_i, s.i_dc, xtr_i, Vm_tb, phi_i, alpha_i),
+            s.dP_dV_tb, s.dQ_dV_tb, s.dP_dt_tb, s.dP_dα_tb, s.dQ_dt_tb, s.dQ_dα_tb,
         )
 
         # Tail rows × bus (e, f), chain-ruled from ∂/∂|V|; zero at a REF terminal, whose

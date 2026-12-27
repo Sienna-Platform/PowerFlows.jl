@@ -13,8 +13,7 @@ function _calculate_ϕ_lcc(
     # Commutation drop x_t·|I_dc| always REDUCES the DC voltage on both sides, hence abs(I_dc).
     # The inverter passes I_dc = −i_dc, so the outer sign(I_dc) flips only the convention
     # (cos ϕ_i < 0 ⇒ cos ϕ_i = −(cos γ − commutation)); a signed I_dc in the drop term would
-    # non-physically ADD it on the inverter. Inverter derivatives carry this sign via −xtr_i
-    # (first-derivative helpers) and σ (second-derivative _d2Q_lcc).
+    # non-physically ADD it on the inverter. The inverter dP helpers carry this sign via −xtr_i.
     raw = sign(I_dc) * (cos(α) - (x_t * abs(I_dc)) / (sqrt(2) * Vm * t))
     if raw < -1.0 || raw > 1.0
         @warn "LCC ϕ argument outside [-1, 1] (got $raw); clamping. \
@@ -26,12 +25,88 @@ function _calculate_ϕ_lcc(
 end
 
 """
-    _calculate_y_lcc(t::Float64, I_dc::Float64, Vm::Float64, ϕ::Float64) -> ComplexF64
+    _lcc_overlap(w, I_dc, x_t, α) -> NamedTuple
 
-Compute the admittance value Y for LCC converter calculations.
+Commutation overlap of a converter with `w = V·t`. The overlap starts at `a = |α|` and stops at
+`d = α + u`, with `cos d = cos a − √2·x_t·I_dc/w`. `d` stops at π (`full = true`). The reactive
+power is `Q = √6/π·I_dc·w·M`, and `∂Q/∂α = √6/π·I_dc·w·sin α·cot_m`. `M` is the mean of the sine
+over the overlap interval of the cosine, so it goes to `sin a` when `x_t` goes to 0. `Q` is odd in `w`,
+so it stays smooth at an iterate with a negative tap. The half-sum
+`m = (a + d)/2` and the difference `δ = d − a` keep the formulas free of cancellation.
 """
-function _calculate_y_lcc(t::Float64, I_dc::Float64, Vm::Float64, ϕ::Float64)::ComplexF64
-    return t / Vm * SQRT6_DIV_PI * I_dc * exp(-1im * ϕ)
+@inline function _lcc_overlap(w::Float64, I_dc::Float64, x_t::Float64, α::Float64)
+    a = abs(rem2pi(α, RoundNearest))
+    ε = sqrt(2) * x_t * I_dc / abs(w)
+    h = sin(a / 2)^2 + ε / 2
+    full = h >= 1.0
+    if full
+        d = Float64(π)
+        ρ = (1.0 + cos(a)) / ε
+    else
+        d = 2.0 * asin(sqrt(h))
+        ρ = 1.0
+    end
+    δ = d - a
+    sin_m, cos_m = sincos((a + d) / 2)
+    if iszero(sin_m)
+        return (
+            M = 0.0,
+            cot_m = 0.0,
+            a = a,
+            d = d,
+            sin_m = sin_m,
+            δ = δ,
+            ε = ε,
+            full = full,
+        )
+    end
+    # g = (δ − sin δ)/sin(δ/2). The series replaces the difference at a small overlap.
+    if δ < 1e-2
+        g = δ^2 / 3 * (1.0 - δ^2 / 120)
+    else
+        g = (δ - sin(δ)) / sin(δ / 2)
+    end
+    M = ρ * (cos(δ / 2) * sin_m + g / (4 * sin_m))
+    return (
+        M = M, cot_m = ρ * cos_m / sin_m, a = a, d = d, sin_m = sin_m, δ = δ, ε = ε,
+        full = full,
+    )
+end
+
+"""
+    _calculate_Q_lcc(t, I_dc, x_t, Vm, α) -> Float64
+
+Reactive power that a converter absorbs, `Q = P·tan ϕ_o` with the commutation overlap of
+[`_lcc_overlap`](@ref). It is positive at the rectifier (`α`) and at the inverter (`α` is the
+extinction angle).
+"""
+function _calculate_Q_lcc(
+    t::Float64,
+    I_dc::Float64,
+    x_t::Float64,
+    Vm::Float64,
+    α::Float64,
+)::Float64
+    iszero(I_dc) && return 0.0
+    return SQRT6_DIV_PI * I_dc * Vm * t * _lcc_overlap(Vm * t, I_dc, x_t, α).M
+end
+
+"""
+    _calculate_y_lcc(t, I_dc, x_t, Vm, ϕ, α) -> ComplexF64
+
+Admittance of an LCC converter: `conj(y)·Vm² = P + jQ`, with `P = Vm·t·√6/π·I_dc·cos ϕ` and `Q`
+from [`_calculate_Q_lcc`](@ref).
+"""
+function _calculate_y_lcc(
+    t::Float64,
+    I_dc::Float64,
+    x_t::Float64,
+    Vm::Float64,
+    ϕ::Float64,
+    α::Float64,
+)::ComplexF64
+    P = Vm * t * SQRT6_DIV_PI * I_dc * cos(ϕ)
+    return complex(P, -_calculate_Q_lcc(t, I_dc, x_t, Vm, α)) / Vm^2
 end
 
 """
@@ -46,8 +121,7 @@ respect to `Vm`. Two regimes:
   * Clamp (sin(ϕ) ≈ 0, i.e. ϕ ∈ {0, π}): ϕ is locally pinned (`∂ϕ/∂x = 0`)
     and the residual sees only the leading `Vm · cos(ϕ)` dependence on
     `Vm`. The chain term must be dropped — otherwise the analytic Jacobian
-    disagrees with the residual at the clamp, exactly analogous to the
-    `sin(ϕ)→0` guard in `_calculate_dQ_dV_lcc`.
+    disagrees with the residual at the clamp.
 
 Caller passes `I_dc > 0` and the side-specific ϕ. Rectifier: `phi_r`.
 Inverter: `phi_i` (already encodes the sign convention via
@@ -86,65 +160,13 @@ function _calculate_dP_dt_lcc(
 end
 
 """
-    _dphi_dV_lcc(x_t, I_dc, V, t, ϕ) -> Float64
-
-`∂ϕ/∂V` with `sin(ϕ) → 0` clamp guard returning 0. In the interior,
-`∂ϕ/∂V = -∂raw/∂V / sin(ϕ) = -x_t·I_dc / (√2·V²·t·sin(ϕ))`. At the
-clamp ϕ is pinned (`∂ϕ/∂V = 0`). Same form on both sides — the inverter
-passes the same positive `I_dc`, only its `ϕ` differs.
-"""
-function _dphi_dV_lcc(
-    x_t::Float64,
-    I_dc::Float64,
-    V::Float64,
-    t::Float64,
-    ϕ::Float64,
-)::Float64
-    sϕ = sin(ϕ)
-    sϕ < LCC_sinϕ_TOLERANCE && return 0.0
-    return -x_t * I_dc / (sqrt(2) * V^2 * t * sϕ)
-end
-
-"""
-    _dphi_dt_lcc(x_t, I_dc, V, t, ϕ) -> Float64
-
-`∂ϕ/∂t` (tap) with clamp guard. `-x_t·I_dc / (√2·V·t²·sin(ϕ))` in the
-interior, 0 at the clamp.
-"""
-function _dphi_dt_lcc(
-    x_t::Float64,
-    I_dc::Float64,
-    V::Float64,
-    t::Float64,
-    ϕ::Float64,
-)::Float64
-    sϕ = sin(ϕ)
-    sϕ < LCC_sinϕ_TOLERANCE && return 0.0
-    return -x_t * I_dc / (sqrt(2) * V * t^2 * sϕ)
-end
-
-"""
-    _dphi_dα_lcc(α, ϕ) -> Float64
-
-`∂ϕ/∂α` (rectifier sign) with clamp guard. `sin(α)/sin(ϕ)` in the
-interior, 0 at the clamp. Inverter convention flips the sign — callers
-on the inverter side negate the helper output.
-"""
-function _dphi_dα_lcc(α::Float64, ϕ::Float64)::Float64
-    sϕ = sin(ϕ)
-    sϕ < LCC_sinϕ_TOLERANCE && return 0.0
-    return sin(α) / sϕ
-end
-
-"""
     _calculate_dP_dα_lcc(t, I_dc, Vm, α, ϕ) -> Float64
 
 True-ϕ derivative of `P_lcc` with respect to the firing/extinction angle
 `α`, rectifier sign convention. In the interior, `∂ϕ/∂α = sin(α)/sin(ϕ)`
 and combines with the `-sin(ϕ)` from differentiating `cos(ϕ)` to give the
 closed form below (no `sin(ϕ)` in the result). At the clamp, `∂ϕ/∂α = 0`
-and the true derivative is zero — same boundary handling as the dQ
-helpers. Inverter callers must negate the helper output (the inverter ϕ
+and the true derivative is zero. Inverter callers must negate the helper output (the inverter ϕ
 convention flips `∂ϕ_i/∂α_i`).
 """
 function _calculate_dP_dα_lcc(
@@ -159,62 +181,22 @@ function _calculate_dP_dα_lcc(
 end
 
 """
-    _calculate_dQ_dV_lcc(t::Float64, I_dc::Float64, x_t::Float64, Vm::Float64, ϕ::Float64) -> Float64
+    _calculate_dQ_lcc(t, I_dc, x_t, Vm, α) -> (dQ_dV, dQ_dt, dQ_dα)
 
-Compute the derivative of reactive power Q with respect to voltage magnitude Vm for LCC converter calculations.
+First partials of [`_calculate_Q_lcc`](@ref). The two converters use the same formula.
 """
-function _calculate_dQ_dV_lcc(
+function _calculate_dQ_lcc(
     t::Float64,
     I_dc::Float64,
     x_t::Float64,
     Vm::Float64,
-    ϕ::Float64,
-)::Float64
-    sϕ = sin(ϕ)
-    # On the clamp boundary (sin(ϕ) = 0), φ is locally pinned and the residual
-    # is constant in this direction, so the true derivative is 0 even though
-    # the analytic formula has a 1/sin(ϕ) singularity.
-    sϕ < LCC_sinϕ_TOLERANCE && return 0.0
-    return t * SQRT6_DIV_PI * I_dc * sϕ -
-           SQRT6_DIV_PI * cos(ϕ) * sign(I_dc) * I_dc^2 * x_t /
-           (sqrt(2) * Vm * sϕ)
-end
-
-"""
-    _calculate_dQ_dt_lcc(t::Float64, I_dc::Float64, x_t::Float64, Vm::Float64, ϕ::Float64) -> Float64
-
-Compute the derivative of reactive power Q with respect to transformer tap t for LCC converter calculations.
-"""
-function _calculate_dQ_dt_lcc(
-    t::Float64,
-    I_dc::Float64,
-    x_t::Float64,
-    Vm::Float64,
-    ϕ::Float64,
-)::Float64
-    sϕ = sin(ϕ)
-    sϕ < LCC_sinϕ_TOLERANCE && return 0.0
-    return Vm * SQRT6_DIV_PI * I_dc * sϕ -
-           SQRT6_DIV_PI * cos(ϕ) * sign(I_dc) * I_dc^2 * x_t /
-           (sqrt(2) * t * sϕ)
-end
-
-"""
-    _calculate_dQ_dα_lcc(t::Float64, I_dc::Float64, x_t::Float64, Vm::Float64, ϕ::Float64, α::Float64) -> Float64
-
-Compute the derivative of reactive power Q with respect to firing/extinction angle α for LCC converter calculations.
-"""
-function _calculate_dQ_dα_lcc(
-    t::Float64,
-    I_dc::Float64,
-    x_t::Float64,
-    Vm::Float64,
-    ϕ::Float64,
     α::Float64,
-)::Float64
-    sϕ = sin(ϕ)
-    sϕ < LCC_sinϕ_TOLERANCE && return 0.0
-    return Vm * t * SQRT6_DIV_PI * I_dc * cos(ϕ) * sin(α) / sϕ
+)
+    w = Vm * t
+    KI = SQRT6_DIV_PI * I_dc
+    o = _lcc_overlap(w, I_dc, x_t, α)
+    dQ_dw = KI * (2 * o.M - sin(o.d))
+    return (t * dQ_dw, Vm * dQ_dw, KI * w * sin(α) * o.cot_m)
 end
 
 """
@@ -222,8 +204,7 @@ end
 
 Second partials of the LCC active-power contribution `P_s = K·I·V·t·cos ϕ_s`
 with respect to `(V_s, t_s, α_s)`. `σ = +1` rectifier, `σ = -1` inverter; `ϕ`
-is the side-specific phase angle (its `cos` carries the side sign, as in
-[`_d2Q_lcc`](@ref)).
+is the side-specific phase angle (its `cos` carries the side sign).
 
 Interior regime: `cos ϕ_r = cos α − β/(Vt)` (inverter: `−cos α − β/(Vt)`), so
 `P_s` is linear in `V·t` with an α-dependent coefficient. Clamp regime
@@ -256,18 +237,10 @@ function _d2P_lcc(
 end
 
 """
-    _d2Q_lcc(V, t, α, x_t, I_dc, ϕ, σ) -> NamedTuple
+    _d2Q_lcc(V, t, α, x_t, I_dc) -> NamedTuple
 
-Second partials of the LCC reactive-power contribution `Q_s = V t K I sin ϕ_s`
-with respect to `(V_s, t_s, α_s)`. `σ = +1` for the rectifier, `σ = -1`
-for the inverter. `I_dc > 0`, `x_t > 0`, and `ϕ` is the side-specific
-phase angle (so `cos ϕ_s` already carries the side sign).
-
-Uses the `sin ϕ → 0` clamp guard: when `sin ϕ` falls below
-`LCC_sinϕ_TOLERANCE`, returns all-zero second partials, mirroring the
-existing `_calculate_dQ_*_lcc` helpers. In that regime `Q_s ≈ 0` and the
-analytic formulas (which contain `1/sin³ϕ` factors) are singular but the
-residual sees no `Q_s` dependence locally.
+Second partials of [`_calculate_Q_lcc`](@ref) with respect to `(V_s, t_s, α_s)`. The two
+converters use the same formula. With a full overlap (`d = π`), `d` is constant.
 """
 function _d2Q_lcc(
     V::Float64,
@@ -275,35 +248,32 @@ function _d2Q_lcc(
     α::Float64,
     x_t::Float64,
     I_dc::Float64,
-    ϕ::Float64,
-    σ::Int,
 )
-    S = sin(ϕ)
-    if S < LCC_sinϕ_TOLERANCE
+    w = V * t
+    KI = SQRT6_DIV_PI * I_dc
+    o = _lcc_overlap(w, I_dc, x_t, α)
+    if iszero(o.sin_m)
         return (VV = 0.0, tt = 0.0, Vt = 0.0, Vα = 0.0, tα = 0.0, αα = 0.0)
     end
-    KI = SQRT6_DIV_PI * I_dc
-    # σ·x_t carries the commutation sign: the inverter (σ = −1) subtracts the commutation drop,
-    # so its β-LINEAR curvature terms have opposite sign to the rectifier form derived here (β²
-    # terms are even in β, unchanged). Second-derivative analogue of the −xtr_i passed to the
-    # first-derivative helpers; keying on σ keeps this in the helper (homotopy Hessian unchanged).
-    β = σ * x_t * I_dc / sqrt(2)
-    β² = β * β
-    C = cos(ϕ)
-    S² = S * S
-    S³ = S² * S
-    sα = sin(α)
-    cα = cos(α)
-    V² = V * V
-    t² = t * t
-    Vt = V * t
+    sin_a, cos_a = sincos(o.a)
+    sin_d, cos_d = sincos(o.d)
+    Q_w = KI * (2 * o.M - sin_d)
+    if o.full
+        Q_ww = 2 * KI * o.M / w
+        Q_wα = 2 * KI * sin(α) * o.cot_m
+        Q_αα = -KI * w * sin(2 * o.a) / o.ε
+    else
+        Q_ww = KI * (2 * o.M - 2 * sin_d + o.ε * cos_d / sin_d) / w
+        Q_wα = KI * sin(α) * (2 * o.cot_m - cos_d / sin_d)
+        Q_αα = KI * w * (cos_a * o.cot_m - sin_a * cos(o.δ / 2) / (o.sin_m * sin_d))
+    end
     return (
-        VV = -KI * β² / (V² * V * t * S³),
-        tt = -KI * β² / (V * t² * t * S³),
-        Vt = KI * (S - C * β / (Vt * S) - β² / (V² * t² * S³)),
-        Vα = σ * KI * sα * (t * C / S + β / (V * S³)),
-        tα = σ * KI * sα * (V * C / S + β / (t * S³)),
-        αα = -KI * Vt * sα * sα / S³ + σ * KI * Vt * C * cα / S,
+        VV = t^2 * Q_ww,
+        tt = V^2 * Q_ww,
+        Vt = Q_w + w * Q_ww,
+        Vα = t * Q_wα,
+        tα = V * Q_wα,
+        αα = Q_αα,
     )
 end
 
@@ -345,14 +315,18 @@ residual evaluates.
     rectifier_admittance = _calculate_y_lcc(
         data.lcc.rectifier.tap[i, time_step],
         data.lcc.i_dc[i, time_step],
+        data.lcc.rectifier.transformer_reactance[i],
         Vm_fb,
         data.lcc.rectifier.phi[i, time_step],
+        data.lcc.rectifier.thyristor_angle[i, time_step],
     )
     inverter_admittance = _calculate_y_lcc(
         data.lcc.inverter.tap[i, time_step],
         data.lcc.i_dc[i, time_step],
+        data.lcc.inverter.transformer_reactance[i],
         Vm_tb,
         data.lcc.inverter.phi[i, time_step],
+        data.lcc.inverter.thyristor_angle[i, time_step],
     )
     data.lcc.branch_admittances[i] = (rectifier_admittance, inverter_admittance)
     return
@@ -554,7 +528,7 @@ function _lcc_jacobian_scalars(
     xtr_r = data.lcc.rectifier.transformer_reactance[i]
     xtr_i = data.lcc.inverter.transformer_reactance[i]
     # The inverter ϕ subtracts the commutation drop (cos ϕ_i = −(cos γ − comm)),
-    # so ∂ϕ_i/∂{V,t} — and every commutation-chain term in the true-ϕ dP/dQ helpers — has
+    # so ∂ϕ_i/∂{V,t} — and every commutation-chain term in the true-ϕ dP helpers — has
     # the opposite sign to the rectifier form the helpers assume. Each such term is linear
     # in x_t and x_t is absent from the leading/α terms, so passing −xtr_i flips exactly the
     # commutation-chain terms and nothing else.
@@ -580,6 +554,10 @@ function _lcc_jacobian_scalars(
     dP_dα_fb = _calculate_dP_dα_lcc(tap_r, i_dc, Vm_fb, alpha_r, phi_r)
     # Negated: inverter ϕ_i ≈ π − α_i flips ∂ϕ_i/∂α_i vs the helper's rectifier form (see above).
     dP_dα_tb = -_calculate_dP_dα_lcc(tap_i, i_dc, Vm_tb, alpha_i, phi_i)
+    (dQ_dV_fb, dQ_dt_fb, dQ_dα_fb) =
+        _calculate_dQ_lcc(tap_r, i_dc, xtr_r, Vm_fb, alpha_r)
+    (dQ_dV_tb, dQ_dt_tb, dQ_dα_tb) =
+        _calculate_dQ_lcc(tap_i, i_dc, xtr_i, Vm_tb, alpha_i)
     return (
         i_dc = i_dc,
         tap_r = tap_r,
@@ -604,6 +582,12 @@ function _lcc_jacobian_scalars(
         dP_dt_tb = dP_dt_tb,
         dP_dα_fb = dP_dα_fb,
         dP_dα_tb = dP_dα_tb,
+        dQ_dV_fb = dQ_dV_fb,
+        dQ_dV_tb = dQ_dV_tb,
+        dQ_dt_fb = dQ_dt_fb,
+        dQ_dt_tb = dQ_dt_tb,
+        dQ_dα_fb = dQ_dα_fb,
+        dQ_dα_tb = dQ_dα_tb,
         # Tail-row × tail-column / × bus-V block. The DC-line-balance row
         # F_t_tb = P_lcc_from + P_lcc_to − R·I_dc² depends on both sides, so
         # its entries are unconditional.
@@ -806,52 +790,78 @@ function initialize_LCCParameters!(
 end
 
 # The DC formulations hold an LCC at the schedule the AC model solves to. Losses are the
-# DC-line R·i_dc² only, as in AC; neither model uses the LCC `loss` curve.
+# R·i_dc² of the DC line and the commutation resistances only, as in AC; neither model uses the
+# LCC `loss` curve.
 function _lcc_scheduled_flows(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
-    (at_rectifier, p_set) = _lcc_schedule(lcc, base_power)
-    r = _lcc_dc_resistance(lcc, base_power)
-    return _ga_lcc_powers(at_rectifier, p_set, r, _lcc_i_dc_from_p_set(r, p_set))
+    (at_rectifier, p_set, i_dc, r_total) = _lcc_schedule(lcc, base_power)
+    return _ga_lcc_powers(at_rectifier, p_set, r_total, i_dc)
 end
 
-# POWER mode (PSS/E MDC=1): |SETVL| MW at the rectifier when SETVL ≥ 0, else at the inverter.
-# CURRENT mode (MDC=2): the setpoint is kA with VSCHD held at the inverter, so the inverter takes
-# I·VSCHD and the rectifier I·VSCHD + R·I²; scheduling that rectifier power makes
-# `_lcc_i_dc_from_p_set` return exactly I. A BLOCKED line transfers no power.
+"""
+    _lcc_schedule(lcc, base_power) -> (at_rectifier, p_set, i_dc, r_total)
+
+Map the setpoint of `lcc` to the solver values, per unit on `scheduled_dc_voltage` and
+`base_power`. The inverter holds the compounded voltage at its schedule, `Vdi = 1 − rcomp·I`, so
+`Vdr = 1 + (rdc − rcomp)·I`. `r_total` is the DC line resistance plus the commutation resistances
+of the two converters.
+
+  - POWER mode (PSS/E MDC=1): `|SETVL|` is the DC power at the rectifier when SETVL ≥ 0, else at
+    the inverter. `p_set` is the AC-side power of that converter, so it includes the loss in its
+    commutation resistance.
+  - CURRENT mode (MDC=2): the setpoint gives `i_dc`, and `p_set` is the rectifier power.
+  - A BLOCKED line transfers no power.
+"""
 function _lcc_schedule(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
+    vdc = PSY.get_scheduled_dc_voltage(lcc)
+    rcomp = _lcc_ohm_to_pu(PSY.get_compounding_resistance(lcc), vdc, base_power)
+    rdc = _lcc_ohm_to_pu(PSY.get_r(lcc), vdc, base_power)
+    # `N` bridges in series drop `2·N·Rc·I` volts.
+    rc_r =
+        2 * PSY.get_rectifier_bridges(lcc) *
+        _lcc_ohm_to_pu(PSY.get_rectifier_rc(lcc), vdc, base_power)
+    rc_i =
+        2 * PSY.get_inverter_bridges(lcc) *
+        _lcc_ohm_to_pu(PSY.get_inverter_rc(lcc), vdc, base_power)
+    r_total = rdc + rc_r + rc_i
     mode = PSY.get_control_mode(lcc)
     if mode == PSY.LCCControlMode.POWER
         setpoint = _required_setpoint(
             PSY.get_power_transfer_setpoint(lcc, u"SU"), lcc, :power_transfer_setpoint,
         )
-        return (setpoint >= 0.0, abs(setpoint))
+        p_dc = abs(setpoint)
+        if setpoint >= 0.0
+            i_dc = _lcc_i_dc_from_p_set(rdc - rcomp, p_dc, PSY.get_name(lcc))
+            return (true, p_dc + rc_r * i_dc^2, i_dc, r_total)
+        end
+        i_dc = _lcc_i_dc_from_p_set(-rcomp, p_dc, PSY.get_name(lcc))
+        return (false, p_dc - rc_i * i_dc^2, i_dc, r_total)
     elseif mode == PSY.LCCControlMode.CURRENT
         current = _required_setpoint(
             PSY.get_current_transfer_setpoint(lcc), lcc, :current_transfer_setpoint,
         )
-        i_dc = abs(current) * PSY.get_scheduled_dc_voltage(lcc) / base_power
-        return (true, i_dc + _lcc_dc_resistance(lcc, base_power) * i_dc^2)
+        i_dc = abs(current) * vdc / base_power
+        return (true, i_dc + (rdc - rcomp + rc_r) * i_dc^2, i_dc, r_total)
     end
-    return (true, 0.0)
+    return (true, 0.0, 0.0, r_total)
 end
 
-_lcc_dc_resistance(lcc::PSY.TwoTerminalLCCLine, base_power::Float64) =
-    _lcc_ohm_to_pu(PSY.get_r(lcc), PSY.get_scheduled_dc_voltage(lcc), base_power) +
-    _lcc_ohm_to_pu(
-        PSY.get_rectifier_rc(lcc),
-        PSY.get_rectifier_base_voltage(lcc),
-        base_power,
-    ) +
-    _lcc_ohm_to_pu(PSY.get_inverter_rc(lcc), PSY.get_inverter_base_voltage(lcc), base_power)
-
 """
-    _lcc_i_dc_from_p_set(r, p) -> Float64
+    _lcc_i_dc_from_p_set(r, p, name) -> Float64
 
-DC current set point from the active-power set point `p` and total DC-side
-resistance `r`: the positive root of `r·I² + I − p = 0`. Have to special-case `r == 0`,
-where the quadratic formula gives `I = 0/0 = NaN` instead of `I = p`.
+DC current of the LCC `name` that transfers the DC power `p` at a terminal voltage `1 + r·I`: the
+root of `r·I² + I − p = 0` that goes to `p` when `r` goes to 0. `r` can be negative or zero.
 """
-_lcc_i_dc_from_p_set(r::Float64, p::Float64) =
-    iszero(r) ? p : (-1.0 + sqrt(1.0 + 4.0 * r * p)) / (2.0 * r)
+function _lcc_i_dc_from_p_set(r::Float64, p::Float64, name::String)
+    discriminant = 1.0 + 4.0 * r * p
+    if discriminant < 0.0
+        error(
+            "TwoTerminalLCCLine $name cannot transfer its power setpoint: no DC current gives " *
+            "$p p.u. at the DC voltage 1 + ($r)·I p.u. Check the power setpoint, the " *
+            "scheduled DC voltage and the compounding resistance.",
+        )
+    end
+    return 2.0 * p / (1.0 + sqrt(discriminant))
+end
 
 # The solver has one bridge equation per converter, per unit on the scheduled DC voltage:
 # `Vd = V·t·(√6/π)·cos α - (√3/π)·x·I`. The equation of `N` series bridges in volts is
@@ -964,8 +974,10 @@ function initialize_LCCParameters!(
 
     base_power = PSY.get_base_power(sys, u"NU")
     schedules = _lcc_schedule.(lccs, base_power)
-    lcc_setpoint_at_rectifier .= first.(schedules)
-    lcc_p_set .= last.(schedules) # only one direction is supported, no reverse flow possible
+    lcc_setpoint_at_rectifier .= getindex.(schedules, 1)
+    lcc_p_set .= getindex.(schedules, 2) # only one direction is supported, no reverse flow possible
+    lcc_i_dc .= getindex.(schedules, 3)
+    lcc_dc_line_resistance .= getindex.(schedules, 4)
     vdc = PSY.get_scheduled_dc_voltage.(lccs)
     data.lcc.rectifier.tap_base .=
         _lcc_tap_base.(
@@ -984,8 +996,6 @@ function initialize_LCCParameters!(
         data.lcc.inverter.tap_base ./ PSY.get_inverter_tap_setting.(lccs)
     lcc_rectifier_tap .= data.lcc.rectifier.tap_setpoint
     lcc_inverter_tap .= data.lcc.inverter.tap_setpoint
-    lcc_dc_line_resistance .= _lcc_dc_resistance.(lccs, base_power)
-    lcc_i_dc .= _lcc_i_dc_from_p_set.(lcc_dc_line_resistance, lcc_p_set)
     lcc_rectifier_bus .= [
         _get_bus_ix(bus_lookup, reverse_bus_search_map, x) for
         x in PSY.get_number.(PSY.get_from.(lcc_arcs))

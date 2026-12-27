@@ -919,11 +919,14 @@ end
             @test_throws r"LCC 1 rectifier is infeasible" PF._ga_lcc_q(
                 1.0,
                 1.0,
+                0.0,
+                0.0,
                 5.0,
                 1,
                 "rectifier",
             )
-            @test PF._ga_lcc_q(2.0, 1.0, 0.0, 1, "inverter") ≈ 2.0 * PF.SQRT6_DIV_PI
+            @test PF._ga_lcc_q(2.0, 1.0, 0.0, π / 2, 0.0, 1, "inverter") ≈
+                  2.0 * PF.SQRT6_DIV_PI
         end
 
         @testset "parity with NR, zero_setpoint = $zero_setpoint" for zero_setpoint in
