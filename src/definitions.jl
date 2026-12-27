@@ -282,6 +282,9 @@ const CONTROL_KAPPA_REFRESH_NORM = 1e-2
 const CONTROL_RELEASE_GROWTH = 1e3
 # Two control rows on one bus conflict when their bands match within this tolerance.
 const CONTROL_GROUP_BAND_TOL = 1e-9
+# A branch with at least this |y| (p.u.) joins the regulated buses at its ends to one shared bus.
+# The impedance limit, 0.002 p.u., is far below that of a transformer.
+const CONTROL_BUS_TIE_ADMITTANCE = 500.0
 # Plain `solve!` wins only for k <= ~3 rows; see `perf/selected_solve_microbench.md`.
 const SELECTED_SOLVE_MIN_ROWS = 4
 # Without a lean plan, the extraction of the factors costs more than the forward solves of fewer rows.

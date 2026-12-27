@@ -57,7 +57,7 @@ Fixed at build time:
 - `row_tie`: the area tie that holds the branch of each row (0 for none), an index into `ties` and
   `pristine_ties` of [`AreaInterchangeData`](@ref). An area relax keeps the order of `ties`.
 - `conflict_held`: a voltage tap or a discrete shunt that a device conflict holds.
-- `shared_buses`: the units of each bus that more than one unit regulates (see `_find_shared_buses`).
+- `shared_buses`: the units of each bus section that more than one unit regulates (see `_find_shared_buses`).
 - `band_midpoint`: true for the `BandMidpoint` target.
 
 Actuator and row evaluation, `[row, ts]`:
@@ -148,7 +148,8 @@ mutable struct InnerControlSet
     function InnerControlSet()
         set = new()
         _size_inner_control_set!(
-            set, ControlRow[], GroupOffsets(0, 0, 0, 0, 0), ControlGroup[], Bool[], 0, 0,
+            set, ControlRow[], GroupOffsets(0, 0, 0, 0, 0), ControlGroup[], Bool[], 0,
+            Int[], 0,
             false,
         )
         return set
@@ -365,6 +366,7 @@ function _size_inner_control_set!(
     groups::Vector{ControlGroup},
     conflict_held::Vector{Bool},
     tail_offset::Int,
+    bus_section::Vector{Int},
     n_ts::Int,
     band_midpoint::Bool,
 )
@@ -385,7 +387,7 @@ function _size_inner_control_set!(
     set.tail_offset = tail_offset
     set.row_tie = zeros(Int, n_rows)
     set.conflict_held = conflict_held
-    set.shared_buses = _find_shared_buses(set)
+    set.shared_buses = _find_shared_buses(set, bus_section)
     set.band_midpoint = band_midpoint
     # [row, ts]
     set.u0 = zeros(n_rows, n_ts)
@@ -455,7 +457,7 @@ function _fill_inner_control_set!(
     n_ts = size(data.bus_type, 2)
     _size_inner_control_set!(
         set, rows, offsets, groups, conflict_held, control_tail_offset(data, dcn),
-        n_ts, band_midpoint,
+        _bus_sections(data.power_network_matrix.data), n_ts, band_midpoint,
     )
     ties = data.area_interchange.ties
     _fill_row_ties!(set.row_tie, ties, cd.voltage_taps, 0)

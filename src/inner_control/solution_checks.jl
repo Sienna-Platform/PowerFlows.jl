@@ -2,15 +2,40 @@
 # The first runs after each engine solve, the second once after the Q-limit loop.
 #
 # 1. Shared buses. Two free rows that regulate one bus to different bands can both be on the edge
-#    branch of the kernel. Their Jacobian rows are then equal, and the matrix is singular. So one
+#    branch of the kernel. Their Jacobian rows are then equal, and the matrix is singular. Buses that
+#    a very small impedance joins give almost equal rows, so they count as one bus. So one
 #    unit of the bus is free, and the other units wait at `u0`. A unit is a group or a row outside
 #    a group. When the free unit reaches fixed rails, it is clamped there and the next unit is free.
 # 2. Gain signs. The gain `κ` comes from a state before the solution. When `∂y/∂u` changes its
 #    sign after that, the row also accepts a wrong rail or the wrong band edge.
 
+"""Section of each bus: the lowest index of the buses that branches with `|y|` of at least
+`CONTROL_BUS_TIE_ADMITTANCE` join to it."""
+function _bus_sections(Y::SparseMatrixCSC)::Vector{Int}
+    section = collect(1:size(Y, 1))
+    function root(b::Int)
+        while section[b] != b
+            section[b] = section[section[b]]
+            b = section[b]
+        end
+        return b
+    end
+    rows, vals = SparseArrays.rowvals(Y), SparseArrays.nonzeros(Y)
+    for c in axes(Y, 2), k in SparseArrays.nzrange(Y, c)
+        if rows[k] < c && abs(vals[k]) >= CONTROL_BUS_TIE_ADMITTANCE
+            a, b = minmax(root(rows[k]), root(c))
+            section[b] = a
+        end
+    end
+    return map(root, eachindex(section))
+end
+
 """Units of the buses that more than one unit regulates, the narrowest band first. A FACTS device
-has a zero-width band, so it leads. Units of equal width stay in row order."""
-function _find_shared_buses(set::InnerControlSet)::Vector{Vector{Vector{Int}}}
+has a zero-width band, so it leads. Units of equal width stay in row order. `bus_section[b]` is the
+section of bus `b`: buses of one section count as one bus."""
+function _find_shared_buses(
+    set::InnerControlSet, bus_section::Vector{Int},
+)::Vector{Vector{Vector{Int}}}
     by_bus = Dict{Int, Vector{Vector{Int}}}()
     for (k, row) in enumerate(set.rows)
         if iszero(row.regulated_ix) || set.conflict_held[k]
@@ -22,7 +47,7 @@ function _find_shared_buses(set::InnerControlSet)::Vector{Vector{Vector{Int}}}
             unit = set.groups[g].members
         end
         if k == first(unit)
-            push!(get!(Vector{Vector{Int}}, by_bus, row.regulated_ix), unit)
+            push!(get!(Vector{Vector{Int}}, by_bus, bus_section[row.regulated_ix]), unit)
         end
     end
     width(unit) = set.rows[first(unit)].y_hi - set.rows[first(unit)].y_lo
@@ -92,8 +117,9 @@ _has_fixed_rails(set::InnerControlSet, cd::ControlledDeviceSet, unit::Vector{Int
 # unit that was never free in this solve must act when `y` is outside its band.
 function _unit_must_act(
     set::InnerControlSet, data::ACPowerFlowData, unit::Vector{Int}, freed::Vector{Bool},
-    y::Float64, ts::Int,
+    ts::Int,
 )::Bool
+    y = data.bus_magnitude[set.rows[first(unit)].regulated_ix, ts]
     y_lo, y_hi = _row_band(set, first(unit), ts)
     κ = set.κ[first(unit), ts]
     if y < y_lo - BOUNDS_TOLERANCE
@@ -118,7 +144,6 @@ function _update_waiting!(
 )::Bool
     changed = false
     for (i, units) in enumerate(set.shared_buses)
-        y = data.bus_magnitude[set.rows[first(first(units))].regulated_ix, ts]
         for unit in units
             if !_is_waiting(set, unit, ts)
                 freed[unit] .= true
@@ -127,7 +152,7 @@ function _update_waiting!(
         next = findfirst(
             u ->
                 _is_waiting(set, u, ts) && !all(k -> set.pinned[k, ts], u) &&
-                    _unit_must_act(set, data, u, freed, y, ts),
+                    _unit_must_act(set, data, u, freed, ts),
             units,
         )
         if isnothing(next)

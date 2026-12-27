@@ -68,6 +68,30 @@ end
     end
 end
 
+@testset "shared bus: a very small impedance joins two buses" begin
+    # Bus 4 hangs on bus 2. Only the tie of 0.001 p.u. makes one shared bus.
+    for (x_tie, n_shared) in ((1e-3, 1), (0.05, 0))
+        sys = _shared_bus_system(0.6)
+        bus4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230.0)
+        _add_simple_line!(sys, PSY.get_bus(sys, 2), bus4, 0.0, x_tie)
+        _add_band_shunt!(sys, 2, "a", (0.98, 1.0))
+        _add_band_shunt!(sys, 4, "b", (0.97, 1.01))
+        data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
+        set = data.inner_control
+        @test length(set.shared_buses) == n_shared
+        @test solve_power_flow!(data)
+        if n_shared == 1
+            follower = only(k for k in eachindex(set.rows) if set.waiting[k, 1])
+            @test set.u[follower, 1] == set.u0[follower, 1]
+            @test all(
+                0.98 - 1e-6 .<=
+                data.bus_magnitude[
+                    [PF.get_bus_lookup(data)[b] for b in (2, 4)], 1] .<= 1.0 + 1e-6,
+            )
+        end
+    end
+end
+
 @testset "shared bus: the second device helps when the first is at its rail" begin
     for F in _CHECK_FORMULATIONS
         data, v, u = _solve_shared_bus(
