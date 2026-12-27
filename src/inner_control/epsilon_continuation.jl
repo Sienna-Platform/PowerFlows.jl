@@ -11,6 +11,7 @@ struct ControlStateSnapshot
     dc_p::Vector{Float64}
     dc_q::Vector{Float64}
     dc_v::Vector{Float64}
+    dc_q_side::Vector{Int8}
     lcc_rectifier_tap::Vector{Float64}
     lcc_inverter_tap::Vector{Float64}
     lcc_rectifier_angle::Vector{Float64}
@@ -22,9 +23,10 @@ end
 @inline function _dc_state_cols(data::ACPowerFlowData, ts::Int)
     dcn = get_dc_network(data)
     if has_dc_network(dcn)
-        return dcn.p_c[:, ts], dcn.q_c[:, ts], dcn.node_vdc[:, ts]
+        return dcn.p_c[:, ts], dcn.q_c[:, ts], dcn.node_vdc[:, ts],
+        dcn.q_limit_side[:, ts]
     end
-    return Float64[], Float64[], Float64[]
+    return Float64[], Float64[], Float64[], Int8[]
 end
 @inline function _lcc_state_cols(data::ACPowerFlowData, ts::Int)
     if get_lcc_count(data) > 0
@@ -36,7 +38,7 @@ end
     return Float64[], Float64[], Float64[], Float64[], Float64[]
 end
 @inline function _snapshot_state(data::ACPowerFlowData, ts::Int)
-    dc_p, dc_q, dc_v = _dc_state_cols(data, ts)
+    dc_p, dc_q, dc_v, dc_q_side = _dc_state_cols(data, ts)
     lcc_rt, lcc_it, lcc_ra, lcc_ia, lcc_idc = _lcc_state_cols(data, ts)
     return ControlStateSnapshot(
         data.bus_magnitude[:, ts],
@@ -45,7 +47,7 @@ end
         data.q_limit_flipped[:, ts],
         data.bus_active_power_injections[:, ts],
         data.bus_reactive_power_injections[:, ts],
-        dc_p, dc_q, dc_v,
+        dc_p, dc_q, dc_v, dc_q_side,
         lcc_rt, lcc_it, lcc_ra, lcc_ia, lcc_idc,
         data.area_interchange.delta_p[:, ts],
     )
@@ -64,6 +66,7 @@ end
         dcn.p_c[:, ts] .= snap.dc_p
         dcn.q_c[:, ts] .= snap.dc_q
         dcn.node_vdc[:, ts] .= snap.dc_v
+        dcn.q_limit_side[:, ts] .= snap.dc_q_side
     end
     if !isempty(snap.lcc_i_dc)
         lcc = data.lcc

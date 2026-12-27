@@ -16,7 +16,7 @@ function _ga_vsc_ac_voltage_targets(data::ACPowerFlowData, time_step::Int)
     dcn = get_dc_network(data)
     targets = Dict{Int, Float64}()
     for c in 1:n_vsc_converters(dcn)
-        if controls_ac_voltage(dcn.converter_mode[c])
+        if controls_ac_voltage(_converter_mode(dcn, c, time_step))
             targets[dcn.converter_ac_bus_ix[c]] = dcn.vac_set[c, time_step]
         end
     end

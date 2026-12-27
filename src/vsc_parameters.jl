@@ -63,6 +63,8 @@ Base.@kwdef struct DCNetwork
     vdc_set::Matrix{Float64} = zeros(Float64, 0, 0)
     p_c::Matrix{Float64} = zeros(Float64, 0, 0)     # (n_conv, n_time) solved state mirror
     q_c::Matrix{Float64} = zeros(Float64, 0, 0)
+    # (n_conv, n_time) limit at which the Q-limit check holds Q: 1 is q_max, -1 is q_min, 0 is none
+    q_limit_side::Matrix{Int8} = zeros(Int8, 0, 0)
     # DC nodes. A node is a "slack" iff a V_dc-controlling converter pins its voltage. Every node
     # (slack or not) carries a V_dc state and a DC-KCL row; `node_is_slack` is used only to validate
     # that each DC subnet has an anchor (slack or droop).

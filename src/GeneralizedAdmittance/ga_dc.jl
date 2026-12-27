@@ -27,7 +27,7 @@ function _ga_dc_context(data::ACPowerFlowData, part::GAPartition, conv::GAConver
     for c in 1:nconv
         ix = dcn.converter_ac_bus_ix[c]
         conv.p_c[ix] += dcn.p_c[c, time_step]
-        if !controls_ac_voltage(dcn.converter_mode[c])
+        if !controls_ac_voltage(_converter_mode(dcn, c, time_step))
             conv.q_c[ix] += dcn.q_c[c, time_step]
         end
     end
@@ -44,7 +44,7 @@ function _ga_dc_substep!(ctx::GAVSCSubstep, ws::GAWorkspace, np::GANodalPower,
     nconv = n_vsc_converters(dcn)
     for (c, k) in ctx.lpos
         ctx.Vm[dcn.converter_ac_bus_ix[c]] = abs(ws.u[k])
-        if controls_ac_voltage(dcn.converter_mode[c])
+        if controls_ac_voltage(_converter_mode(dcn, c, time_step))
             dcn.q_c[c, time_step] = imag(_ga_s(np, k, part.Vset[k])) - ws.q_v[k]
         end
     end
@@ -78,7 +78,7 @@ function _ga_dc_finalize!(ctx::GAVSCSubstep, data::ACPowerFlowData, time_step::I
     residual, _ = _ga_eval_polar_residual(data, time_step)
     dcn = ctx.dcn
     for c in 1:n_vsc_converters(dcn)
-        if controls_ac_voltage(dcn.converter_mode[c])
+        if controls_ac_voltage(_converter_mode(dcn, c, time_step))
             dcn.q_c[c, time_step] += residual.Rv[2 * dcn.converter_ac_bus_ix[c]]
         end
     end

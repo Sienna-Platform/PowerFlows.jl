@@ -391,6 +391,10 @@ function _plan_at_solved!(
     n_last = _n_last_slots(data)
     set = data.inner_control
     saved_dr = [set.dr[:, k, time_step] for k in eachindex(set.rows)]
+    # The later steps also start with no converter held at a Q limit.
+    q_limit_side = get_dc_network(data).q_limit_side
+    solved_side = copy(q_limit_side)
+    fill!(q_limit_side, 0)
     for k in eachindex(set.rows)
         if n_last > 0 || _structural_hold(data, set, k, time_step) != ROW_FREE
             set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
@@ -409,6 +413,7 @@ function _plan_at_solved!(
         _build_lean_plan!(slot, J.Jv, time_step, n_last)
     finally
         copyto!(column, solved_types)
+        copyto!(q_limit_side, solved_side)
         for k in eachindex(set.rows)
             set.dr[:, k, time_step] .= saved_dr[k]
         end
@@ -2105,6 +2110,9 @@ function _plan_rect_mixed_at_solved!(
     set = data.inner_control
     saved_hold = copy(view(set.hold, :, time_step))
     saved_dr = copy(view(set.dr, :, :, time_step))
+    q_limit_side = get_dc_network(data).q_limit_side
+    solved_side = copy(q_limit_side)
+    fill!(q_limit_side, 0)
     for k in eachindex(set.rows)
         set.hold[k, time_step] = _structural_hold(data, set, k, time_step)
     end
@@ -2124,6 +2132,7 @@ function _plan_rect_mixed_at_solved!(
         end
     finally
         copyto!(column, solved_types)
+        copyto!(q_limit_side, solved_side)
         set.dr[:, :, time_step] .= saved_dr
         set.hold[:, time_step] .= saved_hold
     end

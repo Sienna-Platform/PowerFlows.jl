@@ -1121,18 +1121,24 @@ function _back_off_engine_shunts!(
     return moved
 end
 
-"""Log the number of buses of column `ts` that the Q-limit loop holds at a limit."""
+"""Log the number of buses and VSC converters of column `ts` that the Q-limit loop holds at a limit."""
 function _log_q_limit_flips(data::ACPowerFlowData, ts::Int)
     n_flipped = count(view(data.q_limit_flipped, :, ts))
     iszero(n_flipped) ||
         @info "Q limits: $n_flipped bus(es) held at a reactive power limit" maxlog =
+            PF_MAX_LOG
+    dcn = get_dc_network(data)
+    n_held = count(c -> !iszero(dcn.q_limit_side[c, ts]), 1:n_vsc_converters(dcn))
+    iszero(n_held) ||
+        @info "Q limits: $n_held VSC converter(s) held at a reactive power limit" maxlog =
             PF_MAX_LOG
     return
 end
 
 """Buses of column `ts` that break the Q-limit contract, as `(bus number, Q, Qmin, Qmax, reason)`.
 Two kinds count: a PV bus with Q outside its limits, and a bus held at a limit on the wrong
-side of its voltage setpoint, with Q inside its limits. Read-only."""
+side of its voltage setpoint, with Q inside its limits. A VSC converter that controls an AC voltage
+counts in the same way. Read-only."""
 function _q_limit_violations(data::ACPowerFlowData, ts::Int)
     bus_numbers = get_bus_axis(data)
     violations = QLimitViolation[]
@@ -1147,6 +1153,18 @@ function _q_limit_violations(data::ACPowerFlowData, ts::Int)
             push!(violations,
                 (bus_numbers[ix], Q_gen, Q_min, Q_max,
                     "held at a limit on the wrong side of its setpoint"))
+        end
+    end
+    dcn = get_dc_network(data)
+    for c in 1:n_vsc_converters(dcn)
+        entry = (dcn.converter_ac_bus_number[c], dcn.q_c[c, ts], dcn.q_min[c], dcn.q_max[c])
+        if controls_ac_voltage(_converter_mode(dcn, c, ts)) &&
+           !iszero(_exceeded_q_limit(dcn, c, ts))
+            push!(violations, (entry..., "VSC converter Q outside limits"))
+        elseif _returns_to_ac_voltage(data, c, ts)
+            push!(violations,
+                (entry...,
+                    "VSC converter held at a limit on the wrong side of its setpoint"))
         end
     end
     return violations
@@ -1170,7 +1188,7 @@ _on_limit_violation(::IgnoreViolation, violations::Vector{QLimitViolation}, ::In
 
 function _on_limit_violation(::WarnViolation, violations::Vector{QLimitViolation}, ts::Int)
     isempty(violations) && return QLimitViolation[]
-    @warn "Generator Q limit violation after the final solve of time step $ts: " *
+    @warn "Q limit violation after the final solve of time step $ts: " *
           _format_q_limit_violations(violations)
     return QLimitViolation[]
 end
@@ -1189,7 +1207,7 @@ function _raise_strict_violations!(
     isempty(failed) && return
     data.converged[steps[failed]] .= false
     error(
-        "Generator Q limit violation after the final solve: " *
+        "Q limit violation after the final solve: " *
         join(
             (
                 "time step $(steps[p]): " *
@@ -1349,11 +1367,17 @@ function _restore_solve_start!(
 end
 
 """Return each Q-limit-flipped bus of column `ts` to PV at its setpoint, then clear the
-flip state. Leaves `q_limit_rounds` alone."""
+flip state. Return each held VSC converter to AC voltage control. Leaves `q_limit_rounds` alone."""
 function _reset_q_limit_state!(data::ACPowerFlowData, ts::Int)
     for ix in axes(data.q_limit_flipped, 1)
         data.q_limit_flipped[ix, ts] || continue
         _return_to_pv!(data, ix, ts)
+    end
+    dcn = get_dc_network(data)
+    for c in 1:n_vsc_converters(dcn)
+        if !iszero(dcn.q_limit_side[c, ts])
+            _return_to_ac_voltage!(data, c, ts)
+        end
     end
     return
 end
@@ -1414,8 +1438,9 @@ end
 recorded in `q_limit_flipped`. A flipped PQ bus returns to PV when its voltage moved past the
 setpoint in the direction that its binding limit cannot hold, unless `allow_return` is false or
 the bus returned `MAX_Q_LIMIT_RETURNS` times (`returns` counts them): buses that are close to each
-other can return together and break their limits together in each round.
-Returns `true` when no bus changed type."""
+other can return together and break their limits together in each round. The same rules apply to
+the VSC converters that control an AC voltage (`_check_converter_q_limits!`).
+Returns `true` when no bus or converter changed."""
 function _check_q_limit_bounds!(
     data::ACPowerFlowData,
     time_step::Int64,
@@ -1442,7 +1467,8 @@ function _check_q_limit_bounds!(
             _return_to_pv!(data, ix, time_step)
         end
     end
-    return within_limits
+    return _check_converter_q_limits!(data, time_step, allow_return, returns) &&
+           within_limits
 end
 
 """Whether bus `ix`, held PQ at a Q limit, sits on the side of its setpoint that the generator Q

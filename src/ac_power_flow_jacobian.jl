@@ -693,7 +693,7 @@ function _set_entries_for_vsc(
         pc = vsc_off + 2 * c - 1
         qc = vsc_off + 2 * c
         vk = base + k
-        mode = dcn.converter_mode[c]
+        mode = _converter_mode(dcn, c, time_step)
         Vmix = Vm[ix]
         Vdc = dcn.node_vdc[k, time_step]
         (Pdc, dP, dQ, dVm) = _vsc_pdc_derivatives(dcn, c, Vmix, time_step)

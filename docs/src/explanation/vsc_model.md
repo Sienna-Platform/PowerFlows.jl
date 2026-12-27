@@ -54,6 +54,18 @@ iff it is a $V_{dc}$-control mode; a wholly droop-controlled DC subnet is anchor
 relation instead. The AC-voltage row uses the raw $\lvert V_{ac}\rvert^2$ (floor-free, like the
 rectangular PV pin) for a derivative consistent with the residual.
 
+### Reactive power limits
+
+With `check_reactive_power_limits = true`, a converter that controls AC voltage obeys its reactive
+power limits. When $Q_c$ is outside a limit after a solve, the converter holds $Q_c$ at that limit
+and the bus voltage floats: `ControlPVac` acts as `ControlPQ`, and `ControlVdcQ` acts as
+`ControlVdc`. The converter returns to voltage control when the voltage passes the setpoint in the
+direction that the limit cannot hold. Limits of `(0.0, 0.0)` mean that no limit is given. The held
+state belongs to one time step, and each solve starts without it. The `mode` column of the
+multi-terminal results shows the mode of the solved time step. The solver does not enforce the
+other converter limits ($P_c$, $S$, and $Q_c$ of a converter with a reactive power setpoint); it
+logs a warning when the solution violates them.
+
 ### DC network balance and converter losses
 
 For each DC node the DC-KCL row enforces the nodal current balance through the dense DC nodal
