@@ -1528,8 +1528,7 @@ end
         PSY.get_ext(first(PSY.get_components(T, sys)))["metered_end"] = "from"
     end
     export_location = joinpath(test_psse_export_dir, string(version), "metered_end")
-    exporter =
-        PSSEExporter(sys, version, export_location; write_comments = true, overwrite = true)
+    exporter = PSSEExporter(sys, version, export_location; overwrite = true)
     write_export(exporter, "metered_end"; overwrite = true)
     sys2 = read_system_with_metadata(joinpath(export_location, "metered_end"))
     for T in types, branch in PSY.get_components(T, sys)
