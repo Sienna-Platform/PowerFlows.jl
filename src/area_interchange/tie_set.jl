@@ -63,6 +63,14 @@ function _tie_arcs(branch::PSY.ThreeWindingTransformer)
     return arcs
 end
 
+# Whether `branch` is in service and joins two areas. The network reductions must keep its buses:
+# a merge would count the load and generation of one area in the other.
+function _joins_two_areas(branch::PSY.ACTransmission)::Bool
+    return _tie_in_service(branch) && any(_tie_arcs(branch)) do (arc, _)
+        _area_name(PSY.get_from(arc)) != _area_name(PSY.get_to(arc))
+    end
+end
+
 # `(y11, y22)` of `entry`'s own primitive 2×2 block, aligned to `entry`'s own arc
 # from/to — i.e. the SAME orientation `build_area_ties` resolves `fix`/`tix` from (both read
 # `PSY.get_from(arc)`/`PSY.get_to(arc)`), so `y11` lands at `fix` and `y22` at `tix` with no
@@ -306,8 +314,7 @@ an uncontrolled or area-less bus); ties where both endpoints are `0` are not sto
 no residual row references that boundary. `lcc`/`dcn` are `data.lcc`/`get_dc_network(data)`.
 
 `nz_offsets` are cached via `_ybus_block_offsets` — offsets only, never admittance
-copies — so a controlled tap that is also a tie keeps feeding correct flows after
-`apply_parameter!` mutates the Y-bus in place. Out-of-service branches are excluded
+copies. Out-of-service branches are excluded
 (`PSY.get_available_components` already filters on `available`; `_tie_in_service` filters
 the additional discrete-control CLOSED requirement). Parallel branches between the same
 reduced bus pair are deduplicated to one `AreaTie` (see `_dedup_ties`); DC ties are never

@@ -75,7 +75,7 @@ block. Column ΔP_a (`area_off + area.tail_ix`): one structural entry at the
 area's slack-bus P-mismatch row (`2*slack_bus_ix - 1`). Row r_a
 (`area_off + area.tail_ix`): both state columns at every tie endpoint bus of every tie incident to area a, via `_push_area_row_endpoint_cols!`, and the Vm column of every
 off-area load bus of area a (same stamp rule: every bus type; the fill writes zero unless
-PQ). A tie with
+PQ). A controlled branch on a tie adds its actuator column to the rows of the tie. A tie with
 BOTH endpoints controlled (different areas) contributes to TWO area rows. `∂r_a/∂ΔP_a` is
 structurally ABSENT (zero diagonal border — KLU's full pivoting handles it; do not stamp).
 """
@@ -103,6 +103,14 @@ function _create_jacobian_matrix_structure_area(
                 push3, area_off + tie.from_area_tail, tie)
         iszero(tie.to_area_tail) ||
             _push_area_row_endpoint_cols!(push3, area_off + tie.to_area_tail, tie)
+    end
+    set = data.inner_control
+    for (k, t) in enumerate(set.row_tie)
+        iszero(t) && continue
+        tie = data.area_interchange.ties[t]
+        c = set.tail_offset + set.tail_slot[k]
+        iszero(tie.from_area_tail) || push3(area_off + tie.from_area_tail, c)
+        iszero(tie.to_area_tail) || push3(area_off + tie.to_area_tail, c)
     end
     num_buses = first(size(data.bus_type))
     num_lcc = size(data.lcc.p_set, 1)
@@ -189,6 +197,52 @@ function _accumulate_area_row!(
     _accumulate_area_endpoint!(
         Jv, row, tie.from_bus_ix, bus_type, σ * dPm_dVf, σ * dPm_dθf)
     _accumulate_area_endpoint!(Jv, row, tie.to_bus_ix, bus_type, σ * dPm_dVt, σ * dPm_dθt)
+    return
+end
+
+# Partials of `_add_tie_branch_group!`, at the actuators of the last residual evaluation.
+function _accumulate_tie_branches!(
+    Jv::SparseArrays.SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    data::ACPowerFlowData,
+    area_off::Int,
+    bus_type,
+    time_step::Int,
+    devs::AbstractVector{<:ControlledBranch},
+    off::Int,
+)
+    set = data.inner_control
+    for (i, d) in enumerate(devs)
+        k = off + i
+        iszero(set.row_tie[k]) && continue
+        tie = data.area_interchange.ties[set.row_tie[k]]
+        c = set.tail_offset + set.tail_slot[k]
+        p = set.u_eval[k, time_step]
+        f, t = d.from_ix, d.to_ix
+        Vf = _polar_bus_voltage(data, f, time_step)
+        Vt = _polar_bus_voltage(data, t, time_step)
+        dYff, dYft, dYtf = _branch_delta_terms(d, p)
+        dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
+        dYff_du, dYft_du, dYtf_du = _branch_dY(d, p)
+        dIf_du, dIt_du = _branch_currents(dYff_du, dYft_du, dYtf_du, Vf, Vt)
+        if _metered_at_from(tie, d)
+            dθf, dθt, dVmf, dVmt = _flow_partials_polar(Vf, Vt, dYff, dYft, dIf)
+            dP_du = real(Vf * conj(dIf_du))
+        else
+            dθt, dθf, dVmt, dVmf =
+                _flow_partials_polar(Vt, Vf, zero(ComplexF64), dYtf, dIt)
+            dP_du = real(Vt * conj(dIt_du))
+        end
+        metered_tail, other_tail = _tie_tails(tie)
+        for (tail, σ) in ((metered_tail, 1.0), (other_tail, -1.0))
+            iszero(tail) && continue
+            row = area_off + tail
+            _accumulate_area_endpoint!(
+                Jv, row, f, bus_type, σ * real(dVmf), σ * real(dθf))
+            _accumulate_area_endpoint!(
+                Jv, row, t, bus_type, σ * real(dVmt), σ * real(dθt))
+            Jv[row, c] = σ * dP_du
+        end
+    end
     return
 end
 
@@ -404,6 +458,18 @@ function _set_entries_for_area(
             Jv, area_off + other_tail, tie, bus_type,
             dPm_dVf, dPm_dθf, dPm_dVt, dPm_dθt, -1.0,
         )
+    end
+
+    if _has_control_rows(data)
+        cd = data.controlled_devices
+        offs = data.inner_control.offsets
+        _accumulate_tie_branches!(
+            Jv, data, area_off, bus_type, time_step, cd.voltage_taps, 0)
+        _accumulate_tie_branches!(
+            Jv, data, area_off, bus_type, time_step, cd.flow_taps, offs.flow_taps)
+        _accumulate_tie_branches!(
+            Jv, data, area_off, bus_type, time_step, cd.phase_shifters,
+            offs.phase_shifters)
     end
 
     if dc_present

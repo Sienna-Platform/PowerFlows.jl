@@ -119,6 +119,25 @@ end
         end
     end
 
+    @testset "area rows with controlled ties" begin
+        sys = _controlled_area_tie_system() do sys, b4, b3
+            _add_controlled_tie!(sys, "c1", b4, b3, _TIE_FLOW_TAP)
+            return _add_controlled_tie!(sys, "c2", b4, b3, _TIE_PHASE_SHIFTER)
+        end
+        data = PF.PowerFlowData(_controlled_area_tie_pf(), sys)
+        R = PF.ACPowerFlowResidual(data, 1)
+        J = PF.ACPowerFlowJacobian(data, R, 1)
+        u = data.inner_control.u_eval
+        for args in (
+            (PF._set_area_tail_residuals!, R.Rv, u, data, 0, 1),
+            (PF._set_entries_for_area, data, J.Jv, 1),
+        )
+            bad, visited = _guard_dynamic_calls(args...)
+            @test isempty(bad)
+            @test visited > 1
+        end
+    end
+
     @testset "mixed" begin
         data = _guard_fixture(PF.ACMixedPowerFlow, _guard_tap_system)
         R = PF.ACMixedCPBResidual(data, 1)

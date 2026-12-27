@@ -764,20 +764,16 @@ function _enroll_controlled_tie_fixture(sys)
     return (pf, data)
 end
 
-@testset "area interchange diag pollution guard skips phase shifters" begin
+@testset "area interchange does not warn for a controlled device next to a tie" begin
     TCO = PSY.TransformerControlObjective
-    sys = _controlled_tie_fixture(; inner = TCO.ACTIVE_POWER_FLOW)
-    pf, data = _enroll_controlled_tie_fixture(sys)
-    aid = @test_logs min_level = Logging.Warn PF.build_area_interchange_data(pf, sys, data)
-    @test PF.n_controlled_areas(aid) == 1
-
-    sys = _controlled_tie_fixture(; inner = TCO.REACTIVE_POWER_FLOW)
-    pf, data = _enroll_controlled_tie_fixture(sys)
-    @test_logs(
-        (:warn, r"ControlledFlowTap \"inner\": incident to the tie"),
-        min_level = Logging.Warn,
-        PF.build_area_interchange_data(pf, sys, data)
-    )
+    for objective in (TCO.ACTIVE_POWER_FLOW, TCO.REACTIVE_POWER_FLOW)
+        sys = _controlled_tie_fixture(; inner = objective)
+        _add_switched_shunt!(sys, 2)
+        pf, data = _enroll_controlled_tie_fixture(sys)
+        aid = @test_logs min_level = Logging.Warn PF.build_area_interchange_data(
+            pf, sys, data)
+        @test PF.n_controlled_areas(aid) == 1
+    end
 end
 
 @testset "area interchange phase shifter on a tie warns" begin
@@ -800,31 +796,6 @@ end
         min_level = Logging.Warn,
         PF.build_area_interchange_data(pf, sys, data)
     )
-end
-
-@testset "area interchange rejects a controlled branch on a tie" begin
-    TCO = PSY.TransformerControlObjective
-    sys = _controlled_tie_fixture(; tie = TCO.REACTIVE_POWER_FLOW)
-    for mode in (PF.ContinuousControl(), PF.DiscreteControl())
-        pf = ACPolarPowerFlow(; net_interchange_control = true, device_control = mode)
-        err = @test_throws ArgumentError PowerFlowData(pf, sys)
-        @test occursin("net_interchange_control", err.value.msg)
-        @test occursin(string(nameof(typeof(mode))), err.value.msg)
-    end
-    pf = ACPolarPowerFlow(;
-        net_interchange_control = true,
-        device_control = PF.LockedControl(),
-    )
-    data = PowerFlowData(pf, sys)
-    @test !isempty(data.area_interchange.ties)
-    # A controlled branch inside one area is not a tie.
-    pf = ACPolarPowerFlow(;
-        net_interchange_control = true,
-        device_control = PF.ContinuousControl(),
-    )
-    sys = _controlled_tie_fixture(; inner = TCO.REACTIVE_POWER_FLOW)
-    data = PowerFlowData(pf, sys)
-    @test !isempty(data.area_interchange.ties)
 end
 
 @testset "area interchange no phase shifter warning off the tie" begin

@@ -54,6 +54,8 @@ Fixed at build time:
 - `rows`, `offsets`: the control rows, and the row offset of each device group.
 - `groups`, `row_group`: the groups, and the group of each row (0 for none).
 - `tail_offset`, `tail_slot`: the state and the residual of `row` are at `tail_offset + tail_slot[row]`.
+- `row_tie`: the area tie that holds the branch of each row (0 for none), an index into `ties` and
+  `pristine_ties` of [`AreaInterchangeData`](@ref). An area relax keeps the order of `ties`.
 - `conflict_held`: a voltage tap or a discrete shunt that a device conflict holds.
 - `shared_buses`: the units of each bus that more than one unit regulates (see `_find_shared_buses`).
 - `band_midpoint`: true for the `BandMidpoint` target.
@@ -100,6 +102,7 @@ mutable struct InnerControlSet
     row_group::Vector{Int}
     tail_slot::Vector{Int}
     tail_offset::Int
+    row_tie::Vector{Int}
     conflict_held::Vector{Bool}
     shared_buses::Vector{Vector{Vector{Int}}}
     band_midpoint::Bool
@@ -377,6 +380,7 @@ function _size_inner_control_set!(
     set.row_group = row_group
     set.tail_slot = tail_slot
     set.tail_offset = tail_offset
+    set.row_tie = zeros(Int, n_rows)
     set.conflict_held = conflict_held
     set.shared_buses = _find_shared_buses(set)
     set.band_midpoint = band_midpoint
@@ -417,6 +421,19 @@ function _size_inner_control_set!(
     return
 end
 
+function _fill_row_ties!(
+    row_tie::Vector{Int},
+    ties::Vector{AreaTie},
+    devs::AbstractVector{<:ControlledBranch},
+    off::Int,
+)
+    tie_of = Dict(_tie_key(t.from_bus_ix, t.to_bus_ix) => k for (k, t) in enumerate(ties))
+    for (i, d) in enumerate(devs)
+        row_tie[off + i] = get(tie_of, _tie_key(d.from_ix, d.to_ix), 0)
+    end
+    return
+end
+
 function _fill_inner_control_set!(
     set::InnerControlSet,
     data,
@@ -436,6 +453,10 @@ function _fill_inner_control_set!(
         set, rows, offsets, groups, conflict_held, control_tail_offset(data, dcn),
         n_ts, band_midpoint,
     )
+    ties = data.area_interchange.ties
+    _fill_row_ties!(set.row_tie, ties, cd.voltage_taps, 0)
+    _fill_row_ties!(set.row_tie, ties, cd.flow_taps, offsets.flow_taps)
+    _fill_row_ties!(set.row_tie, ties, cd.phase_shifters, offsets.phase_shifters)
     for ts in 1:n_ts
         _refresh_u0!(set, cd, ts)
     end
@@ -447,7 +468,7 @@ end
 _fill_inner_control_set!(::InnerControlSet, data, ::Nothing, ::Bool) = nothing
 
 """Fill `data.inner_control` from the controlled devices when the engine is active for `pf`. Call it after the DC network is built, because the tail offset
-depends on it."""
+depends on it, and after the area ties are enrolled."""
 function build_inner_control_set!(data, pf::PowerFlowEvaluationModel)
     if _engine_active(pf)
         _fill_inner_control_set!(

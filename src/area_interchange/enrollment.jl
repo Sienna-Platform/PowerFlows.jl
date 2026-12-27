@@ -166,84 +166,6 @@ function _warn_zero_tie_areas(candidate_names::Vector{String}, tied::BitVector)
     return
 end
 
-# `AreaTie.diag_pollution` is a CONSTANT cached at tie-build time (aggregate Y-bus diagonal
-# minus the sum of the corridor's OWN member primitives). It stays exact under a controlled
-# tap ON the corridor itself (the tap's own delta cancels against the live diagonal read),
-# but a device that is NOT a corridor member and mutates a tie-endpoint diagonal after
-# enrollment silently makes the cached constant stale. Fenced limitation: warn-only, not
-# de-enrollment.
-_tie_touches(bus_ix::Int, tie::AreaTie) =
-    bus_ix == tie.from_bus_ix || bus_ix == tie.to_bus_ix
-_tie_corridor_member(fix::Int, tix::Int, tie::AreaTie) =
-    (fix == tie.from_bus_ix && tix == tie.to_bus_ix) ||
-    (fix == tie.to_bus_ix && tix == tie.from_bus_ix)
-
-# Guard 7a: a ratio-moving transformer circuit incident to a tie endpoint bus, but between a
-# DIFFERENT bus pair than that tie's own corridor.
-function _warn_tap_pollution_hazard(
-    label::String, tap_name::String, fix::Int, tix::Int, tie::AreaTie,
-)
-    _tie_corridor_member(fix, tix, tie) && return
-    (_tie_touches(fix, tie) || _tie_touches(tix, tie)) || return
-    @warn "$label \"$tap_name\": incident to the tie between reduced-\
-        network buses $(tie.from_bus_ix) and $(tie.to_bus_ix) without being a member of \
-        its corridor; its tap movement mutates that tie endpoint's Y-bus diagonal, which \
-        the cached `diag_pollution` correction cannot track live. Net-interchange \
-        tracking for this tie assumes this tap holds its enrollment-time value."
-    return
-end
-
-# Guard 7b: a switchable `PSY.SwitchedAdmittance` sitting at a tie endpoint bus (shunts are
-# never corridor members — they attach at one bus, not a bus pair — so any incidence is a
-# hazard). The current discrete-control path moves shunts through the constant-Z
-# reactive-withdrawal slot, not the Y-bus, but the shunt's enrollment-time admittance IS
-# stamped into the endpoint diagonal and folded into `diag_pollution` — so any path that
-# restamps the Y-bus for it (future implicit embedding, external mutation) goes stale.
-function _warn_shunt_pollution_hazard(sa, bix::Int, tie::AreaTie)
-    _tie_touches(bix, tie) || return
-    @warn "SwitchedAdmittance \"$(PSY.get_name(sa))\": sits at a tie endpoint (reduced-\
-        network buses $(tie.from_bus_ix) and $(tie.to_bus_ix)); its stamped admittance is \
-        folded into that tie's cached `diag_pollution` constant, which cannot track a \
-        Y-bus restamp. Net-interchange tracking for this tie assumes this shunt holds \
-        its enrollment-time value."
-    return
-end
-
-# Component-level PSY scan (availability-filtered), independent of whether
-# `build_controlled_device_set` has run yet or in what order — so this guard can't miss a
-# hazard because discrete-control metadata doesn't exist yet at this point in construction.
-function _warn_diag_pollution_hazards(
-    sys::PSY.System,
-    ties::Vector{AreaTie},
-    bus_lookup::Dict{Int, Int},
-    reverse_bus_search_map::Dict{Int, Int},
-)
-    isempty(ties) && return
-    for (name, _, circuit, _, _) in _controlled_circuit_candidates(sys)
-        T = _circuit_control(PSY.get_control_objective(circuit))
-        _moves_diagonal(T) || continue
-        arc = PSY.get_arc(circuit)
-        fix = _resolve_bus_ix(
-            bus_lookup, reverse_bus_search_map, PSY.get_number(PSY.get_from(arc)))
-        tix = _resolve_bus_ix(
-            bus_lookup, reverse_bus_search_map, PSY.get_number(PSY.get_to(arc)))
-        (isnothing(fix) || isnothing(tix)) && continue
-        for tie in ties
-            _warn_tap_pollution_hazard(_control_label(T), name, fix, tix, tie)
-        end
-    end
-    for sa in PSY.get_available_components(PSY.SwitchedAdmittance, sys)
-        PSY.get_control_mode(sa) == PSY.SwitchedAdmittanceControlMode.FIXED && continue
-        bix = _resolve_bus_ix(
-            bus_lookup, reverse_bus_search_map, PSY.get_number(PSY.get_bus(sa)))
-        isnothing(bix) && continue
-        for tie in ties
-            _warn_shunt_pollution_hazard(sa, bix, tie)
-        end
-    end
-    return
-end
-
 _tie_key(fix::Int, tix::Int) = (min(fix, tix), max(fix, tix))
 
 function _tail_at(bus_ix::Int, tie::AreaTie)
@@ -601,7 +523,6 @@ function build_area_interchange_data(
             _translate_tail(tie.to_area_tail),
         ) for tie in provisional_dc_ties
     ]
-    _warn_diag_pollution_hazards(sys, ties, bus_lookup, reverse_bus_search_map)
 
     n_time_steps = size(data.bus_type, 2)
     areas = [
@@ -735,42 +656,5 @@ function set_scheduled_net_interchange!(
         "Area \"$area_name\" is not enrolled in the area interchange data. " *
         "Check `has_controlled_area` first.",
     )
-    return
-end
-
-# A controlled branch on an enrolled tie moves with the actuator. The area residual and its
-# Jacobian read the base Y-bus, so they never see the moved branch.
-function _tie_has_branch(tie::AreaTie, d::ControlledBranch)
-    return (tie.from_bus_ix == d.from_ix && tie.to_bus_ix == d.to_ix) ||
-           (tie.from_bus_ix == d.to_ix && tie.to_bus_ix == d.from_ix)
-end
-
-function _controlled_branch_on_tie(
-    ties::Vector{AreaTie}, devs::AbstractVector{<:AbstractControlledDevice},
-)::Bool
-    for d in devs, tie in ties
-        _tie_has_branch(tie, d) && return true
-    end
-    return false
-end
-
-_reject_controlled_area_ties(::LockedControl, ::ACPowerFlowData) = nothing
-
-function _reject_controlled_area_ties(mode::DeviceControlMode, data::ACPowerFlowData)
-    cd = get_controlled_devices(data)
-    isnothing(cd) && return
-    ties = data.area_interchange.ties
-    if _controlled_branch_on_tie(ties, cd.voltage_taps) ||
-       _controlled_branch_on_tie(ties, cd.flow_taps) ||
-       _controlled_branch_on_tie(ties, cd.phase_shifters)
-        throw(
-            ArgumentError(
-                "net_interchange_control=true cannot combine with $(nameof(typeof(mode))): " *
-                "a controlled branch is an enrolled area tie, and the area residual does " *
-                "not include the controlled-branch change. Use LockedControl, or turn " *
-                "net_interchange_control off.",
-            ),
-        )
-    end
     return
 end

@@ -509,7 +509,8 @@ with the specified solver type.
     keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
     pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
     component type keeps. Those reductions also always keep the AC terminals of VSC lines and
-    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    interconnecting converters, and with `net_interchange_control` both ends of each in-service
+    AC branch that joins two areas. A `PNM.WardReduction` ignores this selection and keeps only
     its study buses, so a selected component outside them is folded into the Ward equivalent.
     Default selects nothing.
 - `time_steps::Int`: Number of time steps to solve. Default is `1`.

@@ -534,14 +534,16 @@ function _finish_residual!(
         _apply_vsc_bus_injections_polar!(F, dcn, time_step)
         _set_vsc_tail_residuals!(F, dcn, Vm, vsc_off, time_step)
     end
-    if n_controlled_areas(data) > 0
-        area_off = area_tail_offset(data, dcn)
-        _set_area_tail_residuals!(F, x, data, area_off, time_step)
-    end
     if _has_control_rows(data)
         _add_control_injections!(F, R, data, x, time_step)
         _add_branch_control_injections!(F, R, data, x, time_step)
         _add_control_rows!(F, R, data, x, time_step)
+    end
+    # The control rows refresh `u_eval`, which the area rows read.
+    if n_controlled_areas(data) > 0
+        area_off = area_tail_offset(data, dcn)
+        _set_area_tail_residuals!(
+            F, data.inner_control.u_eval, data, area_off, time_step)
     end
     return
 end

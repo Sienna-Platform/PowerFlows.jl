@@ -118,11 +118,6 @@ _control_label(::Type{ControlledBranch{PhaseAngle, ActivePowerFlow}}) =
 _actuator_kind(::TapRatio) = "tap-ratio"
 _actuator_kind(::PhaseAngle) = "phase-angle"
 
-# The ratio scales the from-side diagonal yt/|t|²; the phase angle leaves both diagonals fixed.
-_moves_diagonal(::TapRatio) = true
-_moves_diagonal(::PhaseAngle) = false
-_moves_diagonal(::Type{ControlledBranch{A, Q}}) where {A, Q} = _moves_diagonal(A())
-
 _is_phase_shifter(::Type{<:ControlledBranch}) = false
 _is_phase_shifter(::Type{ControlledBranch{PhaseAngle, ActivePowerFlow}}) = true
 

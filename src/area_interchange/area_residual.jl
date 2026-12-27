@@ -7,9 +7,9 @@
     _tie_admittances(tie, ybus_nzval) -> (g11, b11, g12, b12, g21, b21, g22, b22)
 
 Read `tie`'s corridor admittances from the aggregate Y-bus 2×2 block through
-`tie.nz_offsets` (never cached — a controlled tap mutates `ybus_nzval` in place, so this must
-be re-read every evaluation). The DIAGONAL reads (`o[1]`/`o[4]`) subtract the cached
-`tie.diag_pollution` correction to recover the corridor's own self-term — see `AreaTie`'s
+`tie.nz_offsets`. A controlled branch is at its initial actuator value here
+([`_add_tie_branch_changes!`](@ref) adds its change). The DIAGONAL reads (`o[1]`/`o[4]`)
+subtract the cached `tie.diag_pollution` correction to recover the corridor's own self-term — see `AreaTie`'s
 docstring for the derivation. One shared read so the residual kernel and the Jacobian
 partials always differentiate identical values.
 """
@@ -52,6 +52,75 @@ function _tie_metered_active_power(
     end
     sinΔθ, cosΔθ = sincos(θ_t - θ_f)
     return Vm_t^2 * g22 + Vm_t * Vm_f * (g21 * cosΔθ + b21 * sinΔθ)
+end
+
+# Tails of the metered area and of the other area.
+function _tie_tails(tie::AreaTie)
+    if tie.metered_from
+        return tie.from_area_tail, tie.to_area_tail
+    end
+    return tie.to_area_tail, tie.from_area_tail
+end
+
+# Whether the from bus of `d` is the metered end of its tie. The two can have opposite directions.
+function _metered_at_from(tie::AreaTie, d::ControlledBranch)
+    if tie.metered_from
+        return d.from_ix == tie.from_bus_ix
+    end
+    return d.from_ix == tie.to_bus_ix
+end
+
+function _add_tie_branch_group!(
+    ni::Vector{Float64},
+    ties::Vector{AreaTie},
+    data::ACPowerFlowData,
+    u::Matrix{Float64},
+    time_step::Int,
+    devs::AbstractVector{<:ControlledBranch},
+    off::Int,
+)
+    row_tie = data.inner_control.row_tie
+    for (i, d) in enumerate(devs)
+        k = off + i
+        iszero(row_tie[k]) && continue
+        tie = ties[row_tie[k]]
+        Vf = _polar_bus_voltage(data, d.from_ix, time_step)
+        Vt = _polar_bus_voltage(data, d.to_ix, time_step)
+        dYff, dYft, dYtf = _branch_delta_terms(d, u[k, time_step])
+        dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
+        dP = real(Vt * conj(dIt))
+        if _metered_at_from(tie, d)
+            dP = real(Vf * conj(dIf))
+        end
+        metered_tail, other_tail = _tie_tails(tie)
+        iszero(metered_tail) || (ni[metered_tail] += dP)
+        iszero(other_tail) || (ni[other_tail] -= dP)
+    end
+    return
+end
+
+"""
+    _add_tie_branch_changes!(ni, ties, data, u, time_step)
+
+Add to `ni` the change of the metered power of each controlled branch on a tie, from the base
+Y-bus to the actuator values `u[row, time_step]`. The Y-bus holds each branch at `d.initial`
+during and after a solve, so `_tie_metered_active_power` never includes this change.
+"""
+function _add_tie_branch_changes!(
+    ni::Vector{Float64},
+    ties::Vector{AreaTie},
+    data::ACPowerFlowData,
+    u::Matrix{Float64},
+    time_step::Int,
+)
+    _has_control_rows(data) || return
+    cd = data.controlled_devices
+    offs = data.inner_control.offsets
+    _add_tie_branch_group!(ni, ties, data, u, time_step, cd.voltage_taps, 0)
+    _add_tie_branch_group!(ni, ties, data, u, time_step, cd.flow_taps, offs.flow_taps)
+    _add_tie_branch_group!(
+        ni, ties, data, u, time_step, cd.phase_shifters, offs.phase_shifters)
+    return
 end
 
 """
@@ -108,18 +177,19 @@ function _off_area_load_active_power(
 end
 
 """
-    _set_area_tail_residuals!(F, x, data, area_off, time_step)
+    _set_area_tail_residuals!(F, u, data, area_off, time_step)
 
 Write the area-interchange residual rows `F[area_off + a] = NI_a - PDES_a` for every
 enrolled controlled area. Sign convention: the metered side's controlled area (if any)
 gets `+P_m`, the other side's (if controlled) gets `-P_m`; an off-area load adds its
-signed term (`_off_area_load_active_power`). `x` is unused: the polar
-formulation reads the current iterate off `data.bus_magnitude`/`data.bus_angles`,
-already updated in place earlier in `_update_residual_values!`.
+signed term (`_off_area_load_active_power`). `u` holds the actuators of the controlled
+branches: `u_eval` in a residual evaluation, `u` for a stored state. The voltages come from
+`data.bus_magnitude`/`data.bus_angles`, already updated in place earlier in
+`_update_residual_values!`.
 """
 function _set_area_tail_residuals!(
     F::Vector{Float64},
-    x::Vector{Float64},
+    u::Matrix{Float64},
     data::ACPowerFlowData,
     area_off::Int,
     time_step::Int,
@@ -144,6 +214,7 @@ function _set_area_tail_residuals!(
         iszero(metered_tail) || (ni[metered_tail] += P_m)
         iszero(other_tail) || (ni[other_tail] -= P_m)
     end
+    _add_tie_branch_changes!(ni, aid.ties, data, u, time_step)
     if !isempty(aid.dc_ties)
         dcn = get_dc_network(data)
         @inbounds for tie in aid.dc_ties
@@ -184,7 +255,7 @@ function _area_residual_gaps(data::ACPowerFlowData, time_step::Int)
     n = n_controlled_areas(data)
     gaps = zeros(n)
     iszero(n) && return gaps
-    _set_area_tail_residuals!(gaps, Float64[], data, 0, time_step)
+    _set_area_tail_residuals!(gaps, data.inner_control.u, data, 0, time_step)
     return gaps
 end
 
@@ -223,6 +294,11 @@ function _area_net_interchange(
         end
         metered_tail == tail_ix && (ni += P_m)
         other_tail == tail_ix && (ni -= P_m)
+    end
+    if _has_control_rows(data)
+        changes = zeros(length(data.area_interchange.pristine_areas))
+        _add_tie_branch_changes!(changes, ties, data, data.inner_control.u, time_step)
+        ni += changes[tail_ix]
     end
     if !isempty(dc_ties)
         dcn = get_dc_network(data)
