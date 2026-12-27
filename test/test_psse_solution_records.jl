@@ -120,6 +120,11 @@ end
     @test params.device_control === PF.LockedControl()
     @test !params.net_interchange_control
 
+    # A v34 file has the same block.
+    v34 = joinpath(dir, "v34.raw")
+    write(v34, replace(read(path, String), r"^0, 100\.0, 35" => "0, 100.0, 34"))
+    @test read_solution_parameters(v34).maxIterations == 20
+
     # A v33 file carries no solution records at all.
     @test isnothing(read_solution_parameters(joinpath(TEST_DATA_DIR, "14_bus.raw")))
 

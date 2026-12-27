@@ -390,7 +390,7 @@ function _read_solution_records(header::AbstractString, block::Vector{<:Abstract
     fields = _split_record(header)
     length(fields) >= 3 || return nothing
     revision = tryparse(Int, strip(first(split(strip(fields[3]), '/'))))
-    (isnothing(revision) || revision < 35) && return nothing
+    (isnothing(revision) || revision < 34) && return nothing
 
     values = SolutionRecordValues()
     found = false
