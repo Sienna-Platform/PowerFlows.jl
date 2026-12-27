@@ -226,7 +226,7 @@ end
     @test params.dc_warm_start == SolutionParameters().dc_warm_start
 end
 
-@testset "Discrete control under fast-decoupled solving is dropped, not passed through" begin
+@testset "A file with FDNS keeps its device control" begin
     dir = mktempdir()
     path = joinpath(dir, "case.raw")
     open(path, "w") do io
@@ -240,11 +240,37 @@ end
         )
         println(io, "0 / END")
     end
-    params =
-        @test_logs (:warn, r"fast-decoupled") match_mode = :any read_solution_parameters(
-            path,
+    params = read_solution_parameters(path)
+    @test params.device_control === PF.DiscreteControl()
+    @test PF.get_device_control(ACPowerFlow(; solution_parameters = params)) ===
+          PF.DiscreteControl()
+    FD = ACPowerFlow{FastDecoupledACPowerFlow}
+    @test_throws r"LockedControl" FD(; solution_parameters = params)
+    fd = FD(; solution_parameters = params, device_control = PF.LockedControl())
+    @test PF.get_device_control(fd) === PF.LockedControl()
+end
+
+@testset "THRSHZ sets the lines that join their buses" begin
+    path = joinpath(mktempdir(), "case.raw")
+    write_case(general) =
+        write(path, "0, 100.0, 35, 0, 1, 60.0\na case\n\n$(general)0 / END\n")
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.0, 0.0003, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.0, 0.1, 0.0)
+    for (general, n_buses) in (
+        ("GENERAL, THRSHZ=0.0003\n", 2), ("GENERAL, THRSHZ=0.00029\n", 3), ("", 3),
+        ("GENERAL, THRSHZ=0.0\n", 3),
+    )
+        write_case(general)
+        pf = ACPowerFlow(;
+            network_reductions = PNM.NetworkReduction[read_zero_impedance_reduction(path)],
         )
-    @test params.device_control === PF.LockedControl()
+        @test length(PF.get_bus_lookup(PowerFlowData(pf, sys))) == n_buses
+    end
 end
 
 @testset "An unparseable case SBASE errors instead of defaulting to 100 MVA" begin

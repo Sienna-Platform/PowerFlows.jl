@@ -45,6 +45,7 @@ export TieDefinition
 export LinesOnly
 export LinesAndLoads
 export read_solution_parameters
+export read_zero_impedance_reduction
 export PSSEExportPowerFlow
 export PSSEExporter
 export update_exporter!

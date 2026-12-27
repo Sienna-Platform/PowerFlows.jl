@@ -230,7 +230,8 @@ function _require_control_solver(::Type{ACSolver}) where {ACSolver <: ACPowerFlo
             "TrustRegionACPowerFlow, or LevenbergMarquardtACPowerFlow solver; " *
             "got $(ACSolver). Other solvers are not " *
             "validated as control inner solvers (FastDecoupled would reuse " *
-            "stale B′/B″ factorizations after tap moves).",
+            "stale B′/B″ factorizations after tap moves). Use one of these solvers, or " *
+            "give device_control = LockedControl().",
         ),
     )
 end
