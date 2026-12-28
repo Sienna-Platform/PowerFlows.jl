@@ -438,6 +438,7 @@ function build_area_interchange_data(
     nrd = get_network_reduction_data(data)
     reverse_bus_search_map = PNM.get_reverse_bus_search_map(nrd)
     buses_by_area = _buses_by_area(sys)
+    _warn_generic_hvdc_ties(sys)
     island_of = _bus_island_map(data)
     pdes = _area_pdes(sys)
 
@@ -559,7 +560,113 @@ function build_area_interchange_data(
         Dict{Int, Vector{RelaxedAreaRecord}}(),
         off_area_loads,
         copy(off_area_loads),
+        Vector{Int}[],
     )
+end
+
+# A generic HVDC line is not a tie: its flow is not in the net interchange of an area.
+function _warn_generic_hvdc_ties(sys::PSY.System)
+    for line in PSY.get_available_components(PSY.TwoTerminalGenericHVDCLine, sys)
+        arc = PSY.get_arc(line)
+        from_area = _area_name(PSY.get_from(arc))
+        to_area = _area_name(PSY.get_to(arc))
+        if from_area != to_area
+            @warn "Area interchange: $(PSY.summary(line)) joins area \"$from_area\" and \
+                area \"$to_area\". Its flow is not in the net interchange of either area."
+        end
+    end
+    return
+end
+
+function _jumper_root(parent::Dict{Int, Int}, row::Int)
+    while haskey(parent, row)
+        row = parent[row]
+    end
+    return row
+end
+
+# Buses with a fixed magnitude that kept zero-impedance branches join must have one setpoint: a
+# difference drives a large false reactive flow through the branch. The owner is the bus that
+# survives the merge: REF over PV over PQ, and the from-bus on a tie
+# (`PNM._zero_impedance_merges`). An owner without a setpoint gives way to the next bus of the
+# group, as in `_node_voltage_setpoint`.
+function _initialize_jumper_setpoints!(
+    data::ACPowerFlowData,
+    pf::PowerFlowEvaluationModel,
+    sys::PSY.System,
+)
+    nrd = get_network_reduction_data(data)
+    reverse_map = PNM.get_reverse_bus_search_map(nrd)
+    bus_lookup = get_bus_lookup(data)
+    rank(row) = BUS_TYPE_PRIORITIES[data.start_bus_type[row]]
+    parent = Dict{Int, Int}()
+    joined = Set{Int}()
+    for arc in _zero_impedance_arcs(_area_zero_impedance(pf), sys)
+        ends = map((PSY.get_from(arc), PSY.get_to(arc))) do bus
+            number = PSY.get_number(bus)
+            return get(bus_lookup, get(reverse_map, number, number), 0)
+        end
+        any(iszero, ends) && continue
+        (from, to) = map(row -> _jumper_root(parent, row), ends)
+        from == to && continue
+        if rank(to) > rank(from)
+            (from, to) = (to, from)
+        end
+        parent[to] = from
+        push!(joined, from, to)
+    end
+    number_of = Dict(row => number for (number, row) in bus_lookup)
+    groups = Dict{Int, Vector{Int}}()
+    for row in joined
+        if data.start_bus_type[row] != PSY.ACBusTypes.PQ
+            push!(get!(() -> Int[], groups, _jumper_root(parent, row)), row)
+        end
+    end
+    differ = Int[]
+    for (root, rows) in groups
+        length(rows) > 1 || continue
+        sort!(rows; by = row -> (row != root, -rank(row), number_of[row]))
+        targets = filter(!isnan, data.bus_voltage_setpoint[rows, 1])
+        if !allequal(targets)
+            append!(differ, (number_of[row] for row in rows))
+        end
+        push!(data.area_interchange.jumper_groups, rows)
+    end
+    if !isempty(differ)
+        @warn "Area interchange: zero-impedance branches join buses $(sort!(differ)), which \
+            have different voltage setpoints. Each joined group gets one setpoint."
+    end
+    _share_jumper_setpoints!(data)
+    return
+end
+
+function _share_jumper_setpoints!(data::PowerFlowData)
+    for rows in data.area_interchange.jumper_groups
+        _share_setpoint!(data, rows, rows)
+    end
+    return
+end
+
+# Give `rows` the setpoint of the first row of `sources` that has one, at each time step.
+function _share_setpoint!(data::PowerFlowData, rows::Vector{Int}, sources)
+    setpoints = data.bus_voltage_setpoint
+    for t in axes(setpoints, 2)
+        any(row -> !isnan(setpoints[row, t]), sources) || continue
+        target = setpoints[sources[findfirst(row -> !isnan(setpoints[row, t]), sources)], t]
+        for row in rows
+            setpoints[row, t] = target
+            if data.bus_type[row, t] != PSY.ACBusTypes.PQ
+                data.bus_magnitude[row, t] = target
+            end
+        end
+    end
+    for (number, row) in get_bus_lookup(data)
+        if row in rows && haskey(data.unscheduled_buses, number) &&
+           !any(isnan, view(setpoints, row, :))
+            mark_scheduled!(data, number)
+        end
+    end
+    return
 end
 
 """

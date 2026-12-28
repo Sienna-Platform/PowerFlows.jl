@@ -653,7 +653,8 @@ The function throws `ArgumentError` for a value that is not finite and positive,
 a FACTS device or a VSC converter regulates.
 
 Call the function only for the bus that sets the voltage of its node: `PV` or `REF` in the
-`System`. Buses that a network reduction merges share one setpoint, so the last write applies. For
+`System`. Buses that a network reduction merges share one setpoint, so the last write applies. Under
+`net_interchange_control`, the same applies to buses that a kept zero-impedance branch joins. For
 a `PQ` bus, write the start value to `bus_magnitude`.
 """
 function set_bus_voltage_setpoint!(
@@ -673,6 +674,11 @@ function set_bus_voltage_setpoint!(
             end
         end
         _mark_supplied_target!(data, bus)
+        for rows in data.area_interchange.jumper_groups
+            if bus_ix in rows
+                _share_setpoint!(data, rows, (bus_ix,))
+            end
+        end
     end
     return
 end

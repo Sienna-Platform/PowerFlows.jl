@@ -196,6 +196,8 @@ mutable struct AreaInterchangeData
     relaxed::Dict{Int, Vector{RelaxedAreaRecord}}
     off_area_loads::Vector{OffAreaLoad}
     pristine_off_area_loads::Vector{OffAreaLoad}
+    "Rows with a fixed magnitude that kept zero-impedance branches join; the setpoint owner is first."
+    jumper_groups::Vector{Vector{Int}}
 end
 
 n_controlled_areas(aid::AreaInterchangeData) = length(aid.areas)

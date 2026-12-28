@@ -817,6 +817,7 @@ function PowerFlowData(
             Dict{Int, Vector{RelaxedAreaRecord}}(),
             OffAreaLoad[],
             OffAreaLoad[],
+            Vector{Int}[],
         ), # area_interchange (populated in initialize_power_flow_data!)
         Base.RefValue{DCNetwork}(DCNetwork()), # dc_network (built in initialize_DCNetwork!)
         arc_lossy_admittance_from_to,
@@ -1186,7 +1187,7 @@ function PowerFlowData(
     network_reduction_message(network_reductions, pf)
     power_network_matrix = PNM.Ybus(
         sys;
-        network_reductions = network_reductions,
+        network_reductions = _area_network_reductions(pf, sys),
         irreducible_components = _irreducible_component_selector(pf),
         make_arc_admittance_matrices = true,
         include_constant_impedance_loads = false,

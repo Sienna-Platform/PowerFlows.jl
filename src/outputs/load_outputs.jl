@@ -1260,6 +1260,7 @@ function load_outputs!(
         mark_scheduled!(data, bus)
     end
     if has_output(PowerFlowVoltageMagnitude, data)
+        _share_jumper_setpoints!(data)
         _start_from_loaded_voltages!(data, isempty(lcc_states))
     end
     if !isempty(loaded)

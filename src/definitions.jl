@@ -129,6 +129,8 @@ const DEFAULT_Δt_k = 0.2
 
 const AC_PF_KW = []
 
+# Reactance floor, system base, for the r = x = 0 branches that area control keeps.
+const AREA_JUMPER_MIN_REACTANCE = 1e-4
 const BUS_VOLTAGE_MAGNITUDE_CUTOFF_MIN = 0.8
 const BUS_VOLTAGE_MAGNITUDE_CUTOFF_MAX = 1.2
 

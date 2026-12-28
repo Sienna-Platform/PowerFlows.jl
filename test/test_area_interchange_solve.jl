@@ -2963,3 +2963,106 @@ end
             ACPolarPowerFlow(; net_interchange_control = true), sys, data),
     )
 end
+
+# Areas A = {1, 2} and B = {3, 4}. Only the branch 2-3, with no impedance, joins them.
+function _jumper_area_system(;
+    bus2 = ACBusTypes.PQ, bus3 = ACBusTypes.PQ, vset3 = 1.01, x12 = 5.7e-2,
+    r23 = 0.0,
+)
+    sys = System(100.0)
+    area_a =
+        PSY.Area(; name = "A", scheduled_net_interchange = nothing, input_basis = u"CU")
+    area_b = PSY.Area(; name = "B", scheduled_net_interchange = 0.15, input_basis = u"CU")
+    add_component!(sys, area_a)
+    add_component!(sys, area_b)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.02)
+    b2 = _add_simple_bus!(sys, 2, bus2, 230, 1.01)
+    b3 = _add_simple_bus!(sys, 3, bus3, 230, vset3)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.SLACK, 230, 1.01)
+    for (bus, area) in ((b1, area_a), (b2, area_a), (b3, area_b), (b4, area_b))
+        PSY.set_area!(bus, area)
+    end
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    for (bus, type) in ((b2, bus2), (b3, bus3), (b4, ACBusTypes.PV))
+        if type == ACBusTypes.PV
+            _add_simple_thermal_standard!(sys, bus, 0.2, 0.0)
+        end
+    end
+    _add_mp_load!(sys, b2, 0.35, 0.05)
+    _add_mp_load!(sys, b3, 0.4, 0.05)
+    _add_simple_line!(sys, b1, b2, 0.2 * x12, x12, 0.0)
+    _add_simple_line!(sys, b3, b4, 1.7e-2, 6.1e-2, 0.0)
+    _add_simple_line!(sys, b2, b3, r23, 0.0, 0.0)
+    return sys
+end
+
+# Power that the two exact lines of `_jumper_area_system` take from buses 2 and 3.
+function _jumper_line_draw(data, x12)
+    lookup = PF.get_bus_lookup(data)
+    V(n) =
+        PF.get_bus_magnitude(data)[lookup[n], 1] *
+        cis(PF.get_bus_angles(data)[lookup[n], 1])
+    return V(2) * conj((V(2) - V(1)) / complex(0.2 * x12, x12)) +
+           V(3) * conj((V(3) - V(4)) / complex(1.7e-2, 6.1e-2))
+end
+
+_jumper_q(data, number) =
+    100 * PF.get_bus_reactive_power_injections(data)[PF.get_bus_lookup(data)[number], 1]
+
+@testset "area interchange: buses that a kept jumper joins share one voltage setpoint" begin
+    sys = _jumper_area_system(; bus2 = ACBusTypes.PV, bus3 = ACBusTypes.PV, vset3 = 1.0101)
+    data = PowerFlowData(_controlled_area_tie_pf(), sys)
+    @test solve_power_flow!(data)
+    q2, q3 = _jumper_q(data, 2), _jumper_q(data, 3)
+    # The two buses together give the load and what the exact lines take.
+    @test abs(q2 + q3 - 100 * imag(_jumper_line_draw(data, 5.7e-2) + 0.1im)) < 1.0
+    @test max(abs(q2), abs(q3)) < 50.0
+
+    # A later write to one bus of the group applies to the group.
+    bus3 = PSY.get_component(PSY.ACBus, sys, "bus_3")
+    PF.set_bus_voltage_setpoint!(data, bus3, [1.015])
+    rows = [PF.get_bus_lookup(data)[n] for n in (2, 3)]
+    @test PF.get_bus_voltage_setpoint(data)[rows, 1] == [1.015, 1.015]
+    @test PF.get_bus_magnitude(data)[rows, 1] == [1.015, 1.015]
+end
+
+@testset "area interchange: a kept jumper gives no false reactive power" begin
+    for x12 in (0.02, 0.031, 0.0437, 0.057, 0.0683, 0.088)
+        sys = _jumper_area_system(; x12 = x12)
+        data = PowerFlowData(_controlled_area_tie_pf(), sys)
+        @test solve_power_flow!(data)
+        # The loads at buses 2 and 3 take 0.1 pu. No other device there gives power.
+        @test 100 * abs(imag(_jumper_line_draw(data, x12)) + 0.1) < 0.1
+    end
+end
+
+@testset "area interchange rejects a jumper with a resistance and no reactance" begin
+    pf = ACPolarPowerFlow(;
+        solution_parameters = SolutionParameters(; net_interchange_control = true),
+        network_reductions = PNM.NetworkReduction[PNM.ZeroImpedanceBranchReduction(;
+            resistance_tolerance = 0.9e-6)],
+    )
+    @test_throws "has a resistance but no reactance" PowerFlowData(
+        pf, _jumper_area_system(; r23 = 1e-7))
+end
+
+@testset "area interchange warns about a generic HVDC line between areas" begin
+    sys = _controlled_area_tie_system() do s, b4, b3
+        _add_simple_line!(s, b4, b3, 1e-2, 6e-2, 0.0)
+        add_component!(
+            s,
+            PSY.TwoTerminalGenericHVDCLine(;
+                name = "generic_tie",
+                available = true,
+                active_power_setpoint = 0.25,
+                arc = _get_or_make_arc(s, b4, b3),
+                rating = 1.0,
+                reactive_power_limits_from = (min = 0.0, max = 0.0),
+                reactive_power_limits_to = (min = 0.0, max = 0.0),
+                input_basis = u"CU",
+            ),
+        )
+    end
+    @test_logs (:warn, r"generic_tie.*\"AreaA\".*\"AreaB\"") match_mode = :any PowerFlowData(
+        _controlled_area_tie_pf(), sys)
+end

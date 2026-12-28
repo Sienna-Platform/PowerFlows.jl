@@ -112,7 +112,12 @@ same rule DC ties use; an unrecognized value warns and falls back to from-metere
 being silently coerced. The network reductions keep both ends of each tie, so a zero-impedance line
 or a closed switch between two areas stays a tie. A solve on a Y-bus that you build yourself has no
 such protection: a tie that a reduction merged gives a warning, and the net interchange of both
-areas is then wrong. The tie-flow kernel reads each corridor's admittances
+areas is then wrong. When area control keeps zero-impedance branches, a branch with `r = x = 0`
+gets a reactance of at least 1e-4 p.u. (system base). The buses with a fixed voltage magnitude
+(`PV` and `REF`) that these branches join get one voltage setpoint, that of the bus that a merge
+would keep. The solve gives one warning if the setpoints differ.
+
+The tie-flow kernel reads each corridor's admittances
 directly from the aggregate Y-bus. Because a nodal Y-bus diagonal sums *every* device at a bus, a
 per-tie `diag_pollution` correction, cached at enrollment, recovers the corridor's own
 self-admittance. A solve never writes the Y-bus. For a controlled branch on a tie (tap or phase
@@ -126,6 +131,10 @@ respect to the DC state: for an LCC, ∂P/∂(terminal voltage, tap, thyristor a
 terminal; a VSC's metered power is linear in its converter-power state. Series FACTS and
 generalized network elements are **not supported models** in PowerSystems/PowerFlows, so ties
 through them are out of scope by definition, not a gap in the tie enumeration.
+
+A `TwoTerminalGenericHVDCLine` between two areas is **not** a tie. Its flow is in the bus balance,
+but not in the net interchange of either area, so both reported values are wrong by that flow. The
+solve gives a warning that names the line and the areas.
 
 ### How each solver carries the interchange border
 
