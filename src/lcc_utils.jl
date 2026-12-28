@@ -195,7 +195,7 @@ Second partials of the LCC active-power contribution `P_s = K·I·V·t·cos ϕ_s
 with respect to `(V_s, t_s, α_s)`. `σ = +1` rectifier, `σ = -1` inverter; `ϕ`
 is the side-specific phase angle (its `cos` carries the side sign).
 
-Interior regime: `cos ϕ_r = cos α − β/(Vt)` (inverter: `−cos α − β/(Vt)`), so
+Interior regime: `cos ϕ_r = cos α − β/(Vt)` (inverter: `−cos α + β/(Vt)`), so
 `P_s` is linear in `V·t` with an α-dependent coefficient. Clamp regime
 (`sin ϕ < LCC_sinϕ_TOLERANCE`): `cos ϕ` is pinned at ±1, locally constant, so
 the mixed `V–t` partial `K·I·cos ϕ` is the only survivor and all α-partials

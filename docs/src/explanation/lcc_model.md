@@ -45,7 +45,7 @@ After [`load_outputs!`](@ref) of a solution without converter states, such as a 
 The angle that gives the active power is
 
 ```math
-\phi = \arccos\left(\operatorname{sign}(I_{dc})\left(\cos(\alpha) - \frac{x I_{dc}}{\sqrt{2} t V}\right)\right)
+\phi = \arccos\left(\operatorname{sign}(I_{dc})\left(\cos(\alpha) - \frac{x |I_{dc}|}{\sqrt{2} t V}\right)\right)
 ```
 
 where, by convention, we flip the sign of $I_{dc}$ on the inverter side. The net effect of the flip is an overall negation of the $\arccos$ argument at the inverter, which is what produces the negative signs on the $\partial P_i/\partial\cdot$ rows in the Jacobian below.
@@ -54,10 +54,12 @@ In the equation above, the variable $\alpha$ represents the thyristor angle. The
 
 ```math
 \begin{aligned}
-P &= V t \frac{\sqrt{6}}{\pi} I_{dc} \cos(\phi) = V t \frac{\sqrt{6}}{\pi} I_{dc} \cos(\alpha) - \frac{\sqrt{6}}{\pi} x I_{dc}^2 \\
+P &= V t \frac{\sqrt{6}}{\pi} I_{dc} \cos(\phi) = V t \frac{\sqrt{6}}{\pi} I_{dc} \cos(\alpha) - \frac{\sqrt{3}}{\pi} x I_{dc}^2 \\
 Q &= |P| \tan(\phi_o), \qquad \tan(\phi_o) = \frac{2u + \sin 2\alpha - \sin 2(\alpha + u)}{\cos 2\alpha - \cos 2(\alpha + u)}
 \end{aligned}
 ```
+
+The second form of $P$ is for the rectifier. The inverter $P$ has the opposite sign.
 
 The commutation overlap $u$ sets the reactive power. With $w = V t$, the overlap ends at the angle $d = \alpha + u$:
 
@@ -73,7 +75,10 @@ A converter absorbs $Q$ at both ends. The inverter uses its extinction angle in 
 Each converter with $N$ series bridges has the DC voltage
 
 ```math
-V_d = N \left(\frac{3\sqrt{2}}{\pi} E \cos \alpha - \frac{3}{\pi} X_c I_{dc} - 2 R_c I_{dc}\right)
+\begin{aligned}
+V_{dr} &= N_r \left(\frac{3\sqrt{2}}{\pi} E_r \cos \alpha_r - \frac{3}{\pi} X_{c,r} I_{dc} - 2 R_{c,r} I_{dc}\right) \\
+V_{di} &= N_i \left(\frac{3\sqrt{2}}{\pi} E_i \cos \alpha_i - \frac{3}{\pi} X_{c,i} I_{dc} + 2 R_{c,i} I_{dc}\right)
+\end{aligned}
 ```
 
 so its commutation resistance $R_c$ adds $2 N R_c$ ohms in series with the resistance of the DC line. The total of the line and the two converters is $R_{dc}$ in the equations below. All DC values are per unit on the scheduled DC voltage $V_{SCHD}$.

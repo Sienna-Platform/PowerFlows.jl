@@ -69,7 +69,8 @@ the per-unit mismatch; the two differ by the system base.
 Base.@kwdef struct SolutionRecordValues
     # PSS/E solver method code: FNSL (full Newton) or FDNS (fast-decoupled).
     solver::String = ""
-    # PSS/E zero-impedance line threshold. Round-tripped only; no PowerFlows consumer.
+    # PSS/E zero-impedance line threshold; see `read_zero_impedance_reduction`. The export writes
+    # the default.
     thrshz::Float64 = SOLUTION_RECORD_DEFAULT_THRSHZ
     # Voltage (pu) below which PSS/E reduces a constant-power load; see `EllipticalLoadModel`.
     pqbrak::Float64 = SOLUTION_RECORD_DEFAULT_PQBRAK
@@ -374,7 +375,7 @@ end
     read_solution_records(path) -> Union{Nothing, SolutionRecordValues}
 
 The mapped solution-record fields of a case file, or `nothing` when the file carries none
-— a format revision below 35, or a revision 35 file whose block is absent. `nothing`
+— a format revision below 34, or a later file whose block is absent. `nothing`
 rather than defaults: defaults would be indistinguishable from parsed values.
 
 Unrecognized records and unrecognized field names are ignored, so a case written by a
@@ -590,7 +591,7 @@ end
     read_zero_impedance_reduction(path) -> PNM.ZeroImpedanceBranchReduction
 
 The zero-impedance rule of a PSS/E case file. A line with `|X| <= THRSHZ` and an `R` of zero
-(below 1e-6 p.u.) joins its two buses:
+(at most 0.9e-6 p.u.) joins its two buses:
 
 ```julia
 pf = ACPowerFlow(;

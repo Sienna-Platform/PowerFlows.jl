@@ -1601,6 +1601,27 @@ end
     @test PSY.get_dc_power_setpoint_to(vsc2, u"NU") > 0.0
 end
 
+@testset "PSSE Exporter: a quadratic VSC converter loss warns with the line name" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    vsc = _add_simple_vsc!(sys, b1, b2)
+    exporter = PSSEExporter(sys, :v35, mktempdir(); overwrite = true)
+    logs, _ = Test.collect_test_logs() do
+        write_export(exporter, "linear"; overwrite = true)
+    end
+    @test !any(l -> occursin("quadratic", l.message), logs)
+
+    PSY.set_converter_loss_from!(
+        vsc,
+        LossCurve(QuadraticCurve(1e-4, 0.01, 0.0), NaturalUnit()),
+    )
+    exporter = PSSEExporter(sys, :v35, mktempdir(); overwrite = true)
+    @test_logs (:warn, Regex("quadratic.*$(get_name(vsc))")) match_mode = :any write_export(
+        exporter, "quadratic"; overwrite = true)
+end
+
 function _single_switch_system(branch_type, rating, rating_b, rating_c)
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
