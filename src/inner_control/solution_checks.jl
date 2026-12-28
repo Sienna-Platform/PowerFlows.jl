@@ -157,7 +157,7 @@ function _update_waiting!(
     return changed
 end
 
-# Fix every row at its solved value and wait for the next release, which computes `κ` again.
+# Fix every row at its solved value. A row without a gain waits for the next release.
 function _hold_at_solution!(set::InnerControlSet, data::ACPowerFlowData, ts::Int)
     for k in eachindex(set.rows)
         set.hold[k, ts] = _structural_hold(data, set, k, ts)
@@ -166,7 +166,7 @@ function _hold_at_solution!(set::InnerControlSet, data::ACPowerFlowData, ts::Int
         end
     end
     _fix_groups_at_state!(set, ts)
-    set.release_pending[ts] = true
+    set.release_pending[ts] = !isempty(_rows_without_gain(set, ts))
     set.kappa_refresh[ts] = false
     set.f_prev[ts] = Inf
     set.ε[ts] = 0.0
@@ -380,6 +380,7 @@ function _settle_gain_signs!(
                 _start_waiting!(set, ts)
             end
         end
+        set.has_gain[wrong, ts] .= false
         set.resume[ts] = true
         if !_run_q_limit_rounds!(pf, data, ts; chained...)
             return false

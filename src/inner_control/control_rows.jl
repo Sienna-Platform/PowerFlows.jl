@@ -62,6 +62,8 @@ Fixed at build time:
 
 Actuator and row evaluation, `[row, ts]`:
 - `u0`, `u`, `y`, `κ`: the start value, actuator, regulated value and inverse gain.
+- `has_gain`: `κ` of the row is from this solve. `κ` only scales the row equation, so the next
+  solves of a round keep it, and `_settle_gain_signs!` checks its sign at the solution.
 - `dr`, `u_eval`: the partials and the actuator of the last residual evaluation. The Jacobian reads
   them.
 - `u_slope`: `∂u/∂ξ` of a group member at that evaluation.
@@ -109,6 +111,7 @@ mutable struct InnerControlSet
     # Indexed [row, ts].
     u0::Matrix{Float64}
     κ::Matrix{Float64}
+    has_gain::Matrix{Bool}
     u::Matrix{Float64}
     y::Matrix{Float64}
     u_eval::Matrix{Float64}
@@ -387,6 +390,7 @@ function _size_inner_control_set!(
     # [row, ts]
     set.u0 = zeros(n_rows, n_ts)
     set.κ = ones(n_rows, n_ts)
+    set.has_gain = zeros(Bool, n_rows, n_ts)
     set.u = zeros(n_rows, n_ts)
     set.y = zeros(n_rows, n_ts)
     set.u_eval = zeros(n_rows, n_ts)

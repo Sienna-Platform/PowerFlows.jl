@@ -1006,6 +1006,9 @@ function _kappa_rows(set::InnerControlSet, ts::Int)::Vector{Int}
     return rows
 end
 
+_rows_without_gain(set::InnerControlSet, ts::Int) =
+    filter!(k -> !set.has_gain[k, ts], _kappa_rows(set, ts))
+
 function _group_all_held(set::InnerControlSet, g::Int, ts::Int)::Bool
     for m in set.groups[g].members
         if !_is_held(set, m, ts)
@@ -1076,15 +1079,15 @@ function _compute_control_kappa!(
     step_ok::Bool,
     ts::Int,
 )::Bool
-    if !step_ok
-        @debug "engine: no usable factor; rows stay held" ts
-        return false
-    end
     set = data.inner_control
-    rows = _kappa_rows(set, ts)
+    rows = _rows_without_gain(set, ts)
     m = length(rows)
     if iszero(m)
         return true
+    end
+    if !step_ok
+        @debug "engine: no usable factor; rows stay held" ts
+        return false
     end
     gains = zeros(m)
     _adjoint_rows!(
@@ -1098,6 +1101,7 @@ function _compute_control_kappa!(
             _hold_without_authority!(data, set, rows[i], dydu, ts)
         else
             set.κ[rows[i], ts] = 1 / dydu
+            set.has_gain[rows[i], ts] = true
         end
     end
     for grp in set.groups
@@ -1117,6 +1121,9 @@ still held. Return `false` when the Jacobian is singular."""
 function _fresh_control_kappa!(
     pf::AbstractACPowerFlow, data::ACPowerFlowData, ts::Int,
 )::Bool
+    if isempty(_rows_without_gain(data.inner_control, ts))
+        return true
+    end
     residual, J = _sensitivity_residual_jacobian(pf, data, ts)
     cache = try
         _local_state_factor!(J.Jv, data, ts)
@@ -1231,6 +1238,7 @@ function _try_refresh_kappa!(
         end
     end
     _fix_groups_at_state!(set, ts)
+    set.has_gain[:, ts] .= false
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
     return true
@@ -1297,6 +1305,10 @@ function _rearm_inner_control!(data::ACPowerFlowData, ts::Int)
         end
     end
     set.release_pending[ts] = set.release_start[ts]
+    if set.release_pending[ts]
+        # The failed stage can have computed gains at a bad iterate.
+        set.has_gain[:, ts] .= false
+    end
     set.kappa_refresh[ts] = set.refresh_start[ts]
     set.f_prev[ts] = Inf
     set.latched[:, ts] .= view(set.latched_start, :, ts)
@@ -1493,8 +1505,6 @@ function _solve_with_inner_control!(
     cd = data.controlled_devices
     _refresh_u0!(set, cd, ts)
     carry = !iszero(data.q_limit_rounds[ts]) || set.resume[ts]
-    keep_gains = carry && !set.resume[ts] && !set.release_pending[ts]
-    last_hold = set.hold[:, ts]
     set.resume[ts] = false
     if !carry
         _start_waiting!(set, ts)
@@ -1510,14 +1520,12 @@ function _solve_with_inner_control!(
         set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
     set.latched[:, ts] .= false
-    # A row that was free in the last round has its gain. `_settle_gain_signs!` checks the sign of
-    # each gain at the solution.
-    if keep_gains
-        keep_gains = all(eachindex(set.rows)) do k
-            set.hold[k, ts] != ROW_FREE || last_hold[k] == ROW_FREE
-        end
+    # The last round changed bus types, which changes the gains near these buses. So a row that needs
+    # a gain starts new gains for all rows.
+    set.release_pending[ts] = !carry || !isempty(_rows_without_gain(set, ts))
+    if set.release_pending[ts]
+        set.has_gain[:, ts] .= false
     end
-    set.release_pending[ts] = !keep_gains
     set.kappa_refresh[ts] = false
     set.f_prev[ts] = Inf
     set.ε[ts] = 0.0

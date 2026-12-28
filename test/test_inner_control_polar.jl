@@ -301,6 +301,7 @@ end
     @testset "engine: κ waits when the factor is dropped" begin
         pf, data = _kappa_data()
         c = data.polar_nr_cache[]
+        data.inner_control.has_gain .= false
         κ_before = copy(data.inner_control.κ[:, 1])
         PF._drop_numeric!(c.linSolveCache)
         step_ok = PF._control_step_ok(c.stateVector, c.linSolveCache)
@@ -308,9 +309,32 @@ end
         @test data.inner_control.κ[:, 1] == κ_before
     end
 
+    @testset "engine: a row keeps its gain until the gain is cleared" begin
+        pf, data = _kappa_data()
+        c = data.polar_nr_cache[]
+        set = data.inner_control
+        rows = PF._kappa_rows(set, 1)
+        @test !isempty(rows)
+        compute!() = PF._compute_control_kappa!(c.residual, data, c.linSolveCache, true, 1)
+        set.has_gain .= false
+        @test compute!()
+        @test all(set.has_gain[rows, 1])
+        κ = set.κ[rows, 1]
+        set.κ[rows, 1] .= 2 .* κ
+        @test compute!()
+        @test set.κ[rows, 1] == 2 .* κ
+        # A restart after a failed stage computes the gains again.
+        set.release_pending[1] = true
+        PF._save_inner_control_start!(data, 1)
+        PF._rearm_inner_control!(data, 1)
+        @test compute!()
+        @test set.κ[rows, 1] ≈ κ
+    end
+
     @testset "engine: κ waits when the factor is kept but rejected" begin
         pf, data = _kappa_data()
         c = data.polar_nr_cache[]
+        data.inner_control.has_gain .= false
         κ_before = copy(data.inner_control.κ[:, 1])
         c.stateVector.last_step_ok[] = false
         @test PNM.is_factored(c.linSolveCache)
