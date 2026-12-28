@@ -165,6 +165,45 @@ end
     @test count_logs(logs, ga_ran) == 0
 end
 
+# A series capacitor in a loop between two REF buses. The DC angles are wrong by more than 90° on
+# some buses, and GA is right: no branch has an angle above 90°, so no block turns.
+@testset "GA start: wrong DC angles do not turn a correct GA solution" begin
+    sys = System(100.0)
+    types = (ACBusTypes.REF, ACBusTypes.PV, ACBusTypes.PQ, ACBusTypes.PQ, ACBusTypes.REF,
+        ACBusTypes.PV)
+    vm = (1.074, 1.058, 1.0, 1.0, 1.028, 1.041)
+    buses = [_add_simple_bus!(sys, i, types[i], 230, vm[i]) for i in 1:6]
+    foreach(i -> _add_simple_source!(sys, buses[i], 0.0, 0.0), (1, 2, 5, 6))
+    for (f, t, r, x) in ((1, 2, 0.0014, 0.0442), (2, 3, 0.0018, 0.0231),
+        (1, 4, 0.0044, 0.1648), (2, 4, 0.0136, 0.2218), (3, 4, 0.0016, -0.1067),
+        (4, 5, 0.0078, 0.2053), (4, 6, 0.0019, 0.0751))
+        _add_simple_line!(sys, buses[f], buses[t], r, x, 0.0)
+    end
+    data = PowerFlowData(ACPowerFlow(; ga_flat_start = true), sys)
+    for (bus, p_gen, p_load, q_load) in ((2, 0.0, 0.11, -0.01), (3, 0.38, 0.19, 0.14),
+        (4, 0.35, 0.0, -0.08), (5, 0.0, 0.55, 0.28))
+        row = _row(data, bus)
+        data.bus_active_power_injections[row, 1] = p_gen
+        data.bus_active_power_withdrawals[row, 1] = p_load
+        data.bus_reactive_power_withdrawals[row, 1] = q_load
+    end
+    @test solve_power_flow!(data)
+    @test data.bus_magnitude[[_row(data, 3), _row(data, 4)], 1] ≈ [1.077, 1.096] atol = 1e-3
+end
+
+@testset "GA start: without a PQ bus the DC start stays" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_source!(sys, b2, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.0, 0.3, 0.0)
+    data = PowerFlowData(ACPowerFlow(; ga_flat_start = true), sys)
+    data.bus_active_power_injections[_row(data, 2), 1] = 2.0
+    @test solve_power_flow!(data)
+    @test data.bus_angles[_row(data, 2), 1] ≈ asin(0.6) atol = 1e-6
+end
+
 @testset "a start with a non-finite or zero |V| throws" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     for F in (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow),
@@ -287,6 +326,25 @@ end
     end
 end
 
+# The REF bus takes the export of bus 2. The small load at bus 3 must not take it in the DC start.
+@testset "the DC start leaves an export to the REF bus" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_source!(sys, b2, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.0, 0.05, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.0, 0.3, 0.0)
+    _add_simple_load!(sys, b3, 20.0, 4.0)
+    for F in (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow), p_gen in (3.0, 5.0)
+        data = PowerFlowData(F{NewtonRaphsonACPowerFlow}(), sys)
+        data.bus_active_power_injections[_row(data, 2), 1] = p_gen
+        @test solve_power_flow!(data)
+        @test data.bus_magnitude[_row(data, 3), 1] ≈ 0.986 atol = 1e-3
+    end
+end
+
 # Each DC line carries 0.5 pu from bus 2 to bus 3. The LCC line has no DC resistance.
 _add_dc_line!(sys, b2, b3, ::Type{TwoTerminalLCCLine}) =
     _add_simple_lcc!(sys, b2, b3, 0.0, 0.05, 0.08)
@@ -361,7 +419,8 @@ end
     @test PF._turn_flipped_blocks!(copy(x), data, residual, θ, 1) == 0
 end
 
-# A series capacitor (x < 0) joins the REF bus to the rest. GA puts that block on the wrong side.
+# A series capacitor (x < 0) joins the REF bus to the rest. From DC angles with no flow on the
+# capacitor, GA puts that block on the wrong side.
 @testset "GA start: the solve turns a flipped block back" begin
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 0.95)
@@ -379,9 +438,12 @@ end
     data.bus_active_power_injections[rows[2], 1] = 2.0
     data.bus_active_power_withdrawals[rows[3], 1] = 0.6
     data.bus_reactive_power_withdrawals[rows[3], 1] = -0.4
-    @test_logs (:info, r"turned 1 block") match_mode = :any min_level = Logging.Info @test(
-        solve_power_flow!(data)
-    )
+    residual = PF.ACPowerFlowResidual(data, 1)
+    x0 = PF._enhanced_flat_start(PF.calculate_x0(data, 1), data, residual, 1)
+    x0[2 .* rows] .= deg2rad.([0.0, -3.4, -12.6])
+    residual(data, x0, 1)
+    @test_logs (:info, r"turned 1 block") match_mode = :any min_level = Logging.Info PF._ga_start!(
+        x0, pf, data, residual, 1)
     # The angle across the capacitor is near -0.13 * 1.4 rad, not that angle minus pi.
-    @test all(θ -> -0.25 < θ < -0.1, data.bus_angles[rows, 1])
+    @test all(θ -> -0.25 < θ < -0.1, x0[2 .* rows])
 end

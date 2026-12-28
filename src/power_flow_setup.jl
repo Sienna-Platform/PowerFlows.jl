@@ -115,6 +115,9 @@ function _ga_start!(
     time_step::Int64,
 )
     get_ga_flat_start(pf) || return
+    # Without a PQ bus, GA cannot run: the DC start stays.
+    _, _, pq = bus_type_idx(data, time_step)
+    isempty(_ga_q_buses(pq, _ga_vsc_ac_voltage_targets(data, time_step))) && return
     θ_dc = copy(residual.bus_state.θ)
     _ga_step!(x0, pf, data, residual, time_step)
     n_blocks = _turn_flipped_blocks!(x0, data, residual, θ_dc, time_step)
@@ -163,9 +166,10 @@ function _start_lcc_state!(
     return
 end
 
-# Buses belong to one block when the drift of their angle from `θ_dc` differs by at most 90° across
-# a branch. Turn each block to the drift of its larger neighbor, the strongest branch first, then
-# shift each island so that its REF bus keeps its angle. Return the number of blocks.
+# Buses belong to different blocks when, across a branch, both the angle and its drift from `θ_dc`
+# differ by more than 90°. A large drift alone can mean that the DC angles are wrong. Turn each
+# block to the drift of its larger neighbor, the strongest branch first, then shift each island so
+# that its REF bus keeps its angle. Return the number of blocks.
 function _turn_flipped_blocks!(
     x::Vector{Float64},
     data::ACPowerFlowData,
@@ -176,14 +180,15 @@ function _turn_flipped_blocks!(
     ybus = get_power_network_matrix(data).data
     rows = SparseArrays.rowvals(ybus)
     values_y = SparseArrays.nonzeros(ybus)
-    drift = residual.bus_state.θ .- θ_dc
+    θ = residual.bus_state.θ
+    drift = θ .- θ_dc
     n = length(drift)
     parent = collect(1:n)
     cuts = Tuple{Float64, Int, Int}[]
     for j in 1:n, k in SparseArrays.nzrange(ybus, j)
         i = rows[k]
         (i < j && !iszero(values_y[k])) || continue
-        if cos(drift[i] - drift[j]) >= 0.0
+        if cos(drift[i] - drift[j]) >= 0.0 || cos(θ[i] - θ[j]) >= 0.0
             PNM.union_sets!(parent, j, i)
         else
             push!(cuts, (Float64(abs(values_y[k])), i, j))
@@ -561,7 +566,8 @@ end
 
 # A schedule covers the losses, which the DC model does not have, so the REF bus of a large island
 # absorbs that surplus. One bus then takes several GW, and the angles turn by more than a full
-# circle. Add the surplus to the loads of the island instead. A REF bus that supplies power stays.
+# circle. Add the surplus to the loads of the island instead, up to `DC_START_LOSS_SHARE` of the
+# load. A REF bus that supplies power stays.
 function _spread_surplus!(p_bus::Vector{Float64}, data::ACPowerFlowData, time_step::Int)
     bus_lookup = get_bus_lookup(data)
     for axes_of_island in values(get_power_network_matrix(data).subnetwork_axes)
@@ -576,6 +582,7 @@ function _spread_surplus!(p_bus::Vector{Float64}, data::ACPowerFlowData, time_st
             load += _dc_start_load(data, ix, time_step)
         end
         if surplus > 0.0 && load > 0.0
+            surplus = min(surplus, DC_START_LOSS_SHARE * load)
             for bus in first(axes_of_island)
                 ix = bus_lookup[bus]
                 p_bus[ix] -= surplus * _dc_start_load(data, ix, time_step) / load

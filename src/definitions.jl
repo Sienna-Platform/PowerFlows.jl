@@ -36,6 +36,9 @@ const AREA_SLACK_ABSORPTION_LIMIT = 0.9
 const FLAT_ANGLE_TOL = 1e-12 # angle spread of a flat rectangular/mixed start, radians
 const LARGE_RESIDUAL = 10 # threshold for "bad initial guess": default
 # norm(residual, 1)/length(residual) > 10.
+# Largest part of the island load that the DC start adds as losses. Losses are a few percent of
+# the load. A larger surplus is an export, which the REF bus takes.
+const DC_START_LOSS_SHARE = 0.25
 
 const ISAPPROX_ZERO_TOLERANCE = 1e-6
 # Largest difference, in per unit on the system base, between the injection of a row in the
