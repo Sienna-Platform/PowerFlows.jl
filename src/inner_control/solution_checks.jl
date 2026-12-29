@@ -6,28 +6,59 @@
 #    a very small impedance joins give almost equal rows, so they count as one bus. So one
 #    unit of the bus is free, and the other units wait at `u0`. A unit is a group or a row outside
 #    a group. When the free unit reaches fixed rails, it is clamped there and the next unit is free.
+#    A later unit whose band has no common value with that of the free unit cannot take the bus
+#    while the free unit is in its band and can still move.
 # 2. Gain signs. The gain `κ` comes from a state before the solution. When `∂y/∂u` changes its
 #    sign after that, the row also accepts a wrong rail or the wrong band edge.
 
-"""Section of each bus: the lowest index of the buses that branches with `|y|` of at least
-`CONTROL_BUS_TIE_ADMITTANCE` join to it."""
-function _bus_sections(Y::SparseMatrixCSC)::Vector{Int}
-    section = collect(1:size(Y, 1))
-    function root(b::Int)
-        while section[b] != b
-            section[b] = section[section[b]]
-            b = section[b]
-        end
-        return b
+# A controlled branch can hold its two buses apart, so its transfer entries join no buses. Another
+# branch between the same buses keeps its share of the entry.
+function _remove_transfer!(Y::SparseMatrixCSC, devices::AbstractVector{<:ControlledBranch})
+    nz = SparseArrays.nonzeros(Y)
+    for d in devices
+        _, y_ft, y_tf = _branch_terms(d, d.current)
+        nz[d.nz_offsets[2]] -= y_ft
+        nz[d.nz_offsets[3]] -= y_tf
     end
+    return
+end
+
+function _uncontrolled_ybus(Y::SparseMatrixCSC, cd::ControlledDeviceSet)
+    out = copy(Y)
+    _remove_transfer!(out, cd.voltage_taps)
+    _remove_transfer!(out, cd.flow_taps)
+    _remove_transfer!(out, cd.phase_shifters)
+    return out
+end
+
+"""Section of each bus: the lowest index of the buses that branches with `|y|` of at least
+`CONTROL_SHARED_BUS_ADMITTANCE` join to it."""
+function _bus_sections(Y::SparseMatrixCSC)::Vector{Int}
+    parent = collect(1:size(Y, 1))
     rows, vals = SparseArrays.rowvals(Y), SparseArrays.nonzeros(Y)
     for c in axes(Y, 2), k in SparseArrays.nzrange(Y, c)
-        if rows[k] < c && abs(vals[k]) >= CONTROL_BUS_TIE_ADMITTANCE
-            a, b = minmax(root(rows[k]), root(c))
-            section[b] = a
+        if rows[k] < c && abs(vals[k]) >= CONTROL_SHARED_BUS_ADMITTANCE
+            PNM.union_sets!(parent, rows[k], c)
         end
     end
-    return map(root, eachindex(section))
+    # The buses come in ascending order, so the first bus of a set is its lowest index.
+    lowest = zeros(Int, length(parent))
+    return map(eachindex(parent)) do b
+        r = PNM.get_representative(parent, b)
+        if iszero(lowest[r])
+            lowest[r] = b
+        end
+        return lowest[r]
+    end
+end
+
+# The rows of the unit of row `k`: the row, or its whole group.
+function _unit_rows(set::InnerControlSet, k::Int)::Vector{Int}
+    g = set.row_group[k]
+    if iszero(g)
+        return [k]
+    end
+    return set.groups[g].members
 end
 
 """Units of the buses that more than one unit regulates, the narrowest band first. A FACTS device
@@ -41,11 +72,7 @@ function _find_shared_buses(
         if iszero(row.regulated_ix) || set.conflict_held[k]
             continue
         end
-        unit = [k]
-        g = set.row_group[k]
-        if !iszero(g)
-            unit = set.groups[g].members
-        end
+        unit = _unit_rows(set, k)
         if k == first(unit)
             push!(get!(Vector{Vector{Int}}, by_bus, bus_section[row.regulated_ix]), unit)
         end
@@ -132,6 +159,54 @@ function _unit_must_act(
            any(k -> abs(set.u[k, ts] - set.u0[k, ts]) > BOUNDS_TOLERANCE, unit)
 end
 
+# `true` when `lead` keeps the bus from `unit`: it is free, holds `y` in its band and can move
+# both ways, and no value is in both bands. A change of the free unit then only swaps the unit that
+# is out of its band, without end.
+function _keeps_bus(
+    set::InnerControlSet, data::ACPowerFlowData, lead::Vector{Int}, unit::Vector{Int},
+    ts::Int,
+)::Bool
+    if all(k -> _is_held(set, k, ts), lead)
+        return false
+    end
+    y_lo, y_hi = _row_band(set, first(lead), ts)
+    other_lo, other_hi = _row_band(set, first(unit), ts)
+    y = data.bus_magnitude[set.rows[first(lead)].regulated_ix, ts]
+    no_common_value =
+        other_lo > y_hi + BOUNDS_TOLERANCE || other_hi < y_lo - BOUNDS_TOLERANCE
+    in_band = y_lo - BOUNDS_TOLERANCE <= y <= y_hi + BOUNDS_TOLERANCE
+    can_move() =
+        !_unit_at_rail(set, data, lead, 1.0, ts) &&
+        !_unit_at_rail(set, data, lead, -1.0, ts)
+    return no_common_value && in_band && can_move()
+end
+
+# `true` when the waiting unit `units[j]` must act and no earlier unit keeps the bus.
+function _takes_bus(
+    set::InnerControlSet, data::ACPowerFlowData, units::Vector{Vector{Int}}, j::Int,
+    freed::Vector{Bool}, ts::Int,
+)::Bool
+    unit = units[j]
+    # A unit that a pin or the FACTS stage holds cannot use the bus.
+    if !_is_waiting(set, unit, ts) ||
+       all(k -> set.pinned[k, ts] || _stage_holds(set, k, ts), unit) ||
+       !_unit_must_act(set, data, unit, freed, ts)
+        return false
+    end
+    for lead in view(units, 1:(j - 1))
+        if _keeps_bus(set, data, lead, unit, ts)
+            names = [
+                _control_device_name(data.controlled_devices, set, first(u)) for
+                u in (lead, unit)
+            ]
+            @warn "engine: two devices regulate one bus to bands with no common value; the \
+                first device keeps the bus" ts devices = names maxlog = PF_MAX_LOG
+            return false
+        end
+    end
+    return true
+end
+
 """Select the free unit of each shared bus for the next solve. A waiting unit that must act
 becomes the free unit. The present free unit is clamped when it is at fixed rails. Otherwise it
 goes back to `u0`, because the band of the other unit is the tighter one on this side. Bands
@@ -150,11 +225,7 @@ function _update_waiting!(
             end
         end
         next = findfirst(
-            u ->
-                _is_waiting(set, u, ts) && !all(k -> set.pinned[k, ts], u) &&
-                    _unit_must_act(set, data, u, freed, ts),
-            units,
-        )
+            j -> _takes_bus(set, data, units, j, freed, ts), eachindex(units))
         if isnothing(next)
             continue
         end
@@ -204,12 +275,11 @@ function _needs_gain_sign(set::InnerControlSet, k::Int, ts::Int)::Bool
     y = set.y[k, ts]
     if y < y_lo - BOUNDS_TOLERANCE || y > y_hi + BOUNDS_TOLERANCE
         return true
+    elseif y_hi - y_lo <= 2 * BOUNDS_TOLERANCE
+        # Both band edges are one point, so each sign of `κ` gives the same solution.
+        return false
     end
-    g = set.row_group[k]
-    if iszero(g)
-        return abs(set.u[k, ts] - set.u0[k, ts]) > BOUNDS_TOLERANCE
-    end
-    return abs(set.ξ[g, ts] - 0.5) > BOUNDS_TOLERANCE
+    return !_is_at_data_setting(set, k, ts)
 end
 
 # Residual and Jacobian at the solved state. A polar solve lends those of its Newton cache.
@@ -275,7 +345,7 @@ function _local_state_factor!(
     data::ACPowerFlowData,
     ts::Int,
 )
-    c = _polar_jacobian_cache(PNM.KLUSolver(), Jv, true)
+    c = _polar_jacobian_cache(PNM.KLUSolver(), Jv, data)
     symbolic_factor!(c, Jv)
     _count!(data, SENSITIVITY_REFACTORS, ts)
     numeric_refactor!(c, Jv)
@@ -283,10 +353,49 @@ function _local_state_factor!(
     return c
 end
 
-"""Rows whose gain `∂y/∂u` at the solved state has the opposite sign of `κ`. The gain is that of
-`_compute_control_kappa!`: every row held. A gain below
-`CONTROL_KAPPA_FLOOR` has no usable sign. All rows
-that need a sign are returned when the Jacobian is singular."""
+# The gains of `rows` at the solved state. A checked row outside a group is held. A checked group
+# has its coordinator pinned: held members would have no slope `∂u/∂ξ`. Return `false` when the
+# Jacobian is singular.
+function _solution_gains!(
+    gains::Vector{Float64}, pf::AbstractACPowerFlow, data::ACPowerFlowData,
+    rows::Vector{Int},
+    ts::Int,
+)::Bool
+    set = data.inner_control
+    release_pending = set.release_pending[ts]
+    hold = set.hold[:, ts]
+    group_pinned = set.group_pinned[:, ts]
+    dr = set.dr[:, :, ts]
+    set.release_pending[ts] = false
+    for k in rows
+        g = set.row_group[k]
+        if iszero(g)
+            set.hold[k, ts] = ROW_HELD
+        else
+            set.group_pinned[g, ts] = true
+        end
+    end
+    try
+        residual, J = _state_residual_jacobian(pf, data, ts, data.polar_nr_cache[])
+        cache = _state_factor!(J.Jv, data, ts)
+        _row_gains!(
+            gains, residual, data, set, rows, cache, _selected_cache(data, cache), ts)
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return false
+    finally
+        set.release_pending[ts] = release_pending
+        set.hold[:, ts] .= hold
+        set.group_pinned[:, ts] .= group_pinned
+        set.dr[:, :, ts] .= dr
+    end
+    return true
+end
+
+"""Rows whose gain `∂y/∂u` at the solved state has the opposite sign of `κ`. The gain holds only the
+rows of the check: the other rows regulate as they do at the solution. A gain below
+`CONTROL_KAPPA_FLOOR` has no usable sign. All rows that need a sign are returned when the Jacobian
+is singular."""
 function _rows_with_wrong_gain_sign(
     pf::AbstractACPowerFlow,
     data::ACPowerFlowData,
@@ -304,27 +413,48 @@ function _rows_with_wrong_gain_sign(
     if isempty(rows)
         return rows
     end
-    release_pending = set.release_pending[ts]
-    dr = set.dr[:, :, ts]
-    # A pending release makes every row an identity row.
-    set.release_pending[ts] = true
     gains = zeros(length(rows))
-    try
-        residual, J = _state_residual_jacobian(pf, data, ts, data.polar_nr_cache[])
-        cache = _state_factor!(J.Jv, data, ts)
-        _adjoint_rows!(
-            gains, residual, data, set, rows, cache, _selected_cache(data, cache), ts)
-    catch e
-        e isa LinearAlgebra.SingularException || rethrow()
+    if !_solution_gains!(gains, pf, data, rows, ts)
         return rows
-    finally
-        set.release_pending[ts] = release_pending
-        set.dr[:, :, ts] .= dr
     end
     return Int[
         k for (i, k) in enumerate(rows) if
         abs(gains[i]) >= CONTROL_KAPPA_FLOOR && gains[i] * set.κ[k, ts] < 0.0
     ]
+end
+
+# The Jacobian of `S = V conj(Y V)` at the solution: `P` by the angles of the non-REF buses, `Q`
+# by the magnitudes of the PQ buses. The terms of the devices and loads stay out: with the device
+# susceptances added, the sign no longer separated low voltage solutions from sound ones.
+function _network_jacobian(data::ACPowerFlowData, ts::Int)::SparseMatrixCSC{Float64, Int}
+    Y = SparseMatrixCSC{ComplexF64, Int}(data.power_network_matrix.data)
+    V = data.bus_magnitude[:, ts] .* cis.(data.bus_angles[:, ts])
+    bus_type = view(data.bus_type, :, ts)
+    θ = findall(!=(PSY.ACBusTypes.REF), bus_type)
+    pq = findall(==(PSY.ACBusTypes.PQ), bus_type)
+    current = Y * V
+    diagonal(v) = SparseArrays.spdiagm(0 => v)
+    V_unit = V ./ abs.(V)
+    dS_dθ = im * diagonal(V) * conj(diagonal(current) - Y * diagonal(V))
+    dS_dv =
+        diagonal(V) * conj(Y * diagonal(V_unit)) +
+        conj(diagonal(current)) * diagonal(V_unit)
+    return [
+        real(dS_dθ)[θ, θ] real(dS_dv)[θ, pq]
+        imag(dS_dθ)[pq, θ] imag(dS_dv)[pq, pq]
+    ]
+end
+
+"""`true` when the determinant of the network Jacobian at the solution is positive. One bus on the
+low voltage side of its curve makes it negative. Limit: an even number of such buses keeps the
+sign positive."""
+function _has_normal_voltages(data::ACPowerFlowData, ts::Int)::Bool
+    factor = LinearAlgebra.lu(_network_jacobian(data, ts); check = false)
+    if !LinearAlgebra.issuccess(factor)
+        return false
+    end
+    _, det_sign = LinearAlgebra.logabsdet(factor)
+    return det_sign > 0
 end
 
 # `stop_at_fold` selects an early failure, so a failed Newton solve does not start the continuation.
@@ -367,10 +497,30 @@ function _solve_shared_buses!(
     return ok
 end
 
+function _is_at_data_setting(set::InnerControlSet, k::Int, ts::Int)::Bool
+    g = set.row_group[k]
+    if iszero(g)
+        return abs(set.u[k, ts] - set.u0[k, ts]) <= BOUNDS_TOLERANCE
+    end
+    return abs(set.ξ[g, ts] - 0.5) <= BOUNDS_TOLERANCE
+end
+
+function _warn_wrong_sign_at_data_setting(data::ACPowerFlowData, rows::Vector{Int}, ts::Int)
+    if isempty(rows)
+        return
+    end
+    set = data.inner_control
+    names = [_control_device_name(data.controlled_devices, set, k) for k in rows]
+    @warn "engine: the gain of a device has the wrong sign at the solution; the device is at \
+        its data setting and stays there" ts devices = names maxlog = PF_MAX_LOG
+    return
+end
+
 """Check the gain signs of the solution of the Q-limit loop. While one is wrong, run the loop
 again from the solved settings, which computes `κ` there. A device whose sign is still wrong after
 `CONTROL_GAIN_SIGN_RETRIES` loops has no consistent effect on its regulated value: it goes back to
-its data setting and the loop runs again. Return `false` when a loop fails."""
+its data setting and the loop runs again. A device that is at its data setting already needs no
+more loops. Return `false` when a loop fails."""
 function _settle_gain_signs!(
     pf::AbstractACPowerFlow,
     data::ACPowerFlowData,
@@ -382,9 +532,15 @@ function _settle_gain_signs!(
     end
     set = data.inner_control
     chained = _without_x0(kwargs)
+    at_data = Int[]
     for retry in 0:(2 * CONTROL_GAIN_SIGN_RETRIES)
         wrong = _rows_with_wrong_gain_sign(pf, data, ts)
+        if retry >= CONTROL_GAIN_SIGN_RETRIES
+            at_data = filter(k -> _is_at_data_setting(set, k, ts), wrong)
+            setdiff!(wrong, at_data)
+        end
         if isempty(wrong)
+            _warn_wrong_sign_at_data_setting(data, at_data, ts)
             return true
         end
         names = [_control_device_name(data.controlled_devices, set, k) for k in wrong]
@@ -392,12 +548,7 @@ function _settle_gain_signs!(
             @warn "engine: the gain of a device changes its sign near the solution; the device \
                 stays at its data setting" ts devices = names
             for k in wrong
-                g = set.row_group[k]
-                if iszero(g)
-                    _set_waiting!(set, [k], ts)
-                else
-                    _set_waiting!(set, set.groups[g].members, ts)
-                end
+                _set_waiting!(set, _unit_rows(set, k), ts)
             end
         else
             @debug "engine: wrong gain sign at the solution; solve again" ts devices = names
@@ -411,7 +562,9 @@ function _settle_gain_signs!(
             return false
         end
     end
-    if isempty(_rows_with_wrong_gain_sign(pf, data, ts))
+    wrong = _rows_with_wrong_gain_sign(pf, data, ts)
+    if all(k -> _is_at_data_setting(set, k, ts), wrong)
+        _warn_wrong_sign_at_data_setting(data, wrong, ts)
         return true
     end
     @error "engine: the gain of a device still changes its sign; the control solution is not \

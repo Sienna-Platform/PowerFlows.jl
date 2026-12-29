@@ -353,20 +353,20 @@ end
         set = data.inner_control
         rows = Int[k for k in eachindex(set.rows) if !PF._is_held(set, k, 1)]
         m = length(rows)
-        X_p = zeros(m)
-        PF._forward_rows!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
+        gains_forward = zeros(m)
+        PF._forward_gains!(gains_forward, c.residual, data, set, rows, c.linSolveCache, 1)
         @test PNM.KLUWrapper.lean_active(c.linSolveCache)
-        X_s = zeros(m)
-        PF._selected_adjoint!(
-            X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
-        @test X_s ≈ X_p rtol = 1e-8
+        gains_half = zeros(m)
+        PF._half_solve_gains!(
+            gains_half, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
+        @test gains_half ≈ gains_forward rtol = 1e-8
         PNM.numeric_refactor!(c.linSolveCache, c.J.Jv)
         f = PNM.KLUWrapper.extract_lu_factors!(c.selected.extractor, c.linSolveCache)
         @test Matrix(f.L * f.U) ≈ Matrix(c.J.Jv)[f.p, f.q]
         @test all(==(1.0), f.Rs)
         first_solve = c.selected.solve[1]
-        PF._selected_adjoint!(
-            X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
+        PF._half_solve_gains!(
+            gains_half, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
         @test c.selected.solve[1] === first_solve
         @test c.selected.extractor.factors === f
     end
@@ -377,11 +377,11 @@ end
         set = data.inner_control
         rows = Int[k for k in eachindex(set.rows) if !PF._is_held(set, k, 1)]
         m = length(rows)
-        X_p = zeros(m)
-        PF._forward_rows!(X_p, c.residual, data, set, rows, c.linSolveCache, 1)
-        X_s = zeros(m)
-        PF._selected_adjoint!(
-            X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
+        gains_forward = zeros(m)
+        PF._forward_gains!(gains_forward, c.residual, data, set, rows, c.linSolveCache, 1)
+        gains_half = zeros(m)
+        PF._half_solve_gains!(
+            gains_half, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
         old_f = c.selected.solve[1].f
         # A new lean plan changes the factor identity: the cached solve is stale.
         slot = PF.LeanPlanSlot()
@@ -389,11 +389,11 @@ end
         @test slot.valid
         PNM.KLUWrapper.set_lean_plan!(c.linSolveCache, slot.plan)
         PNM.numeric_refactor!(c.linSolveCache, c.J.Jv)
-        PF._selected_adjoint!(
-            X_s, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
+        PF._half_solve_gains!(
+            gains_half, c.residual, data, set, rows, c.linSolveCache, c.selected, 1)
         @test c.selected.solve[1].f === c.selected.extractor.factors
         @test c.selected.solve[1].f !== old_f
-        @test X_s ≈ X_p rtol = 1e-8
+        @test gains_half ≈ gains_forward rtol = 1e-8
     end
 end
 
@@ -1032,7 +1032,8 @@ end
             eachindex(data.inner_control.rows),
         )
         @test PF._control_epsilon_continuation!(pf, data, 1, pre)
-        @test data.inner_control.epsilon_continuations[1] == 2
+        # One of the solve, one of its start with only the FACTS devices free, and this one.
+        @test data.inner_control.epsilon_continuations[1] == 3
         @test isempty(control_residual_violations(data, 1; tol = 1e-8))
     end
 

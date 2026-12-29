@@ -140,7 +140,7 @@ function _copy_for_task(
         af.arcs, af.fb_ix, af.tb_ix)
         substitutes[a] = a
     end
-    lin = _polar_jacobian_cache(PNM.KLUSolver(), J.Jv, _has_control_rows(data))
+    lin = _polar_jacobian_cache(PNM.KLUSolver(), J.Jv, data)
     # PNM forbids deepcopy of a KLU cache, so copy the other fields one by one; the shared
     # `substitutes` keeps J's aliases of the residual's vectors inside the copy.
     dup = PolarNRCache(
@@ -2042,7 +2042,7 @@ function _fresh_solver_state(
     x0_init::Vector{Float64},
     fused::Bool,
 )
-    linSolveCache = _polar_jacobian_cache(backend, J.Jv, _has_control_rows(data))
+    linSolveCache = _polar_jacobian_cache(backend, J.Jv, data)
     _symbolic_step!(pf, linSolveCache, J, data, time_step)
     _count!(data, SYMBOLIC_FACTORS, time_step)
     stateVector = StateVectorCache(x0_init, residual.Rv)
@@ -2148,7 +2148,7 @@ function _build_rect_mixed_cache!(
     r0::Vector{Float64},
     plan::Bool,
 )
-    linSolveCache = _polar_jacobian_cache(backend, Jv, _has_control_rows(data))
+    linSolveCache = _polar_jacobian_cache(backend, Jv, data)
     bus_type = view(data.bus_type, :, time_step)
     lean = LeanPlanSlot()
     # A plan built on the held identity rows does not fit the Jacobian after the release.
@@ -2240,7 +2240,7 @@ function _seed_rect_mixed!(
     seed.lean.valid || return
     A = SparseMatrixCSC(seed.m, seed.n, copy(seed.colptr), copy(seed.rowval),
         zeros(length(seed.rowval)))
-    lin = _polar_jacobian_cache(seed.backend, A, _has_control_rows(work))
+    lin = _polar_jacobian_cache(seed.backend, A, work)
     lean = seed.lean
     if _plan_rejected(seed)
         lean = LeanPlanSlot()

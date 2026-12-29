@@ -16,6 +16,58 @@ end
 
 _klu_pf() = _tier_pf(; solution_parameters = PF.SolutionParameters(; linear_solver = "KLU"))
 
+function _add_step_shunt!(sys, bus_number::Int, name::String, band, b_step, n_steps::Int)
+    add_component!(
+        sys,
+        SwitchedAdmittance(;
+            name = name,
+            available = true,
+            bus = get_bus(sys, bus_number),
+            number_engaged = [0],
+            number_of_steps = [n_steps],
+            Y_increase = [b_step * im],
+            voltage_limits = (min = band[1], max = band[2]),
+            control_mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
+        ),
+    )
+    return
+end
+
+# REF(1) feeds `n_pq` PQ buses in a star. A phase shifter joins each of the first `n_shifters`
+# pairs of consecutive PQ buses.
+function _phase_shifter_star(n_pq::Int, n_shifters::Int)
+    sys = System(100.0)
+    buses = [_add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)]
+    _add_simple_source!(sys, buses[1], 0.0, 0.0)
+    for i in 2:(n_pq + 1)
+        push!(buses, _add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0))
+        _add_mp_load!(sys, buses[i], 0.1, 0.03)
+        _add_simple_line!(sys, buses[1], buses[i], 0.01, 0.1, 0.0)
+    end
+    for j in 1:n_shifters
+        add_component!(
+            sys,
+            TwoWindingTransformer(;
+                name = "ps$j",
+                circuit = TransformerCircuit(;
+                    available = true,
+                    arc = Arc(; from = buses[j + 1], to = buses[j + 2]),
+                    r = 0.01,
+                    x = 0.1,
+                    rating = 1.0,
+                    base_power = 100.0,
+                    control_objective = PSY.TransformerControlObjective.ACTIVE_POWER_FLOW,
+                    phase_angle_limits = (min = -pi / 6, max = pi / 6),
+                    controlled_active_power_flow_limits = (min = 0.02, max = 0.03),
+                    input_basis = u"CU",
+                ),
+                input_basis = u"CU",
+            ),
+        )
+    end
+    return sys
+end
+
 # The lean plan exists only after the first converged solve; the second solve uses it.
 function _solved_lean_data()
     data = _tier_ieee14_data(_klu_pf())
@@ -80,6 +132,81 @@ function _gain_matrix!(G, residual, Jv, data, set, rows, ts)
 end
 
 @testset "discrete tier" begin
+    # Six shifters give more right-hand-side entries than the system has rows.
+    @testset "dense reach: more seed entries than rows" begin
+        data = PF.PowerFlowData(_tier_pf(), _phase_shifter_star(7, 6))
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        @test all(_tier_on_grid, data.controlled_devices.phase_shifters)
+    end
+
+    @testset "a discrete device that waits on a shared bus section moves" begin
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+        b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_source!(sys, b1, 0.0, 0.0)
+        _add_simple_line!(sys, b1, b2, 0.01, 0.2, 0.0)
+        _add_simple_line!(sys, b2, b3, 0.0, 0.001, 0.0)
+        _add_mp_load!(sys, b2, 0.3, 0.25)
+        _add_step_shunt!(sys, 2, "coarse", (0.985, 0.995), 0.4, 1)
+        _add_step_shunt!(sys, 3, "fine", (0.98, 1.0), -0.02, 20)
+        data = PF.PowerFlowData(_tier_pf(), sys)
+        @test length(data.inner_control.shared_buses) == 1
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        u = Dict(d.name => d.current for d in data.controlled_devices.shunts)
+        @test u["fine"] ≈ -0.14 atol = 1e-9
+        v3 = data.bus_magnitude[PF.get_bus_lookup(data)[3], 1]
+        @test v3 ≈ 0.9967 atol = 1e-4
+    end
+
+    # The tap regulates its own supply side and feeds an unloaded bus, so its gain is rounding
+    # noise. It waits for the shunt of that bus, and the tier releases it.
+    @testset "a released tap without authority stays at its data setting" begin
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+        b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_source!(sys, b1, 0.0, 0.0)
+        _add_simple_line!(sys, b1, b2, 0.01, 0.082, 0.0)
+        _add_mp_load!(sys, b2, 0.5, 0.31)
+        add_component!(
+            sys,
+            TwoWindingTransformer(;
+                name = "tap",
+                circuit = TransformerCircuit(;
+                    available = true,
+                    arc = Arc(; from = b2, to = b3),
+                    r = 0.0,
+                    x = 0.00249,
+                    tap = 1.0,
+                    rating = 1.0,
+                    base_power = 100.0,
+                    tap_ratio_limits = (min = 0.9, max = 1.1),
+                    number_of_tap_positions = 33,
+                    regulated_bus = b2,
+                    controlled_voltage_limits = (min = 1.043, max = 1.063),
+                    control_objective = PSY.TransformerControlObjective.VOLTAGE,
+                    input_basis = u"CU",
+                ),
+                input_basis = u"CU",
+            ),
+        )
+        _add_step_shunt!(sys, 2, "cap", (0.9827, 0.9867), 0.05, 20)
+        data = PF.PowerFlowData(_tier_pf(), sys)
+        @test length(data.inner_control.shared_buses) == 1
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        @test only(data.controlled_devices.voltage_taps).current == 1.0
+        lookup = PF.get_bus_lookup(data)
+        @test data.bus_magnitude[lookup[3], 1] ≈ data.bus_magnitude[lookup[2], 1] atol =
+            1e-6
+    end
+
     @testset "LM: Q-limited shunt on grid, generator inside its limits" begin
         pf = PF.ACPolarPowerFlow{PF.LevenbergMarquardtACPowerFlow}(;
             device_control = PF.DiscreteControl(),
@@ -206,13 +333,13 @@ end
         c = PF._state_factor!(J.Jv, data, 1)
         @test PNM.KLUWrapper.lean_active(c)
         if PNM.KLUWrapper.lean_active(c)
-            X_s = zeros(m)
-            X_p = zeros(m)
-            PF._selected_adjoint!(
-                X_s, residual, data, set, rows, c, PF._selected_cache(data, c), 1)
-            PF._forward_rows!(X_p, residual, data, set, rows, c, 1)
-            @test X_s ≈ X_p rtol = 1e-8
-            @test X_s ≈ diag(G_ref) rtol = 1e-8
+            gains_half = zeros(m)
+            gains_forward = zeros(m)
+            PF._half_solve_gains!(
+                gains_half, residual, data, set, rows, c, PF._selected_cache(data, c), 1)
+            PF._forward_gains!(gains_forward, residual, data, set, rows, c, 1)
+            @test gains_half ≈ gains_forward rtol = 1e-8
+            @test gains_half ≈ diag(G_ref) rtol = 1e-8
             f = PNM.KLUWrapper.extract_lu_factors!(
                 data.polar_nr_cache[].selected.extractor,
                 c,
@@ -784,23 +911,26 @@ end
 @testset "engine: a device with a persistent wrong gain sign goes to its data setting" begin
     data = _tier_ieee14_data(PF.ACPolarPowerFlow(; device_control = PF.ContinuousControl()))
     set = data.inner_control
-    # The check is wrong for every loop, so the last loop holds row 1 and the sign is then clean.
+    # A row that regulates, so it is away from its data setting.
+    k = 3
+    # The check is wrong for every loop. After the retries the device goes to its data setting,
+    # and the wrong sign there needs no more loops.
     checks = Ref(0)
     signature = Tuple{typeof(data.pf), typeof(data), Int}
     @eval PF _rows_with_wrong_gain_sign(
         ::$(typeof(data.pf)), data::$(typeof(data)), ts::Int,
-    ) = ($checks[] += 1) <= 2 * CONTROL_GAIN_SIGN_RETRIES + 1 ? [1] : Int[]
+    ) = ($checks[] += 1; [$k])
     try
-        @test with_logger(NullLogger()) do
-            Base.invokelatest(solve_power_flow!, data)
+        @test_logs (:warn, r"its data setting and stays there") match_mode = :any begin
+            @test Base.invokelatest(solve_power_flow!, data)
         end
     finally
         Base.delete_method(
             Base.invokelatest(which, PF._rows_with_wrong_gain_sign, signature))
     end
-    @test checks[] == 2 * PF.CONTROL_GAIN_SIGN_RETRIES + 2
-    @test set.waiting[1, 1]
-    @test set.u[1, 1] == set.u0[1, 1]
+    @test checks[] == PF.CONTROL_GAIN_SIGN_RETRIES + 2
+    @test set.waiting[k, 1]
+    @test set.u[k, 1] ≈ set.u0[k, 1] atol = 1e-12
 end
 
 @testset "discrete tier: failure paths" begin

@@ -184,8 +184,8 @@ end
 @testset "shared bus: bands without a common value end at one of the bands" begin
     _, v, u = _solve_shared_bus(
         ACPolarPowerFlow, 0.6, (("a", (0.93, 0.96), 1.0), ("b", (0.99, 1.02), 1.0)))
-    @test v ≈ 0.99 atol = 1e-6
-    @test abs(u["a"]) <= 1e-10
+    @test v ≈ 0.93 atol = 1e-6
+    @test abs(u["b"]) <= 1e-10
 end
 
 @testset "gain sign check finds a gain with the wrong sign" begin
@@ -305,7 +305,7 @@ end
         cache = PF._local_state_factor!(J.Jv, data, 1)
         function gain(rows)
             gains = zeros(length(rows))
-            PF._forward_rows!(gains, residual, data, set, rows, cache, 1)
+            PF._forward_gains!(gains, residual, data, set, rows, cache, 1)
             return gains
         end
         one_by_one = [only(gain([k])) for k in eachindex(set.rows)]
@@ -316,7 +316,7 @@ end
         # The half solves on the LU factors of plain KLU give the same gains.
         @test !PNM.KLUWrapper.lean_active(cache)
         gains = zeros(length(set.rows))
-        PF._selected_adjoint!(
+        PF._half_solve_gains!(
             gains, residual, data, set, collect(eachindex(set.rows)), cache,
             PF.SelectedSolveCache(), 1)
         @test gains ≈ one_by_one rtol = 1e-12
@@ -353,7 +353,8 @@ end
         params = SolutionParameters(; linear_solver = "KLU", stop_at_fold = stop)
         data = PowerFlowData(_continuous_pf(F; solution_parameters = params), sys)
         @test !with_logger(() -> solve_power_flow!(data), NullLogger())
-        @test data.inner_control.epsilon_continuations[1] == Int(!stop)
+        # Without `stop_at_fold`, the start with only the FACTS devices free also tries it.
+        @test data.inner_control.epsilon_continuations[1] == 2 * Int(!stop)
     end
 end
 
@@ -555,6 +556,377 @@ end
         @test isempty(control_residual_violations(data, 1; tol = 1e-8))
         return data.solve_counters.counts[PF.SENSITIVITY_SOLVES, 1]
     end
-    # Only the first round and the final sign check calculate gains.
-    @test sensitivity_solves[1] == sensitivity_solves[2] == 6
+    # Only the first round and the final sign check calculate gains. A FACTS device that ends on
+    # its target needs no sign at the check.
+    @test sensitivity_solves == (5, 4)
+end
+
+# The tap has |y| above the tie threshold, but it holds its two buses apart. A line beside it
+# does not, so it still makes one shared bus.
+@testset "shared bus: a controlled branch does not join its buses" begin
+    for (tie, n_shared) in ((false, 0), (true, 1))
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+        b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_source!(sys, b1, 0.0, 0.0)
+        _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+        _add_mp_load!(sys, b3, 0.5, 0.2)
+        tie && _add_simple_line!(sys, b2, b3, 0.0, 0.0015, 0.0)
+        add_component!(
+            sys,
+            TwoWindingTransformer(;
+                name = "tap",
+                circuit = TransformerCircuit(;
+                    available = true,
+                    arc = Arc(; from = b2, to = b3),
+                    r = 0.0,
+                    x = 0.0015,
+                    tap = 1.0,
+                    rating = 1.0,
+                    base_power = 100.0,
+                    tap_ratio_limits = (min = 0.9, max = 1.1),
+                    regulated_bus = b3,
+                    controlled_voltage_limits = (min = 1.03, max = 1.04),
+                    control_objective = PSY.TransformerControlObjective.VOLTAGE,
+                    input_basis = u"CU",
+                ),
+                input_basis = u"CU",
+            ),
+        )
+        _add_band_shunt!(sys, 2, "cap", (0.98, 1.0))
+        data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
+        @test length(data.inner_control.shared_buses) == n_shared
+        if !tie
+            @test solve_power_flow!(data)
+            @test sum(data.iterations) <= 8
+        end
+    end
+end
+
+# Three FACTS devices on a weak corridor. The solve with the signed gain fails: the gain of one
+# device with the others fixed is negative.
+@testset "a negative gain of a FACTS device with the others fixed is not a wrong rail" begin
+    sys = System(100.0)
+    buses = [_add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)]
+    _add_simple_source!(sys, buses[1], 0.0, 0.0)
+    for i in 2:5
+        push!(buses, _add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0))
+    end
+    lines = (0.27327106802949114, 0.08155455664635755, 0.3779447823932382,
+        0.19530849409283702)
+    for (i, x) in enumerate(lines)
+        _add_simple_line!(sys, buses[i], buses[i + 1], 0.005, x, 0.0)
+    end
+    _add_mp_load!(sys, buses[2], 0.08718718486322123, 0.03820384973793625)
+    _add_mp_load!(sys, buses[3], 1.53929830081001e-5, -0.01804818668602161)
+    _add_mp_load!(sys, buses[4], 0.1258662046333092, 0.46686696370627656)
+    _add_mp_load!(sys, buses[5], 0.3075086781395609, 0.14011177387323268)
+    _add_facts_shunt!(sys, 2; voltage_setpoint = 1.021, max_shunt_current = 500.0)
+    _add_facts_shunt!(sys, 3; voltage_setpoint = 0.981, max_shunt_current = 500.0)
+    _add_facts_shunt!(sys, 4; voltage_setpoint = 1.0, max_shunt_current = 50.0)
+    data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
+    # The first attempt fails and logs its errors.
+    @test with_logger(() -> solve_power_flow!(data), NullLogger())
+    @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+    @test data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] ≈ 1.021 atol = 1e-6
+end
+
+@testset "a target without width needs no gain sign" begin
+    sys = _shared_bus_system(0.6)
+    _add_facts_shunt!(sys, 2; voltage_setpoint = 1.0)
+    data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
+    @test solve_power_flow!(data)
+    set = data.inner_control
+    @test abs(set.u[1, 1] - set.u0[1, 1]) > 0.1
+    set.y[1, 1] = 1.0
+    @test !PF._needs_gain_sign(set, 1, 1)
+    set.y[1, 1] = 1.001
+    @test PF._needs_gain_sign(set, 1, 1)
+end
+
+# The shunt leads, and no voltage is in both bands. Turns of the two devices end with both free
+# and Newton fails.
+@testset "shared bus: a device does not take the bus from a target that is met" begin
+    for F in _CHECK_FORMULATIONS
+        sys = _shared_bus_system(0.6)
+        _add_band_shunt!(sys, 2, "b", (1.0301, 1.0301))
+        _add_facts_shunt!(sys, 2; voltage_setpoint = 1.0318)
+        data = PowerFlowData(_continuous_pf(F), sys)
+        @test_logs (:warn, r"no common value") match_mode = :any @test solve_power_flow!(
+            data,
+        )
+        @test data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] ≈ 1.0301 atol = 1e-6
+        @test abs(only(data.controlled_devices.facts).current) <= 1e-10
+    end
+end
+
+# REF(1) ─ PQ(2) ─ PQ(3) ─ ... with continuous devices. `facts` holds `(bus, setpoint, max
+# current)` and `shunts` holds `(bus, band, susceptance)`.
+function _radial_system(x, loads, facts, shunts)
+    sys = System(100.0)
+    buses = [_add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)]
+    _add_simple_source!(sys, buses[1], 0.0, 0.0)
+    for i in eachindex(x)
+        push!(buses, _add_simple_bus!(sys, i + 1, ACBusTypes.PQ, 230, 1.0))
+        _add_simple_line!(sys, buses[i], buses[i + 1], 0.005, x[i], 0.0)
+        _add_mp_load!(sys, buses[i + 1], loads[i]...)
+    end
+    for (bus, setpoint, max_current) in facts
+        _add_facts_shunt!(
+            sys, bus; voltage_setpoint = setpoint, max_shunt_current = max_current)
+    end
+    for (bus, band, b) in shunts
+        _add_band_shunt!(sys, bus, "s$bus", band; b_max = b)
+    end
+    return sys
+end
+
+function _flat_start_system()
+    return _radial_system(
+        (0.38670655567881573, 0.06012659675014774),
+        ((0.4179463584427958, 0.4810264263235723),
+            (0.3471009268965432, -0.09410477244827736)),
+        ((2, 1.049, 500.0), (3, 0.972, 500.0)),
+        ((2, (1.0165011318494634, 1.0165011318494634), -0.2),
+            (3, (1.0159884136937463, 1.0159884136937463), 2.0)))
+end
+
+_ga_control_pf(; time_steps::Int = 1, n_threads::Int = 1) = ACPolarPowerFlow(;
+    device_control = PF.ContinuousControl(), ga_flat_start = true,
+    check_reactive_power_limits = true, time_steps = time_steps,
+    solution_parameters = SolutionParameters(;
+        linear_solver = "KLU", n_threads = n_threads))
+
+# From a flat start with all devices free, the solve fails. The stage reaches the solution of the
+# start that needs no stage.
+@testset "flat start: the first stage holds all devices but FACTS" begin
+    sys = _flat_start_system()
+    # This solve also needs the gain check with the other devices free: with every row held in
+    # the check, it fails.
+    reference = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
+    @test solve_power_flow!(reference)
+    data = PowerFlowData(_ga_control_pf(), sys)
+    @test solve_power_flow!(data)
+    @test data.bus_magnitude ≈ reference.bus_magnitude atol = 1e-6
+    @test !any(data.inner_control.facts_only)
+    @test !any(data.inner_control.resume)
+    # A second solve of the same data starts again from the stage and ends at the same point.
+    @test solve_power_flow!(data)
+    @test data.bus_magnitude ≈ reference.bus_magnitude atol = 1e-6
+    for n_threads in (1, 2)
+        steps = PowerFlowData(_ga_control_pf(; time_steps = 2, n_threads = n_threads), sys)
+        _replicate_col1_to_all_steps!(steps, 2)
+        @test solve_power_flow!(steps)
+        for t in 1:2
+            @test steps.bus_magnitude[:, t] ≈ reference.bus_magnitude[:, 1] atol = 1e-6
+        end
+        @test !any(steps.inner_control.facts_only)
+    end
+end
+
+@testset "flat start: without FACTS devices the first stage is a locked solve" begin
+    sys = _shared_bus_system(0.6)
+    _add_band_shunt!(sys, 2, "a", (0.98, 1.02))
+    reference = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
+    @test solve_power_flow!(reference)
+    data = PowerFlowData(_ga_control_pf(), sys)
+    @test solve_power_flow!(data)
+    @test data.bus_magnitude ≈ reference.bus_magnitude atol = 1e-6
+    @test PF.get_inner_solve_count(data) > PF.get_inner_solve_count(reference)
+end
+
+@testset "a failed solve starts again with only the FACTS devices free" begin
+    sys = _radial_system(
+        (0.246597, 0.090048), ((0.0003, 0.440802), (0.558651, 0.367219)),
+        ((2, 1.029, 50.0), (3, 0.979, 500.0)), ((2, (1.031326, 1.041326), 2.0),))
+    data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
+    @test_logs (:info, r"starts again with only the FACTS") match_mode = :any min_level =
+        Logging.Info @test solve_power_flow!(data)
+    @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+    @test data.bus_magnitude[PF.get_bus_lookup(data)[3], 1] ≈ 0.979 atol = 1e-6
+end
+
+# The attempt with the absolute gain ends at 0.198 p.u. at bus 3. That solution is rejected, and
+# the solve without the stage does not converge.
+@testset "a low voltage solution of the attempt with the absolute gain is rejected" begin
+    sys = _radial_system(
+        (0.395985, 0.27907), ((0.229655, 0.157038), (0.405109, 0.450679)),
+        ((2, 1.011, 500.0), (3, 1.015, 100.0)), ((2, (1.022941, 1.022941), 0.2),))
+    data = PowerFlowData(_ga_control_pf(), sys)
+    logs, converged = Test.collect_test_logs(; min_level = Logging.Warn) do
+        solve_power_flow!(data)
+    end
+    @test !converged
+    @test any(l -> occursin("low voltage solution", string(l.message)), logs)
+end
+
+_reactor_four_facts_system() = _radial_system(
+    (0.20761862920866775, 0.2099608817805964, 0.08150805561518892,
+        0.11877810338445591),
+    ((0.28644428605969063, 0.32187790940192085),
+        (0.17961917723625667, 0.2966860235716223),
+        (0.1635944674765763, 0.014937321558162797),
+        (0.3603074191761092, 0.13862401932078974)),
+    ((2, 0.983, 200.0), (3, 0.997, 100.0), (4, 1.009, 50.0), (5, 1.005, 500.0)),
+    ((3, (1.0100336482960375, 1.0100336482960375), -1.0),))
+
+_reactor_three_facts_system() = _radial_system(
+    (0.30649177840388675, 0.0822256759436345, 0.3842107660102033),
+    ((0.5855468279365902, 0.2345374544565524),
+        (0.4155979536168432, 0.30621122324856653),
+        (0.21287537083784738, 0.03518138721959507)),
+    ((2, 1.042, 500.0), (3, 1.05, 50.0), (4, 0.976, 500.0)),
+    ((3, (1.0442658782399479, 1.0442658782399479), -2.0),))
+
+_three_shunt_system() = _radial_system(
+    (0.10817307033901746, 0.32189215471941557, 0.1448033008549683),
+    ((0.27726695503161175, 0.47081941675009076),
+        (0.016998270299272412, 0.08735962029780087),
+        (0.5388355982812689, 0.37782459557157355)),
+    ((2, 1.032, 500.0), (3, 0.975, 200.0)),
+    ((2, (0.9900374129822496, 1.0300374129822496), 0.5),
+        (3, (1.0376038031871126, 1.0476038031871124), 2.0),
+        (4, (1.0254343702184756, 1.0654343702184756), 0.5)))
+
+@testset "the determinant sign tells a low voltage solution from a normal one" begin
+    sys = _reactor_three_facts_system()
+    normal = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
+    @test solve_power_flow!(normal)
+    @test minimum(normal.bus_magnitude) > 0.9
+    @test PF._has_normal_voltages(normal, 1)
+    low = PowerFlowData(_ga_control_pf(), sys)
+    pf = PF.get_pf(low)
+    # The stage rejects its solution, which stays in `low`.
+    @test !with_logger(NullLogger()) do
+        PF._solve_facts_stage!(low, pf, 1; PF.get_solver_kwargs(pf)...)
+    end
+    @test minimum(low.bus_magnitude) < 0.8
+    @test !PF._has_normal_voltages(low, 1)
+end
+
+@testset "no low voltage solution from the stage with the signed gain" begin
+    for sys in
+        (_reactor_four_facts_system(), _reactor_three_facts_system(), _three_shunt_system())
+        data = PowerFlowData(_ga_control_pf(), sys)
+        converged = with_logger(() -> solve_power_flow!(data), NullLogger())
+        @test !converged || minimum(data.bus_magnitude) > 0.9
+    end
+end
+
+# The first solve of each stage ends with a negative magnitude. That attempt fails, and the next
+# solve does not start from it.
+@testset "a stage that ends below the voltage floor goes to the next attempt" begin
+    sys = _shared_bus_system(0.6)
+    _add_band_shunt!(sys, 2, "a", (0.98, 1.02))
+    data = PowerFlowData(_ga_control_pf(), sys)
+    signature = Tuple{typeof(PF.get_pf(data)), typeof(data), Int}
+    abstract_signature = Tuple{PF.AbstractACPowerFlow, PF.ACPowerFlowData, Int}
+    @eval PF function _inner_solve!(
+        pf::$(typeof(PF.get_pf(data))), data::$(typeof(data)), ts::Int; kwargs...,
+    )
+        ok = invoke(_inner_solve!, $abstract_signature, pf, data, ts; kwargs...)
+        if data.inner_control.facts_only[ts]
+            data.bus_magnitude[2, ts] = -0.02
+        end
+        return ok
+    end
+    try
+        @test with_logger(() -> Base.invokelatest(solve_power_flow!, data), NullLogger())
+    finally
+        # A method with keywords has a second method for calls that pass them.
+        for (f, types) in (
+            (PF._inner_solve!, signature),
+            (Core.kwcall,
+                Tuple{NamedTuple, typeof(PF._inner_solve!), signature.parameters...}),
+        )
+            Base.delete_method(Base.invokelatest(which, f, types))
+        end
+    end
+    @test minimum(data.bus_magnitude) > 0.9
+end
+
+# The start is the solution in its mirrored form, `-|V|` at `θ + π`, and the rows are held.
+@testset "held rows that end at a negative magnitude are not released" begin
+    data, _, _ = _solve_shared_bus(ACPolarPowerFlow, 0.6, (("a", (0.98, 1.02), 1.0),))
+    pf = PF.get_pf(data)
+    set = data.inner_control
+    x0 = PF.calculate_x0(data, 1)
+    x0[3] = -x0[3]
+    x0[4] += π
+    # The rows are held at their solved settings, so this start needs no step.
+    set.u_fix[:, 1] .= set.u[:, 1]
+    set.release_pending[1] = true
+    @test with_logger(NullLogger()) do
+        PF._newton_with_release!(pf, data, 1; PF.get_solver_kwargs(pf)..., x0 = x0)
+    end
+    @test data.bus_magnitude[2, 1] < 0.0
+    @test set.release_pending[1]
+end
+
+# The shunt is at the PV bus of a generator that is over its reactive power limit.
+@testset "the FACTS stage keeps a shunt at its own PV bus at its data setting" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    gen = _add_simple_thermal_standard!(sys, b2, 0.0, 0.0)
+    set_reactive_power_limits!(gen, (min = -0.5 * u"SU", max = 0.5 * u"SU"))
+    _add_simple_line!(sys, b1, b2, 0.01, 0.2, 0.0)
+    _add_mp_load!(sys, b2, 0.2, 1.2)
+    _add_band_shunt!(sys, 2, "s", (0.98, 1.02); b_max = 2.0)
+    data = PowerFlowData(
+        _continuous_pf(ACPolarPowerFlow; check_reactive_power_limits = true), sys)
+    pf = PF.get_pf(data)
+    set = data.inner_control
+    set.facts_only[1] = true
+    @test PF._ac_power_flow(data, pf, 1; PF.get_solver_kwargs(pf)...)
+    @test iszero(set.u[1, 1])
+    set.facts_only[1] = false
+    @test PF._solve_facts_stage!(data, pf, 1; PF.get_solver_kwargs(pf)...)
+    @test set.u[1, 1] > 0.1
+end
+
+@testset "a waiting shunt does not take the bus while the FACTS stage holds it" begin
+    sys = _shared_bus_system(0.6)
+    _add_band_shunt!(sys, 2, "b", (0.97, 1.03))
+    _add_facts_shunt!(sys, 2; voltage_setpoint = 1.0)
+    data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
+    set = data.inner_control
+    units = only(set.shared_buses)
+    PF._start_waiting!(set, 1)
+    data.bus_magnitude[2, 1] = 0.9
+    freed = zeros(Bool, length(set.rows))
+    @test PF._takes_bus(set, data, units, 2, freed, 1)
+    set.facts_only[1] = true
+    @test !PF._takes_bus(set, data, units, 2, freed, 1)
+end
+
+# Two shunts of one band make a group. Its gain is `∂y/∂ξ` of the coordinator.
+@testset "gain sign check of a group of devices" begin
+    for F in _CHECK_FORMULATIONS
+        band = (0.97, 0.98)
+        data, _, _ = _solve_shared_bus(F, 0.7, (("a", band, 0.5), ("b", band, 0.5)))
+        pf = PF.get_pf(data)
+        set = data.inner_control
+        members = only(set.groups).members
+        k = first(members)
+        @test abs(set.ξ[1, 1] - 0.5) > 0.05
+        gains = zeros(1)
+        @test PF._solution_gains!(gains, pf, data, [k], 1)
+        @test !any(set.group_pinned)
+        @test isempty(PF._rows_with_wrong_gain_sign(pf, data, 1))
+        # Finite difference: the coordinator fixed at two values.
+        ξ, h = set.ξ[1, 1], 1e-4
+        set.group_pinned[1, 1] = true
+        y = map((ξ - h, ξ + h)) do value
+            set.ξ_fix[1, 1] = value
+            @test PF._newton_power_flow(pf, data, 1; PF.get_solver_kwargs(pf)...)
+            return data.bus_magnitude[set.rows[k].regulated_ix, 1]
+        end
+        set.group_pinned[1, 1] = false
+        @test gains[1] ≈ (y[2] - y[1]) / (2h) rtol = 1e-3
+        set.κ[members, 1] .*= -1
+        @test k in PF._rows_with_wrong_gain_sign(pf, data, 1)
+    end
 end

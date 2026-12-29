@@ -563,11 +563,15 @@ function _check_solved_voltages(data::ACPowerFlowData, time_step::Int)
 end
 _check_solved_voltages(::PowerFlowData, ::Int) = nothing
 
+function _is_above_voltage_floor(data::ACPowerFlowData, time_step::Int)::Bool
+    return !any(<(MIN_VOLTAGE_MAGNITUDE), view(data.bus_magnitude, :, time_step))
+end
+
 """Whether every |V| of the step is at least `MIN_VOLTAGE_MAGNITUDE`. No setting turns
 this check off."""
 function _voltages_above_floor(data::ACPowerFlowData, time_step::Int)::Bool
+    _is_above_voltage_floor(data, time_step) && return true
     Vm = view(data.bus_magnitude, :, time_step)
-    any(<(MIN_VOLTAGE_MAGNITUDE), Vm) || return true
     low = findall(<(MIN_VOLTAGE_MAGNITUDE), Vm)
     buses = get_bus_axis(data)[first(low, PF_MAX_LOG)]
     @error "Time step $time_step met the tolerance with a voltage magnitude below the floor of " *
@@ -1097,7 +1101,8 @@ function _back_off_engine_shunts!(
         # A pinned row that the PV-bus rule holds can back off on its grid. The next check keeps
         # only a shunt at its own PV bus.
         set.pinned[k, ts] && !_is_held(set, k, ts) && continue
-        set.conflict_held[k] && continue
+        # The FACTS stage keeps each shunt at its data setting.
+        (set.conflict_held[k] || set.facts_only[ts]) && continue
         row = set.rows[k]
         ix = row.terminal_ix
         (ix == row.regulated_ix &&
@@ -1260,6 +1265,125 @@ function _ac_power_flow(
     return converged
 end
 
+"""`_ac_power_flow` with later attempts that use the FACTS stage (see `_solve_facts_stage!`).
+Each attempt starts from the start state of the time step, and only a failure starts the next one.
+
+  - With `ga_flat_start`: the stage with the signed gain, then the stage with the absolute gain,
+    then the solve without the stage.
+  - Otherwise: the solve without the stage, then the stage with the absolute gain. When both fail,
+    the state is that of the first solve.
+
+With `stop_at_fold` no attempt with the absolute gain runs."""
+function _ac_power_flow_with_facts_stage!(
+    data::ACPowerFlowData,
+    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
+    time_step::Int64;
+    kwargs...,
+)::Bool
+    set = data.inner_control
+    # `set` is empty without device control.
+    if isempty(set.rows)
+        return _ac_power_flow(data, pf, time_step; kwargs...)
+    end
+    start = _snapshot_state(data, time_step)
+    q_limit_start = data.q_limit_start[:, time_step]
+    retry = !get(kwargs, :stop_at_fold, false)
+    if get_ga_flat_start(pf)
+        _solve_facts_stage!(data, pf, time_step; kwargs...) && return true
+        _restore_stage_start!(data, time_step, start, q_limit_start)
+        if retry
+            _solve_absolute_gain_stage!(data, pf, time_step; kwargs...) && return true
+            _restore_stage_start!(data, time_step, start, q_limit_start)
+        end
+        @info "Time step $time_step: the FACTS stage did not converge. The solve starts \
+            again without it." maxlog = PF_MAX_LOG
+        return _ac_power_flow(data, pf, time_step; kwargs...)
+    end
+    _ac_power_flow(data, pf, time_step; kwargs...) && return true
+    retry || return false
+    failed = _snapshot_state(data, time_step)
+    u = set.u[:, time_step]
+    _restore_stage_start!(data, time_step, start, q_limit_start)
+    _solve_absolute_gain_stage!(data, pf, time_step; kwargs...) && return true
+    _restore_state!(data, time_step, failed)
+    set.u[:, time_step] .= u
+    _write_device_actuators!(
+        data.controlled_devices, get_device_control(pf), data, time_step)
+    return false
+end
+
+# The FACTS stage with the gain of a shunt or FACTS device taken as positive.
+function _solve_absolute_gain_stage!(
+    data::ACPowerFlowData,
+    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
+    time_step::Int64;
+    kwargs...,
+)::Bool
+    set = data.inner_control
+    @info "Time step $time_step: the solve starts again with only the FACTS devices free, then \
+        releases all devices. It takes the gain of a shunt or FACTS device as positive." maxlog =
+        PF_MAX_LOG
+    set.absolute_gain[time_step] = true
+    try
+        return _solve_facts_stage!(data, pf, time_step; kwargs...)
+    finally
+        set.absolute_gain[time_step] = false
+    end
+end
+
+"""Solve with only the FACTS devices free, as PSS/E does: the taps, phase shifters and shunts stay
+at their data settings. Then release them and solve from that state. A solve that ends below the
+voltage floor failed: it is no start for the next one. A low voltage solution of the second solve
+is a failure."""
+function _solve_facts_stage!(
+    data::ACPowerFlowData,
+    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
+    time_step::Int64;
+    kwargs...,
+)::Bool
+    set = data.inner_control
+    set.facts_only[time_step] = true
+    try
+        _ac_power_flow(data, pf, time_step; kwargs...) || return false
+    finally
+        set.facts_only[time_step] = false
+    end
+    _is_above_voltage_floor(data, time_step) || return false
+    _resume_from_stage!(data, time_step)
+    _ac_power_flow(data, pf, time_step; _without_x0(kwargs)...) || return false
+    _is_above_voltage_floor(data, time_step) || return false
+    _has_normal_voltages(data, time_step) && return true
+    @warn "Time step $time_step: the solution of this attempt is a low voltage solution and is \
+        rejected." maxlog = PF_MAX_LOG
+    return false
+end
+
+function _restore_stage_start!(
+    data::ACPowerFlowData,
+    time_step::Int,
+    start::ControlStateSnapshot,
+    q_limit_start::Vector{Float64},
+)::Nothing
+    _restore_state!(data, time_step, start)
+    data.q_limit_start[:, time_step] .= q_limit_start
+    data.q_limit_rounds[time_step] = 0
+    load_device_state!(data.controlled_devices, data, time_step)
+    return
+end
+
+# The next solve resumes from the stage. It returns each held bus to PV, so `q_limit_start` holds
+# these buses at their limit again, as for a loaded solution.
+function _resume_from_stage!(data::ACPowerFlowData, ts::Int)::Nothing
+    for ix in axes(data.q_limit_flipped, 1)
+        if data.q_limit_flipped[ix, ts]
+            data.q_limit_start[ix, ts] = data.bus_magnitude[ix, ts]
+        end
+    end
+    _start_waiting!(data.inner_control, ts)
+    data.inner_control.resume[ts] = true
+    return
+end
+
 """
     _ac_power_flow_with_area_relax!(data, pf, time_step; kwargs...) -> Bool
 
@@ -1285,16 +1409,16 @@ function _ac_power_flow_with_area_relax!(
     kwargs...,
 )
     isempty(data.area_interchange.pristine_areas) &&
-        return _ac_power_flow(data, pf, time_step; kwargs...)
+        return _ac_power_flow_with_facts_stage!(data, pf, time_step; kwargs...)
     full_memo = nothing
     delete!(data.area_interchange.relaxed, time_step)
     try
         aid = data.area_interchange
         relaxed_this_step = RelaxedAreaRecord[]
         start = _solve_start(data, time_step)
-        converged = false
+        # The FACTS stage runs before the first area is given up.
+        converged = _ac_power_flow_with_facts_stage!(data, pf, time_step; kwargs...)
         while true
-            converged = _ac_power_flow(data, pf, time_step; kwargs...)
             converged && break
             iszero(n_controlled_areas(data)) && break
             gaps = _area_residual_gaps(data, time_step)
@@ -1312,6 +1436,7 @@ function _ac_power_flow_with_area_relax!(
             data.q_limit_rounds[time_step] = 0
             # A failed solve leaves its last iterate, which is no start for the next one.
             _restore_solve_start!(data, start, time_step)
+            converged = _ac_power_flow(data, pf, time_step; kwargs...)
         end
         if !converged
             _report_area_interchange_failure(data, time_step)
@@ -1462,7 +1587,8 @@ function _check_q_limit_bounds!(
     # Two generators close to each other with different setpoints exchange a large reactive power in
     # a solve without limits. When both take their limits, the voltage can collapse. So the first
     # round changes only the buses below Q_min, and the exchange stops.
-    only_low = data.q_limit_rounds[time_step] == 1 && _any_pv_below_q_min(data, time_step)
+    lower_limits_first =
+        data.q_limit_rounds[time_step] == 1 && _any_pv_below_q_min(data, time_step)
     for ix in axes(data.bus_type, 1)
         bt = data.bus_type[ix, time_step]
         Q_gen = data.bus_reactive_power_injections[ix, time_step]
@@ -1470,7 +1596,7 @@ function _check_q_limit_bounds!(
         if bt == PSY.ACBusTypes.PV
             if !(Q_min - BOUNDS_TOLERANCE <= Q_gen <= Q_max + BOUNDS_TOLERANCE)
                 within_limits = false
-                if only_low && Q_gen > Q_max
+                if lower_limits_first && Q_gen > Q_max
                     continue
                 end
                 data.bus_type[ix, time_step] = PSY.ACBusTypes.PQ
@@ -1485,6 +1611,7 @@ function _check_q_limit_bounds!(
             _return_to_pv!(data, ix, time_step)
         end
     end
+    # Call this first: it changes converters also when a bus is outside its limits.
     return _check_converter_q_limits!(data, time_step, allow_return, returns) &&
            within_limits
 end

@@ -883,7 +883,7 @@ function _row_direct_terms(
     return d
 end
 
-# Sparse `n × m` matrix `B` of the coefficients `c_i` of `_row_dydu`, one column per row.
+# Sparse `n × m` matrix `C` of the coefficients `c_i` of `_row_dydu`, one column per row.
 function _row_coefficients(
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData, set::InnerControlSet, rows::Vector{Int}, d::Vector{Float64},
@@ -910,7 +910,7 @@ function _row_coefficients(
 end
 
 """Fill the gains `dy/du` of `rows`, one forward solve per row, `KLU_RHS_PER_PASS` rows at a time."""
-function _forward_rows!(
+function _forward_gains!(
     gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData,
@@ -936,9 +936,9 @@ function _forward_rows!(
     return
 end
 
-"""Fill `gains` as `_forward_rows!` does, from half solves on the LU factors. The factors are
+"""Fill `gains` as `_forward_gains!` does, from half solves on the LU factors. The factors are
 extracted, not recomputed."""
-function _selected_adjoint!(
+function _half_solve_gains!(
     gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData,
@@ -976,16 +976,16 @@ function _selected_min_rows(cache::PNM.KLULinSolveCache)::Int
     return SELECTED_SOLVE_COLD_MIN_ROWS
 end
 
-function _adjoint_rows!(
+function _row_gains!(
     gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData, set::InnerControlSet, rows::Vector{Int},
     cache, sel::SelectedSolveCache, ts::Int,
 )::Nothing
     if _has_one_block(cache) && length(rows) >= _selected_min_rows(cache)
-        return _selected_adjoint!(gains, residual, data, set, rows, cache, sel, ts)
+        return _half_solve_gains!(gains, residual, data, set, rows, cache, sel, ts)
     end
-    return _forward_rows!(gains, residual, data, set, rows, cache, ts)
+    return _forward_gains!(gains, residual, data, set, rows, cache, ts)
 end
 
 # Rows that need a gain: each free row outside a group, and the first member of each group
@@ -1054,6 +1054,13 @@ function _against_tap_direction(
            data.controlled_devices.voltage_taps[k].tap_direction * dydu < 0.0
 end
 
+# `true` when the gain `dy/du` gives row `k` no authority over its regulated value.
+function _lacks_authority(
+    data::ACPowerFlowData, set::InnerControlSet, k::Int, dydu::Float64,
+)::Bool
+    return abs(dydu) < CONTROL_KAPPA_FLOOR || _against_tap_direction(data, set, k, dydu)
+end
+
 function _no_authority_reason(
     data::ACPowerFlowData,
     set::InnerControlSet,
@@ -1090,14 +1097,19 @@ function _compute_control_kappa!(
         return false
     end
     gains = zeros(m)
-    _adjoint_rows!(
+    _row_gains!(
         gains, residual, data, set, rows, linSolveCache,
         _selected_cache(data, linSolveCache), ts,
     )
     for i in 1:m
         dydu = gains[i]
-        if abs(dydu) < CONTROL_KAPPA_FLOOR ||
-           _against_tap_direction(data, set, rows[i], dydu)
+        # Reactive power raises the voltage of a stable network. All other rows are fixed here, and
+        # that network can be past its stability limit, so a shunt or FACTS gain can be negative.
+        # Never in a first attempt: a solve that converges with the signed gain stays.
+        if set.absolute_gain[ts] && rows[i] > set.offsets.shunts
+            dydu = abs(dydu)
+        end
+        if _lacks_authority(data, set, rows[i], dydu)
             _hold_without_authority!(data, set, rows[i], dydu, ts)
         else
             set.κ[rows[i], ts] = 1 / dydu
@@ -1432,7 +1444,9 @@ end
 
 """Run one counted Newton solve. When it ends with the rows still held, no accepted step had a
 usable factor (always so for LM): compute `κ` at the solved state, release the rows and solve
-again. Return `false` when a solve fails, so a held solution never counts as a result."""
+again. Return `false` when a solve fails. A solve that ends at a negative magnitude returns `true`
+with the rows still held. That is no result: `_inner_solve!` mirrors the voltage and solves again,
+and it rejects a second negative one."""
 function _newton_with_release!(
     pf::AbstractACPowerFlow,
     data::ACPowerFlowData,
@@ -1442,7 +1456,9 @@ function _newton_with_release!(
     set = data.inner_control
     _count!(data, INNER_SOLVES, ts)
     ok = _newton_power_flow(pf, data, ts; kwargs...)
-    if ok && set.release_pending[ts]
+    # A negative voltage gives wrong gains and is no start point: `_inner_solve!` then starts the
+    # whole solve again from the positive form.
+    if ok && set.release_pending[ts] && !_has_negative_voltage(data, ts)
         _fresh_control_kappa!(pf, data, ts) || return false
         set.release_pending[ts] = false
         _update_latches!(set, ts)
@@ -1520,8 +1536,8 @@ function _solve_with_inner_control!(
         set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
     set.latched[:, ts] .= false
-    # The last round changed bus types, which changes the gains near these buses. So a row that needs
-    # a gain starts new gains for all rows.
+    # A later round keeps the gains. But its bus types changed the gains near some buses, so when one
+    # row has no gain, all rows get new ones.
     set.release_pending[ts] = !carry || !isempty(_rows_without_gain(set, ts))
     if set.release_pending[ts]
         set.has_gain[:, ts] .= false

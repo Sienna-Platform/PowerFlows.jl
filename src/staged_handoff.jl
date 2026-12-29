@@ -53,7 +53,7 @@ function _new_handoff_cache(
     time_step::Int64,
 )
     backend = resolve_linear_solver_backend(linear_solver)
-    hcache = _polar_jacobian_cache(backend, J.Jv, _has_control_rows(data))
+    hcache = _polar_jacobian_cache(backend, J.Jv, data)
     _seed_handoff_cache!(data.ac_jacobian_structure_cache[], pf, hcache, J, data, time_step)
     return hcache
 end

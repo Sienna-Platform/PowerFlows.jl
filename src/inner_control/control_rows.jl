@@ -92,6 +92,8 @@ Progress of the solve, `[ts]`:
 - `release_pending`, `release_start`: true until the engine releases the rows.
 - `kappa_refresh`, `refresh_start`: true from the release until the second `κ` computation.
 - `resume`: the next engine solve starts at the settings of the last one.
+- `facts_only`: the first stage of the FACTS stage solve, which holds all rows but the FACTS rows.
+- `absolute_gain`: a later attempt, which takes the gain of a shunt or FACTS row as positive.
 - `epsilon_continuations`: the number of ε-continuation fallbacks of the solve.
 
 The inner constructor leaves every field undefined. `_size_inner_control_set!` assigns each
@@ -142,6 +144,8 @@ mutable struct InnerControlSet
     kappa_refresh::Vector{Bool}
     refresh_start::Vector{Bool}
     resume::Vector{Bool}
+    facts_only::Vector{Bool}
+    absolute_gain::Vector{Bool}
     epsilon_continuations::Vector{Int}
 
     # An empty set: the engine is off.
@@ -423,17 +427,18 @@ function _size_inner_control_set!(
     set.kappa_refresh = zeros(Bool, n_ts)
     set.refresh_start = zeros(Bool, n_ts)
     set.resume = zeros(Bool, n_ts)
+    set.facts_only = zeros(Bool, n_ts)
+    set.absolute_gain = zeros(Bool, n_ts)
     set.epsilon_continuations = zeros(Int, n_ts)
     return
 end
 
 function _fill_row_ties!(
     row_tie::Vector{Int},
-    ties::Vector{AreaTie},
+    tie_of::Dict,
     devs::AbstractVector{<:ControlledBranch},
     off::Int,
 )
-    tie_of = Dict(_tie_key(t.from_bus_ix, t.to_bus_ix) => k for (k, t) in enumerate(ties))
     for (i, d) in enumerate(devs)
         row_tie[off + i] = get(tie_of, _tie_key(d.from_ix, d.to_ix), 0)
     end
@@ -457,12 +462,16 @@ function _fill_inner_control_set!(
     n_ts = size(data.bus_type, 2)
     _size_inner_control_set!(
         set, rows, offsets, groups, conflict_held, control_tail_offset(data, dcn),
-        _bus_sections(data.power_network_matrix.data), n_ts, band_midpoint,
+        _bus_sections(_uncontrolled_ybus(data.power_network_matrix.data, cd)), n_ts,
+        band_midpoint,
     )
-    ties = data.area_interchange.ties
-    _fill_row_ties!(set.row_tie, ties, cd.voltage_taps, 0)
-    _fill_row_ties!(set.row_tie, ties, cd.flow_taps, offsets.flow_taps)
-    _fill_row_ties!(set.row_tie, ties, cd.phase_shifters, offsets.phase_shifters)
+    tie_of = Dict(
+        _tie_key(t.from_bus_ix, t.to_bus_ix) => k for
+        (k, t) in enumerate(data.area_interchange.ties)
+    )
+    _fill_row_ties!(set.row_tie, tie_of, cd.voltage_taps, 0)
+    _fill_row_ties!(set.row_tie, tie_of, cd.flow_taps, offsets.flow_taps)
+    _fill_row_ties!(set.row_tie, tie_of, cd.phase_shifters, offsets.phase_shifters)
     for ts in 1:n_ts
         _refresh_u0!(set, cd, ts)
     end
@@ -490,11 +499,15 @@ end
 _is_band_midpoint(::BandEdge) = false
 _is_band_midpoint(::BandMidpoint) = true
 
-# A row that the PV-bus rule, a device conflict or another free unit of its bus holds, from the bus
-# types of column `ts`.
+# The first stage of the FACTS stage solve holds every row before the FACTS rows.
+_stage_holds(set::InnerControlSet, k::Int, ts::Int)::Bool =
+    set.facts_only[ts] && k <= set.offsets.facts
+
+# A row that the PV-bus rule, a device conflict, another free unit of its bus or the FACTS stage
+# holds, from the bus types of column `ts`.
 function _structural_hold(data, set::InnerControlSet, k::Int, ts::Int)::ControlRowHold
     if _hold_device_row(data, set.rows[k], ts) || set.conflict_held[k] ||
-       set.waiting[k, ts]
+       set.waiting[k, ts] || _stage_holds(set, k, ts)
         return ROW_HELD
     end
     return ROW_FREE

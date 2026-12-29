@@ -31,6 +31,19 @@ function _clear_pins!(data::ACPowerFlowData, ts::Int)::Nothing
     return
 end
 
+# The tier pins every discrete device, and a pinned row is an identity row. So a discrete device
+# that waits for another unit of its bus can move too. A continuous row keeps its wait.
+function _release_discrete_waiting!(set::InnerControlSet, data::ACPowerFlowData, ts::Int)
+    for k in eachindex(set.rows)
+        d = _row_device(data.controlled_devices, set.offsets, k)
+        if !_is_continuous(d) && set.waiting[k, ts]
+            set.waiting[k, ts] = false
+            set.hold[k, ts] = _structural_hold(data, set, k, ts)
+        end
+    end
+    return
+end
+
 # Discrete devices that the PV-bus rule holds. A Q-limit round can free their bus, so the tier
 # pins them at the held value.
 function _discrete_held(set::InnerControlSet, data::ACPowerFlowData, ts::Int)::Vector{Int}
@@ -242,8 +255,9 @@ function _tier_order(
     return sortperm(collect(zip(-gap, names, rows)))
 end
 
-# The level of `bracket` for row `k`, solved at `p`, where `y_now` is its predicted value at `p`.
-function _first_level(
+# First pin of row `k`: the level of `bracket` with the smaller band violation. `p` is the solved
+# value and `y_now` the predicted `y` there.
+function _first_pin_level(
     set::InnerControlSet, d::AbstractControlledDevice, k::Int, p::Float64,
     bracket::Tuple{Float64, Float64}, y_now::Float64, gain::Float64, ts::Int,
 )::Float64
@@ -291,9 +305,14 @@ function _first_pin!(
         for (c, i) in enumerate(view(order, block))
             gains[i] += _half_dot(sel, nu, c, view(sel.V, c, :))
             y_now = y[i] + _half_dot(sel, nu, c, shift)
-            chosen[i] = _first_level(
+            gain = gains[i]
+            if _lacks_authority(data, set, rows[i], gain)
+                # No gain: the nearer level, which is the present one for an on-grid device.
+                gain = 0.0
+            end
+            chosen[i] = _first_pin_level(
                 set, _row_device(cd, set.offsets, rows[i]), rows[i], p[i], brackets[i],
-                y_now, gains[i], ts)
+                y_now, gain, ts)
             for k in view(sel.reach[2].post_f, 1:nl)
                 shift[k] += sel.V[c, k] * (chosen[i] - p[i])
             end
@@ -408,7 +427,8 @@ function _corrected_level(
     y = _row_y(data, set, k, cur, ts)
     row = set.rows[k]
     viol = _band_violation_at(y, row.y_lo, row.y_hi)
-    if viol <= DISCRETE_TIER_BAND_TOL
+    # As in the engine, a device without authority stays. A move would follow rounding noise.
+    if viol <= DISCRETE_TIER_BAND_TOL || _lacks_authority(data, set, k, gain)
         return cur
     end
     edge = row.y_lo
@@ -556,12 +576,13 @@ function _discrete_tier!(
     kwargs...,
 )::Bool
     set = data.inner_control
+    pre = _save_tier(data, ts)
+    _release_discrete_waiting!(set, data, ts)
     rows = _discrete_rows(set, data, ts)
     held = _discrete_held(set, data, ts)
     if isempty(rows) && all(k -> _held_level(set, data, k, ts) == set.u[k, ts], held)
         return true
     end
-    pre = _save_tier(data, ts)
     p = Float64[set.u[k, ts] for k in rows]
     for (i, k) in enumerate(rows)
         _pin_row!(set, k, p[i], ts)

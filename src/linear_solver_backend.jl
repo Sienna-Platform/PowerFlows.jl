@@ -113,8 +113,6 @@ function _load_factors!(
         sel.solve = [s]
         sel.reach = [PNM.KLUWrapper.SelectedRowsWorkspace(s) for _ in 1:2]
         sel.pinv = invperm(f.p)
-    end
-    if size(sel.W, 2) != length(f.p)
         sel.W = zeros(HALF_SOLVE_BLOCK, length(f.p))
         sel.V = zeros(HALF_SOLVE_BLOCK, length(f.p))
     end
@@ -124,8 +122,10 @@ end
 # One column with the entries of the columns `js` of `B`: the start of their common reach.
 function _reach_seeds(B::SparseMatrixCSC{Float64, Int}, js::UnitRange{Int})
     r = first(SparseArrays.nzrange(B, first(js))):last(SparseArrays.nzrange(B, last(js)))
+    # `_reach!` reads only the row indices, so they can repeat and exceed `size(B, 1)`. The
+    # constructor rejects more entries than rows.
     return SparseMatrixCSC(
-        size(B, 1), 1, [1, length(r) + 1],
+        max(size(B, 1), length(r)), 1, [1, length(r) + 1],
         SparseArrays.rowvals(B)[r], SparseArrays.nonzeros(B)[r])
 end
 
@@ -275,12 +275,10 @@ make_linear_solver_cache(tag::PNM.LinearSolverType, A::SparseMatrixCSC) =
 # The polar Jacobian's pattern is fixed at construction (bus-type agnostic) and refactored a few
 # times per solve, so skip KLU's per-refactor structural compare (about 20 us at 10k buses).
 # With control rows the KLU factor is one block, so that the gains can read its factors.
-_polar_jacobian_cache(::PNM.KLUSolver, A::SparseMatrixCSC{Float64}, one_block::Bool) =
+_polar_jacobian_cache(::PNM.KLUSolver, A::SparseMatrixCSC{Float64}, data) =
     PNM.KLULinSolveCache(
-        A; snapshot_values = false, check_pattern = false, btf = !one_block)
-_polar_jacobian_cache(
-    backend::PNM.LinearSolverType, A::SparseMatrixCSC{Float64}, ::Bool,
-) =
+        A; snapshot_values = false, check_pattern = false, btf = !_has_control_rows(data))
+_polar_jacobian_cache(backend::PNM.LinearSolverType, A::SparseMatrixCSC{Float64}, data) =
     make_linear_solver_cache(backend, A)
 
 """Adapter: PowerFlows historically calls `solve_w_refinement(cache, A, b, eps)`
