@@ -63,8 +63,9 @@ Actuator and row evaluation, `[row, ts]`:
 - `u0`, `u`, `y`, `κ`: the start value, actuator, regulated value and inverse gain.
 - `has_gain`: `κ` of the row is from this solve. `κ` only scales the row equation, so the next
   solves of a round keep it, and `_settle_gain_signs!` checks its sign at the solution.
-- `dr`, `u_eval`: the partials and the actuator of the last residual evaluation. The Jacobian reads
-  them.
+- `dr`: `(∂r/∂u, ∂r/∂y, ∂r/∂u_lo, ∂r/∂u_hi)` at the last residual evaluation, indexed
+  `[:, row, ts]`. The first is `∂r/∂ξ` for a group. The Jacobian reads it.
+- `u_eval`: the actuator of the last residual evaluation. The Jacobian reads it.
 - `u_slope`: `∂u/∂ξ` of a group member at that evaluation.
 - `member_rails`: `(u_lo, u_hi, ∂u_lo/∂Vt, ∂u_hi/∂Vt)` of a group member at that evaluation, indexed
   `[:, row, ts]`.

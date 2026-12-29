@@ -159,7 +159,8 @@ function _ga_step!(
     return
 end
 
-# Converter taps for the voltages of `x`.
+# Evaluate the residual at `x`, after the start taps of the LCC converters for these
+# voltages go into `x`.
 function _eval_with_start_lcc_taps!(
     x::Vector{Float64},
     data::ACPowerFlowData,

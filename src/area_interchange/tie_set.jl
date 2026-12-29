@@ -71,9 +71,10 @@ function _joins_two_areas(branch::PSY.ACTransmission)::Bool
     end
 end
 
-# The zero-impedance reduction of an area-control solve. The floor of 1e-6 gives false reactive
-# power on a branch that the solve keeps (Float32 Y-bus). A floor below `1 / threshold` keeps each
-# branch that has r = x = 0 eligible for the merge. `inv(threshold)` can round up.
+# The zero-impedance reduction of an area-control solve. The PNM default floor, 1e-6, gives
+# false reactive power on a branch that the solve keeps (Float32 Y-bus). A floor below `1 /
+# threshold` keeps each branch that has r = x = 0 eligible for the merge. `inv(threshold)`
+# can round up.
 function _area_zero_impedance_reduction(pf::PowerFlowEvaluationModel)
     (_, zir) = PNM._split_zero_impedance_reduction(get_network_reductions(pf))
     threshold = PNM.get_susceptance_threshold(zir)
@@ -125,6 +126,7 @@ function _area_network_reductions(pf::PowerFlowEvaluationModel, sys::PSY.System)
             push!(tie_buses, PSY.get_number(PSY.get_to(arc)))
         end
     end
+    # The reductions keep each tie bus, so they cannot merge a branch between two of them.
     kept = filter(
         collect(PSY.get_available_components(PSY.ACTransmission, sys)),
     ) do branch

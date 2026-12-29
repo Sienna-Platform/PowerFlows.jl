@@ -31,8 +31,9 @@ Commutation overlap of a converter with `w = V·t`. The overlap starts at `a = |
 `d = α + u`, with `cos d = cos a − √2·x_t·I_dc/w`. `d` stops at π (`full = true`). The reactive
 power is `Q = √6/π·I_dc·w·M`, and `∂Q/∂α = √6/π·I_dc·w·sin α·cot_m`. `M` is the mean of the sine
 over the overlap interval of the cosine, so it goes to `sin a` when `x_t` goes to 0. `Q` is odd in `w`,
-so it stays smooth at an iterate with a negative tap. The half-sum
-`m = (a + d)/2` and the difference `δ = d − a` keep the formulas free of cancellation.
+so it stays smooth at an iterate with a negative tap. With `ε = √2·x_t·I_dc/|w|`, `ρ` is the
+part of `ε` that the overlap covers when it stops at π. Without full overlap, `ρ = 1`. The
+half-sum `m = (a + d)/2` and the difference `δ = d − a` keep the formulas free of cancellation.
 """
 @inline function _lcc_overlap(w::Float64, I_dc::Float64, x_t::Float64, α::Float64)
     a = abs(rem2pi(α, RoundNearest))
@@ -843,14 +844,15 @@ function _lcc_order(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
 end
 
 """
-    _lcc_operating_point(order, v0, rcomp) -> (p_set, i_dc)
+    _lcc_operating_point(order, v0, r_drop) -> (p_set, i_dc)
 
-The solver values of `order` when the DC voltage at the inverter terminal is `v0 − rcomp·I`. The
-schedule is `v0 = 1` with the compounding resistance. `p_set` is the AC-side power of the converter
-that has the set point, so it includes the loss in its commutation resistance.
+The solver values of `order` when the DC voltage at the inverter terminal is `v0 −
+r_drop·I`. The schedule is `v0 = 1` with the compounding resistance. `p_set` is the AC-side
+power of the converter that has the set point, so it includes the loss in its commutation
+resistance.
 """
-function _lcc_operating_point(o::LCCOrder, v0::Float64, rcomp::Float64)
-    (r, rc) = _lcc_side_resistances(o, rcomp)
+function _lcc_operating_point(o::LCCOrder, v0::Float64, r_drop::Float64)
+    (r, rc) = _lcc_side_resistances(o, r_drop)
     if o.current_control
         return (v0 * o.value + (r + rc) * o.value^2, o.value)
     end
@@ -864,16 +866,16 @@ end
 
 # `r·I` is the rise of the voltage at the set-point side with the current. `rc` is the commutation
 # resistance of that side, with its sign.
-function _lcc_side_resistances(o::LCCOrder, rcomp::Float64)
+function _lcc_side_resistances(o::LCCOrder, r_drop::Float64)
     if o.at_rectifier
-        return (o.line_resistance - rcomp, o.rectifier_resistance)
+        return (o.line_resistance - r_drop, o.rectifier_resistance)
     end
-    return (-rcomp, -o.inverter_resistance)
+    return (-r_drop, -o.inverter_resistance)
 end
 
 # `true` when `_lcc_operating_point` has a real current at the voltage `v0`.
-function _lcc_has_current(o::LCCOrder, v0::Float64, rcomp::Float64)
-    r = first(_lcc_side_resistances(o, rcomp))
+function _lcc_has_current(o::LCCOrder, v0::Float64, r_drop::Float64)
+    r = first(_lcc_side_resistances(o, r_drop))
     return v0 > 0.0 && (o.current_control || 1.0 + 4.0 * (r / v0) * (o.value / v0) >= 0.0)
 end
 
@@ -927,7 +929,8 @@ _lcc_dc_voltage(vm::Float64, tap::Float64, α::Float64, x_t::Float64, i_dc::Floa
 """
     _set_lcc_operating_point!(data, ts)
 
-DC voltage limits of the inverter. The order stays.
+Set `p_set` and `i_dc` of each LCC for the DC voltage that the inverter limits allow. The
+order does not change.
 
   - The scheduled voltage is above the voltage at the minimum angle and the smallest tap setting:
     the DC voltage falls to that value.
@@ -935,7 +938,9 @@ DC voltage limits of the inverter. The order stays.
     the largest tap setting: the DC voltage rises to that value. An angle with a range holds the
     schedule, also above its maximum.
 
-A new voltage applies only when the rectifier can supply it. Else the schedule stays. The value holds the start voltages of time step `ts`: the solve does not update it.
+A new voltage applies only when the rectifier can supply it. Else the schedule stays. The
+function uses the start voltages of time step `ts`. The solve does not update `p_set` and
+`i_dc`.
 """
 function _set_lcc_operating_point!(data::ACPowerFlowData, ts::Int)
     rec = data.lcc.rectifier

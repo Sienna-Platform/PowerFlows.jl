@@ -433,7 +433,7 @@ end
 
 # The Jacobian of `S = V conj(Y V)` at the solution: `P` by the angles of the non-REF buses, `Q`
 # by the magnitudes of the PQ buses. The terms of the devices and loads stay out: with the device
-# susceptances added, the sign no longer separated low voltage solutions from sound ones.
+# susceptances, the sign does not separate low voltage solutions from sound ones.
 function _network_jacobian(data::ACPowerFlowData, ts::Int)::SparseMatrixCSC{Float64, Int}
     Y = SparseMatrixCSC{ComplexF64, Int}(data.power_network_matrix.data)
     V = data.bus_magnitude[:, ts] .* cis.(data.bus_angles[:, ts])

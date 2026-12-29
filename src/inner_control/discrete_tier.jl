@@ -47,8 +47,8 @@ function _release_discrete_waiting!(set::InnerControlSet, data::ACPowerFlowData,
     return
 end
 
-# Discrete devices that the PV-bus rule holds. A Q-limit round can free their bus, so the tier
-# pins them at the held value.
+# Rows of the discrete devices that are held (`_is_held`). A Q-limit round can free such a
+# row, so the tier pins it at the held value.
 function _discrete_held(set::InnerControlSet, data::ACPowerFlowData, ts::Int)::Vector{Int}
     held = Int[]
     for k in eachindex(set.rows)
@@ -149,7 +149,8 @@ function _tier_solve!(
 end
 
 """Gains `G[i, j] = dy_i/du_j` of the rows of the tier, as factors: `G[i, j] = c_iᵀ A⁻¹ b_j`, plus
-`d[i]` for `i == j`. `C` and `B` hold the columns `c_i` and `b_j`, and `h` the half solves of `A`."""
+`d[i]` for `i == j`. `C` and `B` hold the columns `c_i` and `b_j`, and `h` the half solves
+of `A`. `A` is the Jacobian at the pinned state."""
 struct TierGains
     C::SparseMatrixCSC{Float64, Int}
     B::SparseMatrixCSC{Float64, Int}
@@ -277,10 +278,10 @@ function _first_pin_level(
     return hi
 end
 
-"""Pin each row at one of the two levels around its solved value. Take the levels in sorted
-order. Predict `y = y_now + Σ_j G[i, j]·(level_j − p_j)` for the levels chosen so far. A level
-in the band beats one outside it, then the nearer level wins, else the smaller violation. `shift`
-holds the sum over `j` as one right half solve. Return the diagonal of `G`."""
+"""Pin each row at one of the two levels around its solved value. Take the devices in
+`_tier_order`. Predict `y = y_now + Σ_j G[i, j]·(level_j − p_j)` for the levels chosen so
+far. The level with the smaller band violation wins. For equal violations the nearer level
+wins. `shift` holds the sum over `j` as one right half solve. Return the diagonal of `G`."""
 function _first_pin!(
     set::InnerControlSet,
     G::TierGains,

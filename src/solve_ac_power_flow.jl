@@ -1623,7 +1623,7 @@ function _apply_q_limits!(
             _return_to_pv!(data, ix, time_step)
         end
     end
-    # Call this first: it changes converters also when a bus is outside its limits.
+    # Keep this call on the left of `&&`: it must also run when a bus changed.
     return _apply_converter_q_limits!(data, time_step, allow_return, returns) &&
            within_limits
 end

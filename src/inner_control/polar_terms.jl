@@ -966,7 +966,9 @@ function _reload_half_solves!(
     return h
 end
 
-"""Fill `gains` as `_forward_gains!` does, from half solves on the LU factors."""
+"""Fill `gains` as `_forward_gains!` does, from half solves on the LU factors. Each gain is
+`d_i + c_iᵀ J⁻¹ b_i`. One half solve on `L` and one on `U` give it, so no row needs a full
+solve."""
 function _half_solve_gains!(
     gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
