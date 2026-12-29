@@ -149,10 +149,74 @@ end
             settings = sort([
                 (d.b_max, d.initial, d.current) for d in data.controlled_devices.shunts
             ])
-            (ok, settings)
+            (ok, all(_tier_on_grid, data.controlled_devices.shunts), settings)
         end
-        @test results[1][1] == results[2][1]
-        @test results[1][2] == results[2][2]
+        @test all(r -> r[1] && r[2], results)
+        @test results[1][3] == results[2][3]
+    end
+
+    # The pinned solves of the tier keep the latch of the continuous shunt.
+    @testset "BandMidpoint: the tier keeps a continuous device at the midpoint" begin
+        V = map((PF.ContinuousControl(), PF.DiscreteControl())) do mode
+            sys = System(100.0)
+            b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+            _add_simple_source!(sys, b1, 0.0, 0.0)
+            for (i, name, n, step) in ((2, "cont", 1, 100.0), (3, "disc", 20, 2.0))
+                b = _add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0)
+                _add_simple_line!(sys, b1, b, 0.01, 0.2, 0.0)
+                _add_simple_load!(sys, b, 50.0, 30.0)
+                _add_switched_shunt!(sys, i; voltage_setpoint = 0.99, deadband = 0.02,
+                    n_steps = n, mvar_per_step = step, name = name)
+            end
+            PSY.set_control_mode!(get_component(SwitchedAdmittance, sys, "cont"),
+                PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+            pf = PF.ACPolarPowerFlow(; device_control = mode,
+                solution_parameters = PF.SolutionParameters(;
+                    band_target = PF.BandMidpoint()))
+            data = PF.PowerFlowData(pf, sys)
+            @test with_logger(() -> solve_power_flow!(data), NullLogger())
+            data.bus_magnitude[PF.get_bus_lookup(data)[2], 1]
+        end
+        @test V[1] ≈ 0.99 atol = 1e-6
+        @test V[2] ≈ V[1] atol = 1e-6
+    end
+
+    @testset "BandMidpoint: a loaded solution drops the latch of an earlier solve" begin
+        function make_system(q_load)
+            sys = System(100.0)
+            b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+            _add_simple_source!(sys, b1, 0.0, 0.0)
+            for (i, q) in ((2, q_load), (3, 30.0))
+                b = _add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0)
+                _add_simple_line!(sys, b1, b, 0.01, 0.2, 0.0)
+                _add_simple_load!(sys, b, 50.0, q)
+            end
+            _add_switched_shunt!(sys, 2; voltage_setpoint = 0.99, deadband = 0.02,
+                n_steps = 1, mvar_per_step = 100.0, name = "cont")
+            PSY.set_control_mode!(get_component(SwitchedAdmittance, sys, "cont"),
+                PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+            _add_facts_shunt!(sys, 3; voltage_setpoint = 1.0)
+            return sys
+        end
+        pf = PF.ACPolarPowerFlow(; device_control = PF.ContinuousControl(),
+            solution_parameters = PF.SolutionParameters(;
+                band_target = PF.BandMidpoint()))
+        solve(data) = with_logger(() -> solve_power_flow!(data), NullLogger())
+        low = make_system(2.0)
+        source = PF.PowerFlowData(pf, low)
+        @test solve(source)
+        dir = PF.write_outputs(joinpath(mktempdir(), "low"), source, low)
+        reused = PF.PowerFlowData(pf, make_system(30.0))
+        @test solve(reused)
+        @test any(reused.inner_control.latched)
+        reused.bus_reactive_power_withdrawals .= source.bus_reactive_power_withdrawals
+        fresh = PF.PowerFlowData(pf, low)
+        for data in (reused, fresh)
+            with_logger(() -> PF.load_outputs!(data, dir, low), NullLogger())
+            @test solve(data)
+        end
+        @test reused.bus_magnitude ≈ fresh.bus_magnitude atol = 1e-8
+        @test reused.inner_control.u ≈ fresh.inner_control.u atol = 1e-8
     end
 
     @testset "selected-row G matches per-row solves" begin

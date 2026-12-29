@@ -343,10 +343,9 @@ end
     end
 end
 
-@testset "DiscreteControl + Q limits: flat start reaches the warm-start settings" begin
-    function make_data(; dc_warm_start = true)
+@testset "DiscreteControl + Q limits: a flat input gives the warm-start settings" begin
+    function make_data()
         pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-            solution_parameters = PF.SolutionParameters(; dc_warm_start = dc_warm_start),
             device_control = PF.DiscreteControl(), check_reactive_power_limits = true)
         data = PowerFlowData(pf, _make_multiperiod_qlimit_shunt_system())
         data.bus_reactive_power_withdrawals[:, 1] .*= _shunt_step_q_scale(3)
@@ -363,7 +362,8 @@ end
     warm.bus_magnitude[:, 1] .= ref.bus_magnitude[:, 1]
     @test solve_power_flow!(warm)
 
-    flat = make_data(; dc_warm_start = false)
+    # The input is flat. The cold start replaces it with its own start, which uses the DC angles.
+    flat = make_data()
     flat.bus_angles[:, 1] .= 0.0
     for (ix, bt) in enumerate(flat.bus_type[:, 1])
         if bt == PSY.ACBusTypes.PQ

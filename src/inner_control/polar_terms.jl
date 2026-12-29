@@ -1357,6 +1357,7 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     set.resume[ts] = false
     if !carry
         _reset_waiting!(set, ts)
+        set.latched[:, ts] .= false
     end
     _hold_rows_at_start!(get_device_control(pf), set, data, cd, ts, carry)
     for g in eachindex(set.groups)
@@ -1367,10 +1368,6 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
             set.ξ_fix[g, ts] = ξ
         end
         set.ξ[g, ts] = set.ξ_fix[g, ts]
-    end
-    # A later round keeps the latch, or its devices would go from the midpoint to the band edge.
-    if !carry
-        set.latched[:, ts] .= false
     end
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false

@@ -974,7 +974,7 @@ end
         @test all(==(0.5), view(set.ξ, :, 1))
     end
 
-    @testset "engine: ε-continuation start re-holds the rows and clears the latches" begin
+    @testset "engine: ε-continuation start re-holds the rows and restores the latches" begin
         data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
         set = data.inner_control
         pre = PF._snapshot_state(data, 1)

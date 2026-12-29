@@ -37,7 +37,7 @@ Five rules complete the picture:
 
   - **Held rows.** A row starts held at its data setting `u0`. The Newton hook releases the rows
     after the first accepted step that gives a usable factor. The factor gives the gain `κ` of
-    each row, a number with the sign of `∂y/∂u` (see [The kernel](@ref discrete-control-kernel)).
+    each row, the inverse of `∂y/∂u` (see [The kernel](@ref discrete-control-kernel)).
   - **PV buses.** A device that regulates a PV or REF bus, or sits on one, has no authority over
     the voltage. The PV-bus rule holds its row at `u0`.
   - **Groups.** Shunts and FACTS devices that regulate one bus to one band share one coordinator
@@ -239,9 +239,9 @@ regulating objectives are described [below](@ref discrete-control-flow-circuits)
 | Voltage band   | `controlled_voltage_limits` (VMI/VMA)           |
 
 The controlled bus is `regulated_bus`; a circuit without one is an error that names
-the transformer. The tap is held anywhere inside the VMA/VMI band and regulates
-toward its midpoint on an excursion — the same posture as a switched shunt's
-VSWLO/VSWHI. The discrete tap levels are `range(p_min, p_max; length=NTP)`,
+the transformer. The tap is held anywhere inside the VMA/VMI band. On an excursion it
+regulates to the nearest band edge, or to the midpoint with `BandMidpoint` — the same posture as
+a switched shunt's VSWLO/VSWHI. The discrete tap levels are `range(p_min, p_max; length=NTP)`,
 collected once at construction. The phase shift is taken from
 `PSY.get_alpha(circuit)`. Setpoints outside `[0.5, 1.5]` p.u. de-enroll the device
 with a warning.
@@ -285,7 +285,8 @@ PSS/E `COD = 2` and `COD = 3`.
 
 The solver reads the two flow bands with `PSY.get_controlled_reactive_power_flow_limits(circuit, u"SU")`
 and the matching active-power getter, so the band is on the system base whatever
-the circuit's own `base_power` is. The setpoint is the band midpoint. The discrete
+the circuit's own `base_power` is. The device regulates to the nearest band edge, or to the midpoint
+with `BandMidpoint`. The discrete
 levels are `range(p_min, p_max; length=NTP)`. A missing band is an error. A band
 that is not finite or not ordered, an actuator band with `p_min ≥ p_max`, fewer than two
 positions, or an initial actuator value outside the actuator band de-enroll the
