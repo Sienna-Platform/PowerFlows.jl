@@ -43,22 +43,24 @@ function _load_cut_factors(cut::LoadCut, V::Float64)::NTuple{4, Float64}
     return a, da, b, db
 end
 
-"""`(δP, δQ)` that bus `ix` does not draw at voltage `V`."""
-@inline function _bus_load_cut(data::ACPowerFlowData, V::Float64, ix::Int, ts::Int)
-    a, _, b, _ = _load_cut_factors(data.load_cut, V)
+# `(P, Q)` of the loads of bus `ix`, with the factors `a` (constant power) and `b` (current).
+@inline function _zip_load(data::ACPowerFlowData, ix::Int, ts::Int, a::Float64, b::Float64)
     return data.bus_active_power_withdrawals[ix, ts] * a +
            data.bus_active_power_constant_current_withdrawals[ix, ts] * b,
     data.bus_reactive_power_withdrawals[ix, ts] * a +
     data.bus_reactive_power_constant_current_withdrawals[ix, ts] * b
 end
 
+"""`(δP, δQ)` that bus `ix` does not draw at voltage `V`."""
+@inline function _bus_load_cut(data::ACPowerFlowData, V::Float64, ix::Int, ts::Int)
+    a, _, b, _ = _load_cut_factors(data.load_cut, V)
+    return _zip_load(data, ix, ts, a, b)
+end
+
 """Slopes of [`_bus_load_cut`](@ref) with respect to `V`."""
 @inline function _bus_load_cut_slope(data::ACPowerFlowData, V::Float64, ix::Int, ts::Int)
     _, da, _, db = _load_cut_factors(data.load_cut, V)
-    return data.bus_active_power_withdrawals[ix, ts] * da +
-           data.bus_active_power_constant_current_withdrawals[ix, ts] * db,
-    data.bus_reactive_power_withdrawals[ix, ts] * da +
-    data.bus_reactive_power_constant_current_withdrawals[ix, ts] * db
+    return _zip_load(data, ix, ts, da, db)
 end
 
 """`(δP, δQ)` of bus `ix` at the voltage in `data`."""
@@ -212,6 +214,11 @@ end
 _load_cuts(data::ACPowerFlowData, ts::Int) =
     [_load_cut_at(data, ix, ts) for ix in axes(data.bus_magnitude, 1)]
 
+function _has_load_cut(data::ACPowerFlowData, ts::Int)
+    return any(
+        ix -> _load_cut_at(data, ix, ts) != (0.0, 0.0), axes(data.bus_magnitude, 1))
+end
+
 """Log one summary of the load cuts of the solved time steps `steps`. A solution with a load cut
 can hide a voltage collapse, so the message is a warning."""
 function _warn_load_cut(data::ACPowerFlowData, steps::AbstractVector{Int})
@@ -219,8 +226,8 @@ function _warn_load_cut(data::ACPowerFlowData, steps::AbstractVector{Int})
     n_cut, worst_ts, worst_size = 0, 0, 0.0
     for ts in steps
         any(<(_threshold(data.load_cut)), view(data.bus_magnitude, :, ts)) || continue
+        _has_load_cut(data, ts) || continue
         cuts = _load_cuts(data, ts)
-        all(==((0.0, 0.0)), cuts) && continue
         n_cut += 1
         total = hypot(sum(first, cuts), sum(last, cuts))
         if total >= worst_size

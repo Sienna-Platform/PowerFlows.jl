@@ -225,9 +225,8 @@ function _holds_values(
     ::Type{<:PowerFlowLoadReductionOutputType}, data::ACPowerFlowData,
 )
     return any(
-        any(!iszero, _load_cut_at(data, ix, t))
+        _has_load_cut(data, t)
         for t in axes(data.bus_magnitude, 2) if get_converged(data)[t]
-        for ix in axes(data.bus_magnitude, 1)
     )
 end
 _holds_values(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData) =
