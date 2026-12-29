@@ -33,7 +33,7 @@ pages = OrderedDict(
         "LCC Model Implementation" => "explanation/lcc_model.md",
         "LCC Second Derivatives (Hessian Blocks)" => "explanation/lcc_hessian.md",
         "VSC Model Implementation" => "explanation/vsc_model.md",
-        "Discrete Control via λ-Continuation" => "explanation/discrete_control.md",
+        "Discrete Control" => "explanation/discrete_control.md",
         "Area Interchange Control" => "explanation/area_interchange.md",
         "Setpoints and the Outputs Artifact" => "explanation/outputs_artifact.md",
     ],
