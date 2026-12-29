@@ -420,6 +420,54 @@ end
     @test _lcc_state(dc_full) == dc_lcc_start
 end
 
+@testset "load_outputs! without LCC datasets starts the angles at a Q-limited magnitude" begin
+    pf = ACPowerFlow(; check_reactive_power_limits = true)
+    sys = _make_ieee14_scaled_load_system(1.4)
+    limited = PowerFlowData(pf, sys)
+    @test solve_power_flow!(limited)
+    number = minimum(
+        n for (n, ix) in PF.get_bus_lookup(limited) if limited.q_limit_flipped[ix, 1]
+    )
+    bus = PSY.get_bus(sys, number)
+    other = PSY.get_bus(sys, 14)
+    _add_simple_lcc!(sys, bus, other, 0.01, 0.05, 0.05)
+    # These ratios keep the angles of the taps inside their limits.
+    lcc = only(get_components(PSY.TwoTerminalLCCLine, sys))
+    PSY.set_rectifier_transformer_ratio!(lcc, 2.9)
+    PSY.set_inverter_transformer_ratio!(lcc, 3.1)
+    # A solved case gives the reactive power of a generator at its limit.
+    for gen in get_components(x -> get_number(get_bus(x)) == number, ThermalStandard, sys)
+        set_reactive_power_setpoint!(gen, get_reactive_power_limits(gen, u"SU").max * u"SU")
+    end
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    ix = PF.get_bus_lookup(source)[number]
+    @test source.q_limit_flipped[ix, 1]
+    dir = write_outputs(mktempdir(), source, sys)
+    target = PowerFlowData(pf, sys)
+    load_outputs!(
+        target, _reader_without(dir, in(PF.entry_name.(PF.LCC_OUTPUT_TYPES))), sys)
+
+    # The angles of the taps at the solved voltages.
+    reference = PowerFlowData(pf, sys)
+    copyto!(PF.get_bus_magnitude(reference), PF.get_bus_magnitude(source))
+    PF._set_lcc_angles_from_taps!(reference, 1)
+    for side in (:rectifier, :inverter)
+        angle = getproperty(target.lcc, side).thyristor_angle_setpoint
+        @test angle ≈ getproperty(reference.lcc, side).thyristor_angle_setpoint
+    end
+end
+
+@testset "load_outputs! that reads no dataset leaves the LCC state" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    data = _solved_two_step_data(pf, sys)
+    reader = _reader_without(write_outputs(mktempdir(), data, sys), _ -> true)
+    before = _load_state(data)
+    load_outputs!(data, reader, sys)
+    @test isequal(_load_state(data), before)
+end
+
 @testset "load_outputs! maps the LCC state by name" begin
     sys = system_from_openapi(
         PFP.PowerModelsData(joinpath(TEST_DATA_DIR, "case5_2_lcc.raw"));
@@ -1172,6 +1220,41 @@ end
     @test all(iszero, target.q_limit_start)
 end
 
+@testset "load_outputs! keeps the voltage of a radial converter bus" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.01, 0.1, 0.0)
+    _add_simple_line!(sys, b2, b4, 0.01, 0.1, 0.0)
+    _add_simple_load!(sys, b2, 0.2, 0.05)
+    add_component!(
+        sys,
+        TwoTerminalVSCLine(;
+            name = "vsc", available = true, arc = _get_or_make_arc(sys, b3, b4),
+            rating = 2.0, g = 1 / 32.0, rated_dc_voltage = 400.0,
+            dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
+            ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
+            power_factor_setpoint_from = 1.0, dc_voltage_setpoint_from = 1.05,
+            reactive_power_setpoint_from = 0.3,
+            dc_control_to = PSY.VSCDCControlModes.DC_POWER,
+            ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
+            power_factor_setpoint_to = 1.0, dc_power_setpoint_to = 0.4,
+            reactive_power_setpoint_to = 0.2, input_basis = u"CU",
+        ),
+    )
+    source = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(source)
+    dir = write_outputs(joinpath(mktempdir(), "artifact"), source, sys)
+    target = PowerFlowData(ACPowerFlow(), sys)
+    load_outputs!(target, dir, sys)
+    @test isapprox(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source); atol = 1e-8)
+    @test isapprox(PF.get_bus_angles(target), PF.get_bus_angles(source); atol = 1e-8)
+end
+
 @testset "a FACTS device starts at the output that balances its bus" begin
     pf = ACPowerFlow(; device_control = PF.ContinuousControl())
     sys = _make_remote_statcom_system(; max_shunt_current = 100.0)
@@ -1186,12 +1269,17 @@ end
     @test isapprox(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source); atol = 1e-8)
 end
 
-@testset "FACTS devices that share a regulated bus start at their common share" begin
+@testset "FACTS devices that share a regulated bus start at their common share, same bus = $same" for same in
+                                                                                                      (
+    false, true)
     pf = ACPowerFlow(; device_control = PF.ContinuousControl())
     sys = _make_remote_statcom_system(; max_shunt_current = 100.0)
     b3 = PSY.get_bus(sys, 3)
     b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
     _add_simple_line!(sys, b4, b3, 0.01, 0.15, 0.0)
+    if same
+        b4 = PSY.get_bus(only(get_components(FACTSControlDevice, sys)))
+    end
     second = FACTSControlDevice(;
         name = "statcom_4_reg_3",
         available = true,

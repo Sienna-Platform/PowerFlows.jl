@@ -868,6 +868,8 @@ _lcc_commutation_reactance(
 scheduled power at the present terminal voltages, inside the angle limits. The solve holds these
 angles, so it starts at the taps of the System."""
 function _set_lcc_angles_from_taps!(data::ACPowerFlowData, ts::Int)
+    # The solve starts at the loaded Q-limit magnitudes only when it checks the Q limits.
+    check_q = get_check_reactive_power_limits(get_pf(data))
     for i in axes(data.lcc.i_dc, 1)
         i_dc = data.lcc.i_dc[i, ts]
         if iszero(i_dc)
@@ -878,7 +880,12 @@ function _set_lcc_angles_from_taps!(data::ACPowerFlowData, ts::Int)
             data.lcc.dc_line_resistance[i], i_dc,
         )
         for (converter, p) in ((data.lcc.rectifier, P_r), (data.lcc.inverter, -P_i))
-            vt = data.bus_magnitude[converter.bus[i], ts] * converter.tap_setpoint[i]
+            bus = converter.bus[i]
+            vm = data.bus_magnitude[bus, ts]
+            if check_q
+                vm = _start_magnitude(data, bus, ts)
+            end
+            vt = vm * converter.tap_setpoint[i]
             x = converter.transformer_reactance[i]
             cos_α = (p / (SQRT6_DIV_PI * i_dc) + x * i_dc / sqrt(2)) / vt
             α = clamp(

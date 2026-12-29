@@ -895,7 +895,8 @@ end
 # The magnitudes go into the PQ rows, as start values, and into both the magnitude and the
 # voltage setpoint of the rows of `targets` (the buses without a voltage setpoint), as the
 # voltage targets of the solve. Those of the other PV rows go into `q_limit_start`, from which
-# `_keep_starts_at_q_limits!` takes the ones that count.
+# `_keep_starts_at_q_limits!` takes the ones that count. Return false when the model has no
+# magnitude dataset.
 function _push_bus_magnitude!(
     voltages,
     bus_axes::BusAxisCache,
@@ -922,7 +923,7 @@ function _push_bus_magnitude!(
         _check_voltage_targets(targets, no_label,
             "voltage magnitude dataset ($(join(VOLTAGE_MAGNITUDE_ENTRIES, " or ")) on ACBus)",
             model_name, data, sys)
-        return
+        return false
     end
     entry = VOLTAGE_MAGNITUDE_ENTRIES[i]
     writes = seeds .| target_rows
@@ -940,7 +941,7 @@ function _push_bus_magnitude!(
     if !isempty(targets)
         push!(voltages, (get_bus_voltage_setpoint(data), buffer, target_rows))
     end
-    return
+    return true
 end
 
 # Keep the loaded magnitude of a PV bus only when its generators are at a Q limit. The side of the
@@ -988,6 +989,7 @@ function _set_dead_end_voltages!(data::ACPowerFlowData, ts::Int)
     has_device = falses(size(data.bus_type, 1))
     has_device[data.lcc.rectifier.bus] .= true
     has_device[data.lcc.inverter.bus] .= true
+    has_device[get_dc_network(data).converter_ac_bus_ix] .= true
     has_device[.!iszero.(view(data.bus_generic_hvdc_power, :, ts))] .= true
     for row in data.inner_control.rows
         if !iszero(row.terminal_ix)
@@ -1015,7 +1017,13 @@ function _set_dead_end_voltages!(data::ACPowerFlowData, ts::Int)
     return
 end
 
-# Output of FACTS device `d` of row `k` that balances its bus, inside its rating.
+function _facts_reactive_range(d::ControlledFACTS, row::ControlRow, vm::Float64)::Float64
+    u_lo, u_hi, _, _ = _effective_rails(d, row, vm)
+    return (u_hi - u_lo) * _injection_scale(d, vm)
+end
+
+# Output of FACTS device `d` of row `k` that balances its bus, inside its rating. The devices at
+# one bus share the balance in proportion to their ranges.
 function _balancing_facts_output(data::ACPowerFlowData, d::ControlledFACTS, k::Int, ts::Int)
     ix = d.bus_ix
     vm = data.bus_magnitude[ix, ts]
@@ -1025,8 +1033,20 @@ function _balancing_facts_output(data::ACPowerFlowData, d::ControlledFACTS, k::I
         imag(V * conj(_transfer_current(data, ix, ts) + Yii * V)) +
         get_bus_reactive_power_total_withdrawals(data, ix, ts) -
         data.bus_reactive_power_injections[ix, ts]
-    u_lo, u_hi, _, _ = _effective_rails(d, data.inner_control.rows[k], vm)
-    return clamp(q / _injection_scale(d, vm), u_lo, u_hi)
+    set = data.inner_control
+    total = 0.0
+    for (i, other) in enumerate(data.controlled_devices.facts)
+        j = set.offsets.facts + i
+        if other.bus_ix == ix && !set.waiting[j, ts]
+            total += _facts_reactive_range(other, set.rows[j], vm)
+        end
+    end
+    u_lo, u_hi, _, _ = _effective_rails(d, set.rows[k], vm)
+    if iszero(total)
+        return u_lo
+    end
+    share = _facts_reactive_range(d, set.rows[k], vm) / total
+    return clamp(share * q / _injection_scale(d, vm), u_lo, u_hi)
 end
 
 # A case file holds no FACTS output. Start each device at the output that balances its bus. The
@@ -1064,6 +1084,14 @@ function _start_facts_from_balance!(data::ACPowerFlowData, ts::Int)
     return
 end
 
+# The solve holds the thyristor angles at their setpoints.
+function _hold_loaded_lcc_angles!(data::PowerFlowData)
+    for converter in (data.lcc.rectifier, data.lcc.inverter)
+        converter.thyristor_angle_setpoint .= converter.thyristor_angle
+    end
+    return
+end
+
 # What a stored voltage solution implies for the states that it does not hold.
 function _start_from_loaded_voltages!(data::ACPowerFlowData, set_lcc_angles::Bool)
     for ts in axes(data.bus_magnitude, 2)
@@ -1071,11 +1099,6 @@ function _start_from_loaded_voltages!(data::ACPowerFlowData, set_lcc_angles::Boo
         _set_dead_end_voltages!(data, ts)
         if set_lcc_angles
             _set_lcc_angles_from_taps!(data, ts)
-        else
-            for converter in (data.lcc.rectifier, data.lcc.inverter)
-                converter.thyristor_angle_setpoint[:, ts] .=
-                    view(converter.thyristor_angle, :, ts)
-            end
         end
         _start_facts_from_balance!(data, ts)
     end
@@ -1220,10 +1243,13 @@ function load_outputs!(
     )
     # The recorded buses are marked scheduled below only when their magnitudes are written here.
     targets = Int[]
+    has_magnitudes = false
     if has_output(PowerFlowVoltageMagnitude, data)
         targets = _recorded_buses(data)
-        _push_bus_magnitude!(loaded, bus_axes, targets, outputs_model, reader, model_name,
-            data, sys, execution)
+        has_magnitudes =
+            _push_bus_magnitude!(loaded, bus_axes, targets, outputs_model, reader,
+                model_name,
+                data, sys, execution)
     end
     lcc_states = _read_lcc_states(outputs_model, reader, model_name, data, execution)
     append!(loaded, lcc_states)
@@ -1237,7 +1263,10 @@ function load_outputs!(
     for bus in targets
         mark_scheduled!(data, bus)
     end
-    if has_output(PowerFlowVoltageMagnitude, data)
+    if !isempty(lcc_states)
+        _hold_loaded_lcc_angles!(data)
+    end
+    if has_magnitudes
         _start_from_loaded_voltages!(data, isempty(lcc_states))
     end
     if !isempty(loaded)
