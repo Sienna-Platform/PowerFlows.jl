@@ -1191,6 +1191,18 @@ end
     @test !PowerFlows._supports_batched_refresh(PowerFlows.FiniteDifferenceProbes())
 end
 
+@testset "discrete control: a non-finite Jacobian falls back to FD probes" begin
+    pf = ACPolarPowerFlow(; control_discrete_devices = true)
+    data = PowerFlowData(pf, _make_solvable_tap_shunt_system())
+    PowerFlows._solve_with_q_limits!(pf, data, 1)
+    ctx = PowerFlows._sensitivity_context(pf, data, 1)
+    pq = findfirst(==(PSY.ACBusTypes.PQ), data.bus_type[:, 1])
+    data.bus_magnitude[pq, 1] = NaN
+    @test !PowerFlows._refresh_sensitivity_context!(ctx, data, 1)
+    @test PowerFlows._sensitivity_context(pf, data, 1) ===
+          PowerFlows.FiniteDifferenceProbes()
+end
+
 @testset "discrete control: analytic sensitivity agrees across AC formulations" begin
     # `∂F/∂p` uses three different row/sign conventions per formulation (polar power balance;
     # rectangular `V·conj(I) − S_spec` power mismatch (ΔP, ΔQ); MCPB mixes imag-first PQ, PV power, and

@@ -1035,6 +1035,46 @@ end
     @test iters == 0
 end
 
+@testset "FastDecoupled :fixed_jacobian singular Jacobian fails the stage" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow{_fd_solver(:fixed_jacobian)}()
+    for handoff_solver in (PF.NoHandoff, NewtonRaphsonACPowerFlow)
+        data = PowerFlowData(pf, sys)
+        # With |V| = 0 the angle column of a PQ bus is zero.
+        pq = findfirst(==(PSY.ACBusTypes.PQ), data.bus_type[:, 1])
+        data.bus_magnitude[pq, 1] = 0.0
+        x0 = PF.calculate_x0(data, 1)
+        @test_logs (:warn, r"singular or not finite") match_mode = :any begin
+            _, iters, _ = PF._fd_fixed_jacobian_power_flow(pf, data, 1;
+                x0, handoff_solver, validate_voltage_magnitudes = false,
+                _return_stage_iters = true)
+            @test iters == 0
+        end
+    end
+end
+
+@testset "FastDecoupled :fixed_jacobian result does not depend on earlier solves" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow{_fd_solver(:fixed_jacobian)}()
+    fresh = PowerFlowData(pf, sys)
+    @test solve_power_flow!(fresh)
+
+    data = PowerFlowData(pf, sys)
+    start = solve_state(data)
+    data.bus_active_power_withdrawals .*= 1.2
+    @test solve_power_flow!(data)
+    cache = data.solver_cache[]
+    recorder = PivotRecorder(cache.linear_cache)
+    data.solver_cache[] = PF.FDFixedJacobianCache(cache.key, cache.colptr, cache.rowval,
+        cache.m, cache.n, recorder, cache.factor_count)
+    set_solve_state!(data, start)
+    @test solve_power_flow!(data)
+    @test data.solver_cache[].linear_cache === recorder
+    @test first(recorder.used) == PNM.Pivoting.FRESH
+    @test data.bus_magnitude == fresh.bus_magnitude
+    @test data.bus_angles == fresh.bus_angles
+end
+
 @testset "FastDecoupled handoff keeps its linear cache across solves" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = _fd_handoff_pf(:decoupled, NewtonRaphsonACPowerFlow)

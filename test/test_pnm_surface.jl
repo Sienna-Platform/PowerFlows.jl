@@ -127,4 +127,10 @@ end
     @test isnothing(lazy.dc_start_factor)
     @test PF._dc_power_flow_fallback!(ac, 1) && PF._dc_power_flow_fallback!(lazy, 1)
     @test ac.bus_angles == lazy.bus_angles
+    # The helper builds AC data without the `dc_start_factor` keyword.
+    helper = PF.make_and_initialize_power_flow_data(
+        PF.ACPowerFlow(), sys, ac.power_network_matrix, ac.aux_network_matrix)
+    @test isnothing(helper.dc_start_factor)
+    @test PF._dc_power_flow_fallback!(helper, 1)
+    @test helper.bus_angles == ac.bus_angles
 end

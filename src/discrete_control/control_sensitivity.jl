@@ -26,7 +26,7 @@ function _sensitivity_context(
     try
         PNM.factor!(lin_cache, J.Jv)
     catch e
-        e isa LinearAlgebra.SingularException || rethrow()
+        _is_failed_factor(e, J.Jv) || rethrow()
         return FiniteDifferenceProbes()
     end
     n = length(residual.Rv)
@@ -40,10 +40,8 @@ function _sensitivity_context(
     )
 end
 
-# KLU throws on a singular matrix (caught above); AppleAccelerate/MKLPardiso silently return
-# finite garbage instead. Reuse `_set_Δx_nr!`/`_do_refinement!`'s backend-agnostic
-# relative-residual guard here on a synthetic probe solve rather than trusting only
-# `SingularException`.
+# `factor!` can accept a matrix that is singular within rounding. The relative residual of a
+# synthetic probe solve finds it, as in `_do_refinement!`.
 # `probe` is reused across calls: `r` holds the all-ones right-hand side, `Δx_nr` its solve.
 function _singular_base_solve!(probe, lin_cache::PNM.LinearSolverCache, J)
     fill!(probe.r, 1.0)
@@ -84,7 +82,7 @@ function _refresh_sensitivity_context!(ctx::_SensitivityContext, data, ts::Int):
     try
         PNM.factor!(ctx.lin_cache, ctx.J.Jv)
     catch e
-        e isa LinearAlgebra.SingularException || rethrow()
+        _is_failed_factor(e, ctx.J.Jv) || rethrow()
         return false
     end
     return !_singular_base_solve!(ctx.probe, ctx.lin_cache, ctx.J)

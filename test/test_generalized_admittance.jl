@@ -843,6 +843,28 @@ end
         @test data_ga.solver_cache[].blocks === blocks
     end
 
+    @testset "result does not depend on earlier solves" begin
+        pf = ACPowerFlow{GA}()
+        fresh = PowerFlowData(pf, GA_SYS14)
+        @test solve_power_flow!(fresh)
+
+        data = PowerFlowData(pf, GA_SYS14)
+        start = solve_state(data)
+        data.bus_active_power_withdrawals .*= 1.2
+        @test solve_power_flow!(data)
+        c = data.solver_cache[]
+        Fl, Fq = PivotRecorder(c.Fl), PivotRecorder(c.Fq)
+        data.solver_cache[] =
+            PF.GeneralizedAdmittanceCache(c.key, c.blocks, Fl, Fq, c.ws, c.aa)
+        set_solve_state!(data, start)
+        @test solve_power_flow!(data)
+        @test data.solver_cache[].Fl === Fl
+        @test first(Fl.used) == PNM.Pivoting.FRESH
+        @test first(Fq.used) == PNM.Pivoting.FRESH
+        @test data.bus_magnitude == fresh.bus_magnitude
+        @test data.bus_angles == fresh.bus_angles
+    end
+
     @testset "VSC DC substep" begin
         @testset "warm start holds AC-voltage Q and reproduces NR ($name)" for (
             name, build) in (

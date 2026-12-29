@@ -421,8 +421,9 @@ const _DC_FALLBACK_LOCK = ReentrantLock()
 
 # The factored ABA of the DC start: the one built with `PowerFlowData` (`dc_warm_start`), else one
 # factored for this solve.
-_dc_start_factor(data::ACPowerFlowData) = data.dc_start_factor
-_dc_start_factor(data::PowerFlowData{<:AbstractACPowerFlow, PNM.AC_Ybus_Matrix, Nothing}) =
+_dc_start_factor(data::ACPowerFlowData) = _dc_start_factor(data.dc_start_factor, data)
+_dc_start_factor(factor::PNM.LinearSolverCache, ::ACPowerFlowData) = factor
+_dc_start_factor(::Nothing, data::ACPowerFlowData) =
     _dc_initial_cache(
         PNM.linear_solver_backend("KLU"),
         PNM.ABA_Matrix(get_power_network_matrix(data)),

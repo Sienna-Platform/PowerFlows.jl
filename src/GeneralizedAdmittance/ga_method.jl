@@ -208,6 +208,9 @@ function _ga_stage!(
     y = _ga_initial_shunts(cache.blocks, np, part, data, time_step)
     _ga_stiffen_pv!(y, cache.blocks, n_v(part), GA_PV_STIFFNESS_FRACTION)
     bus_lookup = get_bus_lookup(data)
+    # Once per solve: the result must not depend on the pivots of an earlier solve.
+    PNM.start_sequence!(cache.Fl)
+    PNM.start_sequence!(cache.Fq)
     _ga_factor!(cache, y, part, bus_lookup)
     ws = cache.ws
     u_s = _ga_slack_voltages(data, part, time_step)
