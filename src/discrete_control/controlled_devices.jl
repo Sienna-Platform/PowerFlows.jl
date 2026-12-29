@@ -603,7 +603,7 @@ end
 # bound as |Q|=b·V² approaches q_cap. STATCOM is current-limited (|Q|<=V·I_max => b<=I_max/V),
 # subject to the same MVA ceiling.
 function _facts_b_limit(d::ControlledFACTS, vmag::Float64)
-    v = max(vmag, 1e-3)
+    v = max(vmag, FACTS_VM_FLOOR)
     if d.svc
         return min(d.rating, d.q_cap / v^2)
     else

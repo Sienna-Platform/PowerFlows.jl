@@ -38,6 +38,8 @@ const CONTROL_OSCILLATION_LIMIT = 3
 # above this is reported saturated (the homotopy analogue of a PV→PQ Q-limit release). Matches
 # the codebase's "setpoint unreached" threshold used elsewhere in the reactive-control tests.
 const CONTROL_FACTS_SETPOINT_BAND = 1e-3
+# Lowest terminal |V| in the FACTS susceptance limit. The limit is constant below it.
+const FACTS_VM_FLOOR = 1e-3
 # "At the |b| bound" tolerance for the same classification, RELATIVE to the bound: the final
 # clamped `current` can sit a small fraction below the last-refreshed `b_lim` (the bound is
 # refreshed from the final voltage after the last clamp), so an absolute settle tolerance is

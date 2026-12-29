@@ -2199,6 +2199,20 @@ function write_results(
     return result_dict
 end
 
+function _add_group_withdrawals!(
+    Q_load_total::Vector{Float64}, data, devs, off::Int, time_step::Int,
+)
+    set = data.inner_control
+    for (i, d) in enumerate(devs)
+        k = off + i
+        t = set.rows[k].terminal_ix
+        Q_load_total[t] -=
+            (set.u[k, time_step] - set.u0[k, time_step]) *
+            _injection_scale(d, data.bus_magnitude[t, time_step])
+    end
+    return
+end
+
 # The engine solves each shunt and FACTS row at a value that differs from the base Y-bus by
 # `u − u0`. The device withdraws `−(u − u0)·scale` of reactive power on top of the base withdrawals.
 # This reads `data` and does not change it.
@@ -2207,20 +2221,10 @@ function _add_solved_shunt_withdrawals!(Q_load_total::Vector{Float64}, data, tim
         return
     end
     set = data.inner_control
-    for (i, d) in enumerate(data.controlled_devices.shunts)
-        k = set.offsets.shunts + i
-        t = set.rows[k].terminal_ix
-        Q_load_total[t] -=
-            (set.u[k, time_step] - set.u0[k, time_step]) *
-            _injection_scale(d, data.bus_magnitude[t, time_step])
-    end
-    for (i, d) in enumerate(data.controlled_devices.facts)
-        k = set.offsets.facts + i
-        t = set.rows[k].terminal_ix
-        Q_load_total[t] -=
-            (set.u[k, time_step] - set.u0[k, time_step]) *
-            _injection_scale(d, data.bus_magnitude[t, time_step])
-    end
+    cd = data.controlled_devices
+    _add_group_withdrawals!(
+        Q_load_total, data, cd.shunts, set.offsets.shunts, time_step)
+    _add_group_withdrawals!(Q_load_total, data, cd.facts, set.offsets.facts, time_step)
     return
 end
 

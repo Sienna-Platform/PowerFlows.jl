@@ -95,7 +95,7 @@ function _reset_control_start!(data, ts::Int, pre::ControlStateSnapshot)
     end
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
-    set.f_prev[ts] = Inf
+    set.f_min[ts] = Inf
     set.latched[:, ts] .= false
     set.ε[ts] = 0.0
     return

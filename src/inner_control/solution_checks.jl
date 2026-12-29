@@ -166,7 +166,7 @@ function _hold_at_solution!(set::InnerControlSet, data, ts::Int)
     _fix_groups_at_state!(set, ts)
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
-    set.f_prev[ts] = Inf
+    set.f_min[ts] = Inf
     set.ε[ts] = 0.0
     return
 end

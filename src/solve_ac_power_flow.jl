@@ -916,12 +916,13 @@ function _run_q_limit_rounds!(
     return converged
 end
 
+# The value a row backs off to. A continuous device takes the exact value.
+_backoff_level(::ContinuousControl, d, data, ts::Int, u_old::Float64, u_new::Float64) =
+    u_new
 """Move each engine shunt row that
 regulates its own PV bus until the generator Q of the bus is inside its limits, clamped to the row
 rails. The bus holds `|V|`, so the generator Q changes by `Δu·|V|²` and no other bus changes. The
 next Q-limit round carries the moved value as the held value of the row. Returns whether a row moved."""
-_backoff_level(::ContinuousControl, d, data, ts::Int, u_old::Float64, u_new::Float64) =
-    u_new
 function _back_off_engine_shunts!(pf, data::ACPowerFlowData, ts::Int)::Bool
     (_engine_active(pf) && control_tail_length(data) > 0) || return false
     set = data.inner_control

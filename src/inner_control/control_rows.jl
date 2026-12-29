@@ -85,7 +85,7 @@ Groups, `[group, ts]`:
 
 Progress of the solve, `[ts]`:
 - `ε`: the smoothing of the rows.
-- `f_prev`: the lowest residual norm of the solve, while the rows wait for release.
+- `f_min`: the lowest residual norm of the solve, while the rows wait for release.
 - `release_pending`: true until the engine releases the rows.
 - `kappa_refresh`: true from the release until the second `κ` computation.
 - `resume`: the next engine solve starts at the settings of the last one.
@@ -127,7 +127,7 @@ mutable struct InnerControlSet
     ξ_fix::Matrix{Float64}
     # Indexed [ts].
     ε::Vector{Float64}
-    f_prev::Vector{Float64}
+    f_min::Vector{Float64}
     release_pending::Vector{Bool}
     kappa_refresh::Vector{Bool}
     resume::Vector{Bool}
@@ -395,7 +395,7 @@ function _size_inner_control_set!(
     set.ξ_fix = fill(0.5, n_groups, n_ts)
     # [ts]
     set.ε = zeros(n_ts)
-    set.f_prev = fill(Inf, n_ts)
+    set.f_min = fill(Inf, n_ts)
     set.release_pending = zeros(Bool, n_ts)
     set.kappa_refresh = zeros(Bool, n_ts)
     set.resume = zeros(Bool, n_ts)

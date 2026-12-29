@@ -27,15 +27,14 @@ function _effective_rails(::ControlledSwitchedShunt, row::ControlRow, ::Float64)
 end
 
 function _effective_rails(d::ControlledFACTS, row::ControlRow, vmag::Float64)
-    # same floor as `_facts_b_limit`; the rail is constant below it
-    Vt = max(vmag, 1e-3)
+    Vt = max(vmag, FACTS_VM_FLOOR)
     rail = d.q_cap / Vt
     drail = -d.q_cap / (Vt * Vt)
     if d.svc
         rail = d.q_cap / (Vt * Vt)
         drail = -2 * d.q_cap / (Vt * Vt * Vt)
     end
-    if vmag < 1e-3
+    if vmag < FACTS_VM_FLOOR
         drail = 0.0
     end
     u_lo, u_hi, dlo, dhi = row.u_lo, row.u_hi, 0.0, 0.0
@@ -515,15 +514,15 @@ function _set_group_jacobian!(Jv, Vm, set, data, ts, devs, off)
         row = set.rows[k]
         c = set.tail_offset + set.tail_slot[k]
         t = row.terminal_ix
-        g = row.regulated_ix
+        reg = row.regulated_ix
         Vt = Vm[t]
         # The two Vm slots coincide when the actuator regulates its own bus, so zero first.
-        Jv[c, 2 * g - 1] = 0.0
+        Jv[c, 2 * reg - 1] = 0.0
         Jv[c, 2 * t - 1] = 0.0
         Jv[c, c] = set.dr[1, k, ts]
         Jv[2 * t, c] = -_injection_scale(d, Vt)
-        if _has_vm_state(data, g, ts)
-            Jv[c, 2 * g - 1] += set.dr[2, k, ts]
+        if _has_vm_state(data, reg, ts)
+            Jv[c, 2 * reg - 1] += set.dr[2, k, ts]
         end
         if _has_vm_state(data, t, ts)
             _, _, dlo, dhi = _effective_rails(d, row, Vt)
@@ -583,11 +582,11 @@ end
 function _set_branch_row_jacobian!(
     ::BusVoltage, d::ControlledBranch, J, set, data, ts, k::Int, c::Int, p::Float64,
 )
-    g = set.rows[k].regulated_ix
+    reg = set.rows[k].regulated_ix
     J.Jv[c, c] = set.dr[1, k, ts]
-    J.Jv[c, 2 * g - 1] = 0.0
-    if _has_vm_state(data, g, ts)
-        J.Jv[c, 2 * g - 1] = set.dr[2, k, ts]
+    J.Jv[c, 2 * reg - 1] = 0.0
+    if _has_vm_state(data, reg, ts)
+        J.Jv[c, 2 * reg - 1] = set.dr[2, k, ts]
     end
     return
 end
@@ -1064,7 +1063,7 @@ function _save_factor_state!(data, stateVector, ts::Int)
         set = data.inner_control
         if set.release_pending[ts] || set.kappa_refresh[ts]
             copyto!(stateVector.x_factor, stateVector.x)
-            set.f_prev[ts] = min(set.f_prev[ts], norm(stateVector.r, Inf))
+            set.f_min[ts] = min(set.f_min[ts], norm(stateVector.r, Inf))
         end
     end
     return
@@ -1097,11 +1096,11 @@ function _try_release_rows!(
     f = norm(residual.Rv, Inf)
     step_ok =
         _control_step_ok(stateVector, linSolveCache) &&
-        f <= CONTROL_RELEASE_GROWTH * set.f_prev[ts]
+        f <= CONTROL_RELEASE_GROWTH * set.f_min[ts]
     released = _kappa_at_factor!(
         residual, data, linSolveCache, stateVector, x, step_ok, ts)
     if isfinite(f)
-        set.f_prev[ts] = min(set.f_prev[ts], f)
+        set.f_min[ts] = min(set.f_min[ts], f)
     end
     if released
         set.release_pending[ts] = false
@@ -1212,7 +1211,7 @@ function _write_device_actuators!(
         if d.svc
             d.current = u
         else
-            d.current = u / max(vt, 1e-3)
+            d.current = u / max(vt, FACTS_VM_FLOOR)
         end
         d.b_lim = _facts_b_limit(d, vt)
         d.saturated = false
@@ -1334,7 +1333,7 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     set.latched[:, ts] .= false
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
-    set.f_prev[ts] = Inf
+    set.f_min[ts] = Inf
     set.ε[ts] = 0.0
     pre = _snapshot_state(data, ts)
     # The κ refresh rewrites `u_fix` in the Newton loop. The continuation starts from the
