@@ -1,3 +1,37 @@
+"""What `PNM.factor!` returned in the Newton solves of one cache. `first_use` and `run_factors`
+describe the current run; the other fields count all runs."""
+mutable struct FactorTally
+    first_use::PNM.Pivoting.Value
+    run_factors::Int
+    reused::Int
+    replaced::Int
+    fresh::Int
+    second_runs::Int
+end
+
+FactorTally() = FactorTally(PNM.Pivoting.FRESH, 0, 0, 0, 0, 0)
+
+function _start_run!(tally::FactorTally)
+    tally.first_use = PNM.Pivoting.FRESH
+    tally.run_factors = 0
+    return
+end
+
+function _count!(tally::FactorTally, used::PNM.Pivoting.Value)
+    if iszero(tally.run_factors)
+        tally.first_use = used
+    end
+    tally.run_factors += 1
+    if used == PNM.Pivoting.REUSED
+        tally.reused += 1
+    elseif used == PNM.Pivoting.REPLACED
+        tally.replaced += 1
+    else
+        tally.fresh += 1
+    end
+    return
+end
+
 """Cache for non-linear methods.
 
 # Fields
@@ -26,14 +60,14 @@ struct StateVectorCache
     r_scratch::Vector{Float64} # residual-length scratch for `_dogleg!`'s `Jv * g`
     # Persistent regularized singular-Jacobian fallback `JᵀJ + λI`, reused across repeated
     # fallbacks: `fallback_matrix` keeps a fixed pattern so values are refreshed in place and
-    # `fallback_cache`'s symbolic factorization is reused; both are rebuilt only on a pattern shift.
-    fallback_cache::Base.RefValue{
-        Union{Nothing, PNM.KLULinSolveCache{Float64, J_INDEX_TYPE}},
-    }
+    # `fallback_cache`'s analysis is reused; both are rebuilt only on a pattern shift.
+    fallback_cache::Base.RefValue{Union{Nothing, PNM.LinearSolverCache}}
     fallback_matrix::Base.RefValue{Union{Nothing, SparseMatrixCSC{Float64, J_INDEX_TYPE}}}
     # Whether the fused kernel evaluated F and J at the start. `_restart_from!` reads it to
     # evaluate the same way.
     fused_start::Base.RefValue{Bool}
+    # A `Ref`, so that a handoff counts on the tally of the cache that it keeps.
+    factors::Base.RefValue{FactorTally}
 end
 
 function StateVectorCache(x0::Vector{Float64}, f0::Vector{Float64})
@@ -45,9 +79,10 @@ function StateVectorCache(x0::Vector{Float64}, f0::Vector{Float64})
     Δx_nr = copy(x0)
     return StateVectorCache(
         x, r, r_predict, Δx_proposed, Δx_cauchy, Δx_nr, ones(size(x0)), copy(f0),
-        Base.RefValue{Union{Nothing, PNM.KLULinSolveCache{Float64, J_INDEX_TYPE}}}(nothing),
+        Base.RefValue{Union{Nothing, PNM.LinearSolverCache}}(nothing),
         Base.RefValue{Union{Nothing, SparseMatrixCSC{Float64, J_INDEX_TYPE}}}(nothing),
         Base.RefValue(false),
+        Base.RefValue(FactorTally()),
     )
 end
 
@@ -95,10 +130,11 @@ end
 steps and contingencies. `bus_type_snapshot` holds the bus types the residual's partition was
 last derived for (emptied by [`_invalidate_partition!`](@ref)). `residual` and `J` do not store
 `data`: `data` holds this cache, so a back-reference would form a cycle. `arc_flows` lets a
-reused `solve_power_flow!` skip rebuilding its branch-flow scratch. `lean` is the slot whose plan
-the KLU cache was given, for `_align_lean_plan!`. `x0` and `partition` are the reuse
-path's start-point and island-partition buffers."""
-struct PolarNRCache{C <: PNM.LinearSolverCache} <: AbstractNRCache
+reused `solve_power_flow!` skip rebuilding its branch-flow scratch. `order` is the
+[`OrderSource`](@ref) of the Jacobian structure. `ordered` is true when `linSolveCache` was made
+after `order` made its attempt; a cache made before is replaced once. `x0` and `partition` are
+the reuse path's start-point and island-partition buffers."""
+mutable struct PolarNRCache{C <: PNM.LinearSolverCache} <: AbstractNRCache
     residual::ACPowerFlowResidual
     J::ACPowerFlowJacobian
     linSolveCache::C
@@ -106,16 +142,17 @@ struct PolarNRCache{C <: PNM.LinearSolverCache} <: AbstractNRCache
     backend::PNM.LinearSolverType
     bus_type_snapshot::Vector{PSY.ACBusTypes.Value}
     arc_flows::ArcFlowScratch
-    lean::LeanPlanSlot
+    order::OrderSource
+    ordered::Bool
     x0::Vector{Float64}
     partition::SubnetworkScratch
 end
 
 """Copy of a polar NR cache for another worker. Shares the read-only Jacobian index maps, arc
-index vectors and lean slot, and owns everything a solve writes."""
+index vectors and order, and owns everything a solve writes."""
 function _copy_for_task(
-    entry::PolarNRCache{<:PNM.KLULinSolveCache},
-    slot::LeanPlanSlot,
+    entry::PolarNRCache,
+    order::OrderSource,
     data::ACPowerFlowData,
     time_step::Int,
 )
@@ -123,15 +160,17 @@ function _copy_for_task(
     substitutes = IdDict{Any, Any}(
         sv.fallback_cache => typeof(sv.fallback_cache)(nothing),
         sv.fallback_matrix => typeof(sv.fallback_matrix)(nothing),
+        sv.factors => Base.RefValue(FactorTally()),
     )
     for a in (J.od_ptr, J.od_to, J.od_ybus_nz, J.od_jnz, J.diag_jnz, J.diag_ybus_nz,
         af.arcs, af.fb_ix, af.tb_ix)
         substitutes[a] = a
     end
-    lin = _polar_jacobian_cache(PNM.KLUSolver(), J.Jv)
+    lin = _new_solve_cache(order, entry.backend, J.Jv)
+    _start_sequence!(lin, order, view(data.bus_type, :, time_step))
     # PNM forbids deepcopy of a KLU cache, so copy the other fields one by one; the shared
     # `substitutes` keeps J's aliases of the residual's vectors inside the copy.
-    dup = PolarNRCache(
+    return PolarNRCache(
         Base.deepcopy_internal(entry.residual, substitutes),
         Base.deepcopy_internal(J, substitutes),
         lin,
@@ -139,15 +178,14 @@ function _copy_for_task(
         entry.backend,
         copy(entry.bus_type_snapshot),
         Base.deepcopy_internal(af, substitutes),
-        entry.lean,
+        order,
+        order.tried,
         copy(entry.x0),
         Base.deepcopy_internal(entry.partition, substitutes),
     )
-    _seed_lean_plan!(lin, dup.J.Jv, slot, data, time_step)
-    return dup
 end
 
-# A worker without a cache is seeded only from a KLU polar cache and only when it shares the
+# A worker without a cache is seeded only from a polar cache and only when it shares the
 # seed's memo (same matrix and area data); otherwise it builds its own.
 _seed_worker!(
     ::ACPowerFlowData,
@@ -159,17 +197,17 @@ _seed_worker!(
 function _seed_worker!(
     worker::ACPowerFlowData,
     ::Nothing,
-    seed::PolarNRCache{<:PNM.KLULinSolveCache},
+    seed::PolarNRCache,
     memo::ACJacobianStructureCache,
     time_step::Int,
 )
-    memo.lean.tried || return
-    seed.lean === memo.lean || return
-    worker.polar_nr_cache[] = _copy_for_task(seed, memo.lean, worker, time_step)
+    memo.order.tried || return
+    seed.order === memo.order || return
+    worker.polar_nr_cache[] = _copy_for_task(seed, memo.order, worker, time_step)
     return
 end
 
-"""Drop `worker`'s polar NR cache when it was built on another lean slot than `memo`'s (a memo
+"""Drop `worker`'s polar NR cache when it was built on another order than `memo`'s (a memo
 that a task rebuilt for new slack slots), so that it is seeded again."""
 _drop_stale_cache!(worker::ACPowerFlowData, memo::ACJacobianStructureCache) =
     _drop_stale_cache!(worker, worker.polar_nr_cache[], memo)
@@ -179,7 +217,7 @@ function _drop_stale_cache!(
     entry::PolarNRCache,
     memo::ACJacobianStructureCache,
 )
-    if entry.lean !== memo.lean
+    if entry.order !== memo.order
         worker.polar_nr_cache[] = nothing
     end
     return
@@ -233,7 +271,7 @@ end
 """Restore `snap` into `data`'s polar NR cache instead of [`_invalidate_partition!`](@ref), so
 its next reuse skips re-deriving the islands. The caller guarantees that `data`'s Ybus is again
 the one `snap` was taken on. The cache is left as a re-derivation for `snap.bus_type` would leave
-it: partition, slack slots, PQ indices, and a dropped KLU Numeric. Worker slots are invalidated."""
+it: partition, slack slots and PQ indices. Worker slots are invalidated."""
 function _restore_partition!(data::ACPowerFlowData, snap::PartitionSnapshot)
     length(snap.bus_type) == size(data.bus_type, 1) || error(
         "partition snapshot has $(length(snap.bus_type)) buses, data has $(size(data.bus_type, 1))",
@@ -263,15 +301,14 @@ function _restore_partition!(entry::PolarNRCache, snap::PartitionSnapshot)
     _pq_validate_indices!(residual.validate_indices, snap.bus_type)
     resize!(entry.bus_type_snapshot, length(snap.bus_type))
     copyto!(entry.bus_type_snapshot, snap.bus_type)
-    _drop_numeric!(entry.linSolveCache)
     return
 end
 
-# Test-only switch: `false` keeps every polar NR cache on plain KLU, for comparing against it.
+# Test-only switch: `false` gives PNM no order, for comparing against it.
 const _USE_LEAN_LU = Ref(true)
 
 _slot_tried(::Nothing) = false
-_slot_tried(memo::ACJacobianStructureCache) = memo.lean.tried
+_slot_tried(memo::ACJacobianStructureCache) = memo.order.tried
 
 """Copy the bus types of `time_step` into `buf`. [`_plan_at_solved!`](@ref) needs the types
 the step started with. A step can install a new memo, so the copy runs on every step."""
@@ -285,17 +322,15 @@ function _snapshot_start_types!(
     return
 end
 
-_plans_lean(::AbstractACPowerFlow, ::PNM.LinearSolverType) = false
+_plans_lean(::AbstractACPowerFlow) = false
 _plans_lean(
     ::ACPolarPowerFlow{<:Union{NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow}},
-    ::PNM.KLUSolver,
 ) = true
-# A staged solver's NR/TR handoff runs on the lean plan too (`_new_handoff_cache`).
+# A staged solver's NR/TR handoff runs on the order too (`_new_handoff_cache`).
 _plans_lean(
     pf::ACPolarPowerFlow{
         <:Union{FastDecoupledACPowerFlow, GeneralizedAdmittanceACPowerFlow},
     },
-    ::PNM.KLUSolver,
 ) = _handoff_plans_lean(get_solution_parameters(pf).handoff_solver)
 
 _handoff_plans_lean(::Type) = false
@@ -311,23 +346,24 @@ function _settle_lean_plan!(
     converged::Bool,
     start_types::Vector{PSY.ACBusTypes.Value},
 )
-    if _plans_lean(pf, backend)
-        _plan_at_solved!(data, time_step, converged, start_types)
+    if _plans_lean(pf)
+        _plan_at_solved!(data, backend, time_step, converged, start_types)
     end
     return
 end
 
-"""Build the lean plan of the Jacobian structure of `data`, once. The plan uses
-`start_types`, the bus types the step began with, at the voltages the step solved. A Q-limit
-switch during the step changes the types in `data`, and the later steps start on the plan
-types. So the build writes `start_types` into the column and restores the solved types after.
-Nothing happens when the step did not converge or the slot is tried.
+"""Make the order of the Jacobian structure of `data`, once. The order uses `start_types`, the
+bus types the step began with, at the voltages the step solved. A Q-limit switch during the
+step changes the types in `data`, and the later steps start on the order's types. So the build
+writes `start_types` into the column and restores the solved types after. Nothing happens when
+the step did not converge or the order is tried.
 
-The function writes the slot and the column without a lock. Only a solve with
+The function writes the [`OrderSource`](@ref) and the column without a lock. Only a solve with
 `build_plan = true` calls it: the serial driver, and the head step of a threaded solve, which
 ends before the tasks start."""
 function _plan_at_solved!(
     data::ACPowerFlowData,
+    backend::PNM.LinearSolverType,
     time_step::Int,
     converged::Bool,
     start_types::Vector{PSY.ACBusTypes.Value},
@@ -345,175 +381,118 @@ function _plan_at_solved!(
         _load_bus_state!(J.bus_state, data, time_step)
         _fill_bus_phasor!(J.bus_state)
         _update_jacobian_matrix_values!(J, data, time_step)
-        slot = (data.ac_jacobian_structure_cache[]::ACJacobianStructureCache).lean
-        slot.tried = true
-        slot.bus_types = copy(start_types)
-        _build_lean_plan!(slot, J.Jv, time_step)
+        order = (data.ac_jacobian_structure_cache[]::ACJacobianStructureCache).order
+        order.tried = true
+        order.bus_types = copy(start_types)
+        cache = PNM.LinearSolverCache(backend, J.Jv)
+        if _remember_order!(cache, J.Jv, time_step)
+            order.backend = backend
+            order.cache = cache
+        end
     finally
         copyto!(column, solved_types)
     end
     return
 end
 
-function _build_lean_plan!(
-    slot::LeanPlanSlot,
+# `false` when `Jv` is singular or not finite: `cache` then holds no order.
+function _remember_order!(
+    cache::PNM.LinearSolverCache,
     Jv::SparseMatrixCSC{Float64},
     time_step::Int64,
 )
     try
-        slot.plan = PNM.KLUWrapper.build_lean_plan(Jv)
-        slot.valid = true
+        PNM.remember_order!(cache, Jv)
     catch e
-        e isa LinearAlgebra.SingularException || rethrow()
-        @warn "The Jacobian the lean plan is built on is singular; this Jacobian structure " *
-              "solves without the lean LU." time_step
+        _is_failed_factor(e, Jv) || rethrow()
+        @warn "The Jacobian of the elimination order is singular or not finite; this " *
+              "Jacobian structure solves without a supplied order." time_step
+        return false
     end
-    return
+    return true
 end
 
-# Symbolic step of a fresh polar NR cache. On a lean plan the cache's own klu_analyze waits for
-# its first KLU factorization (a reject, a re-pivot, or a diagnostic `pivoted_factor!`), which a
-# solve that stays lean never reaches.
-_symbolic_step!(::AbstractACPowerFlow, c, J, ::ACPowerFlowData, ::Int64) =
-    symbolic_factor!(c, J.Jv)
-
-function _symbolic_step!(
-    ::ACPolarPowerFlow,
-    c::PNM.KLULinSolveCache{Float64},
-    J::ACPowerFlowJacobian,
-    data::ACPowerFlowData,
-    time_step::Int64,
+# A cache on `backend` for `Jv`: a worker of `order` when it holds one for this backend.
+function _new_solve_cache(
+    order::OrderSource,
+    backend::PNM.LinearSolverType,
+    Jv::SparseMatrixCSC{Float64},
 )
-    if !_USE_LEAN_LU[]
-        PNM.symbolic_factor!(c, J.Jv)
-        return
+    if backend === order.backend
+        return PNM.worker_cache(order.cache)
     end
-    # J's structure was just taken from (or stored into) this memo.
-    slot = (data.ac_jacobian_structure_cache[]::ACJacobianStructureCache).lean
-    _seed_lean_plan!(c, J.Jv, slot, data, time_step)
-    return
+    return PNM.LinearSolverCache(backend, Jv)
 end
 
-function _seed_lean_plan!(
-    c::PNM.KLULinSolveCache{Float64},
-    A::SparseMatrixCSC{Float64},
-    slot::LeanPlanSlot,
-    data::ACPowerFlowData,
-    time_step::Int64,
-)
-    if slot.valid
-        PNM.KLUWrapper.defer_symbolic!(c, A)
-        PNM.KLUWrapper.set_lean_plan!(c, slot.plan)
-        _align_lean_plan!(c, slot, view(data.bus_type, :, time_step))
-    else
-        PNM.symbolic_factor!(c, A)
-    end
-    return
-end
-
-# Each solve starts on the lean path, whatever paused it in the last one (`numeric_refactor!`).
-function _resume_lean!(c::PNM.KLULinSolveCache)
-    PNM.KLUWrapper.pause_lean!(c, false)
-    return
-end
-_resume_lean!(::PNM.LinearSolverCache) = nothing
-function _pause_lean!(c::PNM.KLULinSolveCache)
-    PNM.KLUWrapper.pause_lean!(c, true)
-    return
-end
-_pause_lean!(::PNM.LinearSolverCache) = nothing
-
-# The plan pivots a PV bus's Q column on its Q row (that column's only entry) and a REF bus's P
-# column on its P row. A bus promoted from PV to REF since the plan was built (an island
-# reference), or demoted from REF to PV, puts an exact zero on a planned pivot: a certain lean
-# reject and a fresh klu_factor. Exchanging the bus's two state columns in the lean steps keeps
-# every pivot on its planned row.
-function _align_lean_plan!(
-    c::PNM.KLULinSolveCache{Float64},
-    slot::LeanPlanSlot,
+# The order pivots a PV bus's Q column on its Q row (that column's only entry) and a REF bus's
+# P column on its P row. A bus that moved between PV and REF since the order was made puts an
+# exact zero on such a pivot, so its two state columns exchange roles for this sequence.
+function _start_sequence!(
+    cache::PNM.LinearSolverCache,
+    order::OrderSource,
     bus_type::AbstractVector{PSY.ACBusTypes.Value},
 )
-    if !PNM.KLUWrapper.has_lean_plan(c)
-        slot.valid || return
-        PNM.KLUWrapper.set_lean_plan!(c, slot.plan)
+    types = order.bus_types
+    if isempty(types)
+        PNM.start_sequence!(cache)
+    else
+        swaps(i) = _swaps_state_columns(types[i], bus_type[i])
+        pairs = ((2i - 1, 2i) for i in eachindex(bus_type, types) if swaps(i))
+        PNM.start_sequence!(cache; exchange = pairs)
     end
-    plan_types = slot.bus_types
-    swaps(i) = _swaps_state_columns(plan_types[i], bus_type[i])
-    pairs = ((2i - 1, 2i) for i in eachindex(bus_type, plan_types) if swaps(i))
-    PNM.KLUWrapper.swap_lean_columns!(c, slot.plan, pairs)
     return
 end
-
-_align_lean_plan!(
-    ::PNM.LinearSolverCache,
-    ::LeanPlanSlot,
-    ::AbstractVector{PSY.ACBusTypes.Value},
-) = nothing
 
 function _swaps_state_columns(planned::PSY.ACBusTypes.Value, now::PSY.ACBusTypes.Value)
     return (planned == PSY.ACBusTypes.PV && now == PSY.ACBusTypes.REF) ||
            (planned == PSY.ACBusTypes.REF && now == PSY.ACBusTypes.PV)
 end
 
-_lean_slot(memo::ACJacobianStructureCache) = memo.lean
-_lean_slot(::Nothing) = LeanPlanSlot()
+# The linear-solver cache of a new Newton solve. Only a polar solve with a Jacobian-structure
+# memo has an order; an area-interchange relax clears the memo mid-solve.
+_solve_cache(
+    ::AbstractACPowerFlow,
+    ::Any,
+    backend::PNM.LinearSolverType,
+    Jv::SparseMatrixCSC{Float64},
+    ::AbstractVector{PSY.ACBusTypes.Value},
+) = PNM.LinearSolverCache(backend, Jv)
 
-const _NO_LEAN_COUNTS = (;
-    attempts = 0, rejects = 0, solve_failures = 0, late_analyses = 0, cold_retries = 0)
-
-"""Lean-LU counters of `data`'s polar NR cache, `PNM.KLUWrapper.lean_counts`: refactors
-attempted, rejected by the pivot-ratio test, accepted but failing their solve (re-pivoted), and
-deferred analyses needed later; plus the solves rerun cold after failing on a reused pivot order
-([`_newton_power_flow`](@ref)). Zeros without a cache, or on a non-KLU backend. Includes the
-rect/mixed NR cache in `data.solver_cache`."""
-_lean_counts(data::ACPowerFlowData) =
-    map(+, _lean_counts(data.polar_nr_cache[]), _lean_counts(data.solver_cache[]))
-_lean_counts(::Nothing) = _NO_LEAN_COUNTS
-_lean_counts(::SolverCache) = _NO_LEAN_COUNTS
-_lean_counts(entry::PolarNRCache) = _lean_counts(entry.linSolveCache)
-_lean_counts(c::PNM.KLULinSolveCache) = merge(
-    PNM.KLUWrapper.lean_counts(c), (; cold_retries = PNM.KLUWrapper.cold_retries(c)))
-_lean_counts(::PNM.LinearSolverCache) = _NO_LEAN_COUNTS
-
-_cold_retries(data::ACPowerFlowData) = _lean_counts(data).cold_retries
-
-# A solve starting on a lean plan or on a KLU numeric kept from an earlier solve pivots on an
-# order chosen for other values; only such a solve is rerun cold when it fails.
-_reuses_pivot_order(c::PNM.KLULinSolveCache) =
-    PNM.KLUWrapper.has_lean_plan(c) || PNM.is_factored(c)
-_reuses_pivot_order(::PNM.LinearSolverCache) = false
-
-"""`_lean_counts(c)` and whether `c` holds a factorization, before a run that
-`_pivoted_fresh_at_start` then checks."""
-_retry_start(c::PNM.KLULinSolveCache) =
-    merge(_lean_counts(c), (; factored = PNM.is_factored(c)))
-_retry_start(c::PNM.LinearSolverCache) = _lean_counts(c)
-
-# The run since `before` pivoted afresh at x0, as a cold rerun would: its one lean attempt was
-# rejected (the rest stayed on that `klu_factor` order, `numeric_refactor!`), or it made no lean
-# attempt on a cache holding no factorization (a paused plan, numeric dropped).
-function _pivoted_fresh_at_start(c::PNM.KLULinSolveCache, before::NamedTuple)
-    after = PNM.KLUWrapper.lean_counts(c)
-    attempts = after.attempts - before.attempts
-    if attempts == 1 && after.rejects - before.rejects == 1
-        return true
-    end
-    return iszero(attempts) && !before.factored
+function _solve_cache(
+    ::ACPolarPowerFlow,
+    memo::ACJacobianStructureCache,
+    backend::PNM.LinearSolverType,
+    Jv::SparseMatrixCSC{Float64},
+    bus_type::AbstractVector{PSY.ACBusTypes.Value},
+)
+    cache = _new_solve_cache(memo.order, backend, Jv)
+    _start_sequence!(cache, memo.order, bus_type)
+    return cache
 end
-_pivoted_fresh_at_start(::PNM.LinearSolverCache, ::NamedTuple) = false
 
-# A lean factor is accepted on its pivot ratio alone. A poor lean step costs iterations, never a
-# wrong answer: convergence is judged on the residual, and a solve that fails on lean factors is
-# rerun cold.
-_skips_refinement(c::PNM.KLULinSolveCache) = PNM.KLUWrapper.lean_active(c)
-_skips_refinement(::PNM.LinearSolverCache) = false
+_order_source(memo::ACJacobianStructureCache) = memo.order
+_order_source(::Nothing) = OrderSource()
 
-"""Give `work` the Jacobian-structure memo of `base`, and with it the lean-LU plan. Also seed
+const _NO_FACTOR_COUNTS = (; reused = 0, replaced = 0, fresh = 0, second_runs = 0)
+
+"""What `PNM.factor!` returned in the Newton solves of `data`'s NR caches, and the solves run a
+second time after they failed on a reused order. Zeros without a cache."""
+_factor_counts(data::ACPowerFlowData) = map(
+    +, _factor_counts(data.polar_nr_cache[]), _factor_counts(data.solver_cache[]))
+_factor_counts(::Nothing) = _NO_FACTOR_COUNTS
+_factor_counts(::SolverCache) = _NO_FACTOR_COUNTS
+_factor_counts(entry::PolarNRCache) = _factor_counts(entry.stateVector.factors[])
+_factor_counts(t::FactorTally) =
+    (; t.reused, t.replaced, t.fresh, t.second_runs)
+
+_second_runs(data::ACPowerFlowData) = _factor_counts(data).second_runs
+
+"""Give `work` the Jacobian-structure memo of `base`, and with it the order. Also seed
 an empty rect/mixed NR cache of `work` from `base`'s ([`_seed_rect_mixed!`](@ref)). Use it for
 a separate `PowerFlowData` whose Ybus has the same pattern as `base`'s, so that `work` pivots
 like `base` and not on the first step it solves. An error is raised when the patterns differ.
 
-`work` shares the memo only when the plan is built. Two copies solved at the same time could
+`work` shares the memo only when the order is tried. Two copies solved at the same time could
 otherwise both build it. The workers of a threaded solve do not use this function: they share
 `data`'s memo directly ([`_column_worker`](@ref))."""
 function _inherit_jacobian_structure!(work::ACPowerFlowData, base::ACPowerFlowData)
@@ -537,10 +516,10 @@ function _inherit_jacobian_structure!(work::ACPowerFlowData, memo::ACJacobianStr
             "$(length(memo.area_data.pristine_areas)) but the working copy has $n_work; " *
             "cannot share its Jacobian structure.",
         )
-    if !memo.lean.tried
+    if !memo.order.tried
         memo = ACJacobianStructureCache(
             memo.matrix, memo.slack_slots, memo.structure, memo.area_data,
-            LeanPlanSlot())
+            OrderSource())
     end
     work.ac_jacobian_structure_cache[] = memo
     return
@@ -598,8 +577,7 @@ end
 
 """Refresh `entry` in place for `time_step`. The island partition is re-derived only after
 [`_invalidate_partition!`](@ref) or a change of the REF set; any bus-type change refreshes the
-PQ index set and drops the KLU Numeric so the next factorization pivots afresh on the kept
-Symbolic. Slack factors are refilled in place every call. Returns `false` when a participating
+PQ index set. Slack factors are refilled in place every call. Returns `false` when a participating
 bus has no distributed-slack slot in `J`'s pattern, so the caller must rebuild."""
 function _refresh_polar_residual!(
     entry::PolarNRCache, data::ACPowerFlowData, time_step::Int64,
@@ -619,7 +597,6 @@ function _refresh_polar_residual!(
         end
         _pq_validate_indices!(residual.validate_indices, bus_type)
         copy!(snapshot, bus_type)
-        _drop_numeric!(entry.linSolveCache)
     end
     spf = residual.bus_slack_participation_factors
     _fill_bus_slack_participation_factors!(
@@ -634,7 +611,7 @@ end
 (if non-singular) or its stand-in (if singular)."""
 function _solve_Δx_nr!(stateVector::StateVectorCache, cache::PNM.LinearSolverCache)
     copyto!(stateVector.Δx_nr, stateVector.r)
-    solve!(cache, stateVector.Δx_nr)
+    PNM.solve!(cache, stateVector.Δx_nr)
     return
 end
 
@@ -659,10 +636,8 @@ function _do_refinement!(stateVector::StateVectorCache,
     δ_temp .-= stateVector.r
     delta = sum(abs, δ_temp) / r_norm
     if delta > refinement_threshold
-        stateVector.Δx_nr .= solve_w_refinement(cache,
-            A,
-            stateVector.r,
-            refinement_eps)
+        stateVector.Δx_nr .=
+            PNM.solve_w_refinement(cache, A, stateVector.r; tol = refinement_eps)
         mul!(δ_temp, A, stateVector.Δx_nr)
         δ_temp .-= stateVector.r
         delta = sum(abs, δ_temp) / r_norm
@@ -670,28 +645,33 @@ function _do_refinement!(stateVector::StateVectorCache,
     return delta
 end
 
-"""Factor `J.Jv` with `factor!`, solve for `Δx_nr`, and refine. Returns `false` when the
-factorization is singular or the residual stays above `refinement_threshold`."""
-function _factor_solve_ok!(factor!,
+# `factor!` rejects a NaN or an Inf when it selects new pivots.
+_is_failed_factor(::LinearAlgebra.SingularException, ::SparseMatrixCSC) = true
+_is_failed_factor(::ArgumentError, Jv::SparseMatrixCSC) =
+    !all(isfinite, SparseArrays.nonzeros(Jv))
+_is_failed_factor(::Any, ::SparseMatrixCSC) = false
+
+"""Factor `J.Jv`, solve for `Δx_nr`, and refine. Returns `false` when the factorization is
+singular or the residual stays above `refinement_threshold`. Reused pivots passed the test of
+`PNM.factor!`, so their solve has no residual check: a poor step costs iterations, never a
+wrong answer, because convergence is judged on the residual."""
+function _factor_solve_ok!(
     stateVector::StateVectorCache,
     J::Union{ACPowerFlowJacobian, ACRectangularCIJacobian, ACMixedCPBJacobian},
     linSolveCache::PNM.LinearSolverCache,
     refinement_threshold::Float64,
     refinement_eps::Float64)
-    try
-        factor!(linSolveCache, J.Jv)
+    used = try
+        PNM.factor!(linSolveCache, J.Jv)
     catch e
-        # KLU signals a singular factorization by throwing a `SingularException`;
-        # AppleAccelerate and MKLPardiso do not (the residual guard below catches their
-        # silent garbage solves). Any other exception is a genuine solver failure, not a
-        # singular Jacobian, so rethrow it rather than masking it.
-        e isa LinearAlgebra.SingularException || rethrow()
+        # AppleAccelerate and MKLPardiso report a singular matrix through their probe solve.
+        # Any other exception is a solver failure, not a singular Jacobian.
+        _is_failed_factor(e, J.Jv) || rethrow()
         return false
     end
+    _count!(stateVector.factors[], used)
     _solve_Δx_nr!(stateVector, linSolveCache)
-    _skips_refinement(linSolveCache) && return true
-    # Backend-agnostic singular-Jacobian guard: refinement returns the relative residual
-    # and rescues merely ill-conditioned solves; KLU throws above, AA/Pardiso need this.
+    used == PNM.Pivoting.REUSED && return true
     residual = _do_refinement!(
         stateVector,
         J.Jv,
@@ -714,17 +694,7 @@ function _set_Δx_nr!(stateVector::StateVectorCache,
     refinement_eps::Float64)
     _count_numeric_refactor!(data)
     ok = _factor_solve_ok!(
-        numeric_refactor!, stateVector, J, linSolveCache,
-        refinement_threshold, refinement_eps,
-    )
-    if !ok && _repivots(linSolveCache)
-        @debug "stale KLU pivot order; re-pivoting with a fresh factorization"
-        _count_numeric_refactor!(data)
-        ok = _factor_solve_ok!(
-            _repivot!, stateVector, J, linSolveCache,
-            refinement_threshold, refinement_eps,
-        )
-    end
+        stateVector, J, linSolveCache, refinement_threshold, refinement_eps)
 
     if !ok
         @warn("$solver hit a point where the Jacobian is singular.")
@@ -734,24 +704,41 @@ function _set_Δx_nr!(stateVector::StateVectorCache,
         cache_prev = stateVector.fallback_cache[]
         if !isnothing(M_prev) && !isnothing(cache_prev) &&
            _refresh_singular_J_fallback!(M_prev, J.Jv, stateVector.x)
-            M = M_prev
-            cache = cache_prev
-            numeric_refactor!(cache, M)
+            _fallback_step!(stateVector, cache_prev, M_prev, J.Jv, refinement_eps)
         else
             M = _build_singular_J_fallback(J.Jv, stateVector.x)
-            cache = make_linear_solver_cache(PNM.KLUSolver(), M)
-            full_factor!(cache, M)
+            cache = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), M)
             stateVector.fallback_matrix[] = M
             stateVector.fallback_cache[] = cache
+            _fallback_step!(stateVector, cache, M, J.Jv, refinement_eps)
         end
-        # Least-squares step: (JᵀJ + λI) Δx = Jᵀr
-        stateVector.Δx_nr .=
-            solve_w_refinement(cache, M, J.Jv' * stateVector.r, refinement_eps)
     end
     # Not rmul!: BLAS dscal wakes OpenBLAS's thread pool every Newton step, which then spins on
     # the cores that threaded callers run their workers on.
     stateVector.Δx_nr .= .-stateVector.Δx_nr
     return ok
+end
+
+# Least-squares step: (JᵀJ + λI) Δx = Jᵀr, with `M` the matrix on the left. A step that is not
+# finite stays in `Δx_nr`, so the residual is not finite and the solve fails.
+function _fallback_step!(
+    stateVector::StateVectorCache,
+    cache::PNM.LinearSolverCache,
+    M::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    refinement_eps::Float64,
+)
+    # `factor!` throws on a NaN or an Inf.
+    if all(isfinite, SparseArrays.nonzeros(M))
+        PNM.factor!(cache, M)
+        stateVector.Δx_nr .= PNM.solve_w_refinement(
+            cache, M, Jv' * stateVector.r; tol = refinement_eps)
+    else
+        fill!(stateVector.Δx_nr, NaN)
+    end
+    all(isfinite, stateVector.Δx_nr) ||
+        @warn "The step at a singular Jacobian is not finite: this solve fails."
+    return
 end
 
 """Fill `M` in place with `fjac2 + λI`; `M` and `fjac2` share one sparsity pattern.
@@ -1735,9 +1722,7 @@ function _nr_linear_solver_cache!(
     backend,
     ::AbstractVector{Float64},
 )
-    linSolveCache = make_linear_solver_cache(backend, J.Jv)
-    symbolic_factor!(linSolveCache, J.Jv)
-    return linSolveCache
+    return PNM.LinearSolverCache(backend, J.Jv)
 end
 
 # Polar: defer the Jacobian entirely — a 0-iteration warm start must not pay for a
@@ -1932,8 +1917,9 @@ function _fresh_solver_state(
     x0_init::Vector{Float64},
     fused::Bool,
 )
-    linSolveCache = _polar_jacobian_cache(backend, J.Jv)
-    _symbolic_step!(pf, linSolveCache, J, data, time_step)
+    linSolveCache = _solve_cache(
+        pf, data.ac_jacobian_structure_cache[], backend, J.Jv,
+        view(data.bus_type, :, time_step))
     _count_symbolic_factor!(data)
     stateVector = StateVectorCache(x0_init, residual.Rv)
     stateVector.fused_start[] = fused
@@ -1941,10 +1927,9 @@ function _fresh_solver_state(
 end
 
 """Rectangular/mixed NR/TR linear-solver cache stored in `data.solver_cache`. Reused when the
-rebuilt Jacobian has the recorded sparsity pattern (`colptr`, `rowval`, `m`, `n`);
-`bus_type_snapshot` holds the bus types of the last factorization. `lean` is the
-[`LeanPlanSlot`](@ref) whose plan the KLU cache was given; worker caches may share it, so a
-re-plan replaces it instead of editing it."""
+rebuilt Jacobian has the recorded sparsity pattern (`colptr`, `rowval`, `m`, `n`).
+`order_types` are the bus types of the order that `linSolveCache` holds, empty without an order.
+`rejected` is true after a run whose first factorization replaced the order."""
 mutable struct RectMixedNRCache{C <: PNM.LinearSolverCache} <: SolverCache
     colptr::Vector{J_INDEX_TYPE}
     rowval::Vector{J_INDEX_TYPE}
@@ -1953,12 +1938,11 @@ mutable struct RectMixedNRCache{C <: PNM.LinearSolverCache} <: SolverCache
     backend::PNM.LinearSolverType
     linSolveCache::C
     stateVector::StateVectorCache
-    bus_type_snapshot::Vector{PSY.ACBusTypes.Value}
-    lean::LeanPlanSlot
+    order_types::Vector{PSY.ACBusTypes.Value}
+    rejected::Bool
 end
 
-_lean_counts(cache::RectMixedNRCache) = _lean_counts(cache.linSolveCache)
-_plan_rejected(cache::RectMixedNRCache) = !iszero(_lean_counts(cache).rejects)
+_factor_counts(cache::RectMixedNRCache) = _factor_counts(cache.stateVector.factors[])
 
 function _build_rect_mixed_cache!(
     data::ACPowerFlowData,
@@ -1969,106 +1953,55 @@ function _build_rect_mixed_cache!(
     r0::Vector{Float64},
     plan::Bool,
 )
-    linSolveCache = _polar_jacobian_cache(backend, Jv)
-    bus_type = view(data.bus_type, :, time_step)
-    lean = LeanPlanSlot()
-    if plan && _USE_LEAN_LU[]
-        lean = _rect_mixed_symbolic!(linSolveCache, Jv, bus_type, time_step)
-    else
-        symbolic_factor!(linSolveCache, Jv)
+    # A bus-type change rewrites a rect bus's second row (ΔQ ↔ |V|²) or moves a mixed block's
+    # entries, so rect/mixed cannot take polar's order with column exchanges: the order is made
+    # on the Jacobian a fresh cache is built for (at the solve's start) and used only while the
+    # bus types are the same.
+    linSolveCache = PNM.LinearSolverCache(backend, Jv)
+    order_types = PSY.ACBusTypes.Value[]
+    if plan && _USE_LEAN_LU[] && _remember_order!(linSolveCache, Jv, time_step)
+        order_types = data.bus_type[:, time_step]
     end
     _count_symbolic_factor!(data)
     stateVector = StateVectorCache(x0, r0)
     data.solver_cache[] = RectMixedNRCache(
         copy(Jv.colptr), copy(Jv.rowval), size(Jv, 1), size(Jv, 2), backend,
-        linSolveCache, stateVector, copy(bus_type), lean,
+        linSolveCache, stateVector, order_types, false,
     )
     return linSolveCache, stateVector
 end
 
-# A bus-type change rewrites a rect bus's second row (ΔQ ↔ |V|²) or moves a mixed block's entries,
-# so rect/mixed cannot take polar's plan with column swaps: the plan is built on the Jacobian a
-# fresh cache is built for (at the solve's start) and used only while the bus types are the plan's.
-# A re-plan per type change (a Q-limit flip) costs more than the lean steps it saves.
-function _rect_mixed_symbolic!(
-    c,
-    Jv::SparseMatrixCSC{Float64},
-    ::AbstractVector{PSY.ACBusTypes.Value},
-    ::Int64,
-)
-    symbolic_factor!(c, Jv)
-    return LeanPlanSlot()
-end
-
-function _rect_mixed_symbolic!(
-    c::PNM.KLULinSolveCache{Float64},
-    Jv::SparseMatrixCSC{Float64},
-    bus_type::AbstractVector{PSY.ACBusTypes.Value},
-    time_step::Int64,
-)
-    slot = LeanPlanSlot()
-    slot.tried = true
-    slot.bus_types = collect(bus_type)
-    _build_lean_plan!(slot, Jv, time_step)
-    _set_rect_mixed_plan!(c, Jv, slot)
-    return slot
-end
-
-function _set_rect_mixed_plan!(
-    c::PNM.KLULinSolveCache{Float64},
-    Jv::SparseMatrixCSC{Float64},
-    slot::LeanPlanSlot,
-)
-    if slot.valid
-        PNM.KLUWrapper.defer_symbolic!(c, Jv)
-        PNM.KLUWrapper.set_lean_plan!(c, slot.plan)
-    else
-        PNM.symbolic_factor!(c, Jv)
-    end
-    return
-end
-
-# Off the plan's bus types the lean path pauses and KLU pivots afresh. A rejected plan was built
-# at another solve's start and would fail again each solve, so it is retired.
-function _set_lean_for_types!(
+# Off the bus types of the order, or after a run that rejected it, the solve pivots afresh. A
+# rejected order was made at another solve's start and would fail again each solve.
+function _start_sequence!(
     cache::RectMixedNRCache,
     bus_type::AbstractVector{PSY.ACBusTypes.Value},
 )
-    if _plan_rejected(cache)
-        cache.lean = LeanPlanSlot()
-    end
-    if cache.lean.valid && bus_type == cache.lean.bus_types
-        _resume_lean!(cache.linSolveCache)
-    else
-        _pause_lean!(cache.linSolveCache)
-    end
+    cache.rejected = _rejected(cache)
+    PNM.start_sequence!(
+        cache.linSolveCache; fresh = cache.rejected || bus_type != cache.order_types)
     return
 end
 
+_rejected(cache::RectMixedNRCache) =
+    cache.rejected || cache.stateVector.factors[].first_use == PNM.Pivoting.REPLACED
+
 """Give `work` (a threaded worker, or a downstream working copy) a rect/mixed cache on `seed`'s
-pattern and lean plan, so it pivots like `seed` instead of planning on whatever it solves first.
-Only an empty slot is seeded, from a KLU cache with a valid plan.
-A plan that `seed` rejected is not passed on, so the worker factors with plain KLU."""
+pattern and order, so it pivots like `seed` instead of making an order on whatever it solves
+first. Only an empty slot is seeded, from a cache with an order."""
 _seed_rect_mixed!(::ACPowerFlowData, ::Any, ::Any) = nothing
 function _seed_rect_mixed!(
     work::ACPowerFlowData,
     ::Nothing,
-    seed::RectMixedNRCache{<:PNM.KLULinSolveCache},
+    seed::RectMixedNRCache,
 )
-    seed.lean.valid || return
-    A = SparseMatrixCSC(seed.m, seed.n, copy(seed.colptr), copy(seed.rowval),
-        zeros(length(seed.rowval)))
-    lin = _polar_jacobian_cache(seed.backend, A)
-    lean = seed.lean
-    if _plan_rejected(seed)
-        lean = LeanPlanSlot()
-    end
-    _set_rect_mixed_plan!(lin, A, lean)
+    isempty(seed.order_types) && return
     sv = seed.stateVector
     work.solver_cache[] = RectMixedNRCache(
-        A.colptr, A.rowval, seed.m, seed.n, seed.backend, lin,
-        StateVectorCache(copy(sv.x), copy(sv.r)), copy(seed.bus_type_snapshot),
-        lean,
+        copy(seed.colptr), copy(seed.rowval), seed.m, seed.n, seed.backend,
+        PNM.worker_cache(seed.linSolveCache),
+        StateVectorCache(copy(sv.x), copy(sv.r)), copy(seed.order_types),
+        _rejected(seed),
     )
     return
 end
@@ -2089,21 +2022,15 @@ function _get_or_build_rect_mixed_cache!(
     r0::Vector{Float64},
 )
     if typeof(cache.backend) === typeof(backend) && _same_sparsity(cache, Jv)
-        bus_type = view(data.bus_type, :, time_step)
-        if bus_type != cache.bus_type_snapshot
-            copyto!(cache.bus_type_snapshot, bus_type)
-            _drop_numeric!(cache.linSolveCache)
-        end
-        _set_lean_for_types!(cache, bus_type)
+        _start_sequence!(cache, view(data.bus_type, :, time_step))
         stateVector = cache.stateVector
         copyto!(stateVector.x, x0)
         copyto!(stateVector.r, r0)
         _reset_for_reuse!(stateVector)
         return cache.linSolveCache, stateVector
     end
-    # A new pattern on a reused slot (a contingency branch outage) is not
-    # planned: the plan costs a factorization and an extract that its few remaining steps do not
-    # repay.
+    # A new pattern on a reused slot (a contingency branch outage) gets no order: the order
+    # costs a factorization and an extract that its few remaining steps do not repay.
     return _build_rect_mixed_cache!(data, time_step, backend, Jv, x0, r0, false)
 end
 
@@ -2173,7 +2100,8 @@ function _polar_newton_workspace!(
             copy(view(data.bus_type, :, time_step)),
             # A rebuild keeps the replaced entry's scratch while the arc axis is the same.
             _arc_flow_scratch(data.polar_nr_cache[], data),
-            _lean_slot(data.ac_jacobian_structure_cache[]),
+            _order_source(data.ac_jacobian_structure_cache[]),
+            _slot_tried(data.ac_jacobian_structure_cache[]),
             # A copy: `x0_init` may be the caller's `x0`.
             copy(x0_init),
             SubnetworkScratch(size(data.bus_type, 1)))
@@ -2198,8 +2126,8 @@ function _polar_newton_workspace!(
         # The reuse path always recomputes the start point via `_polar_start!`, so it can't honor
         # a caller-provided `x0`; excluding it here keeps that path from being silently ignored.
         !haskey(init_kwargs, :x0) &&
-        # A cache aligns on its own slot, so it must be the slot of the memo in use.
-        entry.lean === _lean_slot(data.ac_jacobian_structure_cache[]) &&
+        # A cache exchanges columns against its own order, so it must be the memo's.
+        entry.order === _order_source(data.ac_jacobian_structure_cache[]) &&
         _refresh_polar_residual!(entry, data, time_step)
     can_reuse ||
         return _polar_newton_workspace!(
@@ -2222,11 +2150,14 @@ function _polar_newton_workspace!(
     # warm start must not pay for it. `nothing` lets the caller rebuild only if it needs J.
     converged && return residual, nothing, x0_init, nothing, nothing, true
     fused || J(data, time_step)
-    # Reuse the linear-solver cache (the Symbolic holds: the pattern is bus-type-agnostic) and the
-    # state-vector buffers; refresh only the per-solve values.
+    # Reuse the linear-solver cache (the pattern is bus-type-agnostic) and the state-vector
+    # buffers; refresh only the per-solve values.
+    if entry.order.tried && !entry.ordered
+        entry.linSolveCache = _new_solve_cache(entry.order, backend, J.Jv)
+        entry.ordered = true
+    end
     linSolveCache = entry.linSolveCache
-    _resume_lean!(linSolveCache)
-    _align_lean_plan!(linSolveCache, entry.lean, view(data.bus_type, :, time_step))
+    _start_sequence!(linSolveCache, entry.order, view(data.bus_type, :, time_step))
     stateVector = entry.stateVector
     copyto!(stateVector.x, x0_init)
     copyto!(stateVector.r, residual.Rv)
@@ -2296,6 +2227,33 @@ function _evaluate_start!(
     return
 end
 
+"""Run `run_method`. When it fails and its first factorization reused pivots, run it once more
+from `x0` on new pivots, so that a reused order never changes the status of a solve."""
+function _run_with_second_run!(
+    run_method::F,
+    linSolveCache::PNM.LinearSolverCache,
+    stateVector::StateVectorCache,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    J::Union{ACPowerFlowJacobian, ACRectangularCIJacobian, ACMixedCPBJacobian},
+    data::ACPowerFlowData,
+    x0::Vector{Float64},
+    time_step::Int64,
+) where {F}
+    tally = stateVector.factors[]
+    _save_solve_start!(residual)
+    _start_run!(tally)
+    converged, i = run_method()
+    if !converged && tally.first_use == PNM.Pivoting.REUSED
+        @debug "solve failed on reused pivots; retrying on a fresh factorization" time_step
+        PNM.start_sequence!(linSolveCache; fresh = true)
+        _restart_from!(stateVector, residual, J, data, x0, time_step)
+        tally.second_runs += 1
+        converged, i_second = run_method()
+        i += i_second
+    end
+    return converged, i
+end
+
 function _newton_power_flow(
     pf::AbstractACPowerFlow{T},
     data::ACPowerFlowData,
@@ -2318,7 +2276,7 @@ function _newton_power_flow(
     stop_at_fold::Bool = false,
     # initialize_power_flow_variables
     x0::Union{Vector{Float64}, Nothing} = nothing,
-    # linear solver backend, resolved by `PNM.resolve_linear_solver`. Canonical names:
+    # linear solver backend, resolved by `PNM.linear_solver_backend`. Canonical names:
     # "KLU" | "AppleAccelerateLU" | "MKLPardiso" (PNM is the source of truth for any
     # aliases); `nothing` uses PNM's platform default.
     linear_solver::Union{Nothing, AbstractString} = nothing,
@@ -2362,19 +2320,9 @@ function _newton_power_flow(
             iwamoto_fallback,
             stop_at_fold,
         )
-        reused = _reuses_pivot_order(linSolveCache)
-        reused && _save_solve_start!(residual)
-        counts = _retry_start(linSolveCache)
-        converged, i = run_method()
-        if !converged && reused && !_pivoted_fresh_at_start(linSolveCache, counts)
-            # Rerun once from x0 as a fresh KLU solve would, so a reused pivot order never
-            # changes a solve's status.
-            @debug "solve failed on a reused pivot order; retrying on a fresh factorization" time_step
-            PNM.KLUWrapper.cold_restart!(linSolveCache)
-            _restart_from!(stateVector, residual, J, data, x0_init, time_step)
-            converged, i_cold = run_method()
-            i += i_cold
-        end
+        converged, i = _run_with_second_run!(
+            run_method, linSolveCache, stateVector, residual, J, data, x0_init,
+            time_step)
         x_final = stateVector.x
         _finalize_formulation!(pf, data, x_final, residual, time_step)
         return _finalize_power_flow(

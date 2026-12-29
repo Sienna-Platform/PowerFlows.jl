@@ -221,12 +221,14 @@ function _run_power_flow_method(
     @debug "initially: sum of squares $(siground(resSize)), L ∞ norm $(siground(linf)), λ = $λ"
     monitor, diag_state = setup_solver_diagnostics(J, data, stop_at_fold)
     # LM factorizes JᵀJ + λ·D² (or, on the rare QR fallback, the augmented
-    # [J; √λ·D]), not J itself, so the diagnostic keeps its own KLU factor of J
-    # (symbolic once here, refreshed each iteration by the hook).
+    # [J; √λ·D]), not J itself, so the diagnostic keeps its own KLU factor of J,
+    # refreshed each iteration by the hook.
     diag_cache =
-        isnothing(diag_state) ? nothing :
-        make_linear_solver_cache(PNM.KLUSolver(), J.Jv)
-    isnothing(diag_state) || symbolic_factor!(diag_cache, J.Jv)
+        if isnothing(diag_state)
+            nothing
+        else
+            PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), J.Jv)
+        end
     # J is fresh from initialize_power_flow_variables, so the first iteration
     # must not re-fill it.
     step_accepted = false

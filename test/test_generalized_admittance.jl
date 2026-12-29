@@ -443,9 +443,9 @@ end
                 lookup = Dict(10 => 1, 20 => 2, 30 => 3, 40 => 4)
                 A = SparseArrays.sparse(
                     [1, 2], [1, 2], ComplexF64[1.0, 1.0], 3, 3)
-                F = PF.make_linear_solver_cache(PNM.AppleAccelerateLUSolver(), A)
+                F = PNM.LinearSolverCache(PNM.AppleAccelerateLUSolver(), A)
                 @test_throws r"singular" PF._ga_factor_block!(
-                    F, A, false, PF.GABlockYll(), part, lookup)
+                    F, A, PF.GABlockYll(), part, lookup)
             end
         end
 
@@ -458,7 +458,7 @@ end
                 try
                     throw(ArgumentError("backend failure"))
                 catch e
-                    PF._ga_on_factor_error(e, :other, A, PF.GABlockYll(), part, lookup)
+                    PF._ga_on_factor_error(e, A, PF.GABlockYll(), part, lookup)
                 end
             end
         end
@@ -830,7 +830,7 @@ end
             PF.GAPartition(data_ga, 1, Dict{Int, Float64}()),
             PF.resolve_linear_solver_backend(nothing),
         ) === cache
-        @test cache.factored
+        @test PNM.is_factored(cache.Fl) && PNM.is_factored(cache.Fq)
         part = PF.GAPartition(data_ga, 1, Dict{Int, Float64}())
         conv = PF.GAConverterTerms(size(PF.get_bus_type(data_ga), 1))
         y1 = PF._ga_initial_shunts(cache.blocks, PF.GANodalPower(data_ga, part, conv, 1),
@@ -1034,9 +1034,9 @@ end
             push!(names, "MKLPardiso")
         end
         for name in names
-            F = PF.make_linear_solver_cache(PF.resolve_linear_solver_backend(name), L)
+            F = PNM.LinearSolverCache(PF.resolve_linear_solver_backend(name), L)
             ok = try
-                PF.full_factor!(F, L)
+                PNM.factor!(F, L)
                 PF.PNM.factorization_ok(F, L)
             catch e
                 @test typeof(e) == LinearAlgebra.SingularException ||

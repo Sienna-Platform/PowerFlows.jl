@@ -19,10 +19,10 @@
     @test (@allocated PF._update_residual_and_jacobian!(residual, J, x0, pf_data, 1)) < 200
 
     # --- _do_refinement! mul! path: A * Δx_nr should be zero-alloc when using mul! ---
-    cache = PF.make_linear_solver_cache(PF.PNM.KLUSolver(), J.Jv)
-    PF.full_factor!(cache, J.Jv)
+    cache = PNM.LinearSolverCache(PF.PNM.KLUSolver(), J.Jv)
+    PNM.factor!(cache, J.Jv)
     b = randn(size(J.Jv, 1))
-    PF.solve!(cache, b)
+    PNM.solve!(cache, b)
     out = similar(b)
     LinearAlgebra.mul!(out, J.Jv, b)  # warm
     @test (@allocated LinearAlgebra.mul!(out, J.Jv, b)) == 0
@@ -54,10 +54,10 @@ end
 
     # The linear-solve step also goes through the PNM linear-solver cache for the
     # rectangular Jacobian; mul! against the rect Jv must be zero-alloc.
-    cache = PF.make_linear_solver_cache(PF.PNM.KLUSolver(), J.Jv)
-    PF.full_factor!(cache, J.Jv)
+    cache = PNM.LinearSolverCache(PF.PNM.KLUSolver(), J.Jv)
+    PNM.factor!(cache, J.Jv)
     b = randn(size(J.Jv, 1))
-    PF.solve!(cache, b)
+    PNM.solve!(cache, b)
     out = similar(b)
     LinearAlgebra.mul!(out, J.Jv, b)  # warm
     @test (@allocated LinearAlgebra.mul!(out, J.Jv, b)) == 0

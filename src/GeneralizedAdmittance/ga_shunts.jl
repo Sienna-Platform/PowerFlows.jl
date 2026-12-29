@@ -64,11 +64,8 @@ function _ga_flat_start_q0(b::GABlocks, part::GAPartition, y::Vector{ComplexF64}
     Bqq = SparseMatrixCSC(b.Yqq.m, b.Yqq.n, b.Yqq.colptr, b.Yqq.rowval, nz)
     ys = b.Yls * Vm_s
     u_q = -imag.(view(ys, (nv + 1):length(ys)) .+ b.Yqv * part.Vset)
-    F = try
-        PNM.klu_factorize(Bqq)
-    catch e
-        _ga_factor_error(e, part, bus_lookup, GABlockYqq())
-    end
+    F = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), Bqq)
+    _ga_factor_block!(F, Bqq, GABlockYqq(), part, bus_lookup)
     PNM.solve!(F, u_q)
     return part.Vset .* imag.(view(ys, 1:nv) .+ b.Yvv * part.Vset .+ b.Yvq * u_q)
 end

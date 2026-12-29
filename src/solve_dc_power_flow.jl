@@ -60,8 +60,8 @@ end
 
 function _dc_initial_cache(backend, aba_matrix::PNM.ABA_Matrix)
     M = aba_matrix.data
-    cache = make_linear_solver_cache(backend, M)
-    full_factor!(cache, M)
+    cache = PNM.LinearSolverCache(backend, M)
+    PNM.factor!(cache, M)
     return cache
 end
 
@@ -160,7 +160,7 @@ function _run_ptdf_solve!(
     valid_ix = scratch.valid_ix
     p_inj = scratch.p_inj
     @views p_inj .= power_injections[valid_ix, :]
-    solve!(solver_cache, p_inj)
+    PNM.solve!(solver_cache, p_inj)
     @views data.bus_angles[valid_ix, :] .= p_inj
     _shift_angles_to_stored_reference!(data)
     mul!(data.arc_angle_differences, scratch.arc_bus_incidence, data.bus_angles)
@@ -183,7 +183,7 @@ function _run_vptdf_solve!(
     valid_ix = scratch.valid_ix
     p_inj = scratch.p_inj
     @views p_inj .= power_injections[valid_ix, :]
-    solve!(solver_cache, p_inj)
+    PNM.solve!(solver_cache, p_inj)
     @views data.bus_angles[valid_ix, :] .= p_inj
     _shift_angles_to_stored_reference!(data)
     # Flows from the one angle solve, as in `_run_aba_solve!`: PTDF rows would cost one
@@ -218,7 +218,7 @@ function _run_aba_solve!(
     valid_ix = scratch.valid_ix
     p_inj = scratch.p_inj
     @views p_inj .= power_injections[valid_ix, :]
-    solve!(solver_cache, p_inj)
+    PNM.solve!(solver_cache, p_inj)
     @views data.bus_angles[valid_ix, :] .= p_inj
     _shift_angles_to_stored_reference!(data)
 
@@ -618,7 +618,7 @@ function _vptdf_loss_factors(
 )
     result = data.ba_matrix * (2.0 .* Rs .* data.arc_active_power_flow_from_to)
     rhs = result[valid_ix, :]
-    solve!(solver_cache, rhs)
+    PNM.solve!(solver_cache, rhs)
     fill!(result, 0.0)
     result[valid_ix, :] .= rhs
     return result

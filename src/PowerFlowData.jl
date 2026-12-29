@@ -202,7 +202,7 @@ struct PowerFlowData{
     # matrix; 0×0 for the other methods.
     ba_matrix::SparseMatrixCSC{Float64, Int}
     # The factor of the ABA matrix for the DC start of an AC solve (`dc_warm_start`).
-    dc_start_factor::Union{Nothing, PNM.KLULinSolveCache{Float64, Int}}
+    dc_start_factor::Union{Nothing, PNM.LinearSolverCache}
     neighbors::Vector{Set{Int}}
     converged::BitVector
     iterations::Vector{Int}
@@ -582,7 +582,7 @@ function PowerFlowData(
     arc_lossy_admittance_to_from::Union{SparseMatrixCSC{YBUS_ELTYPE, Int}, Nothing} = nothing,
     arc_bus_incidence::Union{SparseMatrixCSC{Int8, Int}, Nothing} = nothing,
     ba_matrix::SparseMatrixCSC{Float64, Int} = spzeros(Float64, Int, 0, 0),
-    dc_start_factor::Union{Nothing, PNM.KLULinSolveCache{Float64, Int}} = nothing,
+    dc_start_factor::Union{Nothing, PNM.LinearSolverCache} = nothing,
     controlled_devices::Union{Nothing, ControlledDeviceSet} = nothing,
 ) where {
     T <: PowerFlowEvaluationModel,
@@ -881,7 +881,7 @@ function make_and_initialize_power_flow_data(
     arc_lossy_admittance_to_from::Union{SparseMatrixCSC{YBUS_ELTYPE, Int}, Nothing} = nothing,
     arc_bus_incidence::Union{SparseMatrixCSC{Int8, Int}, Nothing} = nothing,
     ba_matrix::SparseMatrixCSC{Float64, Int} = spzeros(Float64, Int, 0, 0),
-    dc_start_factor::Union{Nothing, PNM.KLULinSolveCache{Float64, Int}} = nothing,
+    dc_start_factor::Union{Nothing, PNM.LinearSolverCache} = nothing,
     controlled_devices::Union{Nothing, ControlledDeviceSet} = nothing,
     subnetworks::Dict{Int, Set{Int}} = PNM.find_subnetworks(sys),
 ) where {M <: PNM.PowerNetworkMatrix, N <: Union{PNM.PowerNetworkMatrix, Nothing}}
@@ -1030,7 +1030,8 @@ function PowerFlowData(
     n_ref = length(PNM.get_ref_bus_position(power_network_matrix))
     if get_dc_warm_start(pf) && n_ref < size(power_network_matrix, 1)
         aux_network_matrix = PNM.ABA_Matrix(power_network_matrix)
-        dc_start_factor = _dc_initial_cache(PNM.KLUSolver(), aux_network_matrix)
+        dc_start_factor =
+            _dc_initial_cache(PNM.linear_solver_backend("KLU"), aux_network_matrix)
     else
         aux_network_matrix = nothing
         dc_start_factor = nothing

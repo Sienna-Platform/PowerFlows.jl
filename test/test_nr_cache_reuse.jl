@@ -224,21 +224,84 @@ end
 
     J, r = jac.Jv, copy(residual.Rv)
     state = PowerFlows.StateVectorCache(x0, r)
-    cache = PowerFlows.make_linear_solver_cache(PNM.KLUSolver(), J)
-    PowerFlows.symbolic_factor!(cache, J)
-    is_regular =
-        @test_logs (:warn, r"Jacobian is singular") match_mode = :any PowerFlows._set_Δx_nr!(
-            state, jac, data, cache, NewtonRaphsonACPowerFlow(),
-            PowerFlows.DEFAULT_REFINEMENT_THRESHOLD, PowerFlows.DEFAULT_REFINEMENT_EPS,
-        )
+    cache = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), J)
+    step!() = PowerFlows._set_Δx_nr!(
+        state, jac, data, cache, NewtonRaphsonACPowerFlow(),
+        PowerFlows.DEFAULT_REFINEMENT_THRESHOLD, PowerFlows.DEFAULT_REFINEMENT_EPS,
+    )
+    singular = (:warn, r"Jacobian is singular")
+    is_regular = @test_logs singular match_mode = :any step!()
     @test !is_regular
     # The best step of the linear model leaves a residual without a part in the range of `J`.
     best = LinearAlgebra.norm(r - J * (LinearAlgebra.pinv(Matrix(J)) * r))
     @test LinearAlgebra.norm(r + J * state.Δx_nr) ≈ best rtol = 1e-3
     @test LinearAlgebra.norm(state.Δx_nr) < 1e3
 
+    # A second singular step refreshes the matrix and uses the cache again.
+    fallback = state.fallback_cache[]
+    first_step = copy(state.Δx_nr)
+    @test_logs singular match_mode = :any step!()
+    @test state.fallback_cache[] === fallback
+    @test state.Δx_nr ≈ first_step
+
+    # A NaN in the Jacobian gives no step. It is a failed solve with a message, not an error.
+    good = J.nzval[1]
+    J.nzval[1] = NaN
+    @test_logs (:warn, r"step at a singular Jacobian is not finite") match_mode = :any begin
+        @test !step!()
+    end
+    @test all(isnan, state.Δx_nr)
+    J.nzval[1] = good
+
     # Newton takes this step without a check, so a wrong one ends in `NaN`.
     @test solve_power_flow!(data; x0)
+
+    trust = PowerFlowData(
+        ACPowerFlow{TrustRegionACPowerFlow}(; dc_warm_start = false), sys)
+    @test_logs singular match_mode = :any @test solve_power_flow!(trust; x0)
+    @test isapprox(trust.bus_magnitude, data.bus_magnitude; atol = 1e-8)
+    @test isapprox(trust.bus_angles, data.bus_angles; atol = 1e-8)
+end
+
+@testset "A Jacobian that is not finite is a failed solve" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
+
+    # The NaN arrives on reused pivots.
+    data = PowerFlowData(ACPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+    x0 = PowerFlows.calculate_x0(data, 1)
+    residual = PowerFlows.ACPowerFlowResidual(data, 1)
+    jac = PowerFlows.ACPowerFlowJacobian(data, residual, 1)
+    residual(data, x0, 1)
+    jac(data, 1)
+    state = PowerFlows.StateVectorCache(x0, copy(residual.Rv))
+    cache = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), jac.Jv)
+    step!() = PowerFlows._set_Δx_nr!(
+        state, jac, data, cache, NewtonRaphsonACPowerFlow(),
+        PowerFlows.DEFAULT_REFINEMENT_THRESHOLD, PowerFlows.DEFAULT_REFINEMENT_EPS,
+    )
+    @test step!()
+    @test PNM.factor!(cache, jac.Jv) == PNM.Pivoting.REUSED
+    jac.Jv.nzval[1] = NaN
+    @test_logs (:warn, r"step at a singular Jacobian is not finite") match_mode = :any begin
+        @test !step!()
+    end
+
+    # Each solve that factors a Jacobian, from a NaN start.
+    for (pf, kwargs) in (
+        (ACPowerFlow{NewtonRaphsonACPowerFlow}(), (;)),
+        (ACPowerFlow{NewtonRaphsonACPowerFlow}(), (; stop_at_fold = true)),
+        (ACPowerFlow{TrustRegionACPowerFlow}(), (; stop_at_fold = true)),
+        (ACPowerFlow{LevenbergMarquardtACPowerFlow}(), (; stop_at_fold = true)),
+        (ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(), (;)),
+        (ACMixedPowerFlow{NewtonRaphsonACPowerFlow}(), (;)),
+        (ACPowerFlow{PowerFlows.FastDecoupledFixed}(), (;)),
+        (ACPowerFlow{PowerFlows.FastDecoupledXB}(), (;)),
+    )
+        data = PowerFlowData(pf, sys)
+        nans = fill(NaN, length(PowerFlows.calculate_x0(data, 1)))
+        @test !with_logger(
+            () -> solve_power_flow!(data; x0 = nans, kwargs...), NullLogger())
+    end
 end
 
 @testset "Discrete-control symbolic factorization count is honest" begin
@@ -314,8 +377,8 @@ end
 _count_logs(logs, level, pattern) =
     count(l -> l.level == level && occursin(pattern, string(l.message)), logs)
 
-# A visible PQ→PV flip drops the KLU Numeric. `hide_flip` updates the cache's bus-type snapshot,
-# so the solve refactors on the stale PQ pivot order and must use the re-pivot guard.
+# `hide_flip` updates the cache's bus-type snapshot, so the solve does not see the PQ→PV flip.
+# Its first factorization must not take the PQ pivots as they are.
 function _stale_pivot_flip(pf, sys, bus_number; hide_flip = false)
     data = PowerFlowData(pf, sys)
     i = PF.get_bus_lookup(data)[bus_number]
@@ -332,7 +395,7 @@ function _stale_pivot_flip(pf, sys, bus_number; hide_flip = false)
     return data, converged_pq, converged, logs, cache
 end
 
-@testset "stale KLU pivot after PQ→PV re-pivots" begin
+@testset "a PQ→PV flip does not leave stale pivots" begin
     cases = (
         (
             "c_sys14",
@@ -354,31 +417,24 @@ end
     for (label, set, name, buses, correct, kwargs) in cases
         sys = PSB.build_system(set, name; kwargs...)
         for ACSolver in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow),
-            bus_number in buses, hide_flip in (false, true), lean in (false, true)
+            bus_number in buses, hide_flip in (false, true), ordered in (false, true)
 
-            @testset "$label bus $bus_number $ACSolver hide_flip=$hide_flip lean=$lean" begin
+            @testset "$label bus $bus_number $ACSolver hide_flip=$hide_flip ordered=$ordered" begin
                 pf = ACPowerFlow{ACSolver}(;
                     check_reactive_power_limits = false,
                     correct_bustypes = correct,
                     solution_parameters = SolutionParameters(; linear_solver = "KLU"),
                 )
-                # The lean LU refactors on its own frozen order, never on the stale KLU one.
-                PF._USE_LEAN_LU[] = lean
+                PF._USE_LEAN_LU[] = ordered
                 data, converged_pq, converged, logs, c0 = try
                     _stale_pivot_flip(pf, sys, bus_number; hide_flip)
                 finally
                     PF._USE_LEAN_LU[] = true
                 end
                 @test converged_pq
-                @test PF._repivots(c0.linSolveCache)
                 @test data.polar_nr_cache[] === c0
-                @test PNM.KLUWrapper.has_lean_plan(c0.linSolveCache) == lean
-                if lean
-                    @test PF._lean_counts(data)[1] > 0
-                else
-                    @test (_count_logs(logs, Logging.Debug, "stale KLU pivot order") > 0) ==
-                          hide_flip
-                end
+                @test !isnothing(c0.order.cache) == ordered
+                @test PF._factor_counts(data).reused > 0
                 @test converged
                 @test iszero(_count_logs(logs, Logging.Warn, "Jacobian is singular"))
 
@@ -448,8 +504,8 @@ end
     @test data_n.polar_nr_cache[] !== c1
     data_n.bus_active_power_withdrawals[:, 1] .*= 1.01
     @test solve_power_flow!(data_n)
-    slot = data_n.ac_jacobian_structure_cache[].lean
-    @test length(slot.bus_types) == size(data_n.bus_type, 1)
+    order = data_n.ac_jacobian_structure_cache[].order
+    @test length(order.bus_types) == size(data_n.bus_type, 1)
 
     # Slots span every bus with a factor, whatever its type: dropping a participant's factor
     # or flipping it to PQ keeps the pattern.

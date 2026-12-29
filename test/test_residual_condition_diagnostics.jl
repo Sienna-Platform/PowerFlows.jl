@@ -16,9 +16,8 @@ function _schur_eig_and_truth(pf, sys; time_step = 1, backend = PNM.KLUSolver())
     residual(data, x0, time_step)
     jac(data, time_step)
 
-    cache = PF.make_linear_solver_cache(backend, jac.Jv)
-    PF.symbolic_factor!(cache, jac.Jv)
-    PF.numeric_refactor!(cache, jac.Jv)
+    cache = PNM.LinearSolverCache(backend, jac.Jv)
+    PNM.factor!(cache, jac.Jv)
 
     n_state = size(jac.Jv, 1)
     n_lcc = size(data.lcc.p_set, 1)
@@ -208,11 +207,10 @@ function _singular_matrix_family(; backend = PNM.KLUSolver())
     diag_11 = A.nzval[dptr[1]]
     set_t! = t -> (A.nzval[dptr[1]] = diag_11 + t)
 
-    cache = PF.make_linear_solver_cache(backend, A)
-    PF.symbolic_factor!(cache, A)
+    cache = PNM.LinearSolverCache(backend, A)
     g_at = function (t)
         set_t!(t)
-        PF.numeric_refactor!(cache, A)
+        PNM.factor!(cache, A)
         return A, cache
     end
     set_t!(0.0)

@@ -192,7 +192,7 @@ end
     for s in data.worker_slots
         c = s.polar_nr_cache[]
         isnothing(c) && continue
-        @test !PNM.KLUWrapper.has_lean_plan(c.linSolveCache)
+        @test !c.ordered || isnothing(c.order.cache)
     end
 end
 
@@ -223,7 +223,7 @@ const _FAILING_HEAD_SYS =
     for s in data.worker_slots
         c = s.polar_nr_cache[]
         isnothing(c) && continue
-        @test !PNM.KLUWrapper.has_lean_plan(c.linSolveCache)
+        @test !c.ordered || isnothing(c.order.cache)
     end
     # The tasks ran on plain KLU, so they equal a serial solve on plain KLU to rounding: a
     # worker reuses its residual and factorization across its own steps only.
@@ -249,7 +249,7 @@ end
     data.bus_angles[:, 1] .= data.bus_angles[:, 2]
     @test solve_power_flow!(data)
     @test all(data.converged)
-    slot = data.ac_jacobian_structure_cache[].lean
-    @test slot.tried
-    @test slot.valid
+    order = data.ac_jacobian_structure_cache[].order
+    @test order.tried
+    @test !isnothing(order.cache)
 end

@@ -424,7 +424,7 @@ const _DC_FALLBACK_LOCK = ReentrantLock()
 _dc_start_factor(data::ACPowerFlowData) = data.dc_start_factor
 _dc_start_factor(data::PowerFlowData{<:AbstractACPowerFlow, PNM.AC_Ybus_Matrix, Nothing}) =
     _dc_initial_cache(
-        PNM.KLUSolver(),
+        PNM.linear_solver_backend("KLU"),
         PNM.ABA_Matrix(get_power_network_matrix(data)),
     )
 
@@ -445,7 +445,6 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
     valid_ix = get_valid_ix(data)
     rows = axes(data.bus_active_power_injections, 1)[valid_ix]
     p_inj = Float64[_net_active_power_injection(data, ix, time_step) for ix in rows]
-    # PNM's KLUWrapper.KLULinSolveCache exposes solve! (in-place) instead of ldiv!.
     # Threaded time-step workers share the factored ABA, and a KLU solve writes its numeric
     # workspace. One global lock is enough: the fallback runs only on a cold start or a large
     # residual.

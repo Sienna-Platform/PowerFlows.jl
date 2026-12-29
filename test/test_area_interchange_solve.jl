@@ -1078,9 +1078,8 @@ end
     # technique as "Schur min-eigenvalue matches dense ground truth (LCC)") -- a wrong
     # partition size would error or silently diverge.
     backend = PNM.KLUSolver()
-    cache = PF.make_linear_solver_cache(backend, jac.Jv)
-    PF.symbolic_factor!(cache, jac.Jv)
-    PF.numeric_refactor!(cache, jac.Jv)
+    cache = PNM.LinearSolverCache(backend, jac.Jv)
+    PNM.factor!(cache, jac.Jv)
     op = PF.SchurInverseOperator(cache, n_bus_correct, Vector{Float64}(undef, n_state))
     λ, schur_converged = PF._schur_min_eigenvalue(op)
     @test schur_converged

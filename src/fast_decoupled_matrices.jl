@@ -437,11 +437,11 @@ function build_fd_matrices(
     bp_full = _assemble_bp_full(arc_params, scheme)
     bp = bp_full[pvpq, pvpq]
     backend = resolve_linear_solver_backend(linear_solver)
-    bp_cache = make_linear_solver_cache(backend, bp)
+    bp_cache = PNM.LinearSolverCache(backend, bp)
     # An empty non-REF set (e.g. a lone-REF-bus island) yields a 0×0 B′; skip factoring it (the
     # decoupled loop skips the P half-step when there are no non-REF buses). Factoring a 0×0
     # system errors in the sparse backends (AppleAccelerate: "columnCount must be > 0").
-    isempty(pvpq) || full_factor!(bp_cache, bp)
+    isempty(pvpq) || PNM.factor!(bp_cache, bp)
 
     bpp_full = _assemble_bpp_full(arc_params, scheme)
     return FDMatrices(scheme, arc_params, pvpq, bp, bp_cache, bpp_full)
@@ -463,9 +463,9 @@ function extract_bpp(
     pq = sort(collect(Int, pq_set))
     bpp = fd.bpp_full[pq, pq]
     backend = resolve_linear_solver_backend(linear_solver)
-    bpp_cache = make_linear_solver_cache(backend, bpp)
+    bpp_cache = PNM.LinearSolverCache(backend, bpp)
     # An all-PV/REF network has no PQ buses ⇒ 0×0 B″; skip factoring it (the decoupled loop skips
     # the Q half-step). Same 0×0-factorization guard as `build_fd_matrices` above.
-    isempty(pq) || full_factor!(bpp_cache, bpp)
+    isempty(pq) || PNM.factor!(bpp_cache, bpp)
     return FDBppCache(pq, bpp, bpp_cache)
 end

@@ -823,8 +823,7 @@ _fd_decoupled_pf(; scheme::PF.FDScheme = PF.FDSchemeXB(), kwargs...) =
                     validate_voltage_magnitudes = false)
             sv_nr = PF.StateVectorCache(x0_nr, r_nr.Rv)
             backend = PF.resolve_linear_solver_backend(nothing)
-            lc_nr = PF.make_linear_solver_cache(backend, J_nr.Jv)
-            PF.symbolic_factor!(lc_nr, J_nr.Jv)
+            lc_nr = PNM.LinearSolverCache(backend, J_nr.Jv)
             conv_nr, it_nr = PF._run_power_flow_method(
                 1, sv_nr, lc_nr, r_nr, J_nr, data_nr2, NewtonRaphsonACPowerFlow;
                 tol = 1e-9, maxIterations = 50)
@@ -1700,10 +1699,10 @@ end
     fill_rq!()   # warm
     @test (@allocated fill_rq!()) == 0
 
-    # Need the extra function barrier, else `@allocated PF.solve!(fd.bp_cache, rp)` may
+    # Need the extra function barrier, else `@allocated PNM.solve!(fd.bp_cache, rp)` may
     # also include the one-time compilation of the expression `@allocated` wraps.
-    bp_solve!() = PF.solve!(fd.bp_cache, rp)
-    bpp_solve!() = PF.solve!(bpp.bpp_cache, rq)
+    bp_solve!() = PNM.solve!(fd.bp_cache, rp)
+    bpp_solve!() = PNM.solve!(bpp.bpp_cache, rq)
     bp_solve!()    # warm
     bpp_solve!()   # warm
     @test (@allocated bp_solve!()) == 0
