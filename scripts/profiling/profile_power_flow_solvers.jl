@@ -203,7 +203,7 @@ function profile_ac(label, solver, backend, extra_settings = Dict{Symbol, Any}()
 
     # Per-iteration components on the system's WARM state (non-singular Jacobian).
     # The flat-start Jacobian can be singular on large systems (the full-solve path
-    # handles that via the regularized fallback, but a direct numeric_refactor! would
+    # handles that via the regularized fallback, but a direct factor! would
     # throw); per-call component cost is state-independent, so the warm state is both
     # representative and crash-free.
     cdata = PF.PowerFlowData(pf, SYS)
@@ -213,15 +213,14 @@ function profile_ac(label, solver, backend, extra_settings = Dict{Symbol, Any}()
     cresidual(cdata, x, 1)
     J(cdata, 1)
     tag = PF.resolve_linear_solver_backend(backend)
-    cache = PF.make_linear_solver_cache(tag, J.Jv)
-    PF.symbolic_factor!(cache, J.Jv)
-    PF.numeric_refactor!(cache, J.Jv)
+    cache = PF.PNM.LinearSolverCache(tag, J.Jv)
+    PF.PNM.factor!(cache, J.Jv)
     rbuf = copy(cresidual.Rv)
 
     c_res = collect_stats(() -> cresidual(cdata, x, 1))
     c_jac = collect_stats(() -> J(cdata, 1))
-    c_refac = collect_stats(() -> PF.numeric_refactor!(cache, J.Jv))
-    c_solve = collect_stats(() -> (copyto!(rbuf, cresidual.Rv); PF.solve!(cache, rbuf)))
+    c_refac = collect_stats(() -> PF.PNM.factor!(cache, J.Jv))
+    c_solve = collect_stats(() -> (copyto!(rbuf, cresidual.Rv); PF.PNM.solve!(cache, rbuf)))
 
     println("── $label  [backend = $backend]  (flat start, converged = $converged) ──")
     println("  Phases:")
@@ -232,7 +231,7 @@ function profile_ac(label, solver, backend, extra_settings = Dict{Symbol, Any}()
     println("  Per-iteration components:")
     println("    residual evaluation         : ", cell(c_res))
     println("    Jacobian assembly           : ", cell(c_jac))
-    println("    numeric_refactor!           : ", cell(c_refac), "   <- backend")
+    println("    factor!                     : ", cell(c_refac), "   <- backend")
     println("    triangular solve!           : ", cell(c_solve), "   <- backend")
     println()
     return solve_from_flat

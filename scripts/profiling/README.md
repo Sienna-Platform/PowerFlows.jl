@@ -17,7 +17,7 @@ For each `(solver, backend)` it reports:
 - **Phases:** PowerFlowData build, residual build, Jacobian build, full
   solve-from-flat.
 - **Per-iteration components** (AC): residual evaluation, Jacobian assembly,
-  `numeric_refactor!`, triangular `solve!`. The last two isolate where the KLU
+  `factor!`, triangular `solve!`. The last two isolate where the KLU
   and AppleAccelerate backends differ.
 
 It then re-runs each full solve under `Profile.@profile` and writes flat + tree
@@ -45,7 +45,7 @@ PF_PROFILE_SYSTEM=c_sys14 julia --project=test \
 ## Reading the output
 
 - The component table is the fastest way to spot the dominant cost: if
-  `numeric_refactor!` + `solve!` dominate, the linear-solver backend is the
+  `factor!` + `solve!` dominate, the linear-solver backend is the
   lever; if Jacobian assembly or residual evaluation dominate, the hot spot is
   in PowerFlows' own evaluation code.
 - The `.tree.txt` report shows the call-stack attribution; the `.pb.gz`
