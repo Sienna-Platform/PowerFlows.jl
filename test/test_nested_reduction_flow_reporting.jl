@@ -207,3 +207,106 @@ _NESTED_PARALLEL_SHAPES = (:series_in_parallel, :nested)
     @test size(arc_df, 1) == 1
     @test arc_df[1, :bus_from] == 1 && arc_df[1, :bus_to] == 2
 end
+
+# Bus 3 is bare, so `DegreeTwoReduction` merges lines 1-3 and 3-2 into one chain.
+function _two_line_chain_system(r13::Float64, r32::Float64)
+    sys = PSY.System(100.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0)
+    _add_simple_line!(sys, b1, b3, r13, 0.10)
+    _add_simple_line!(sys, b3, b2, r32, 0.12)
+    _add_simple_load!(sys, b2, 100.0, 20.0)
+    _add_simple_thermal_standard!(sys, b1, 1.05, 0.25;
+        p_max = 5.0, reactive_power_limits = (min = -5.0, max = 5.0))
+    return sys
+end
+
+_dc_branch_flows(PFType, sys; kwargs...) =
+    solve_power_flow(
+        PFType(; kwargs...),
+        sys,
+        PF.FlowReporting.BRANCH_FLOWS,
+    )["1"]["flow_results"]
+
+@testset "DC series chain: losses follow the segment resistance ($PFType)" for PFType in (
+    PF.DCPowerFlow,
+    PF.PTDFDCPowerFlow,
+    PF.vPTDFDCPowerFlow,
+)
+    # The second system has a parallel group as a chain segment.
+    for sys in (
+        _two_line_chain_system(0.01, 0.05),
+        _nested_reduction_system(:parallel_in_series),
+    )
+        reduced = _dc_branch_flows(PFType, sys; network_reductions = _degree_two())
+        full = _dc_branch_flows(PFType, sys)
+        joined = DataFrames.innerjoin(reduced, full; on = :flow_name, makeunique = true)
+        @test size(joined, 1) == size(full, 1)
+        for row in eachrow(joined)
+            @test isapprox(row.P_losses, row.P_losses_1; atol = 1e-6)
+        end
+    end
+
+    lossless = _dc_branch_flows(
+        PFType,
+        _two_line_chain_system(0.0, 0.0);
+        network_reductions = _degree_two(),
+    )
+    @test lossless.P_losses == [0.0, 0.0]
+end
+
+# An r=x=0 transformer is not merged by `ZeroImpedanceBranchReduction`, so it stays in a
+# parallel group with a finite transformer.
+function _mixed_zero_impedance_group_system()
+    sys = PSY.System(100.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230.0)
+    arc = PSY.Arc(; from = b1, to = b2)
+    for (name, x) in (("zero", 0.0), ("finite", 0.1))
+        circuit = PSY.TransformerCircuit(;
+            available = true,
+            arc = arc,
+            r = 0.0,
+            x = x,
+            tap = 1.0,
+            alpha = 0.0,
+            rating = 2.0,
+            base_power = 100.0, input_basis = u"CU",
+        )
+        add_component!(
+            sys,
+            PSY.TwoWindingTransformer(;
+                name = name,
+                circuit = circuit,
+                input_basis = u"CU",
+            ),
+        )
+    end
+    _add_simple_load!(sys, b2, 100.0, 20.0)
+    _add_simple_thermal_standard!(sys, b1, 1.05, 0.25;
+        p_max = 5.0, reactive_power_limits = (min = -5.0, max = 5.0))
+    return sys
+end
+
+@testset "DC parallel group with zero-impedance and finite members ($PFType)" for PFType in
+                                                                                  (
+    PF.DCPowerFlow,
+    PF.PTDFDCPowerFlow,
+    PF.vPTDFDCPowerFlow,
+)
+    reductions = PNM.NetworkReduction[PNM.ZeroImpedanceBranchReduction(;
+        minimum_retained_impedance = 1e-2,
+    )]
+    flows = _dc_branch_flows(
+        PFType,
+        _mixed_zero_impedance_group_system();
+        network_reductions = reductions,
+    )
+    flow = Dict(flows.flow_name .=> flows.P_from_to)
+    # Susceptances 1 / 1e-2 = 100 and 1 / 0.1 = 10.
+    total = flow["zero"] + flow["finite"]
+    @test isapprox(total, 100.0; atol = 1e-6)
+    @test isapprox(flow["zero"], total * 100 / 110; atol = 1e-6)
+    @test isapprox(flow["finite"], total * 10 / 110; atol = 1e-6)
+end

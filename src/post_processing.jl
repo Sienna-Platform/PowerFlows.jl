@@ -895,7 +895,7 @@ function _solve_series_interior_voltages(
     V_endpoints::Tuple{ComplexF64, ComplexF64},
     nrd::PNM.NetworkReductionData,
 )
-    chain_len = PNM.length(segment_sequence)
+    chain_len = length(segment_sequence)
     nbuses = chain_len + 1
     d = zeros(ComplexF64, nbuses - 2)
     dl, du = zeros(ComplexF64, nbuses - 3), zeros(ComplexF64, nbuses - 3)
@@ -2030,7 +2030,7 @@ function _distribute_arc_flows!(
 )
     group_arc = PNM.get_arc_tuple(arc_entry, nrd)
     for br in arc_entry
-        m = PNM.compute_parallel_multiplier(arc_entry, br)
+        m = PNM.compute_parallel_multiplier(arc_entry, br, nrd)
         c = PNM.compute_parallel_circulating_flow(arc_entry, nrd, br)
         P_ft = P_from_to * m + c
         P_tf = P_to_from * m - c
@@ -2045,6 +2045,21 @@ function _distribute_arc_flows!(
     return entries
 end
 
+# Series impedance of a chain segment, without shunts or impedance correction (the DC model).
+# `PNM.equivalent_branch` of a parallel group throws for a lossy phase-shifting group, so the
+# members are combined here.
+function _series_impedance(segment::PSY.ACTransmission)::ComplexF64
+    eb = PNM.equivalent_branch(segment)
+    return complex(PNM.get_equivalent_r(eb), PNM.get_equivalent_x(eb))
+end
+
+_series_impedance(group::PNM.AbstractBranchesParallel)::ComplexF64 =
+    inv(sum(inv(_series_impedance(member)) for member in group))
+
+_series_impedance(chain::PNM.BranchesSeries)::ComplexF64 = sum(_series_impedance, chain)
+
+_series_resistance(segment::PSY.ACTransmission) = real(_series_impedance(segment))
+
 function _distribute_arc_flows!(
     entries::Vector{BranchFlowEntry},
     arc_entry::PNM.BranchesSeries,
@@ -2055,7 +2070,7 @@ function _distribute_arc_flows!(
     Q_to_from::Float64,
     arc_P_losses::Float64,
 )
-    n_segments = length(arc_entry)
+    total_resistance = sum(_series_resistance, arc_entry)
     for (segment, orientation) in zip(arc_entry, PNM.get_segment_orientations(arc_entry))
         P_ft = P_from_to
         Q_ft = Q_from_to
@@ -2065,6 +2080,13 @@ function _distribute_arc_flows!(
             (P_ft, P_tf) = (P_tf, P_ft)
             (Q_ft, Q_tf) = (Q_tf, Q_ft)
         end
+        # An equal split keeps the sum when the chain has no resistance.
+        if iszero(total_resistance)
+            segment_P_losses = arc_P_losses / length(arc_entry)
+        else
+            segment_P_losses =
+                arc_P_losses * _series_resistance(segment) / total_resistance
+        end
         _distribute_arc_flows!(
             entries,
             segment,
@@ -2073,7 +2095,7 @@ function _distribute_arc_flows!(
             Q_ft,
             P_tf,
             Q_tf,
-            arc_P_losses / n_segments,
+            segment_P_losses,
         )
     end
     return entries
