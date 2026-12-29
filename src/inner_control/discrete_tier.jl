@@ -265,7 +265,8 @@ function _first_pin_level(
     bracket::Tuple{Float64, Float64}, y_now::Float64, gain::Float64, ts::Int,
 )::Float64
     if abs(p - set.u0[k, ts]) < _param_tol(d)
-        # A device that barely moved keeps its data setting, also when it is off the grid.
+        # A device that barely moved keeps its data setting, also when it is off the grid
+        # (issue #581).
         return set.u0[k, ts]
     end
     lo, hi = bracket

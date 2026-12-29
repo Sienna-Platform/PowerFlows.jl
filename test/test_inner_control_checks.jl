@@ -760,7 +760,9 @@ end
     data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
     # The first attempt fails and logs its errors.
     @test with_logger(() -> solve_power_flow!(data), NullLogger())
-    @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+    @test isempty(
+        control_residual_violations(_continuous_pf(ACPolarPowerFlow), data, 1; tol = 1e-8),
+    )
     @test data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] ≈ 1.021 atol = 1e-6
 end
 
@@ -875,7 +877,9 @@ end
     data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
     @test_logs (:info, r"starts again with only the FACTS") match_mode = :any min_level =
         Logging.Info @test solve_power_flow!(data)
-    @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+    @test isempty(
+        control_residual_violations(_continuous_pf(ACPolarPowerFlow), data, 1; tol = 1e-8),
+    )
     @test data.bus_magnitude[PF.get_bus_lookup(data)[3], 1] ≈ 0.979 atol = 1e-6
 end
 
