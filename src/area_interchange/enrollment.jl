@@ -745,7 +745,9 @@ function _tie_has_branch(tie::AreaTie, d::ControlledBranch)
            (tie.from_bus_ix == d.to_ix && tie.to_bus_ix == d.from_ix)
 end
 
-function _controlled_branch_on_tie(ties::Vector{AreaTie}, devs)::Bool
+function _controlled_branch_on_tie(
+    ties::Vector{AreaTie}, devs::AbstractVector{<:AbstractControlledDevice},
+)::Bool
     for d in devs, tie in ties
         _tie_has_branch(tie, d) && return true
     end

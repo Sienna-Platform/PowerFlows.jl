@@ -3,9 +3,8 @@
 _grid(d::ControlledBranch) = sort(d.levels)
 _grid(d::ControlledSwitchedShunt) = sort!(unique(_grid_levels(d)))
 
-"""Rows of the discrete devices that are not held (`_is_held`). The tier chooses a level for
-each."""
-function _discrete_rows(set::InnerControlSet, data, ts::Int)::Vector{Int}
+"""Rows of `G`: the discrete devices that the PV-bus rule does not hold."""
+function _discrete_rows(set::InnerControlSet, data::ACPowerFlowData, ts::Int)::Vector{Int}
     rows = Int[]
     for k in eachindex(set.rows)
         d = _row_device(data.controlled_devices, set.offsets, k)
@@ -24,7 +23,7 @@ function _pin_row!(set::InnerControlSet, row::Int, level::Float64, ts::Int)
 end
 
 """Clear every pin of time step `ts`."""
-function _clear_pins!(data, ts::Int)::Nothing
+function _clear_pins!(data::ACPowerFlowData, ts::Int)::Nothing
     if _has_control_rows(data)
         set = data.inner_control
         set.pinned[:, ts] .= false
@@ -34,9 +33,9 @@ function _clear_pins!(data, ts::Int)::Nothing
     return
 end
 
-# Rows of the discrete devices that are held (`_is_held`). A Q-limit round can free such a
-# row, so the tier pins it at the held value.
-function _discrete_held(set::InnerControlSet, data, ts::Int)::Vector{Int}
+# Discrete devices that the PV-bus rule holds. A Q-limit round can free their bus, so the tier
+# pins them at the held value.
+function _discrete_held(set::InnerControlSet, data::ACPowerFlowData, ts::Int)::Vector{Int}
     held = Int[]
     for k in eachindex(set.rows)
         d = _row_device(data.controlled_devices, set.offsets, k)
@@ -47,7 +46,7 @@ function _discrete_held(set::InnerControlSet, data, ts::Int)::Vector{Int}
     return held
 end
 
-function _held_level(set::InnerControlSet, data, k::Int, ts::Int)::Float64
+function _held_level(set::InnerControlSet, data::ACPowerFlowData, k::Int, ts::Int)::Float64
     return _carried_hold(
         DiscreteControl(),
         _row_device(data.controlled_devices, set.offsets, k),
@@ -72,7 +71,7 @@ struct TierState
     waiting::Vector{Bool}
 end
 
-function _save_tier(data, ts::Int)::TierState
+function _save_tier(data::ACPowerFlowData, ts::Int)::TierState
     set = data.inner_control
     return TierState(
         _snapshot_state(data, ts),
@@ -108,7 +107,7 @@ function _restore_pins!(set::InnerControlSet, st::TierState, ts::Int)
     return
 end
 
-function _restore_tier!(data, ts::Int, st::TierState)
+function _restore_tier!(data::ACPowerFlowData, ts::Int, st::TierState)
     set = data.inner_control
     cd = data.controlled_devices
     _restore_state!(data, ts, st.snap)
@@ -125,7 +124,12 @@ end
 # Every pinned solve goes through the generator-limit path, like the engine solve: a pin moves
 # generator Q, and a bus that flipped to PQ must be able to return to PV. The free rows start at
 # the settings of the last solve.
-function _tier_solve!(pf, data, ts::Int; kwargs...)::Bool
+function _tier_solve!(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int;
+    kwargs...,
+)::Bool
     data.inner_control.resume[ts] = true
     return _solve_with_q_limits!(pf, data, ts; _without_x0(kwargs)...)
 end
@@ -134,8 +138,8 @@ end
 # for the derivative of the residual in the pin level. The residual is linear in that level.
 function _level_column!(
     G::Matrix{Float64},
-    residual,
-    data,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData,
     set::InnerControlSet,
     rows::Vector{Int},
     j::Int,
@@ -181,16 +185,13 @@ end
 the factor is singular."""
 function _discrete_sensitivities!(
     G::Matrix{Float64},
-    residual,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     Jv::SparseMatrixCSC{Float64},
-    data,
+    data::ACPowerFlowData,
     set::InnerControlSet,
     rows::Vector{Int},
     ts::Int,
 )::Bool
-    if isempty(rows)
-        return true
-    end
     m = length(rows)
     X = Matrix{Float64}(undef, m, m)
     try
@@ -218,15 +219,26 @@ function _band_violation_at(y::Float64, y_lo::Float64, y_hi::Float64)::Float64
 end
 
 # Regulated value of row `k` at the final state for the actuator value `u`.
-function _row_y(data, set::InnerControlSet, k::Int, u::Float64, ts::Int)::Float64
+function _row_y(
+    data::ACPowerFlowData,
+    set::InnerControlSet,
+    k::Int,
+    u::Float64,
+    ts::Int,
+)::Float64
     d = _row_device(data.controlled_devices, set.offsets, k)
     return _measure(regulated_quantity(d), d, data, ts, u)
 end
 
-# Positions in `rows`, in the order that `_first_pin!` and `_failure_trials!` use: the gap
-# to the nearest level, largest first, then the device name, then the row. The order never
-# depends on the device vector.
-function _tier_order(set::InnerControlSet, data, rows::Vector{Int}, gap::Vector{Float64})
+# Rows in the order that the prediction rule and the failure rule use: the gap to the nearest
+# level, largest first, then the device name, then the row. The order never depends on the
+# device vector.
+function _tier_order(
+    set::InnerControlSet,
+    data::ACPowerFlowData,
+    rows::Vector{Int},
+    gap::Vector{Float64},
+)
     cd = data.controlled_devices
     names = String[_row_device(cd, set.offsets, k).name for k in rows]
     return sortperm(collect(zip(-gap, names, rows)))
@@ -240,7 +252,7 @@ function _first_pin!(
     set::InnerControlSet,
     G::Matrix{Float64},
     rows::Vector{Int},
-    data,
+    data::ACPowerFlowData,
     ts::Int,
 )::Nothing
     cd = data.controlled_devices
@@ -280,7 +292,7 @@ function _first_pin!(
     return
 end
 
-function _other_level(d, p::Float64, level::Float64)::Float64
+function _other_level(d::AbstractControlledDevice, p::Float64, level::Float64)::Float64
     lo, hi = _bracketing_levels(d, p)
     if level == lo
         return hi
@@ -288,7 +300,13 @@ function _other_level(d, p::Float64, level::Float64)::Float64
     return lo
 end
 
-function _log_tier_failure(data, rows::Vector{Int}, p::Vector{Float64}, reason::String, ts)
+function _log_tier_failure(
+    data::ACPowerFlowData,
+    rows::Vector{Int},
+    p::Vector{Float64},
+    reason::String,
+    ts::Int,
+)
     set = data.inner_control
     cd = data.controlled_devices
     # With no free row, the tier only snaps the held rows: name these.
@@ -305,7 +323,7 @@ function _log_tier_failure(data, rows::Vector{Int}, p::Vector{Float64}, reason::
         ),
         ", ",
     )
-    @error "discrete control: $reason; restored the continuous state; devices (continuous \
+    @error "discrete control: $reason; time step not converged; devices (continuous \
         value): $names (time step $ts)"
     return
 end
@@ -314,7 +332,7 @@ end
 # the first trial that converges. Each trial starts from `start`, the state before the first tier
 # solve. Return `false` with the pre-tier state `pre` restored when none does.
 function _failure_trials!(
-    pf, data, rows::Vector{Int}, p::Vector{Float64},
+    pf::AbstractACPowerFlow, data::ACPowerFlowData, rows::Vector{Int}, p::Vector{Float64},
     first_levels::Vector{Float64}, start::TierState, pre::TierState, ts::Int; kwargs...,
 )::Bool
     set = data.inner_control
@@ -343,12 +361,23 @@ function _failure_trials!(
 end
 
 # Violation of row `k` at the final state for its own pin level, against the full band.
-function _pin_violation(data, set::InnerControlSet, k::Int, ts::Int)::Float64
+function _pin_violation(
+    data::ACPowerFlowData,
+    set::InnerControlSet,
+    k::Int,
+    ts::Int,
+)::Float64
     y = _row_y(data, set, k, set.u_fix[k, ts], ts)
     return _band_violation_at(y, set.rows[k].y_lo, set.rows[k].y_hi)
 end
 
-function _record_visits!(set::InnerControlSet, rows, visited, data, ts::Int)
+function _record_visits!(
+    set::InnerControlSet,
+    rows::Vector{Int},
+    visited::Vector,
+    data::ACPowerFlowData,
+    ts::Int,
+)
     for (i, k) in enumerate(rows)
         visited[i][set.u_fix[k, ts]] = _pin_violation(data, set, k, ts)
     end
@@ -361,7 +390,8 @@ end
 # in band. The band is that of the device, also at a bus whose generator is at a Q limit: the
 # generator setpoint selects the first pin, but it never moves a device out of its own band.
 function _corrected_level(
-    set::InnerControlSet, d, k::Int, data, gain::Float64, ts::Int,
+    set::InnerControlSet, d::AbstractControlledDevice, k::Int, data::ACPowerFlowData,
+    gain::Float64, ts::Int,
 )::Float64
     cur = set.u_fix[k, ts]
     y = _row_y(data, set, k, cur, ts)
@@ -408,7 +438,8 @@ end
 move target was visited stays. `gains[i]` is `∂y/∂u` of `rows[i]` at the pinned state. A failed pass restores the last converged pins and state and
 returns `false`."""
 function _correct_pins!(
-    pf, set::InnerControlSet, rows::Vector{Int}, gains::Vector{Float64}, visited, data,
+    pf::AbstractACPowerFlow, set::InnerControlSet, rows::Vector{Int},
+    gains::Vector{Float64}, visited::Vector, data::ACPowerFlowData,
     ts::Int; kwargs...,
 )::Bool
     cd = data.controlled_devices
@@ -450,7 +481,7 @@ end
 """Pin each device that visited two or more levels at the visited level with the smallest
 violation. A tie keeps the current level."""
 function _settle_brackets!(
-    set::InnerControlSet, rows::Vector{Int}, visited, data, ts::Int,
+    set::InnerControlSet, rows::Vector{Int}, visited::Vector, data::ACPowerFlowData, ts::Int,
 )::Nothing
     for (i, k) in enumerate(rows)
         if length(visited[i]) < 2
@@ -473,7 +504,8 @@ end
 band violation of the rows is not larger than before. Otherwise restore the saved
 state."""
 function _settle_tier!(
-    pf, set::InnerControlSet, rows::Vector{Int}, visited, data, ts::Int; kwargs...,
+    pf::AbstractACPowerFlow, set::InnerControlSet, rows::Vector{Int}, visited::Vector,
+    data::ACPowerFlowData, ts::Int; kwargs...,
 )::Nothing
     any(v -> length(v) >= 2, visited) || return
     good = _save_tier(data, ts)
@@ -490,7 +522,7 @@ function _settle_tier!(
     return
 end
 
-function _warn_unreached_bands(data, rows::Vector{Int}, ts::Int)
+function _warn_unreached_bands(data::ACPowerFlowData, rows::Vector{Int}, ts::Int)
     set = data.inner_control
     cd = data.controlled_devices
     names = String[]
@@ -509,7 +541,12 @@ end
 a level around its solved value, solve, then move the devices that stay out of band. Continuous
 rows stay free. Return `false` with the state from before the tier when no on-grid level set
 converges."""
-function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
+function _discrete_tier!(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int;
+    kwargs...,
+)::Bool
     set = data.inner_control
     rows = _discrete_rows(set, data, ts)
     held = _discrete_held(set, data, ts)
@@ -556,11 +593,25 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
 end
 
 # `DiscreteControl` runs the tier after the engine solve; the other modes return the solve.
-function _discrete_stage!(::DeviceControlMode, ok::Bool, pf, data, ts::Int; kwargs...)::Bool
+function _discrete_stage!(
+    ::DeviceControlMode,
+    ok::Bool,
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int;
+    kwargs...,
+)::Bool
     return ok
 end
 
-function _discrete_stage!(::DiscreteControl, ok::Bool, pf, data, ts::Int; kwargs...)::Bool
+function _discrete_stage!(
+    ::DiscreteControl,
+    ok::Bool,
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int;
+    kwargs...,
+)::Bool
     if !ok || !_has_control_rows(data)
         return ok
     end

@@ -1,5 +1,5 @@
 """`true` when `data` holds control rows."""
-function _has_control_rows(data)::Bool
+function _has_control_rows(data::ACPowerFlowData)::Bool
     return !isempty(data.inner_control.rows)
 end
 
@@ -62,7 +62,12 @@ _terminal_vm(::ControlledBranch, ::ControlRow, Vm) = 0.0
 _bus_voltage(s::PolarBusState, b::Int) = s.Vm[b] * cis(s.θ[b])
 
 # Regulated quantity `y` of row `row` at actuator value `u`.
-function _control_y(::Union{ControlledSwitchedShunt, ControlledFACTS}, bs, row, u)
+function _control_y(
+    ::Union{ControlledSwitchedShunt, ControlledFACTS},
+    bs,
+    row::ControlRow,
+    u,
+)
     return bs.Vm[row.regulated_ix]
 end
 
@@ -70,7 +75,8 @@ function _control_y(d::ControlledBranch, bs, row::ControlRow, u::Float64)
     return _control_y(regulated_quantity(d), d, bs, row, u)
 end
 
-_control_y(::BusVoltage, ::ControlledBranch, bs, row, ::Float64) = bs.Vm[row.regulated_ix]
+_control_y(::BusVoltage, ::ControlledBranch, bs, row::ControlRow, ::Float64) =
+    bs.Vm[row.regulated_ix]
 
 function _control_y(
     q::Union{ReactivePowerFlow, ActivePowerFlow}, d::ControlledBranch, bs, ::ControlRow,
@@ -121,7 +127,13 @@ function _member_range_slope(set::InnerControlSet, m::Int, ts::Int, up::Bool)::F
     return du0 - set.member_rails[3, m, ts]
 end
 
-function _refresh_family_member_rails!(set::InnerControlSet, Vm, ts::Int, devs, off::Int)
+function _refresh_family_member_rails!(
+    set::InnerControlSet,
+    Vm,
+    ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)
     for (i, d) in enumerate(devs)
         k = off + i
         if !iszero(set.row_group[k])
@@ -229,7 +241,7 @@ function _group_member_voltage_slope(
 end
 
 # Actuator of row `k` at the state `x`: the tail state, or the member value of its group.
-function _row_actuator(set::InnerControlSet, k::Int, x, ts::Int)::Float64
+function _row_actuator(set::InnerControlSet, k::Int, x::Vector{Float64}, ts::Int)::Float64
     ξ = x[set.tail_offset + set.tail_slot[k]]
     g = set.row_group[k]
     if iszero(g)
@@ -238,40 +250,44 @@ function _row_actuator(set::InnerControlSet, k::Int, x, ts::Int)::Float64
     return first(_group_member_actuator(set.groups[g], k, ξ, set, ts))
 end
 
-# Not `_row_fixed`: a member pin does not fix the coordinator, `group_pinned` does.
-function _group_fixed(set::InnerControlSet, g::ControlGroup, ts::Int)::Bool
-    if set.release_pending[ts]
-        return true
-    end
-    for m in g.members
-        if !_is_held(set, m, ts)
-            return false
-        end
-    end
-    return true
+_bus_state(R::ACPowerFlowResidual) = R.bus_state
+
+# Add `dS` to the power rows of bus `b`.
+function _add_power!(
+    F::Vector{Float64}, ::ACPowerFlowResidual, data::ACPowerFlowData, b::Int, ts::Int,
+    dS::ComplexF64,
+)
+    F[2 * b - 1] += real(dS)
+    F[2 * b] += imag(dS)
+    return
 end
 
-function _add_family_injections!(F, Vm, set, x, ts, devs, off)
+function _add_family_injections!(
+    F::Vector{Float64}, R::Union{ACPowerFlowResidual, ACRectangularCIResidual},
+    data::ACPowerFlowData, Vm, set::InnerControlSet, x::Vector{Float64}, ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice}, off::Int,
+)
     for (i, d) in enumerate(devs)
         k = off + i
         t = set.rows[k].terminal_ix
         Δu = _row_actuator(set, k, x, ts) - set.u0[k, ts]
-        F[2 * t] -= Δu * _injection_scale(d, Vm[t])
+        _add_power!(F, R, data, t, ts, complex(0.0, -Δu * _injection_scale(d, Vm[t])))
     end
     return
 end
 
-"""Add the change `u − u0` of each actuator to the reactive balance of its terminal bus."""
-function _add_control_injections!(F, R::ACPowerFlowResidual, data, x, ts::Int)
+"""Add the change `u − u0` of each shunt and FACTS actuator to the reactive balance of its terminal
+bus, as `ΔS = V·conj(ΔI)` with `ΔI = j(u − u0)·V` (SVC, shunt) or `j(u − u0)·V/|V|` (STATCOM)."""
+function _add_control_injections!(
+    F::Vector{Float64}, R::Union{ACPowerFlowResidual, ACRectangularCIResidual},
+    data::ACPowerFlowData, x::Vector{Float64}, ts::Int,
+)
     set = data.inner_control
-    if isempty(set.rows)
-        return
-    end
     cd = data.controlled_devices
-    Vm = R.bus_state.Vm
+    Vm = _bus_state(R).Vm
     _refresh_member_rails!(set, cd, Vm, ts)
-    _add_family_injections!(F, Vm, set, x, ts, cd.shunts, set.offsets.shunts)
-    _add_family_injections!(F, Vm, set, x, ts, cd.facts, set.offsets.facts)
+    _add_family_injections!(F, R, data, Vm, set, x, ts, cd.shunts, set.offsets.shunts)
+    _add_family_injections!(F, R, data, Vm, set, x, ts, cd.facts, set.offsets.facts)
     return
 end
 
@@ -284,11 +300,21 @@ end
 
 # From-side and to-side currents of admittance terms `dYff`, `dYft`, `dYtf`. The same map takes
 # the delta terms to the delta currents, and their `p`-derivatives to the current derivatives.
-function _branch_currents(dYff, dYft, dYtf, Vf::ComplexF64, Vt::ComplexF64)
+function _branch_currents(
+    dYff::ComplexF64,
+    dYft::ComplexF64,
+    dYtf::ComplexF64,
+    Vf::ComplexF64,
+    Vt::ComplexF64,
+)
     return ComplexF64(dYff * Vf + dYft * Vt), ComplexF64(dYtf * Vf)
 end
 
-function _add_branch_family_injections!(F, bs::PolarBusState, set, x, ts, devs, off)
+function _add_branch_family_injections!(
+    F::Vector{Float64}, R::Union{ACPowerFlowResidual, ACRectangularCIResidual},
+    data::ACPowerFlowData, bs, set::InnerControlSet, x::Vector{Float64}, ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice}, off::Int,
+)
     for (i, d) in enumerate(devs)
         p = x[set.tail_offset + set.tail_slot[off + i]]
         f, t = d.from_ix, d.to_ix
@@ -296,44 +322,44 @@ function _add_branch_family_injections!(F, bs::PolarBusState, set, x, ts, devs, 
         Vt = _bus_voltage(bs, t)
         dYff, dYft, dYtf = _branch_delta_terms(d, p)
         dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
-        dSf = Vf * conj(dIf)
-        dSt = Vt * conj(dIt)
-        F[2 * f - 1] += real(dSf)
-        F[2 * f] += imag(dSf)
-        F[2 * t - 1] += real(dSt)
-        F[2 * t] += imag(dSt)
+        _add_power!(F, R, data, f, ts, ComplexF64(Vf * conj(dIf)))
+        _add_power!(F, R, data, t, ts, ComplexF64(Vt * conj(dIt)))
     end
     return
 end
 
 """Add the change of each controlled branch from the base Y-bus to the power balance of its
-from and to buses. The base Y-bus holds each branch at `d.initial`, and the Y-bus is never
-written during a solve."""
-function _add_branch_control_injections!(F, R::ACPowerFlowResidual, data, x, ts::Int)
+from and to buses: `ΔI_f = ΔY_ff·V_f + ΔY_ft·V_t`, `ΔI_t = ΔY_tf·V_f`. The base Y-bus holds each
+branch at `d.initial`, and the Y-bus is never written during a solve."""
+function _add_branch_control_injections!(
+    F::Vector{Float64}, R::Union{ACPowerFlowResidual, ACRectangularCIResidual},
+    data::ACPowerFlowData, x::Vector{Float64}, ts::Int,
+)
     set = data.inner_control
-    if isempty(set.rows)
-        return
-    end
     cd = data.controlled_devices
     offs = set.offsets
-    bs = R.bus_state
-    _add_branch_family_injections!(F, bs, set, x, ts, cd.voltage_taps, 0)
-    _add_branch_family_injections!(F, bs, set, x, ts, cd.flow_taps, offs.flow_taps)
+    bs = _bus_state(R)
+    _add_branch_family_injections!(F, R, data, bs, set, x, ts, cd.voltage_taps, 0)
+    _add_branch_family_injections!(F, R, data, bs, set, x, ts, cd.flow_taps, offs.flow_taps)
     _add_branch_family_injections!(
-        F,
-        bs,
-        set,
-        x,
-        ts,
-        cd.phase_shifters,
-        offs.phase_shifters,
+        F, R, data, bs, set, x, ts, cd.phase_shifters, offs.phase_shifters,
     )
     return
 end
 
 # The group row is written once, by the first member. Every member gets its own `y`, `u_eval`
 # and `u_slope`.
-function _add_member_row!(F, bs, set, x, ts, ε, d, k::Int, g::Int)
+function _add_member_row!(
+    F::Vector{Float64},
+    bs,
+    set::InnerControlSet,
+    x::Vector{Float64},
+    ts::Int,
+    ε::Float64,
+    d::AbstractControlledDevice,
+    k::Int,
+    g::Int,
+)
     grp = set.groups[g]
     row = set.rows[k]
     slot = set.tail_offset + set.tail_slot[k]
@@ -348,7 +374,8 @@ function _add_member_row!(F, bs, set, x, ts, ε, d, k::Int, g::Int)
         return
     end
     y_lo, y_hi = _row_band(set, k, ts)
-    if set.group_pinned[g, ts] || _group_fixed(set, grp, ts)
+    # Not `_row_fixed`: a member pin does not fix the coordinator, `group_pinned` does.
+    if set.group_pinned[g, ts] || set.release_pending[ts] || _group_all_held(set, g, ts)
         F[slot] = ξ - set.ξ_fix[g, ts]
         set.dr[1, k, ts] = 1.0
         set.dr[2, k, ts] = 0.0
@@ -367,7 +394,16 @@ function _add_member_row!(F, bs, set, x, ts, ε, d, k::Int, g::Int)
     return
 end
 
-function _add_family_rows!(F, bs, set, x, ts, ε, devs, off)
+function _add_family_rows!(
+    F::Vector{Float64},
+    bs,
+    set::InnerControlSet,
+    x::Vector{Float64},
+    ts::Int,
+    ε::Float64,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)
     for (i, d) in enumerate(devs)
         k = off + i
         g = set.row_group[k]
@@ -407,16 +443,26 @@ end
 
 """Write the control rows into the residual `F` and the partials into `data.inner_control.dr`.
 The injections of the same evaluation refresh `member_rails` before the rows read them."""
-function _add_control_rows!(F, R::ACPowerFlowResidual, data, x, ts::Int)
+function _add_control_rows!(
+    F::Vector{Float64},
+    R::ACPowerFlowResidual,
+    data::ACPowerFlowData,
+    x::Vector{Float64},
+    ts::Int,
+)
     set = data.inner_control
-    if isempty(set.rows)
-        return
-    end
     _add_all_family_rows!(F, R.bus_state, set, x, ts, data.controlled_devices)
     return
 end
 
-function _add_all_family_rows!(F, bs, set, x, ts::Int, cd::ControlledDeviceSet)
+function _add_all_family_rows!(
+    F::Vector{Float64},
+    bs,
+    set::InnerControlSet,
+    x::Vector{Float64},
+    ts::Int,
+    cd::ControlledDeviceSet,
+)
     ε = set.ε[ts]
     offs = set.offsets
     _add_family_rows!(F, bs, set, x, ts, ε, cd.voltage_taps, 0)
@@ -428,7 +474,7 @@ function _add_all_family_rows!(F, bs, set, x, ts::Int, cd::ControlledDeviceSet)
 end
 
 """Triplets `(rows, cols)` of the control entries of the polar Jacobian."""
-function _create_jacobian_matrix_structure_control(data)
+function _create_jacobian_matrix_structure_control(data::ACPowerFlowData)
     set = data.inner_control
     rows = Int[]
     cols = Int[]
@@ -463,7 +509,13 @@ function _create_jacobian_matrix_structure_control(data)
 end
 
 # (from/to P and Q rows, u col), then the control row against its u col and the buses it reads.
-function _structure_branch_control!(rows, cols, set, devs, off)
+function _structure_branch_control!(
+    rows::Vector{Int},
+    cols::Vector{Int},
+    set::InnerControlSet,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)
     for (i, d) in enumerate(devs)
         k = off + i
         c = set.tail_offset + set.tail_slot[k]
@@ -475,14 +527,23 @@ function _structure_branch_control!(rows, cols, set, devs, off)
     return
 end
 
-function _structure_control_row!(rows, cols, ::BusVoltage, c, row::ControlRow, f, t)
+function _structure_control_row!(
+    rows::Vector{Int},
+    cols::Vector{Int},
+    ::BusVoltage,
+    c::Int,
+    row::ControlRow,
+    f::Int,
+    t::Int,
+)
     push!(rows, c)
     push!(cols, 2 * row.regulated_ix - 1)
     return
 end
 
 function _structure_control_row!(
-    rows, cols, ::Union{ReactivePowerFlow, ActivePowerFlow}, c, ::ControlRow, f, t,
+    rows::Vector{Int}, cols::Vector{Int}, ::Union{ReactivePowerFlow, ActivePowerFlow},
+    c::Int, ::ControlRow, f::Int, t::Int,
 )
     append!(rows, (c, c, c, c))
     append!(cols, (2 * f - 1, 2 * f, 2 * t - 1, 2 * t))
@@ -491,7 +552,16 @@ end
 
 # The first member writes the group row. Every member adds its own terms, because two members
 # can share a terminal bus. `_zero_group_slots!` clears the slots they add to.
-function _set_member_jacobian!(Jv, Vm, set, data, ts, d, k::Int, g::Int)
+function _set_member_jacobian!(
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    Vm,
+    set::InnerControlSet,
+    data::ACPowerFlowData,
+    ts::Int,
+    d::AbstractControlledDevice,
+    k::Int,
+    g::Int,
+)
     grp = set.groups[g]
     row = set.rows[k]
     c = set.tail_offset + set.tail_slot[k]
@@ -517,14 +587,25 @@ end
 
 # Clear the member column entries, which the bus sweep does not rewrite. All groups clear before
 # any group adds, because two members can share a terminal bus.
-function _zero_group_slots!(Jv, set::InnerControlSet)
+function _zero_group_slots!(
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    set::InnerControlSet,
+)
     for grp in set.groups, m in grp.members
         Jv[2 * set.rows[m].terminal_ix, set.tail_offset + set.tail_slot[m]] = 0.0
     end
     return
 end
 
-function _set_family_jacobian!(Jv, Vm, set, data, ts, devs, off)
+function _set_family_jacobian!(
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    Vm,
+    set::InnerControlSet,
+    data::ACPowerFlowData,
+    ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)
     for (i, d) in enumerate(devs)
         k = off + i
         g = set.row_group[k]
@@ -555,7 +636,16 @@ function _set_family_jacobian!(Jv, Vm, set, data, ts, devs, off)
     return
 end
 
-function _add_bus_partials!(Jv, data, ts, rp::Int, rq::Int, b::Int, dVm, dθ)
+function _add_bus_partials!(
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    data::ACPowerFlowData,
+    ts::Int,
+    rp::Int,
+    rq::Int,
+    b::Int,
+    dVm::ComplexF64,
+    dθ::ComplexF64,
+)
     if _has_vm_state(data, b, ts)
         Jv[rp, 2 * b - 1] += real(dVm)
         Jv[rq, 2 * b - 1] += imag(dVm)
@@ -569,7 +659,14 @@ end
 
 # The bus sweep already wrote the Y-bus entries of the rows `rp`, `rq`, so the injection
 # partials add to them.
-function _set_branch_family_jacobian!(J::ACPowerFlowJacobian, set, data, ts, devs, off)
+function _set_branch_family_jacobian!(
+    J::ACPowerFlowJacobian,
+    set::InnerControlSet,
+    data::ACPowerFlowData,
+    ts::Int,
+    devs::AbstractVector{<:AbstractControlledDevice},
+    off::Int,
+)
     Jv = J.Jv
     bs = J.bus_state
     for (i, d) in enumerate(devs)
@@ -603,7 +700,8 @@ function _set_branch_family_jacobian!(J::ACPowerFlowJacobian, set, data, ts, dev
 end
 
 function _set_branch_row_jacobian!(
-    ::BusVoltage, d::ControlledBranch, J, set, data, ts, k::Int, c::Int, p::Float64,
+    ::BusVoltage, d::ControlledBranch, J::ACPowerFlowJacobian, set::InnerControlSet,
+    data::ACPowerFlowData, ts::Int, k::Int, c::Int, p::Float64,
 )
     reg = set.rows[k].regulated_ix
     J.Jv[c, c] = set.dr[1, k, ts]
@@ -615,7 +713,8 @@ function _set_branch_row_jacobian!(
 end
 
 function _set_branch_row_jacobian!(
-    q::Union{ReactivePowerFlow, ActivePowerFlow}, d::ControlledBranch, J, set, data, ts,
+    q::Union{ReactivePowerFlow, ActivePowerFlow}, d::ControlledBranch,
+    J::ACPowerFlowJacobian, set::InnerControlSet, data::ACPowerFlowData, ts::Int,
     k::Int, c::Int, p::Float64,
 )
     Jv = J.Jv
@@ -642,11 +741,8 @@ end
 
 """Write the control entries of the polar Jacobian. The bus sweep already wrote the
 `(terminal Q row, Vm)` entry, so this adds to it."""
-function _set_entries_for_control(data, J::ACPowerFlowJacobian, ts::Int)
+function _set_entries_for_control(data::ACPowerFlowData, J::ACPowerFlowJacobian, ts::Int)
     set = data.inner_control
-    if isempty(set.rows)
-        return
-    end
     cd = data.controlled_devices
     Vm = J.bus_state.Vm
     offs = set.offsets
@@ -676,7 +772,7 @@ end
 pinned. At a PV or REF terminal bus the Q row solves for the generator Q, so the actuator has
 no effect on the voltage. A flow row (`regulated_ix == 0`) and a branch row (`terminal_ix == 0`)
 fail the matching test."""
-function _pv_bus_rule_holds(data, row::ControlRow, ts::Int)::Bool
+function _pv_bus_rule_holds(data::ACPowerFlowData, row::ControlRow, ts::Int)::Bool
     regulated =
         !iszero(row.regulated_ix) &&
         _reactive_power_is_state(data.bus_type[row.regulated_ix, ts])
@@ -685,9 +781,6 @@ function _pv_bus_rule_holds(data, row::ControlRow, ts::Int)::Bool
         _reactive_power_is_state(data.bus_type[row.terminal_ix, ts])
     return regulated || terminal
 end
-
-# Slots of the state that `_row_dydu` reads.
-_bus_state_slots(::ACPowerFlowResidual, b::Int) = (2 * b - 1, 2 * b)
 
 """The device of row `row`, by the row ranges of the families in `offs`."""
 function _row_device(cd::ControlledDeviceSet, offs::FamilyOffsets, row::Int)
@@ -714,38 +807,33 @@ function _with_row_device(
     return f(cd.facts[row - offs.facts])
 end
 
-function _row_state_slots(
-    residual::ACPowerFlowResidual,
-    data,
-    set::InnerControlSet,
-    row::Int,
-)
+# Slots of the polar state that `_row_dydu` reads.
+function _row_state_slots(data::ACPowerFlowData, set::InnerControlSet, row::Int)
     return _with_row_device(data.controlled_devices, set.offsets, row) do d
-        return _row_state_slots(regulated_quantity(d), d, residual, set, row)
+        return _row_state_slots(regulated_quantity(d), d, set, row)
     end
 end
 
 function _row_state_slots(
-    ::BusVoltage, d, residual::ACPowerFlowResidual, set::InnerControlSet, row::Int,
+    ::BusVoltage, d::AbstractControlledDevice, set::InnerControlSet, row::Int,
 )
-    return collect(Int, _bus_state_slots(residual, set.rows[row].regulated_ix))
+    b = set.rows[row].regulated_ix
+    return [2 * b - 1, 2 * b]
 end
 
 function _row_state_slots(
-    ::Union{ReactivePowerFlow, ActivePowerFlow}, d::ControlledBranch,
-    residual::ACPowerFlowResidual, ::InnerControlSet, ::Int,
+    ::Union{ReactivePowerFlow, ActivePowerFlow}, d::ControlledBranch, ::InnerControlSet,
+    ::Int,
 )
-    return vcat(
-        collect(Int, _bus_state_slots(residual, d.from_ix)),
-        collect(Int, _bus_state_slots(residual, d.to_ix)),
-    )
+    f, t = d.from_ix, d.to_ix
+    return [2 * f - 1, 2 * f, 2 * t - 1, 2 * t]
 end
 
 """Change of the regulated quantity of row `row` per unit of its tail state, from the
 forward solve `z = dx/du`. It is linear in `z`, plus a constant direct term."""
 function _row_dydu(
-    residual,
-    data,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData,
     set::InnerControlSet,
     row::Int,
     z::AbstractVector{Float64},
@@ -757,7 +845,9 @@ function _row_dydu(
 end
 
 function _row_dydu(
-    ::BusVoltage, d, residual, data, set::InnerControlSet, row::Int,
+    ::BusVoltage, d::AbstractControlledDevice,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData, set::InnerControlSet, row::Int,
     z::AbstractVector{Float64}, ts::Int,
 )::Float64
     cbus = set.rows[row].regulated_ix
@@ -770,7 +860,7 @@ end
 # `z = dx/du`, so the bus terms add.
 function _row_dydu(
     q::Union{ReactivePowerFlow, ActivePowerFlow}, d::ControlledBranch,
-    residual::ACPowerFlowResidual, data, set::InnerControlSet, row::Int,
+    residual::ACPowerFlowResidual, data::ACPowerFlowData, set::InnerControlSet, row::Int,
     z::AbstractVector{Float64}, ts::Int,
 )::Float64
     p = set.u[row, ts]
@@ -792,7 +882,13 @@ function _row_dydu(
 end
 
 # Direct terms `d_i` of `_row_dydu`: its value at `z = 0`.
-function _row_direct_terms(residual, data, set::InnerControlSet, rows::Vector{Int}, ts::Int)
+function _row_direct_terms(
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData,
+    set::InnerControlSet,
+    rows::Vector{Int},
+    ts::Int,
+)
     z = zeros(length(residual.Rv))
     d = Vector{Float64}(undef, length(rows))
     for (i, k) in enumerate(rows)
@@ -803,7 +899,9 @@ end
 
 # Sparse `n × m` matrix `B` of the coefficients `c_i` of `_row_dydu`, one column per row.
 function _row_coefficients(
-    residual, data, set::InnerControlSet, rows::Vector{Int}, d::Vector{Float64}, ts::Int,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData, set::InnerControlSet, rows::Vector{Int}, d::Vector{Float64},
+    ts::Int,
 )
     n = length(residual.Rv)
     z = zeros(n)
@@ -811,7 +909,7 @@ function _row_coefficients(
     J = Int[]
     V = Float64[]
     for (i, k) in enumerate(rows)
-        for s in _row_state_slots(residual, data, set, k)
+        for s in _row_state_slots(data, set, k)
             z[s] = 1.0
             c = _row_dydu(residual, data, set, k, z, ts) - d[i]
             z[s] = 0.0
@@ -830,8 +928,8 @@ end
 computation reads. The discrete tier uses `full = true`."""
 function _forward_rows!(
     X::Matrix{Float64},
-    residual,
-    data,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData,
     set::InnerControlSet,
     rows::Vector{Int},
     cache,
@@ -883,8 +981,8 @@ end
 With `full = false` fill only the diagonal."""
 function _half_solve_rows!(
     X::Matrix{Float64},
-    residual,
-    data,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData,
     set::InnerControlSet,
     rows::Vector{Int},
     cache::PNM.LinearSolverCache,
@@ -924,7 +1022,7 @@ end
 function _adjoint_rows!(
     X::Matrix{Float64},
     residual::ACPowerFlowResidual,
-    data,
+    data::ACPowerFlowData,
     set::InnerControlSet,
     rows::Vector{Int},
     cache::PNM.LinearSolverCache,
@@ -939,7 +1037,9 @@ function _adjoint_rows!(
 end
 
 function _adjoint_rows!(
-    X::Matrix{Float64}, residual, data, set::InnerControlSet, rows::Vector{Int},
+    X::Matrix{Float64},
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData, set::InnerControlSet, rows::Vector{Int},
     cache, ::ControlHalfSolves, ts::Int; full::Bool = false,
 )::Vector{Float64}
     return _forward_rows!(X, residual, data, set, rows, cache, ts; full = full)
@@ -976,7 +1076,7 @@ end
 regulated value does not respond to the actuator, or responds against the direction of a tap, so no
 gain `κ` is usable. The refresh checks the row again."""
 function _hold_without_authority!(
-    data, set::InnerControlSet, k::Int, dydu::Float64, ts::Int,
+    data::ACPowerFlowData, set::InnerControlSet, k::Int, dydu::Float64, ts::Int,
 )
     y_lo, y_hi = _row_band(set, k, ts)
     @warn "engine: $(_control_device_name(data.controlled_devices, set, k)) \
@@ -998,12 +1098,22 @@ end
 # PSS/E moves a voltage tap in the direction that the side of its regulated bus gives, also where
 # the network responds the other way. There the tap ends at a limit, so it does not regulate. A
 # direction of 0 is not known, and the sign of the gain then applies.
-function _against_tap_direction(data, set::InnerControlSet, k::Int, dydu::Float64)
+function _against_tap_direction(
+    data::ACPowerFlowData,
+    set::InnerControlSet,
+    k::Int,
+    dydu::Float64,
+)
     return k <= set.offsets.flow_taps &&
            data.controlled_devices.voltage_taps[k].tap_direction * dydu < 0.0
 end
 
-function _no_authority_reason(data, set::InnerControlSet, k::Int, dydu::Float64)::String
+function _no_authority_reason(
+    data::ACPowerFlowData,
+    set::InnerControlSet,
+    k::Int,
+    dydu::Float64,
+)::String
     if _against_tap_direction(data, set, k, dydu)
         return "regulates a voltage that responds against the tap direction, which the arc end \
                 or `regulated_bus_orientation` gives"
@@ -1017,8 +1127,8 @@ fixed `κ` has the wrong sign for a row with `∂y/∂u < 0`. Every row is still
 so the factor is of `J` with identity control rows. `linSolveCache` has no type annotation:
 the LM workspace passes `step_ok = false`."""
 function _compute_control_kappa!(
-    residual,
-    data,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData,
     linSolveCache,
     step_ok::Bool,
     ts::Int,
@@ -1061,7 +1171,9 @@ end
 
 """Compute `κ` from a new local KLU factor of the Jacobian at the solved state. Every row is
 still held. Return `false` when the Jacobian is singular."""
-function _fresh_control_kappa!(pf, data, ts::Int; kwargs...)::Bool
+function _fresh_control_kappa!(
+    pf::AbstractACPowerFlow, data::ACPowerFlowData, ts::Int,
+)::Bool
     residual, J = _sensitivity_residual_jacobian(pf, data, ts)
     cache = try
         _local_state_factor!(J.Jv, data, ts)
@@ -1081,7 +1193,7 @@ end
 
 """Save the state `stateVector.x` at which a Newton factor is built, and the norm of its residual
 `stateVector.r`, while the rows wait for release or for the gain refresh."""
-function _save_factor_state!(data, stateVector, ts::Int)
+function _save_factor_state!(data::ACPowerFlowData, stateVector, ts::Int)
     if _has_control_rows(data)
         set = data.inner_control
         if set.release_pending[ts] || set.kappa_refresh[ts]
@@ -1095,7 +1207,9 @@ end
 # The factor is of J(x_factor); the residual state must be at the same point. `x` is restored
 # afterwards. `stateVector` has no type annotation: LM passes its workspace with `step_ok = false`.
 function _kappa_at_factor!(
-    residual, data, linSolveCache, stateVector, x::Vector{Float64}, step_ok::Bool, ts::Int,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData, linSolveCache, stateVector, x::Vector{Float64}, step_ok::Bool,
+    ts::Int,
 )::Bool
     set = data.inner_control
     if step_ok
@@ -1113,7 +1227,9 @@ end
 # `CONTROL_RELEASE_GROWTH` of the lowest residual of the solve. A held start can be far from a
 # solution: the gain `κ` of the far state has the wrong sign.
 function _try_release_rows!(
-    data, residual, linSolveCache, stateVector, x::Vector{Float64}, ts::Int,
+    data::ACPowerFlowData,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    linSolveCache, stateVector, x::Vector{Float64}, ts::Int,
 )::Bool
     set = data.inner_control
     f = norm(residual.Rv, Inf)
@@ -1147,7 +1263,9 @@ end
 # present value, so that the next accepted step computes the gain again on a factor with held
 # rows. A row without authority gets another check.
 function _try_hold_for_kappa_refresh!(
-    data, residual, linSolveCache, stateVector, x::Vector{Float64}, ts::Int,
+    data::ACPowerFlowData,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    linSolveCache, stateVector, x::Vector{Float64}, ts::Int,
 )::Bool
     set = data.inner_control
     if !(norm(residual.Rv, Inf) < CONTROL_KAPPA_REFRESH_NORM) ||
@@ -1173,8 +1291,8 @@ end
 released, held for a new `κ`, or latched: the residual at `x` is then stale. `stateVector`
 has no type annotation because LM passes its workspace."""
 function _update_control_rows!(
-    data,
-    residual,
+    data::ACPowerFlowData,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     linSolveCache,
     stateVector,
     x::Vector{Float64},
@@ -1198,10 +1316,8 @@ function _update_control_rows!(
     return changed
 end
 
-_write_device_actuators!(::Nothing, mode, data, ts::Int) = nothing
-
-_snap_held_shunt!(::ContinuousControl, d) = nothing
-function _snap_held_shunt!(::DiscreteControl, d)
+_snap_held_shunt!(::ContinuousControl, d::AbstractControlledDevice) = nothing
+function _snap_held_shunt!(::DiscreteControl, d::AbstractControlledDevice)
     d.continuous || snap_to_discrete(d, d.current)
     return
 end
@@ -1211,7 +1327,7 @@ per-time-step store that the results read."""
 function _write_device_actuators!(
     cd::ControlledDeviceSet,
     mode::DeviceControlMode,
-    data,
+    data::ACPowerFlowData,
     ts::Int,
 )::Nothing
     set = data.inner_control
@@ -1251,7 +1367,7 @@ end
 discrete tier call `_write_device_actuators!` on states that can still change."""
 function _classify_facts_saturation!(
     cd::ControlledDeviceSet,
-    data,
+    data::ACPowerFlowData,
     ok::Bool,
     ts::Int,
 )::Nothing
@@ -1265,7 +1381,7 @@ end
 bus. This applies to each row that regulates the bus: a shunt at the bus, a remote shunt, a FACTS
 device or a voltage tap. The generator setpoint has priority over the band of the device, so the
 device moves to bring the generator back inside its limits."""
-function _pin_band!(set::InnerControlSet, data, k::Int, ts::Int)
+function _pin_band!(set::InnerControlSet, data::ACPowerFlowData, k::Int, ts::Int)
     ix = set.rows[k].regulated_ix
     pinned = !iszero(ix) && data.q_limit_flipped[ix, ts]
     set.band_pinned[k, ts] = pinned
@@ -1291,8 +1407,13 @@ end
 
 # A held discrete row that a Q-limit round moved stays on its grid. A row that did not move keeps
 # its data value, also when it is off the grid.
-_carried_hold(::ContinuousControl, d, u::Float64, u0::Float64) = u
-function _carried_hold(::DiscreteControl, d, u::Float64, u0::Float64)::Float64
+_carried_hold(::ContinuousControl, d::AbstractControlledDevice, u::Float64, u0::Float64) = u
+function _carried_hold(
+    ::DiscreteControl,
+    d::AbstractControlledDevice,
+    u::Float64,
+    u0::Float64,
+)::Float64
     if _is_continuous(d)
         return u
     elseif abs(u - u0) < _param_tol(d)
@@ -1304,12 +1425,17 @@ end
 """Run one counted Newton solve. When it ends with the rows still held, no accepted step had a
 usable factor (always so for LM): compute `κ` at the solved state, release the rows and solve
 again. Return `false` when a solve fails, so a held solution never counts as a result."""
-function _newton_with_release!(pf, data, ts::Int; kwargs...)::Bool
+function _newton_with_release!(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int;
+    kwargs...,
+)::Bool
     set = data.inner_control
     _count!(data, INNER_SOLVES, ts)
     ok = _newton_power_flow(pf, data, ts; kwargs...)
     if ok && set.release_pending[ts]
-        _fresh_control_kappa!(pf, data, ts; kwargs...) || return false
+        _fresh_control_kappa!(pf, data, ts) || return false
         set.release_pending[ts] = false
         _update_latches!(set, ts)
         @debug "engine: rows not released; rerun with released rows" ts
@@ -1322,7 +1448,8 @@ end
 """Start state of the rows of one solve: held at `u0`, or at the carried value of a Q-limit
 round. The mode dispatch happens once, outside the row loop."""
 function _hold_rows_at_start!(
-    mode::DeviceControlMode, set, data, cd, ts::Int, carry::Bool,
+    mode::DeviceControlMode, set::InnerControlSet, data::ACPowerFlowData,
+    cd::ControlledDeviceSet, ts::Int, carry::Bool,
 )
     for k in eachindex(set.rows)
         set.hold[k, ts] = _structural_hold(data, set, k, ts)
@@ -1346,14 +1473,32 @@ function _hold_rows_at_start!(
     return
 end
 
+# The rows start held, so the control tail of a start holds the hold values. Other values, such
+# as those of a solution, give a first step that releases the rows at a wrong gain.
+_hold_x0_controls(::InnerControlSet, ::Nothing, ::Int, kwargs) = kwargs
+function _hold_x0_controls(set::InnerControlSet, x0::Vector{Float64}, ts::Int, kwargs)
+    # The solver setup reports a wrong length.
+    length(x0) < set.tail_offset + maximum(set.tail_slot; init = 0) && return kwargs
+    held = copy(x0)
+    _fill_control_tail!(held, set, ts)
+    return merge(NamedTuple(kwargs), (; x0 = held))
+end
+
 """Solve one time step with the inner control engine. The rows start held at `u0`, or at the
 values of the last round in a later Q-limit round. The Newton hook releases them once a usable
 factor gives `κ`."""
-function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
+function _solve_with_inner_control!(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int;
+    kwargs...,
+)::Bool
     set = data.inner_control
     cd = data.controlled_devices
     _refresh_u0!(set, cd, ts)
     carry = !iszero(data.q_limit_rounds[ts]) || set.resume[ts]
+    keep_gains = carry && !set.resume[ts] && !set.release_pending[ts]
+    last_hold = set.hold[:, ts]
     set.resume[ts] = false
     if !carry
         _reset_waiting!(set, ts)
@@ -1369,7 +1514,14 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
         end
         set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
-    set.release_pending[ts] = true
+    # A row that was free in the last round has its gain. `_settle_gain_signs!` checks the sign of
+    # each gain at the solution.
+    if keep_gains
+        keep_gains = all(eachindex(set.rows)) do k
+            set.hold[k, ts] != ROW_FREE || last_hold[k] == ROW_FREE
+        end
+    end
+    set.release_pending[ts] = !keep_gains
     set.kappa_refresh[ts] = false
     set.f_min[ts] = Inf
     set.ε[ts] = 0.0
@@ -1377,7 +1529,8 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     # The κ refresh rewrites `u_fix` in the Newton loop. The continuation starts from the
     # rewritten holds. A failed solve restores `hold_start`.
     hold_start = set.u_fix[:, ts]
-    ok = _solve_shared_buses!(pf, data, ts, pre; kwargs...)
+    held_kwargs = _hold_x0_controls(set, get(kwargs, :x0, nothing), ts, kwargs)
+    ok = _solve_shared_buses!(pf, data, ts, pre; held_kwargs...)
     if !ok
         # A κ refresh in the continuation rewrote `u_fix` with mid-iterate values.
         set.u_fix[:, ts] .= hold_start
@@ -1387,8 +1540,31 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     return ok
 end
 
-"""Run one Newton solve: through the engine when it is active and has rows, else plain."""
-function _inner_solve!(pf, data, ts::Int; kwargs...)::Bool
+"""Run one Newton solve: through the engine when it is active and has rows, else plain.
+A polar solve can end at a voltage `V < 0` at `θ`, which is the phasor `|V|` at `θ − π`. Then solve
+once more from that form. The Q-limit checks, the factors and the outputs read `|V|`."""
+function _inner_solve!(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int;
+    kwargs...,
+)::Bool
+    ok = _solve_engine_or_plain!(pf, data, ts; kwargs...)
+    if ok && _mirror_negative_voltages!(data, ts)
+        @debug "Time step $ts ended with a negative voltage magnitude"
+        # A second negative root fails here. The next Q-limit round cannot start from it.
+        return _solve_engine_or_plain!(pf, data, ts; _without_x0(kwargs)...) &&
+               _voltages_above_floor(data, ts)
+    end
+    return ok
+end
+
+function _solve_engine_or_plain!(
+    pf::AbstractACPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int;
+    kwargs...,
+)::Bool
     if _engine_active(pf) && control_tail_length(data) > 0
         return _solve_with_inner_control!(pf, data, ts; kwargs...)
     end

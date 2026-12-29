@@ -10,6 +10,10 @@ const BUS_OUTPUT_TYPES = (
     PowerFlowVoltageAngle,
     PowerFlowLossFactors,
     PowerFlowVoltageStabilityFactors,
+    PowerFlowLoadActivePower,
+    PowerFlowLoadReactivePower,
+    PowerFlowLoadActivePowerReduction,
+    PowerFlowLoadReactivePowerReduction,
 )
 
 const BRANCH_OUTPUT_TYPES = (
@@ -213,7 +217,11 @@ end
 
 Write the solved `data` as an outputs artifact in `dir`: `outputs.json`, `outputs.h5`, and the
 bundle of `sys`. The artifact has one model `"model"` of type `"power_flow"` with the bus
-voltages, the branch flows, the loss and voltage stability factors when `data` holds them, the
+voltages, the load that each bus of AC data draws ([`PowerFlowLoadActivePower`](@ref),
+[`PowerFlowLoadReactivePower`](@ref)), the part that the low-voltage load model removes from that
+load ([`PowerFlowLoadActivePowerReduction`](@ref), [`PowerFlowLoadReactivePowerReduction`](@ref),
+only when a converged time step has a reduction), the branch flows, the loss and voltage stability factors
+when `data` holds them, the
 LCC state of AC data, the machine rows of [`generator_output_rows`](@ref), the per-step
 `PowerFlowConverged` flag, and the `solver_stats` table. Values are written as stored: system
 base (SU), component base (CU), and radians. A time step whose AC solve failed writes the NaN
@@ -233,6 +241,7 @@ Throw an `ArgumentError` when `dir` already holds an artifact or the bundle dire
 and when the injections of `data` differ from those of the data build from `sys` at a row where
 the machine rows hold setpoints. Throw an error when a network reduction removed an available
 circuit of a three-winding transformer and another circuit of it kept its row.
+Throw an error when a converged time step holds a voltage magnitude that is not positive.
 """
 function write_outputs(dir::AbstractString, data::PowerFlowData, sys::PSY.System)
     return _write_outputs(dir, data, sys, time_axis(data))
@@ -254,6 +263,7 @@ function _write_outputs(
     sys::PSY.System,
     time_ax::IS.OutputAxis,
 )
+    foreach(t -> _check_solved_voltages(data, t), axes(get_bus_magnitude(data), 2))
     model_axes = IS.OutputAxis[time_ax]
     axis_data = Dict{Tuple{String, String}, IS.AxisData}()
     datasets = IS.OutputDataset[]

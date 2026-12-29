@@ -37,6 +37,10 @@ export QLimitViolationPolicy
 export IgnoreViolation
 export WarnViolation
 export StrictViolation
+export LowVoltageLoadModel
+export StrictConstantPower
+export EllipticalLoadModel
+export ConstantImpedanceLoadModel
 export TieDefinition
 export LinesOnly
 export LinesAndLoads
@@ -97,9 +101,9 @@ include("vsc_parameters.jl")
 include("discrete_control/controlled_devices.jl")
 include("discrete_control/control_metadata.jl")
 include("inner_control/control_rows.jl")
-include("discrete_control/control_continuation.jl")
 include("area_interchange/tie_set.jl")
 include("PowerFlowData.jl")
+include("low_voltage_loads.jl")
 include("lcc_utils.jl")
 include("vsc_utils.jl")
 include("common.jl")

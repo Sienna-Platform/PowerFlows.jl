@@ -27,7 +27,14 @@ struct KKTRow
     κ::Float64
 end
 
-function _kkt_row(data, k::Int, u::Float64, u0::Float64, grouped::Bool, ts::Int)
+function _kkt_row(
+    data::ACPowerFlowData,
+    k::Int,
+    u::Float64,
+    u0::Float64,
+    grouped::Bool,
+    ts::Int,
+)
     set = data.inner_control
     d = _row_device(data.controlled_devices, set.offsets, k)
     row = set.rows[k]
@@ -45,7 +52,7 @@ end
 
 """The rows that the KKT check covers: each free row outside a group, and each group with a free
 member (on `ξ`, rails `[0, 1]`, `u0 = 0.5`)."""
-function _kkt_rows(data, ts::Int)::Vector{KKTRow}
+function _kkt_rows(data::ACPowerFlowData, ts::Int)::Vector{KKTRow}
     set = data.inner_control
     out = KKTRow[]
     for k in eachindex(set.rows)
@@ -63,9 +70,8 @@ function _kkt_rows(data, ts::Int)::Vector{KKTRow}
     return out
 end
 
-"""Text table of the rows and groups that the KKT check covers (`_kkt_rows`), at the present
-state: name, family, `u` (`ξ` for a group), rails, `y` and band."""
-function _control_table(data, ts::Int)::String
+"""Text table of the control rows at the final state: name, family, `u`, rails, `y` and band."""
+function _control_table(data::ACPowerFlowData, ts::Int)::String
     io = IOBuffer()
     for r in _kkt_rows(data, ts)
         println(

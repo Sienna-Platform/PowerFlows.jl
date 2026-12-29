@@ -202,10 +202,16 @@ function _is_voltage_mode(fd::PSY.FACTSControlDevice)
     return !isnothing(mode) && mode != PSY.FACTSOperationModes.OOS
 end
 
-_is_local_regulation(device) =
+_is_local_regulation(device::Union{PSY.SwitchedAdmittance, PSY.FACTSControlDevice}) =
     _is_local_regulation(device, PSY.get_remote_regulated_bus(device))
-_is_local_regulation(device, ::Nothing) = true
-function _is_local_regulation(device, remote::PSY.ACBus)
+_is_local_regulation(
+    device::Union{PSY.SwitchedAdmittance, PSY.FACTSControlDevice},
+    ::Nothing,
+) = true
+function _is_local_regulation(
+    device::Union{PSY.SwitchedAdmittance, PSY.FACTSControlDevice},
+    remote::PSY.ACBus,
+)
     return PSY.get_number(remote) == PSY.get_number(PSY.get_bus(device))
 end
 
