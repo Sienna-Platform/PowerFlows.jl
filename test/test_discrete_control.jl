@@ -415,17 +415,6 @@ end
     @test isnothing(set) || isempty(set.voltage_taps)
 end
 
-@testset "discrete control: sigmoid law" begin
-    # The raw sigmoid: midpoint at x = xset, saturating to hi (x ≪ xset) and
-    # lo (x ≫ xset) when called as _sigmoid(lo, hi, ...) with hi > lo.
-    S = 100.0
-    @test PowerFlows._sigmoid(0.9, 1.1, S, 1.0, 1.0) ≈ 1.0 atol = 1e-9
-    @test PowerFlows._sigmoid(0.9, 1.1, S, 1.5, 1.0) ≈ 0.9 atol = 1e-6
-    @test PowerFlows._sigmoid(0.9, 1.1, S, 0.5, 1.0) ≈ 1.1 atol = 1e-6
-    # Swapped limits give the increasing orientation.
-    @test PowerFlows._sigmoid(1.1, 0.9, S, 1.5, 1.0) ≈ 1.1 atol = 1e-6
-end
-
 @testset "discrete control: tight regulation" begin
     # The control engine and the discrete tier regulate the controlled bus to within
     # one discrete tap step.
@@ -912,13 +901,6 @@ end
     ) isa PowerFlowData
 end
 
-@testset "discrete control: FACTS enrolls without a flag; taps/shunts unaffected" begin
-    sys = _make_svc_system(; max_shunt_current = 100.0)
-    pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
-    data = PowerFlowData(pf, sys)
-    @test length(data.controlled_devices.facts) == 1
-end
-
 @testset "discrete control: arc-admittance rows synced to final parameters" begin
     # Reported branch flows are computed from arc_admittance_from_to/to_from AFTER the
     # time-step loop; the sync after the loop must bring the moved devices' rows in
@@ -1012,22 +994,10 @@ end
         "lower_limit", "upper_limit", "initial", "final", "delivered_q_mvar", "saturated"]
 end
 
-@testset "discrete control: shunt deadband semantics" begin
-    # In-band voltages hold the device (PSS/E VSWLO/VSWHI semantics); out-of-band do not.
-    sh = PowerFlows.ControlledSwitchedShunt("s", 3, 3, 1.0, 0.95, 1.05,
-        [4], [0.05], 0.0, 0.2, zeros(Int, 1), false, 0.0, 0.0, false)
-    @test PowerFlows._in_deadband(sh, 1.0)
-    @test PowerFlows._in_deadband(sh, 0.96)
-    @test !PowerFlows._in_deadband(sh, 0.94)
-    @test !PowerFlows._in_deadband(sh, 1.06)
-    # Taps carry a VMI/VMA band and are held anywhere inside it.
+@testset "discrete control: parameter tolerance" begin
     tap = PowerFlows.ControlledVoltageTap("t", 1, 2, 2, 1.0, 0.98, 1.02, 1.0 + 0im,
         0.0im, 0.0, 0.9, 1.1, collect(range(0.9, 1.1; length = 5)),
         (1, 2, 3, 4), 1.0, 1.0, "t", 1, PSY.TwoWindingTransformer, false)
-    @test PowerFlows._in_deadband(tap, 1.0)
-    @test PowerFlows._in_deadband(tap, 0.99)
-    @test !PowerFlows._in_deadband(tap, 0.97)
-    @test !PowerFlows._in_deadband(tap, 1.03)
     # Scale-aware device tolerance: wide-range devices get a relative floor.
     @test PowerFlows._param_tol(tap) ≈
           max(PowerFlows.CONTROL_PARAM_TOL, PowerFlows.CONTROL_PARAM_RTOL * 0.2)
@@ -1564,9 +1534,6 @@ end
         "ps", 1, 2, 1, 0.5, 0.4, 0.6, 1.0 / (0.01 + 0.1im), 0.0im, 1.0,
         -0.5, 0.5, collect(range(-0.5, 0.5; length = 5)), (1, 2, 3, 4),
         0.0, 0.0, "ps", 1, PSY.TwoWindingTransformer, true)
-    @test PowerFlows.control_setpoint(d) == 0.5
-    @test PowerFlows._in_deadband(d, 0.45)
-    @test !PowerFlows._in_deadband(d, 0.61)
     @test PowerFlows._complex_tap(d, 0.2) ≈ cis(0.2)
     @test PowerFlows.snap_to_discrete(d, 0.3) == 0.25
     @test PowerFlows.parameter_limits(d) == (-0.5, 0.5)

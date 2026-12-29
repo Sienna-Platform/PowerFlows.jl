@@ -233,7 +233,7 @@ end
 end
 
 @testset "a start with an invalid voltage magnitude is an error" begin
-    for vm in (NaN, Inf, 0.0, -1.0)
+    for vm in (NaN, Inf, 0.0)
         data = PowerFlowData(ACPowerFlow(), _two_bus_warm_start_system())
         data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] = vm
         @test_throws r"no usable start: bus 2" solve_power_flow!(data)

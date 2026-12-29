@@ -1491,7 +1491,7 @@ end
 @testset "FastDecoupled multi-period :fixed_jacobian (T7 fixed)" begin
     # Multi-period correctness for the frozen-Jacobian variant (mirrors the :decoupled T7 above).
     # `FDFixedJacobianCache` reuses the frozen Jacobian's symbolic factorization while its pattern
-    # is unchanged (`numeric_refactor!` only) — all 24 steps share one signature (no per-step
+    # is unchanged (numeric factor only) — all 24 steps share one signature (no per-step
     # Q-limit switching), so exactly one symbolic factorization across the whole horizon.
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     time_steps = 24
@@ -1533,7 +1533,7 @@ end
         pf_fd = ACPowerFlow{_fd_solver(:fixed_jacobian)}(; correct_bustypes = true)
         data = PowerFlowData(pf_fd, sys)
 
-        # Cold: the FIRST solve builds the cache and pays the one-time `full_factor!`.
+        # Cold: the FIRST solve builds the cache and pays the one-time symbolic factor.
         alloc_cold = @allocated (@test solve_power_flow!(data))
         cache = data.solver_cache[]
         @test cache isa PF.FDFixedJacobianCache

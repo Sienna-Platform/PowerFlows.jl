@@ -458,7 +458,7 @@ end
             PF._pin_row!(set, k, cur, 1)
             y = PF._row_y(data, set, k, cur, 1)
             set.rows[k] = PF.ControlRow(
-                r.device_index, r.terminal_ix, r.regulated_ix,
+                r.terminal_ix, r.regulated_ix,
                 y + min(lo_frac * s, hi_frac * s), y + max(lo_frac * s, hi_frac * s),
                 r.u_lo, r.u_hi,
             )
@@ -639,6 +639,52 @@ end
     end
 end
 
+@testset "discrete tier: G of a grouped row and other discrete rows" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_facts_shunt!(sys, 13)
+    _add_switched_shunt!(sys, 13; voltage_setpoint = 1.0, deadband = 0.0)
+    _add_switched_shunt!(sys, 9; deadband = 0.0)
+    _add_switched_shunt!(sys, 14; deadband = 0.0)
+    pf = _tier_pf()
+    data = PF.PowerFlowData(pf, sys)
+    @test with_logger(NullLogger()) do
+        solve_power_flow!(data)
+    end
+    set, rows = _pinned_tier_state(data)
+    @test count(k -> !iszero(set.row_group[k]), rows) == 1
+    @test length(rows) > 1
+    PF._freeze_groups!(set, rows, 1)
+    residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
+    m = length(rows)
+    G = zeros(m, m)
+    @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+
+    # Reference: chord Newton with the groups held, so only the pin level moves.
+    x0 = PF._sensitivity_x0(residual, data, 1)
+    residual(data, x0, 1)
+    J(data, 1)
+    F = lu(SparseMatrixCSC{Float64, Int}(J.Jv))
+    function y_at(j, level)
+        base = set.u_fix[rows[j], 1]
+        set.u_fix[rows[j], 1] = level
+        x = copy(x0)
+        for _ in 1:40
+            residual(data, x, 1)
+            x .-= F \ residual.Rv
+        end
+        residual(data, x, 1)
+        @test norm(residual.Rv, Inf) < 1e-9
+        y = [PF._row_y(data, set, k, set.u_fix[k, 1], 1) for k in rows]
+        set.u_fix[rows[j], 1] = base
+        return y
+    end
+    h = 1e-5
+    for j in 1:m
+        level = set.u_fix[rows[j], 1]
+        @test G[:, j] ≈ (y_at(j, level + h) - y_at(j, level - h)) / 2h rtol = 1e-4
+    end
+end
+
 @testset "discrete tier: member pinning and failure trials" begin
     @testset "the tier pins a discrete group member on its grid" begin
         sys = _make_ieee14_scaled_load_system(1.4)
@@ -728,7 +774,7 @@ end
         PF._pin_row!(set, k, set.u[k, 1], 1)
         y = PF._row_y(data, set, k, set.u_fix[k, 1], 1)
         set.rows[k] = PF.ControlRow(
-            r.device_index, r.terminal_ix, r.regulated_ix, y + 1.0, y + 2.0, r.u_lo,
+            r.terminal_ix, r.regulated_ix, y + 1.0, y + 2.0, r.u_lo,
             r.u_hi,
         )
         @test_logs (:warn, Regex(name)) PF._warn_unreached_bands(data, members, 1)
@@ -819,6 +865,28 @@ end
         @test set.u[:, 1] == u0
         @test data.bus_magnitude[:, 1] == vm0
     end
+end
+
+@testset "engine: a device with a persistent wrong gain sign goes to its data setting" begin
+    data = _tier_ieee14_data(PF.ACPolarPowerFlow(; device_control = PF.ContinuousControl()))
+    set = data.inner_control
+    # The check is wrong for every loop, so the last loop holds row 1 and the sign is then clean.
+    checks = Ref(0)
+    signature = Tuple{typeof(data.pf), typeof(data), Int}
+    @eval PF _rows_with_wrong_gain_sign(
+        ::$(typeof(data.pf)), data::$(typeof(data)), ts::Int,
+    ) = ($checks[] += 1) <= 2 * CONTROL_GAIN_SIGN_RETRIES + 1 ? [1] : Int[]
+    try
+        @test with_logger(NullLogger()) do
+            Base.invokelatest(solve_power_flow!, data)
+        end
+    finally
+        Base.delete_method(
+            Base.invokelatest(which, PF._rows_with_wrong_gain_sign, signature))
+    end
+    @test checks[] == 2 * PF.CONTROL_GAIN_SIGN_RETRIES + 2
+    @test set.waiting[1, 1]
+    @test set.u[1, 1] == set.u0[1, 1]
 end
 
 @testset "discrete tier: failure paths" begin
@@ -913,7 +981,7 @@ end
         r = set.rows[k]
         y = PF._row_y(data, set, k, set.u_fix[k, 1], 1)
         set.rows[k] = PF.ControlRow(
-            r.device_index, r.terminal_ix, r.regulated_ix, y + 1.0, y + 2.0, r.u_lo,
+            r.terminal_ix, r.regulated_ix, y + 1.0, y + 2.0, r.u_lo,
             r.u_hi,
         )
         level0 = set.u_fix[k, 1]

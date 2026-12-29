@@ -79,7 +79,7 @@ import Pardiso
             PNM.solve!(cache, x)              # in place: x overwritten with J.Jv \ b
             @test isapprox(J.Jv * x, b; atol = 1e-7)
 
-            # numeric_refactor! reuses the symbolic analysis on refreshed values.
+            # factor! reuses the symbolic analysis on refreshed values.
             PNM.factor!(cache, J.Jv)
             x2 = copy(b)
             PNM.solve!(cache, x2)
