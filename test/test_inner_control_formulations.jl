@@ -525,6 +525,33 @@ end
         ) <= 1e-6
         @test isempty(control_residual_violations(other_pf, other, 1; tol = 1e-6))
     end
+
+    @testset "DiscreteControl: rect and mixed match polar, $(nameof(F))" for F in (
+        PF.ACRectangularPowerFlow,
+        PF.ACMixedPowerFlow,
+    )
+        mk(G) = PF.PowerFlowData(
+            G{PF.NewtonRaphsonACPowerFlow}(;
+                device_control = PF.DiscreteControl(),
+                correct_bustypes = true,
+                solution_parameters = PF.SolutionParameters(;
+                    check_reactive_power_limits = true,
+                ),
+            ),
+            _form_multikind_system(),
+        )
+        polar = mk(PF.ACPolarPowerFlow)
+        other = mk(F)
+        @test PF.solve_power_flow!(polar; maxIterations = 200)
+        @test PF.solve_power_flow!(other; maxIterations = 200)
+        @test other.bus_type[:, 1] == polar.bus_type[:, 1]
+        @test maximum(abs, other.bus_magnitude[:, 1] .- polar.bus_magnitude[:, 1]) <= 1e-6
+        res_polar = PF.get_controlled_device_results(polar)
+        res_other = PF.get_controlled_device_results(other)
+        @test !isempty(res_polar)
+        @test isequal(res_other.device_name, res_polar.device_name)
+        @test maximum(abs, res_other.final .- res_polar.final) <= 1e-5
+    end
 end
 
 @testset "inner control Levenberg-Marquardt with branch rows" begin

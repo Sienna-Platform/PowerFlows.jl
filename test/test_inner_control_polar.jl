@@ -494,12 +494,17 @@ end
                 ),
             )
         end
-        data = PF.PowerFlowData(
-            _limit_pf(; device_control = PF.ContinuousControl()), sys)
-        @test PF.solve_power_flow!(data)
+        results = Dict{Any, Vector{Float64}}()
+        for mode in (PF.ContinuousControl(), PF.DiscreteControl())
+            data = PF.PowerFlowData(_limit_pf(; device_control = mode), deepcopy(sys))
+            @test PF.solve_power_flow!(data)
+            results[typeof(mode)] = [d.current for d in data.controlled_devices.shunts]
+        end
+        discrete = results[PF.DiscreteControl]
+        @test all(lv -> any(isapprox(lv, g; atol = 1e-9) for g in 0.0:0.3:1.5), discrete)
         @test any(
-            d -> !any(isapprox(d.current, g; atol = 1e-6) for g in 0.0:0.3:1.5),
-            data.controlled_devices.shunts,
+            v -> !any(isapprox(v, g; atol = 1e-6) for g in 0.0:0.3:1.5),
+            results[PF.ContinuousControl],
         )
     end
 

@@ -689,10 +689,11 @@ end
     end
 end
 
-@testset "threaded parity: FACTS, per-step loads (polar, rectangular)" begin
+@testset "threaded parity: FACTS, per-step loads (polar, rectangular, discrete)" begin
     cases = (
         (ACPolarPowerFlow, PF.ContinuousControl()),
         (ACRectangularPowerFlow, PF.ContinuousControl()),
+        (ACPolarPowerFlow, PF.DiscreteControl()),
     )
     for (F, control) in cases
         seq, thr = _solve_control_parity(

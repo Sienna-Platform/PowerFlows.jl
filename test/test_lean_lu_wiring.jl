@@ -556,7 +556,7 @@ end
 end
 
 @testset "lean LU: control slots last, $(nameof(typeof(mode)))" for mode in (
-    PF.ContinuousControl(),)
+    PF.ContinuousControl(), PF.DiscreteControl())
     pf = ACPolarPowerFlow(;
         device_control = mode, check_reactive_power_limits = true,
         correct_bustypes = true,
