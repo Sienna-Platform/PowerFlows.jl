@@ -78,6 +78,8 @@ Its settings name the formulation and the solver, and for AC data the tolerance 
 Each dataset is named `<entry type>__<component type>`, on the time axis and one component axis:
 
   - `PowerFlowVoltageMagnitude__ACBus` and `PowerFlowVoltageAngle__ACBus`, on the `ACBus` axis, and the loss and voltage stability factors when the data holds them.
+  - `PowerFlowLoadActivePower__ACBus` and `PowerFlowLoadReactivePower__ACBus`, the load that each bus of AC data draws at the solved voltage, in per unit on the system base.
+  - `PowerFlowLoadActivePowerReduction__ACBus` and `PowerFlowLoadReactivePowerReduction__ACBus`, the part that the low-voltage load model removes from that load, in per unit on the system base. They exist only when a converged time step has a reduction.
   - The branch flows and losses, one dataset per entry and branch type, on the axis of that branch type; a `ThreeWindingTransformer` dataset adds a `winding` axis, one slice per circuit, zero for an unavailable circuit.
     A branch that a network reduction removed has no row, since the solved data does not hold its flow.
     The row of a controlled transformer circuit comes from its solved tap ratio or phase shift, not from the PSY component.
@@ -86,7 +88,7 @@ Each dataset is named `<entry type>__<component type>`, on the time axis and one
   - `PowerFlowGeneratorActivePower__<machine type>`, on the axis `<machine type>__active_power`.
 
 `PowerFlowConverged` is on the time axis only, and the `solver_stats` table holds the convergence and iteration count of each step.
-The artifact holds no bus injection or withdrawal rows.
+The artifact holds no bus injection rows.
 
 The two machine entries hold power in per unit on the system base, one dataset per machine type, with the machine names sorted, as the file parser writes them.
 Both list every available `Generator`, `Storage`, `Source` and `SynchronousCondenser` at a bus that the power flow network keeps ([`generator_output_rows`](@ref)).
