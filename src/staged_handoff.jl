@@ -34,11 +34,10 @@ _finalize_jv(J) = J.Jv
 
 """A handoff's linear-solver cache, kept by a stage cache across solves of the same data. Valid
 while the Jacobian comes from the `structure` memo it was made for, so repeated solves skip
-the symbolic analysis. `ordered` is as in [`PolarNRCache`](@ref)."""
+the symbolic analysis."""
 struct HandoffLinearCache{C <: PNM.LinearSolverCache}
     structure::ACJacobianStructureCache
     cache::C
-    ordered::Bool
     tally::FactorTally
 end
 
@@ -94,11 +93,6 @@ function _reuse_handoff_cache!(
             slot, nothing, structure, pf, data, J, time_step, linear_solver)
     end
     bus_type = view(data.bus_type, :, time_step)
-    if structure.order.tried && !kept.ordered
-        hcache = _new_handoff_cache(pf, linear_solver, J, data, time_step)
-        slot[] = HandoffLinearCache(structure, hcache, true, kept.tally)
-        return hcache
-    end
     _start_handoff_sequence!(pf, kept.cache, structure.order, bus_type)
     return kept.cache
 end
@@ -119,7 +113,7 @@ function _reuse_handoff_cache!(
     linear_solver::Union{Nothing, AbstractString},
 )
     hcache = _new_handoff_cache(pf, linear_solver, J, data, time_step)
-    slot[] = HandoffLinearCache(structure, hcache, structure.order.tried, FactorTally())
+    slot[] = HandoffLinearCache(structure, hcache, FactorTally())
     return hcache
 end
 
@@ -134,26 +128,6 @@ _reuse_handoff_cache!(
     time_step::Int64,
     linear_solver::Union{Nothing, AbstractString},
 ) = _new_handoff_cache(pf, linear_solver, J, data, time_step)
-
-# As `_newton_power_flow`: a handoff that fails on reused pivots is rerun once from the stage
-# state on new pivots.
-function _run_handoff_newton!(
-    handoff_solver::Type{<:ACPowerFlowSolverType},
-    hcache::PNM.LinearSolverCache,
-    sv::StateVectorCache,
-    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
-    J::Union{ACPowerFlowJacobian, ACRectangularCIJacobian, ACMixedCPBJacobian},
-    data::ACPowerFlowData,
-    time_step::Int64,
-    tol::Float64,
-)
-    run_method() = _run_power_flow_method(
-        time_step, sv, hcache, residual, J, data, handoff_solver;
-        tol, maxIterations = DEFAULT_NR_MAX_ITER,
-    )
-    return _run_with_second_run!(
-        run_method, hcache, sv, residual, J, data, copy(sv.x), time_step)
-end
 
 """
     _maybe_handoff!(handoff_solver, pf, sv, residual, J, data, time_step, tol, linear_solver,
@@ -208,8 +182,10 @@ function _maybe_handoff!(
         hcache = _handoff_linear_cache!(
             data.solver_cache[], pf, data, J, time_step, linear_solver)
         _share_tally!(data.solver_cache[], sv)
-        converged, i2 = _run_handoff_newton!(
-            handoff_solver, hcache, sv, residual, J, data, time_step, tol)
+        converged, i2 = _run_power_flow_method(
+            time_step, sv, hcache, residual, J, data, handoff_solver;
+            tol, maxIterations = DEFAULT_NR_MAX_ITER,
+        )
     end
     status = if converged
         "converged"

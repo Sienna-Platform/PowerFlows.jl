@@ -452,7 +452,7 @@ get_neighbor(pfd::PowerFlowData) = pfd.neighbors
 supports_multi_period(::PowerFlowData) = true
 get_converged(pfd::PowerFlowData) = pfd.converged
 """Iterations per time step of the latest AC solve, summed over every iterative solve that step
-ran (cold retry, Q-limit and area-interchange passes). 0 for a start already within tolerance and
+ran (Q-limit and area-interchange passes). 0 for a start already within tolerance and
 for DC power flows."""
 get_iterations(pfd::PowerFlowData) = pfd.iterations
 get_loss_factors(pfd::PowerFlowData) = pfd.loss_factors

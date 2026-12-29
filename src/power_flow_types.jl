@@ -30,17 +30,18 @@ abstract type SolverCache end
 
 """The elimination order of one Jacobian structure. PNM holds the order in `cache`, a
 linear-solver cache that never factors: each solver cache is its `PNM.worker_cache`.
-[`_plan_at_solved!`](@ref) makes the order once, after the first converged serial step, on
-the bus types the step started with (`bus_types`). `tried` marks that one attempt. `cache`
-and `backend` stay `nothing` when the Jacobian of that attempt was singular."""
-mutable struct OrderSource
-    tried::Bool
+[`_plan_at_solved!`](@ref) makes the order once, after the first converged serial step, on the
+bus types the step started with (`bus_types`). An untried source has no bus types. `cache` and
+`backend` are `nothing` without an order: untried, or a singular Jacobian."""
+struct OrderSource
     bus_types::Vector{PSY.ACBusTypes.Value}
     backend::Union{Nothing, PNM.LinearSolverType}
     cache::Union{Nothing, PNM.LinearSolverCache}
 end
 
-OrderSource() = OrderSource(false, PSY.ACBusTypes.Value[], nothing, nothing)
+OrderSource() = OrderSource(PSY.ACBusTypes.Value[], nothing, nothing)
+
+_tried(order::OrderSource) = !isempty(order.bus_types)
 
 """Memoized AC-Jacobian sparse structure, stored in its OWN `PowerFlowData` field (not the shared
 `solver_cache` slot): the NR/TR AC Jacobian and a [`SolverCache`](@ref) can both be live in one

@@ -381,7 +381,6 @@ end
           dup.residual.bus_slack_participation_factors
     @test dup.J.bus_slack_participation_factors !==
           entry.J.bus_slack_participation_factors
-    @test dup.ordered
 end
 
 @testset "a copy exchanges the columns of its own time step only" begin
@@ -431,7 +430,7 @@ end
     for _ in 1:2
         @test quiet_solve!(ref)
         @test quiet_solve!(thr)
-        @test thr.ac_jacobian_structure_cache[].order.tried
+        @test PF._tried(thr.ac_jacobian_structure_cache[].order)
         _test_threaded_parity(ref, thr)
         @test thr.bus_magnitude == ref.bus_magnitude
         @test thr.bus_angles == ref.bus_angles
@@ -480,10 +479,10 @@ end
     @test solve_power_flow!(d)
     seed = d.polar_nr_cache[]
     memo = d.ac_jacobian_structure_cache[]
-    @test memo.order.tried
+    @test PF._tried(memo.order)
     other = PF.PolarNRCache(
         seed.residual, seed.J, seed.linSolveCache, seed.stateVector, seed.backend,
-        seed.bus_type_snapshot, seed.arc_flows, PF.OrderSource(), seed.ordered, seed.x0,
+        seed.bus_type_snapshot, seed.arc_flows, PF.OrderSource(), seed.x0,
         seed.partition,
     )
     d.polar_nr_cache[] = nothing
@@ -532,7 +531,7 @@ end
     # The second call's tasks rebuilt the memo for the new slack slots but could not plan it.
     # The third call's head step planned it, and every worker now uses that plan.
     memo = thr.ac_jacobian_structure_cache[]
-    @test memo.order.tried && !isnothing(memo.order.cache)
+    @test PF._tried(memo.order) && !isnothing(memo.order.cache)
     caches = [s.polar_nr_cache[] for s in thr.worker_slots]
     @test all(c -> c.order === memo.order, caches)
     reused = sum(c -> PF._factor_counts(c).reused, caches)
@@ -589,15 +588,15 @@ end
         @test seq.converged == thr.converged == [false; trues(T - 1)]
         _test_threaded_parity(seq, thr)
         # The serial driver plans on the first converged step; the threaded tasks never plan.
-        @test seq.ac_jacobian_structure_cache[].order.tried
-        @test !thr.ac_jacobian_structure_cache[].order.tried
+        @test PF._tried(seq.ac_jacobian_structure_cache[].order)
+        @test !PF._tried(thr.ac_jacobian_structure_cache[].order)
 
         for f in fields
             getfield(thr, f)[:, 1] .= start[f]
         end
         @test quiet_solve!(thr)
         memo = thr.ac_jacobian_structure_cache[]
-        @test memo.order.tried && !isnothing(memo.order.cache)
+        @test PF._tried(memo.order) && !isnothing(memo.order.cache)
         # Every worker cache uses the plan the head step built, including the caches built
         # on the failed call.
         caches = [s.polar_nr_cache[] for s in thr.worker_slots]

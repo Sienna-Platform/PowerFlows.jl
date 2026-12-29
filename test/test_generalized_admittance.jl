@@ -1035,15 +1035,7 @@ end
         end
         for name in names
             F = PNM.LinearSolverCache(PF.resolve_linear_solver_backend(name), L)
-            ok = try
-                PNM.factor!(F, L)
-                PF.PNM.factorization_ok(F, L)
-            catch e
-                @test typeof(e) == LinearAlgebra.SingularException ||
-                      occursin("Pardiso", string(typeof(e)))
-                false
-            end
-            @test !ok
+            @test_throws LinearAlgebra.SingularException PNM.factor!(F, L)
         end
     end
 end

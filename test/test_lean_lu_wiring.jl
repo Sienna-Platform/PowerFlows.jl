@@ -37,8 +37,8 @@ function _on_settled_order(make = _lean_sys14_data; kwargs...)
     return data, order
 end
 
-# The first step makes the order and runs without it. A second solve moves the polar cache
-# onto the order.
+# The first step makes the order and moves the polar cache onto it. The second solve runs on
+# it.
 function _ordered_cache_data(; kwargs...)
     data = _lean_sys14_data(; kwargs...)
     @test solve_power_flow!(data)
@@ -57,10 +57,10 @@ end
         @test _without_lean(() -> solve_power_flow!(klu))
 
         @test !isnothing(_order(lean).cache)
-        @test !_order(klu).tried
+        @test !PF._tried(_order(klu))
         counts = PF._factor_counts(lean)
         @test counts.reused > 0
-        @test iszero(counts.replaced) && iszero(counts.second_runs)
+        @test iszero(counts.replaced) && iszero(counts.retries)
         @test lean.converged == klu.converged
         @test lean.bus_type == klu.bus_type
         @test isapprox(lean.bus_magnitude, klu.bus_magnitude; atol = 1e-8)
@@ -73,7 +73,7 @@ end
     types = data.bus_type[:, 1]
     @test solve_power_flow!(data)
     order = _order(data)
-    @test order.tried
+    @test PF._tried(order)
     @test order.bus_types == types
     held = order.cache
 
@@ -82,17 +82,25 @@ end
     data.polar_nr_cache[] = nothing
     data.bus_active_power_withdrawals .*= 1.01
     @test solve_power_flow!(data)
-    @test data.polar_nr_cache[].ordered
     @test _order(data) === order
     @test order.cache === held
     @test iszero(PF._factor_counts(data).fresh)
+end
+
+@testset "order: the solve that makes the order moves its cache onto it" begin
+    data = _lean_sys14_data()
+    @test solve_power_flow!(data)
+    entry = data.polar_nr_cache[]
+    @test entry.order === _order(data)
+    PNM.start_sequence!(entry.linSolveCache)
+    @test PNM.factor!(entry.linSolveCache, entry.J.Jv) == _REUSED
 end
 
 @testset "order: threaded time steps share the parent's order" begin
     data = _lean_sys14_data(; T = 24, n_threads = 4)
     @test solve_power_flow!(data)
     order = _order(data)
-    @test order.tried
+    @test PF._tried(order)
     held = order.cache
     @test solve_power_flow!(data)
     @test _order(data) === order
@@ -140,7 +148,7 @@ end
 @testset "order: a bus that moves to REF and back exchanges its columns" begin
     data, k = _ref_exchange_data()
     @test iszero(PF._factor_counts(data).replaced)
-    @test iszero(PF._factor_counts(data).second_runs)
+    @test iszero(PF._factor_counts(data).retries)
 
     # The same periods without the exchange: PNM selects new pivots, same solution.
     plain, _ = _ref_exchange_data(; exchange = false)
@@ -173,7 +181,7 @@ end
 @testset "order: no order without the test switch" begin
     data = _lean_sys14_data()
     _without_lean(() -> solve_power_flow!(data))
-    @test !_order(data).tried
+    @test !PF._tried(_order(data))
 end
 
 @testset "order: a same-pattern copy inherits the base's order" begin
@@ -185,16 +193,16 @@ end
     @test _order(work) === _order(base)
     work.bus_active_power_withdrawals .*= 1.01
     @test solve_power_flow!(work)
-    @test work.polar_nr_cache[].ordered
     @test iszero(PF._factor_counts(work).fresh)
 
-    # An order that was not made is never shared, so copies cannot race to make it.
+    # A copy of an untried memo makes its own order and leaves the base's untried.
     fresh = _lean_sys14_data()
     _without_lean(() -> solve_power_flow!(fresh))
     other = _lean_sys14_data()
     PF._inherit_jacobian_structure!(other, fresh)
-    @test _order(other) !== _order(fresh)
-    @test !_order(other).tried
+    @test solve_power_flow!(other)
+    @test PF._tried(_order(other))
+    @test !PF._tried(_order(fresh))
 
     sys5 = PSB.build_system(PSB.PSITestSystems, "c_sys5"; add_forecasts = false)
     c5 = PowerFlowData(
@@ -216,7 +224,7 @@ end
     data = _lean_sys14_data()
     @test solve_power_flow!(data)
     memo = data.ac_jacobian_structure_cache[]
-    @test memo.order.tried
+    @test PF._tried(memo.order)
     pf = PF.get_pf(data)
     types = data.bus_type[:, 1]
     backend = PNM.linear_solver_backend("KLU")
@@ -229,7 +237,7 @@ end
     data = _lean_sys14_data(; T = 4)
     @test solve_power_flow!(data)
     order = _order(data)
-    @test order.tried
+    @test PF._tried(order)
     @test order.bus_types == data.bus_type[:, 1]
     held = order.cache
     data.bus_active_power_withdrawals .*= 1.01
@@ -242,7 +250,7 @@ end
     capped = SolutionParameters(; linear_solver = "KLU", maxIterations = 1)
     failed = _lean_sys14_data(; solution_parameters = capped)
     @test !with_logger(() -> solve_power_flow!(failed), NullLogger())
-    @test !_order(failed).tried
+    @test !PF._tried(_order(failed))
 end
 
 @testset "lean LU: an LCC system settles the same order, serial and threaded alike" begin
@@ -262,81 +270,58 @@ end
     @test threaded.bus_angles == serial.bus_angles
 end
 
-@testset "order: reused factors skip residual refinement" begin
-    # With a negative threshold every residual check fails.
-    never = SolutionParameters(; linear_solver = "KLU", refinement_threshold = -1.0)
-    ordered, _ = _on_settled_order(; solution_parameters = never)
-    @test solve_power_flow!(ordered)
-    counts = PF._factor_counts(ordered)
-    @test counts.reused > 0 && iszero(counts.replaced) && iszero(counts.fresh)
-    plain = _lean_sys14_data(; solution_parameters = never)
-    @test_logs (:warn, r"Jacobian is singular") match_mode = :any _without_lean(
-        () -> solve_power_flow!(plain))
+# A KLU cache that reports reused pivots and solves wrongly until a fresh sequence starts.
+struct _DamagedCache{C <: PNM.LinearSolverCache} <: PNM.LinearSolverCache
+    inner::C
+    damaged::Base.RefValue{Bool}
 end
 
-@testset "order: a solve that failed on reused pivots runs a second time" begin
-    capped = SolutionParameters(; linear_solver = "KLU", maxIterations = 1)
-    failed = (:error, r"did not converge")
-    data, _ = _on_settled_order(; solution_parameters = capped)
-    @test_logs failed match_mode = :any @test !solve_power_flow!(data)
-    @test PF._second_runs(data) == 1
+Base.size(c::_DamagedCache) = size(c.inner)
+Base.eltype(c::_DamagedCache) = eltype(c.inner)
+PNM.is_factored(c::_DamagedCache) = PNM.is_factored(c.inner)
 
-    healthy = _lean_sys14_data()
-    @test solve_power_flow!(healthy)
-    @test iszero(PF._second_runs(healthy))
+function PNM.factor!(c::_DamagedCache, A::PF.SparseMatrixCSC)
+    used = PNM.factor!(c.inner, A)
+    c.damaged[] && return _REUSED
+    return used
 end
 
-@testset "order: a solve that pivoted fresh at its start is not run again" begin
-    capped = SolutionParameters(; linear_solver = "KLU", maxIterations = 1)
-    data, order = _on_settled_order(; solution_parameters = capped)
-    k = findfirst(==(PSY.ACBusTypes.PV), data.bus_type[:, 1])
-    # No exchange for a bus that is now REF, so the first factorization replaces the order.
-    data.bus_type[k, 1] = PSY.ACBusTypes.REF
-    order.bus_types[k] = PSY.ACBusTypes.REF
-    @test !with_logger(() -> solve_power_flow!(data), NullLogger())
-    @test PF._factor_counts(data).replaced == 1
-    @test iszero(PF._second_runs(data))
-    @test PF.get_iterations(data)[1] == 1
+function PNM.solve!(c::_DamagedCache, b::StridedVecOrMat)
+    PNM.solve!(c.inner, b)
+    c.damaged[] && (b .*= 3)
+    return b
 end
 
-function _zip_sys14_data(; kwargs...)
-    data = _lean_sys14_data(; kwargs...)
-    for ix in axes(data.bus_type, 1)
-        if data.bus_type[ix, 1] == PSY.ACBusTypes.PQ
-            data.bus_active_power_constant_impedance_withdrawals[ix, 1] = 0.2
-            data.bus_reactive_power_constant_impedance_withdrawals[ix, 1] = 0.05
-            data.bus_active_power_constant_current_withdrawals[ix, 1] = 0.1
-        end
-    end
-    return data
+function PNM.start_sequence!(c::_DamagedCache; fresh::Bool = false)
+    fresh && (c.damaged[] = false)
+    PNM.start_sequence!(c.inner; fresh)
+    return c
 end
 
-@testset "order: a second run restores the ZIP loads of the solve's start" begin
-    data = _zip_sys14_data()
+@testset "order: a poor step on reused pivots is repeated on new pivots" begin
+    data = _lean_sys14_data()
     residual = PF.ACPowerFlowResidual(data, 1)
     J = PF.ACPowerFlowJacobian(data, residual, 1)
     x0 = PF.calculate_x0(data, 1)
     residual(data, x0, 1)
-    start = copy(residual.Rv)
+    J(data, 1)
     sv = PF.StateVectorCache(x0, residual.Rv)
-    cache = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), J.Jv)
-    second = Float64[]
-    runs = Ref(0)
-    function run_method()
-        runs[] += 1
-        if isone(runs[])
-            # A run on reused pivots that fails far from its start.
-            PF._count!(sv.factors[], _REUSED)
-            residual(data, x0 .+ 0.3, 1)
-            return false, 1
-        end
-        append!(second, residual.Rv)
-        return true, 2
-    end
-    @test PF._run_with_second_run!(
-        run_method, cache, sv, residual, J, data, x0, 1) == (true, 3)
-    @test second == start
-    @test sv.factors[].second_runs == 1
+    klu = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), J.Jv)
+    cache = _DamagedCache(klu, Ref(true))
+    @test PF._factor_solve_ok!(
+        sv, J, cache, PF.DEFAULT_REFINEMENT_THRESHOLD, PF.DEFAULT_REFINEMENT_EPS)
+    @test isapprox(J.Jv * sv.Δx_nr, sv.r; rtol = 1e-8)
+    @test PF._factor_counts(sv.factors[]).retries == 1
+end
+
+@testset "order: every step on reused pivots is checked" begin
+    # With a negative threshold every residual check fails.
+    never = SolutionParameters(; linear_solver = "KLU", refinement_threshold = -1.0)
+    ordered, _ = _on_settled_order(; solution_parameters = never)
+    @test_logs (:warn, r"Jacobian is singular") match_mode = :any solve_power_flow!(
+        ordered)
+    counts = PF._factor_counts(ordered)
+    @test counts.reused > 0 && counts.retries > 0
 end
 
 @testset "order: FD and GA handoffs run on the structure's order" begin
@@ -357,16 +342,15 @@ end
         @test solve_power_flow!(fd)
     end
     @test solve_power_flow!(fd)
-    @test _order(fd).tried
+    @test PF._tried(_order(fd))
     before = fd.solver_cache[].handoff[]
-    @test !before.ordered
     @test isapprox(fd.bus_magnitude, nr.bus_magnitude; atol = 1e-9, rtol = 0)
     @test isapprox(fd.bus_angles, nr.bus_angles; atol = 1e-9, rtol = 0)
     # The next solve replaces the cache once by one on the order.
     reused = PF._factor_counts(fd).reused
     resolve!()
     kept = fd.solver_cache[].handoff[]
-    @test kept.ordered && kept.cache !== before.cache
+    @test kept.structure !== before.structure && kept.cache !== before.cache
     resolve!()
     @test fd.solver_cache[].handoff[].cache === kept.cache
     @test PF._factor_counts(fd).reused > reused
@@ -379,7 +363,7 @@ end
 
     ga = staged(GeneralizedAdmittanceACPowerFlow)
     @test solve_power_flow!(ga)
-    @test _order(ga).tried
+    @test PF._tried(_order(ga))
     @test isapprox(ga.bus_magnitude, nr.bus_magnitude; atol = 1e-9, rtol = 0)
 
     for (handoff, ordered) in ((NewtonRaphsonACPowerFlow, true), (PF.NoHandoff, false))
@@ -418,7 +402,7 @@ end
         @test isempty(klu.solver_cache[].order_types)
         counts = PF._factor_counts(lean)
         @test counts.reused > 0
-        @test iszero(counts.replaced) && iszero(counts.second_runs)
+        @test iszero(counts.replaced) && iszero(counts.retries)
         @test lean.converged == klu.converged
         @test lean.bus_type == klu.bus_type
         @test isapprox(lean.bus_magnitude, klu.bus_magnitude; atol = 1e-10)
@@ -465,29 +449,6 @@ end
     end
 end
 
-@testset "order: a failed solve off the order's bus types is not run again" begin
-    data = _lean_rm_data(ACMixedPowerFlow; params = (; maxIterations = 1))
-    vm0, va0 = copy(data.bus_magnitude), copy(data.bus_angles)
-    p0, q0 =
-        copy(data.bus_active_power_injections), copy(data.bus_reactive_power_injections)
-    with_logger(() -> solve_power_flow!(data), NullLogger())
-    cache = data.solver_cache[]
-    @test !isempty(cache.order_types)
-    k = findfirst(==(PSY.ACBusTypes.PV), data.bus_type[:, 1])
-    data.bus_type[k, 1] = PSY.ACBusTypes.PQ
-    # The one-iteration first solve fails, which sets voltages and injections to NaN. All four
-    # are restored, so the second solve fails on its iteration limit, not on NaN inputs.
-    copyto!(data.bus_magnitude, vm0)
-    copyto!(data.bus_angles, va0)
-    copyto!(data.bus_active_power_injections, p0)
-    copyto!(data.bus_reactive_power_injections, q0)
-    runs = PF._second_runs(data)
-    @test !with_logger(() -> solve_power_flow!(data), NullLogger())
-    @test data.solver_cache[] === cache
-    @test PF._second_runs(data) == runs
-    @test PF.get_iterations(data)[1] == 1
-end
-
 @testset "order: rectangular and mixed workers and copies share the seed's order" begin
     for F in (ACRectangularPowerFlow, ACMixedPowerFlow)
         threaded = _lean_rm_data(F; T = 24, n_threads = 2)
@@ -525,7 +486,7 @@ end
     @test with_logger(() -> solve_power_flow!(data), NullLogger())
     @test data.bus_type[k, 1] == PSY.ACBusTypes.PQ
     order = _order(data)
-    @test order.tried && !isnothing(order.cache)
+    @test PF._tried(order) && !isnothing(order.cache)
     @test order.bus_types == start
     @test iszero(PF._factor_counts(data).replaced)
     klu = _lean_sys14_data(; T = 3, q...)
@@ -549,7 +510,7 @@ end
     end
     @test solve_power_flow!(fresh)
     @test iszero(PF.get_iterations(fresh)[1])
-    @test _order(fresh).tried && !isnothing(_order(fresh).cache)
+    @test PF._tried(_order(fresh)) && !isnothing(_order(fresh).cache)
 end
 
 @testset "order: the order is made on the Jacobian at the solved state" begin

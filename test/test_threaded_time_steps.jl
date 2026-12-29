@@ -192,7 +192,7 @@ end
     for s in data.worker_slots
         c = s.polar_nr_cache[]
         isnothing(c) && continue
-        @test !c.ordered || isnothing(c.order.cache)
+        @test isnothing(c.order.cache)
     end
 end
 
@@ -223,7 +223,7 @@ const _FAILING_HEAD_SYS =
     for s in data.worker_slots
         c = s.polar_nr_cache[]
         isnothing(c) && continue
-        @test !c.ordered || isnothing(c.order.cache)
+        @test isnothing(c.order.cache)
     end
     # The tasks ran on plain KLU, so they equal a serial solve on plain KLU to rounding: a
     # worker reuses its residual and factorization across its own steps only.
@@ -250,6 +250,6 @@ end
     @test solve_power_flow!(data)
     @test all(data.converged)
     order = data.ac_jacobian_structure_cache[].order
-    @test order.tried
+    @test PF._tried(order)
     @test !isnothing(order.cache)
 end

@@ -26,7 +26,7 @@ end
     data = PowerFlowData(DCPowerFlow(; correct_bustypes = true), sys)
     power_injections =
         deepcopy(data.bus_active_power_injections - data.bus_active_power_withdrawals)
-    matrix_data = PNM.klu_factorize(data.power_network_matrix.data) # LU factorization of ABA
+    matrix_data = lu(data.power_network_matrix.data) # LU factorization of ABA
     aux_network_matrix = deepcopy(data.aux_network_matrix)    # BA matrix
 
     valid_ix = setdiff(
