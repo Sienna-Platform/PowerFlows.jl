@@ -1510,6 +1510,34 @@ end
     @test_throws ErrorException _export_generic_hvdc(sys, label)
 end
 
+@testset "PSSE Exporter: the metered end round-trips ($version)" for (sys_name, version) in
+                                                                     (
+    ("pti_case16_complete_sys", :v33),
+    ("pti_modified_case25_v35_sys", :v35),
+)
+    sys = deepcopy(load_test_system(sys_name))
+    types = filter(
+        T -> !isempty(PSY.get_components(T, sys)),
+        [PSY.Line, PSY.DiscreteControlledACBranch, PSY.TwoTerminalLCCLine],
+    )
+    @test PSY.Line in types
+    for T in types, branch in PSY.get_components(T, sys)
+        PSY.get_ext(branch)["metered_end"] = "to"
+    end
+    for T in types
+        PSY.get_ext(first(PSY.get_components(T, sys)))["metered_end"] = "from"
+    end
+    export_location = joinpath(test_psse_export_dir, string(version), "metered_end")
+    exporter =
+        PSSEExporter(sys, version, export_location; write_comments = true, overwrite = true)
+    write_export(exporter, "metered_end"; overwrite = true)
+    sys2 = read_system_with_metadata(joinpath(export_location, "metered_end"))
+    for T in types, branch in PSY.get_components(T, sys)
+        branch2 = PSY.get_component(T, sys2, PSY.get_name(branch))
+        @test PSY.get_ext(branch2)["metered_end"] == PSY.get_ext(branch)["metered_end"]
+    end
+end
+
 @testset "PSSE Exporter: transformer NMETR/VECGRP/ZCOD round-trip through ext ($version)" for (
     sys_name,
     version,
