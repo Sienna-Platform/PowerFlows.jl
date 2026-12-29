@@ -966,7 +966,7 @@ end
     clear_injection_data!(pfd::PowerFlowData)
 
 Set the injections and the withdrawals of `pfd` to zero, so that a caller can add new ones. Also
-return the buses that a Q limit switched to PV, reset the NaN voltages that a failed solve left ([`reset_nan_voltages!`](@ref)), the off-area
+change each bus that a Q limit switched to PQ back to PV, reset the NaN voltages that a failed solve left ([`reset_nan_voltages!`](@ref)), the off-area
 loads and the FACTS state, and forget the active powers that [`add_active_power!`](@ref)
 supplied.
 """

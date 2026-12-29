@@ -241,10 +241,9 @@ After the continuous outer loop converges (or reaches its iteration limit),
     pre-computed `levels` vector (a uniform grid of `NTP` positions from
     `p_min` to `p_max`, a ratio for `TapRatio` and an angle for `PhaseAngle`).
   - **Shunt.** The target susceptance is snapped to the nearest point of the
-    PSS/E cumulative block-activation chain: blocks switch on in listed order
-    (and off in reverse), so the physically realizable totals are exactly the
-    prefix sums of the block steps. Walking that chain is simultaneously
-    optimal over the realizable set and order-respecting; `block_n` records
+    PSS/E block-activation chains: capacitor blocks switch on in listed order, and
+    reactor blocks switch on in listed order in a separate chain. The realizable
+    totals are zero and the prefix sums of each chain. `block_n` records
     the chosen per-block step counts, and `snap_to_discrete` makes no heap
     allocations. (Continuous devices — continuous-mode shunts, FACTS — clamp
     instead of snapping.)
@@ -488,7 +487,8 @@ modeled and are out of scope.
 The component has no field for the delivered `Q`; [`get_controlled_device_results`](@ref) reports it.
 
 **Voltage-dependent limit.** The effective susceptance bound `b ∈ [−b_lim, b_lim]`
-depends on the terminal voltage `V` of the device. The Newton iteration evaluates it at each
+depends on the terminal voltage `V` of the device. With `ContinuousControl()`, the Newton
+iteration evaluates it at each
 residual and carries its derivative in the Jacobian,
 with `rating = SHMX/S_base` and `q_cap = max_reactive_power/S_base`:
 

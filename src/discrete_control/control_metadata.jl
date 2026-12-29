@@ -7,6 +7,12 @@ function _validate_shunt(
     steps::Vector{Int},
     dB::Vector{Float64},
 )::Bool
+    if !(isfinite(b_min) && isfinite(b_max))
+        @warn "ControlledSwitchedShunt \"$name\": the susceptance range \
+            [b_min=$b_min, b_max=$b_max] is not finite; leaving the shunt locked at its \
+            current setting."
+        return false
+    end
     if !(b_min <= 0.0 <= b_max)
         @warn "ControlledSwitchedShunt \"$name\": the all-off susceptance 0.0 is outside \
             [b_min=$b_min, b_max=$b_max]; leaving the shunt locked at its current setting."
@@ -564,6 +570,11 @@ function _enroll_facts!(
             @warn "ControlledFACTS \"$name\": max_shunt_current must be positive \
                 (series-only FACTS records parse with 0.0); device not enrolled, \
                 held at its constant Q."
+            continue
+        end
+        if !isfinite(rating)
+            @warn "ControlledFACTS \"$name\": max_shunt_current must be finite, got \
+                $rating; device not enrolled, held at its constant Q."
             continue
         end
         if q_cap <= 0.0

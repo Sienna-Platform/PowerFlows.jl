@@ -903,7 +903,9 @@ end
                 PF._control_device_name(data.controlled_devices, set, k) for
                 k in 1:(set.offsets.flow_taps) if PF._is_held(set, k, 1)
             ]
-            @test issubset(control_residual_violations(data, 1; tol = 1e-8), held_names)
+            violations = control_residual_violations(data, 1; tol = 1e-8)
+            @test issubset(violations, held_names)
+            @test issubset(held_names, violations)
         end
         @test all(<(0.0), kappas)
         @test sign.(kappas) == sign.(fd_slopes)

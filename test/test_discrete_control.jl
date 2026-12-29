@@ -2477,3 +2477,12 @@ end
             ACPowerFlow(; device_control = PF.DiscreteControl()), sys)
     @test isempty(PF.get_controlled_devices(data).shunts)
 end
+
+@testset "discrete control: a FACTS device with an infinite rating is not enrolled" begin
+    sys = _make_svc_system(; max_shunt_current = Inf)
+    pf = ACPolarPowerFlow(; device_control = DiscreteControl())
+    data =
+        @test_logs (:warn, r"max_shunt_current must be finite") match_mode = :any PowerFlows.PowerFlowData(
+            pf, sys)
+    @test isnothing(PowerFlows.get_controlled_devices(data))
+end

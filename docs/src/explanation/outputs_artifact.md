@@ -68,7 +68,7 @@ An AC data build logs one warning with the number of these buses and at most fiv
 ```
 
 A DC data build changes the same buses without a warning, since a DC solve ignores voltage.
-A PV or REF bus with no available source, that is, no device that injects reactive power, and no shunt or FACTS device that regulates it under discrete control, is an error, unless `correct_bustypes = true` makes it PQ; a DC build checks only the REF buses.
+A PV or REF bus with no available source, that is, no device that injects reactive power, and no shunt or FACTS device that regulates it under `ContinuousControl()` or `DiscreteControl()`, is an error, unless `correct_bustypes = true` makes it PQ; a DC build checks only the REF buses.
 A SLACK bus (the area slack, PSS/E ISW) becomes PV when a device there regulates, and PQ otherwise.
 
 ## Buses without a voltage setpoint

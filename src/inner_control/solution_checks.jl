@@ -353,6 +353,9 @@ function _settle_gain_signs!(pf, data, ts::Int; kwargs...)::Bool
             return false
         end
     end
+    if isempty(_rows_with_wrong_gain_sign(pf, data, ts))
+        return true
+    end
     @error "engine: the gain of a device still changes its sign; the control solution is not \
         valid:\n$(_control_table(data, ts))" ts
     return false

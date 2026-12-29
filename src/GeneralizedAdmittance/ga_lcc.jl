@@ -1,4 +1,4 @@
-# LCC closed form. With the tail pinned at α = α_min and γ = γ_min, each
+# LCC closed form. With α and γ held at the thyristor angle setpoint, each
 # terminal's complex power is constant: P from the setpoint + DC-line balance, Q from
 # Q = √((V·t)·K·I)² − P². The products (V·t) are |V|-independent, so the P+jQ withdrawals
 # are fixed per time step and fold into the constant sP terms. Terminal powers are
@@ -19,7 +19,7 @@ function _ga_lcc_q(vt::Float64, I::Float64, P::Float64, l::Int, side::String)
         error(
             "GeneralizedAdmittanceACPowerFlow: LCC $l $side is infeasible: V·t = $vt, " *
             "|S| = $(abs(S)) < |P| = $(abs(P)). Check the commutation reactance, DC " *
-            "current, and minimum firing/extinction angle.",
+            "current, and thyristor angle setpoint.",
         )
     end
     return sqrt(max(d, 0.0))

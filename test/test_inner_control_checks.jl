@@ -309,8 +309,11 @@ end
     @test PNM.factor!(cache, J.Jv) == PNM.Pivoting.REPLACED
     state = PF.SolverDiagnosticsState(size(J.Jv, 1))
     set.release_pending[1] = true
+    # `J_held` is `J`: keep the values of `J` for the diagnostic call.
+    values_J = copy(SparseArrays.nonzeros(J.Jv))
     _, J_held = PF._sensitivity_residual_jacobian(pf, data, 1)
     cache = PF._local_state_factor!(J_held.Jv, data, 1)
+    copyto!(SparseArrays.nonzeros(J.Jv), values_J)
     @test !PF.run_solver_diagnostics!(
         state, "test", residual, J, data, 1, cache, false, true)
 end
