@@ -562,7 +562,6 @@ function _solve_column!(
     load_device_state!(cd, data, time_step)
     data.iterations[time_step] = 0
     _reset_solve_counters!(data, time_step)
-    _clear_pins!(data, time_step)
     data.q_limit_rounds[time_step] = 0
     newton_converged =
         _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)

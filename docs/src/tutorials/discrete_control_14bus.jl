@@ -15,10 +15,10 @@
 #     steps.
 #
 # Both device families are co-solved with the network equations by passing
-# `device_control = DiscreteControl()` to the AC solver: the device's parameter
-# (susceptance, in either case) is adjusted between outer iterations until the
-# controlled bus voltage settles at its target, or the device saturates at its
-# own limit.
+# `device_control = DiscreteControl()` to the AC solver: the Newton solve moves the
+# device's susceptance until the controlled bus voltage reaches its target, or the
+# device saturates at its own limit. `DiscreteControl` then puts a discrete device
+# on its grid.
 
 # ## Building and stressing the system
 # To get started, load the needed packages.

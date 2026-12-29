@@ -426,11 +426,9 @@ end
     @test PowerFlows._sigmoid(1.1, 0.9, S, 1.5, 1.0) ≈ 1.1 atol = 1e-6
 end
 
-@testset "discrete control: ramp completes, tight regulation" begin
-    # After the monotone-convergence fix the steepness ramp runs to completion
-    # (no oscillation freeze at the initial steepness), so the controlled bus is
-    # regulated to within one discrete tap step — previously it stalled ~5e-3 off
-    # and only passed under a much looser +1e-2 tolerance.
+@testset "discrete control: tight regulation" begin
+    # The control engine and the discrete tier regulate the controlled bus to within
+    # one discrete tap step.
     sys = _make_solvable_tap_shunt_system()
     pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
@@ -670,8 +668,8 @@ end
 @testset "discrete control: tap+shunt converges (NR)" begin
     # _make_solvable_tap_shunt_system has V_2 ~0.968 at tap=1.0; the tap has
     # full authority (dV/dp ≈ -1.04) and V_2 = vset = 1.0 is reachable at
-    # tap ≈ 0.973, well inside [0.9, 1.1].  The damped steepness-homotopy
-    # controller must drive the controlled bus into the vset deadband.
+    # tap ≈ 0.973, well inside [0.9, 1.1].  The control
+    # engine must drive the controlled bus into the vset deadband.
     sys = _make_solvable_tap_shunt_system()
     pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
@@ -710,7 +708,7 @@ end
 end
 
 @testset "discrete control: NR vs TR" begin
-    # Same solvable fixture solved with NR and TR; the continuation engine must
+    # Same solvable fixture solved with NR and TR; the control engine must
     # drive the controlled bus into the strict vset deadband for both solvers.
     sys_nr = _make_solvable_tap_shunt_system()
     pf_nr =
@@ -743,8 +741,8 @@ end
 end
 
 @testset "discrete control: formulation-agnostic" begin
-    # The outer continuation loop reads data.bus_magnitude[controlled_ix, ts]
-    # after each inner solve.  For the solvable fixture the controlled bus is PQ,
+    # The control engine reads data.bus_magnitude[controlled_ix, ts]
+    # in each solve.  For the solvable fixture the controlled bus is PQ,
     # so bus_magnitude is updated on every residual call for all three
     # formulations (polar: _update_residual_values!, rectangular CI:
     # rect_update_data!, mixed CPB: mixed_update_data!).  All three must
@@ -890,7 +888,7 @@ end
     # NR/TR with a single time step construct fine.
     @test ACPolarPowerFlow{TrustRegionACPowerFlow}(;
         device_control = PF.DiscreteControl()) isa ACPolarPowerFlow
-    # LCC systems are supported: the continuation checkpoint covers the LCC tail state.
+    # LCC systems are supported: the state snapshot covers the LCC tail state.
     lcc_sys, _ = simple_lcc_system()
     @test PowerFlowData(
         ACPolarPowerFlow(; device_control = PF.DiscreteControl()), lcc_sys) isa PowerFlowData
@@ -923,7 +921,7 @@ end
 
 @testset "discrete control: arc-admittance rows synced to final parameters" begin
     # Reported branch flows are computed from arc_admittance_from_to/to_from AFTER the
-    # time-step loop; the post-continuation sync must bring the moved devices' rows in
+    # time-step loop; the sync after the loop must bring the moved devices' rows in
     # line with their final tap, exactly matching a fresh rebuild at that tap.
     sys = _make_tap_shunt_system()
     data = PowerFlowData(ACPolarPowerFlow(; device_control = PF.DiscreteControl()), sys)
@@ -1030,7 +1028,7 @@ end
     @test PowerFlows._in_deadband(tap, 0.99)
     @test !PowerFlows._in_deadband(tap, 0.97)
     @test !PowerFlows._in_deadband(tap, 1.03)
-    # Scale-aware settle tolerance: wide-range devices get a relative floor.
+    # Scale-aware device tolerance: wide-range devices get a relative floor.
     @test PowerFlows._param_tol(tap) ≈
           max(PowerFlows.CONTROL_PARAM_TOL, PowerFlows.CONTROL_PARAM_RTOL * 0.2)
     wide = PowerFlows.ControlledSwitchedShunt("w", 3, 3, 1.0, 0.95, 1.05,
@@ -1039,10 +1037,8 @@ end
 end
 
 @testset "discrete control: inner-solve budget regression" begin
-    # Iteration counts (not wall-clock) are the robust performance metric. With
-    # full-step-first continuation, single-solve probes, and per-stage budgets, the
-    # 2-device solvable fixture regulates in 33 inner solves; the pre-fix engine needed >500
-    # (16-sub-step walks per move, 2 solves per probe). The bound is the measured count + 20%.
+    # Iteration counts (not wall-clock) are the robust performance metric. The bound
+    # covers the control engine and the discrete tier on the 2-device solvable fixture.
     sys = _make_solvable_tap_shunt_system()
     pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)

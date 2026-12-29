@@ -9,7 +9,7 @@ const MAX_Q_LIMIT_RETURNS = 3
 const QLimitViolation = Tuple{Int, Float64, Float64, Float64, String}
 
 const CONTROL_PARAM_TOL = 1e-5
-# Relative floor of the settle tolerance: tol_d = max(CONTROL_PARAM_TOL, RTOL·range).
+# Relative floor of the device tolerance: tol_d = max(CONTROL_PARAM_TOL, RTOL·range).
 const CONTROL_PARAM_RTOL = 1e-4
 const CONTROL_SNAP_MAX_TRIALS = 4
 # Post-solve saturation classification band for a continuous FACTS device: |V−vset| within
@@ -21,7 +21,7 @@ const CONTROL_FACTS_SETPOINT_BAND = 1e-3
 const FACTS_VM_FLOOR = 1e-3
 # "At the |b| bound" tolerance for the same classification, RELATIVE to the bound: the final
 # clamped `current` can sit a small fraction below the last-refreshed `b_lim` (the bound is
-# refreshed from the final voltage after the last clamp), so an absolute settle tolerance is
+# refreshed from the final voltage after the last clamp), so an absolute device tolerance is
 # too tight to recognize a saturated device. A regulating device sits well below the bound.
 const CONTROL_FACTS_LIMIT_RTOL = 2e-2
 # Voltage setpoints outside this band are treated as data errors and lock the device

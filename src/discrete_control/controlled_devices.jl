@@ -84,9 +84,9 @@ end
 `b ∈ [-b_lim, b_lim]` (negative = inductive, positive = capacitive); the injected reactive
 power is `b·|V|²`. Applied through the constant-Z reactive-withdrawal slot (never the
 Y-bus), so a step does not invalidate a fast-decoupled B″ factorization. `svc` selects the
-limit law (`_facts_b_limit`); `b_lim` is the current effective |b| bound, refreshed each
-outer iteration from the measured terminal bus voltage. At a susceptance limit the clamp
-holds it there — the homotopy equivalent of the PV→PQ Q-limit release."""
+limit law (`_facts_b_limit`); `b_lim` is the current effective |b| bound, which follows the
+terminal bus voltage in the solve. At a susceptance limit the clamp holds it there — the
+homotopy equivalent of the PV→PQ Q-limit release."""
 mutable struct ControlledFACTS <: AbstractShuntControl
     name::String
     bus_ix::Int
@@ -631,43 +631,32 @@ end
 # The two adjacent grid levels around `p`: `lo <= p <= hi`, `lo == hi` when `p` is on the
 # grid. Outside the grid both ends are the nearest level.
 function _bracketing_levels(d::ControlledBranch, p::Float64)
-    pc = clamp(p, d.p_min, d.p_max)
-    lo = -Inf
-    hi = Inf
-    @inbounds for lv in d.levels
-        if lv <= pc && lv > lo
-            lo = lv
-        end
-        if lv >= pc && lv < hi
-            hi = lv
-        end
-    end
-    return _close_bracket(lo, hi)
+    return _bracket(d.levels, clamp(p, d.p_min, d.p_max), -Inf, Inf)
 end
 
 function _bracketing_levels(d::ControlledSwitchedShunt, b::Float64)
     target = clamp(b, d.b_min, d.b_max)
+    # The all-off level 0 is always realizable, so it starts the bound on its side.
     lo = -Inf
-    hi = Inf
-    for (total, _, _) in _ShuntLevels(d)
-        if total <= target && total > lo
-            lo = total
-        end
-        if total >= target && total < hi
-            hi = total
-        end
-    end
-    # The all-off level 0 is always realizable.
-    if 0.0 <= target && 0.0 > lo
+    if target >= 0.0
         lo = 0.0
     end
-    if 0.0 >= target && 0.0 < hi
+    hi = Inf
+    if target <= 0.0
         hi = 0.0
     end
-    return _close_bracket(lo, hi)
+    return _bracket((total for (total, _, _) in _ShuntLevels(d)), target, lo, hi)
 end
 
-function _close_bracket(lo::Float64, hi::Float64)
+function _bracket(levels, x::Float64, lo::Float64, hi::Float64)
+    for lv in levels
+        if lv <= x && lv > lo
+            lo = lv
+        end
+        if lv >= x && lv < hi
+            hi = lv
+        end
+    end
     if isinf(lo)
         lo = hi
     end

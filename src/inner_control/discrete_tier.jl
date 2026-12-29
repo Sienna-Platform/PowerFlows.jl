@@ -310,13 +310,11 @@ function _failure_trials!(
 )::Bool
     set = data.inner_control
     cd = data.controlled_devices
-    moved = Int[
-        i for (i, k) in enumerate(rows) if
-        _other_level(_row_device(cd, set.offsets, k), p[i], first_levels[i]) !=
-        first_levels[i]
-    ]
     gap = abs.(p .- first_levels)
-    order = Int[i for i in _tier_order(set, data, rows, gap) if i in moved]
+    order = filter(_tier_order(set, data, rows, gap)) do i
+        d = _row_device(cd, set.offsets, rows[i])
+        return _other_level(d, p[i], first_levels[i]) != first_levels[i]
+    end
     for j in 1:min(length(order), CONTROL_SNAP_MAX_TRIALS)
         _restore_tier!(data, ts, start)
         for (i, k) in enumerate(rows)
@@ -466,6 +464,7 @@ state."""
 function _settle_tier!(
     pf, set::InnerControlSet, rows::Vector{Int}, visited, data, ts::Int; kwargs...,
 )::Nothing
+    any(v -> length(v) >= 2, visited) || return
     good = _save_tier(data, ts)
     good_score = sum(k -> _pin_violation(data, set, k, ts), rows; init = 0.0)
     before = Float64[set.u_fix[k, ts] for k in rows]

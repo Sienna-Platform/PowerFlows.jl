@@ -1,9 +1,9 @@
-# Tests for LCC coexistence with the discrete-control continuation.
+# Tests for LCC coexistence with discrete control.
 #
-# ── 1. Checkpoint contract ────────────────────────────────────────────────────────────────
+# ── 1. State snapshot contract ────────────────────────────────────────────────────────────────
 # Every `Matrix`-typed field of the LCC state goes in exactly one bucket below, so a new one
-# added without extending the checkpoint fails a test instead of breaking rollback silently.
-# `i_dc` is checkpointed because it is derived from `p_set` at construction and no solve path
+# added without extending the snapshot fails a test instead of breaking rollback silently.
+# `i_dc` is in the snapshot because it is derived from `p_set` at construction and no solve path
 # rewrites it. `branch_admittances` is a `Vector`, so it falls outside this partition.
 
 const LCC_CHECKPOINTED_FIELDS = Dict(
@@ -38,7 +38,7 @@ const LCC_STATIC_MATRIX_FIELDS = Dict(
     end
 end
 
-@testset "continuation checkpoint restores LCC solver state" begin
+@testset "state snapshot restores LCC solver state" begin
     raw = joinpath(TEST_DATA_DIR, "case5_2_lcc.raw")
     sys = system_from_openapi(PFP.PowerModelsData(raw); runchecks = false)
     pf = ACPolarPowerFlow(; check_reactive_power_limits = false)
@@ -57,7 +57,7 @@ end
         [(data.lcc, f) for f in LCC_CHECKPOINTED_FIELDS[PF.LCCParameters]],
     )
 
-    # `_lcc_state_cols` must contribute exactly one snapshot field per checkpointed column;
+    # `_lcc_state_cols` must contribute exactly one snapshot field per snapshot column;
     # a field dropped from either side would silently stop being rolled back.
     lcc_snap_fields =
         filter(f -> startswith(String(f), "lcc_"), fieldnames(PF.ControlStateSnapshot))
@@ -103,7 +103,7 @@ end
 # ── 2. Single-period control ──────────────────────────────────────────────────────────────
 
 # Twin-parity tolerance. A locked twin represents its FACTS device on the Y-bus rather than in
-# the withdrawal the continuation uses, so some difference is expected; this sits above it and
+# the withdrawal that the control uses, so some difference is expected; this sits above it and
 # below the multiperiod per-step spread. `_assert_steps_separated` reads the same constant as
 # a LOWER bound, so the value is squeezed from both sides. Measured on this fixture:
 #
@@ -255,7 +255,7 @@ end
     @test all(data.converged)
     _assert_steps_separated(data, ((1, 3),))
     # Steps 1 and 3 must match independent single-period solves, so nothing from step 2's
-    # continuation (probe excursions, rolled-back passes) reached its neighbours.
+    # control solves (rolled-back trials) reached its neighbours.
     for ts in (1, 3)
         data_s = PowerFlowData(
             ACPolarPowerFlow(; device_control = PF.DiscreteControl()),
