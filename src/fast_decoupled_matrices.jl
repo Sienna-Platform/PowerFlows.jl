@@ -36,15 +36,12 @@
 #
 # See also `src/fast_decoupled_method.jl`, which consumes these matrices.
 
-# 1/x cap for the resistance-neglecting B′/B″ stamp (sign preserved for series capacitors), locked
-# to PowerNetworkMatrices' reactance floor: PNM substitutes x = ZERO_IMPEDANCE_X_EPSILON for an
-# r=x=0 branch when building the Ybus this code reads, so 1/ZERO_IMPEDANCE_X_EPSILON is the
-# largest series susceptance that Ybus can contain. Deriving it here (rather than hard-coding)
-# keeps the FD near-zero-reactance threshold from drifting away from PNM's definition. The cap is
-# applied ONLY in `_fd_series` (the `1/x` resistance-drop path, where a true x→0 would otherwise
-# blow up to Inf/NaN); the π parameters and the restamp stay at their true values so the restamp
-# invariant holds exactly for every branch (incl. mostly-resistive near-zero-x ones).
-const FD_INV_X_CAP = 1 / PNM.ZERO_IMPEDANCE_X_EPSILON  # = 1e6
+# 1/x cap for the resistance-neglecting B′/B″ stamp (sign preserved for series capacitors). A true
+# x → 0 gives Inf there. The network matrices give an r = x = 0 branch x = 1e-6, so 1e6 is the
+# largest series susceptance of the Ybus that this code reads. The cap is applied ONLY in
+# `_fd_series`; the π parameters and the restamp keep their true values, so the restamp invariant
+# holds exactly for every branch (incl. mostly-resistive near-zero-x ones).
+const FD_INV_X_CAP = 1.0e6
 
 """
     FDArcParams

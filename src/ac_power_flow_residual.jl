@@ -540,6 +540,23 @@ function _finish_residual!(
     return
 end
 
+# Union-find with path compression. `parent[ix] == ix` marks the root of a group.
+function _find_root!(parent::Vector{Int}, ix::Int)
+    while parent[ix] != ix
+        parent[ix] = parent[parent[ix]]
+        ix = parent[ix]
+    end
+    return ix
+end
+
+# The root of the group of `x` stays the root of the joined group.
+function _join_groups!(parent::Vector{Int}, x::Int, y::Int)
+    root_x = _find_root!(parent, x)
+    root_y = _find_root!(parent, y)
+    parent[root_y] = root_x
+    return
+end
+
 """Union-find and bucket buffers for [`_find_subnetworks_for_reference_buses!`](@ref). `roots`
 holds each island's union-find root, then its REF bus; `pool` keeps the bus vectors of earlier
 partitions for reuse."""
@@ -569,20 +586,20 @@ function _find_subnetworks_for_reference_buses!(
     vals = SparseArrays.nonzeros(Ybus)
     uf = s.uf
     for ix in eachindex(bus_type)
-        if PNM._live_entry_count(vals, SparseArrays.nzrange(Ybus, ix)) <= 1
+        if count(j -> !iszero(vals[j]), SparseArrays.nzrange(Ybus, ix)) <= 1
             @warn "Bus $ix is islanded"
         end
         uf[ix] = ix
     end
-    # Same union order as `PNM.find_subnetworks`, so the roots (named in the error) match.
+    # The union order sets the roots, which the error below names.
     for ix in eachindex(bus_type), j in SparseArrays.nzrange(Ybus, ix)
-        iszero(vals[j]) || PNM.union_sets!(uf, ix, rows[j])
+        iszero(vals[j]) || _join_groups!(uf, ix, rows[j])
     end
     empty!(s.buses)
     empty!(s.roots)
     fill!(s.group, 0)
     for ix in eachindex(bus_type)
-        root = PNM.get_representative(uf, ix)
+        root = _find_root!(uf, ix)
         g = s.group[root]
         if iszero(g)
             if isempty(s.pool)

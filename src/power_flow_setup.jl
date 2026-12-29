@@ -421,9 +421,12 @@ const _DC_FALLBACK_LOCK = ReentrantLock()
 
 # The factored ABA of the DC start: the one built with `PowerFlowData` (`dc_warm_start`), else one
 # factored for this solve.
-_dc_start_factor(data::ACPowerFlowData) = get_aux_network_matrix(data).K
+_dc_start_factor(data::ACPowerFlowData) = data.dc_start_factor
 _dc_start_factor(data::PowerFlowData{<:AbstractACPowerFlow, PNM.AC_Ybus_Matrix, Nothing}) =
-    PNM.ABA_Matrix(get_power_network_matrix(data); factorize = true).K
+    _dc_initial_cache(
+        PNM.KLUSolver(),
+        PNM.ABA_Matrix(get_power_network_matrix(data)),
+    )
 
 """When solving AC power flows, if the initial guess has large residual, we run a DC power
 flow as a fallback. This runs a DC power flow on `data::ACPowerFlowData` for the given

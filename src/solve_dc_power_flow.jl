@@ -190,7 +190,7 @@ function _run_vptdf_solve!(
     # single-RHS solve per arc.
     mul!(
         data.arc_active_power_flow_from_to,
-        transpose(PNM.get_core(data.power_network_matrix).BA),
+        transpose(data.ba_matrix),
         data.bus_angles,
     )
     data.arc_active_power_flow_from_to .-= data.arc_phase_shift_flow_offsets
@@ -616,8 +616,7 @@ function _vptdf_loss_factors(
     solver_cache::PNM.LinearSolverCache,
     valid_ix::Vector{Int},
 )
-    BA = PNM.get_core(data.power_network_matrix).BA
-    result = BA * (2.0 .* Rs .* data.arc_active_power_flow_from_to)
+    result = data.ba_matrix * (2.0 .* Rs .* data.arc_active_power_flow_from_to)
     rhs = result[valid_ix, :]
     solve!(solver_cache, rhs)
     fill!(result, 0.0)
