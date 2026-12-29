@@ -623,6 +623,38 @@ const-I `P_eff = P_net_const − cIP·Vm` adds `∂P/∂(e,f) = −cIP·(e,f)/Vm
     return
 end
 
+# Partials `(−∂ΔIr/∂e, −∂ΔIr/∂f, −∂ΔIi/∂e, −∂ΔIi/∂f)` of the current `ΔI = y·(e + jf)` that an LCC
+# terminal draws, with `y = (P − jQ)/|V|²` a function of `|V|`.
+@inline function _lcc_current_voltage_partials(
+    e::Float64,
+    f::Float64,
+    Vm::Float64,
+    y::ComplexF64,
+    dP_dV::Float64,
+    dQ_dV::Float64,
+)
+    dy = (complex(dP_dV, -dQ_dV) / Vm - 2 * y) / Vm
+    dI = dy * complex(e, f) / Vm
+    return (
+        -real(y) - real(dI) * e,
+        imag(y) - real(dI) * f,
+        -imag(y) - imag(dI) * e,
+        -real(y) - imag(dI) * f,
+    )
+end
+
+# Partials `(−∂ΔIr/∂x, −∂ΔIi/∂x)` of the same current for a converter state `x`.
+@inline function _lcc_current_state_partials(
+    e::Float64,
+    f::Float64,
+    Vm::Float64,
+    dP_dx::Float64,
+    dQ_dx::Float64,
+)
+    dI = complex(dP_dx, -dQ_dx) * complex(e, f) / Vm^2
+    return (-real(dI), -imag(dI))
+end
+
 """
 MCPB LCC tail. PQ/REF terminals match rect's `_set_entries_for_lcc_rect!`,
 with PQ using the imag-first slot order. At a PV terminal the LCC current
@@ -661,52 +693,19 @@ function _set_entries_for_lcc_mixed!(
 
         e_fb = e_state[fb]
         f_fb = f_state[fb]
-        Vm_fb_sq = e_fb^2 + f_fb^2
-        Vm_fb = sqrt(Vm_fb_sq)
-        inv_Vsq_fb = 1.0 / Vm_fb_sq
+        Vm_fb = sqrt(e_fb^2 + f_fb^2)
         e_tb = e_state[tb]
         f_tb = f_state[tb]
-        Vm_tb_sq = e_tb^2 + f_tb^2
-        Vm_tb = sqrt(Vm_tb_sq)
-        inv_Vsq_tb = 1.0 / Vm_tb_sq
+        Vm_tb = sqrt(e_tb^2 + f_tb^2)
 
         s = _lcc_jacobian_scalars(data, i, time_step, Vm_fb, Vm_tb)
 
-        phi_r = data.lcc.rectifier.phi[i, time_step]
-        phi_i = data.lcc.inverter.phi[i, time_step]
-        xtr_r = data.lcc.rectifier.transformer_reactance[i]
-        xtr_i = data.lcc.inverter.transformer_reactance[i]
-        alpha_r = data.lcc.rectifier.thyristor_angle[i, time_step]
-        alpha_i = data.lcc.inverter.thyristor_angle[i, time_step]
-        cos_phi_r = cos(phi_r)
-        sin_phi_r = sin(phi_r)
-        cos_phi_i = cos(phi_i)
-        sin_phi_i = sin(phi_i)
-        # Inverter uses −xtr_i: its ϕ_i subtracts the commutation drop, so ∂ϕ_i/∂{V,t}
-        # (linear in x_t) has opposite sign to the rectifier form (see _lcc_utils).
-        dphi_dV_fb = _dphi_dV_lcc(xtr_r, s.i_dc, Vm_fb, s.tap_r, phi_r)
-        dphi_dV_tb = _dphi_dV_lcc(-xtr_i, s.i_dc, Vm_tb, s.tap_i, phi_i)
-        dphi_dtap_r = _dphi_dt_lcc(xtr_r, s.i_dc, Vm_fb, s.tap_r, phi_r)
-        dphi_dtap_i = _dphi_dt_lcc(-xtr_i, s.i_dc, Vm_tb, s.tap_i, phi_i)
-        dphi_dα_r = _dphi_dα_lcc(alpha_r, phi_r)
-        dphi_dα_i = -_dphi_dα_lcc(alpha_i, phi_i)
+        y_fb, y_tb = data.lcc.branch_admittances[i]
 
-        # FB-side bus contribution. The LCC current enters Ir_acc/Ii_acc as
-        #   ΔIr = A·u(ϕ),  ΔIi = A·w(ϕ)
-        # so the residual's current-mismatch rows pick up −ΔIr/−ΔIi.
-        #   ∂F_real/∂e = −[−A·f·w·invV² − A·w·∂ϕ/∂e]
-        # We compute the four real/imag overlays then route per bus type.
-        A_fb = s.tap_r * SQRT6_DIV_PI * s.i_dc / Vm_fb
-        u_fb = cos_phi_r * e_fb + sin_phi_r * f_fb
-        w_fb = cos_phi_r * f_fb - sin_phi_r * e_fb
-        dphi_de_fb = dphi_dV_fb * e_fb / Vm_fb
-        dphi_df_fb = dphi_dV_fb * f_fb / Vm_fb
-        # Overlays (∂F_real/∂e, ∂F_real/∂f, ∂F_imag/∂e,
-        # ∂F_imag/∂f) where F = I_spec − I_network and ΔI_lcc adds to network:
-        ovl_fb_re_de = -A_fb * f_fb * w_fb * inv_Vsq_fb - A_fb * w_fb * dphi_de_fb
-        ovl_fb_re_df = A_fb * e_fb * w_fb * inv_Vsq_fb - A_fb * w_fb * dphi_df_fb
-        ovl_fb_im_de = A_fb * f_fb * u_fb * inv_Vsq_fb + A_fb * u_fb * dphi_de_fb
-        ovl_fb_im_df = -A_fb * e_fb * u_fb * inv_Vsq_fb + A_fb * u_fb * dphi_df_fb
+        # FB-side bus contribution. The LCC current ΔI adds to the network current, so
+        # the current-mismatch rows pick up −ΔIr/−ΔIi. Route the four overlays per bus type.
+        (ovl_fb_re_de, ovl_fb_re_df, ovl_fb_im_de, ovl_fb_im_df) =
+            _lcc_current_voltage_partials(e_fb, f_fb, Vm_fb, y_fb, s.dP_dV_fb, s.dQ_dV_fb)
         if bus_type_fb == PSY.ACBusTypes.PQ
             # MCPB PQ is IMAG-FIRST: slot 1,2 = imag row; slot 3,4 = real row.
             Jvnz[diag_base_nz[1, fb]] += ovl_fb_im_de
@@ -724,10 +723,10 @@ function _set_entries_for_lcc_mixed!(
             # eq.8 |V|² row: no LCC contribution.
         end
         # FB-side cross-terms ∂F_lcc_fb / ∂(t_r, α_r).
-        cross_fb_re_tap = -A_fb * u_fb / s.tap_r - A_fb * w_fb * dphi_dtap_r
-        cross_fb_re_α = -A_fb * w_fb * dphi_dα_r
-        cross_fb_im_tap = -A_fb * w_fb / s.tap_r + A_fb * u_fb * dphi_dtap_r
-        cross_fb_im_α = A_fb * u_fb * dphi_dα_r
+        (cross_fb_re_tap, cross_fb_im_tap) =
+            _lcc_current_state_partials(e_fb, f_fb, Vm_fb, s.dP_dt_fb, s.dQ_dt_fb)
+        (cross_fb_re_α, cross_fb_im_α) =
+            _lcc_current_state_partials(e_fb, f_fb, Vm_fb, s.dP_dα_fb, s.dQ_dα_fb)
         if bus_type_fb == PSY.ACBusTypes.PV
             # Route into eq.7 power-balance row: e·∂ΔIr + f·∂ΔIi (sign as above).
             Jvnz[lcc_nz[1, i]] = -e_fb * cross_fb_re_tap - f_fb * cross_fb_im_tap
@@ -748,15 +747,8 @@ function _set_entries_for_lcc_mixed!(
         end
 
         # TB-side bus contribution.
-        A_tb = s.tap_i * SQRT6_DIV_PI * s.i_dc / Vm_tb
-        u_tb = cos_phi_i * e_tb + sin_phi_i * f_tb
-        w_tb = cos_phi_i * f_tb - sin_phi_i * e_tb
-        dphi_de_tb = dphi_dV_tb * e_tb / Vm_tb
-        dphi_df_tb = dphi_dV_tb * f_tb / Vm_tb
-        ovl_tb_re_de = -A_tb * f_tb * w_tb * inv_Vsq_tb - A_tb * w_tb * dphi_de_tb
-        ovl_tb_re_df = A_tb * e_tb * w_tb * inv_Vsq_tb - A_tb * w_tb * dphi_df_tb
-        ovl_tb_im_de = A_tb * f_tb * u_tb * inv_Vsq_tb + A_tb * u_tb * dphi_de_tb
-        ovl_tb_im_df = -A_tb * e_tb * u_tb * inv_Vsq_tb + A_tb * u_tb * dphi_df_tb
+        (ovl_tb_re_de, ovl_tb_re_df, ovl_tb_im_de, ovl_tb_im_df) =
+            _lcc_current_voltage_partials(e_tb, f_tb, Vm_tb, y_tb, s.dP_dV_tb, s.dQ_dV_tb)
         if bus_type_tb == PSY.ACBusTypes.PQ
             Jvnz[diag_base_nz[1, tb]] += ovl_tb_im_de
             Jvnz[diag_base_nz[2, tb]] += ovl_tb_im_df
@@ -768,10 +760,10 @@ function _set_entries_for_lcc_mixed!(
             Jvnz[diag_base_nz[2, tb]] +=
                 -e_tb * ovl_tb_re_df - f_tb * ovl_tb_im_df
         end
-        cross_tb_re_tap = -A_tb * u_tb / s.tap_i - A_tb * w_tb * dphi_dtap_i
-        cross_tb_re_α = -A_tb * w_tb * dphi_dα_i
-        cross_tb_im_tap = -A_tb * w_tb / s.tap_i + A_tb * u_tb * dphi_dtap_i
-        cross_tb_im_α = A_tb * u_tb * dphi_dα_i
+        (cross_tb_re_tap, cross_tb_im_tap) =
+            _lcc_current_state_partials(e_tb, f_tb, Vm_tb, s.dP_dt_tb, s.dQ_dt_tb)
+        (cross_tb_re_α, cross_tb_im_α) =
+            _lcc_current_state_partials(e_tb, f_tb, Vm_tb, s.dP_dα_tb, s.dQ_dα_tb)
         if bus_type_tb == PSY.ACBusTypes.PV
             Jvnz[lcc_nz[5, i]] = -e_tb * cross_tb_re_tap - f_tb * cross_tb_im_tap
             Jvnz[lcc_nz[6, i]] = -e_tb * cross_tb_re_α - f_tb * cross_tb_im_α

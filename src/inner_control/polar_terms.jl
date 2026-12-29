@@ -897,7 +897,7 @@ function _row_direct_terms(
     return d
 end
 
-# Sparse `n × m` matrix `B` of the coefficients `c_i` of `_row_dydu`, one column per row.
+# Sparse `n × m` matrix `C` of the coefficients `c_i` of `_row_dydu`, one column per row.
 function _row_coefficients(
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData, set::InnerControlSet, rows::Vector{Int}, d::Vector{Float64},
@@ -923,20 +923,16 @@ function _row_coefficients(
     return sparse(I, J, V, n, length(rows))
 end
 
-"""Fill `X[j, i] = c_iᵀ z_j` with `z_j = A⁻¹ e_{t_j}`, one forward solve per row,
-`KLU_RHS_PER_PASS` rows at a time. With `full = false` fill only the diagonal, which is all the κ
-computation reads. The discrete tier uses `full = true`."""
-function _forward_rows!(
-    X::Matrix{Float64},
+"""Fill the gains `dy/du` of `rows`, one forward solve per row, `KLU_RHS_PER_PASS` rows at a time."""
+function _forward_gains!(
+    gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData,
     set::InnerControlSet,
     rows::Vector{Int},
     cache,
-    ts::Int;
-    full::Bool = false,
-)::Vector{Float64}
-    d = _row_direct_terms(residual, data, set, rows, ts)
+    ts::Int,
+)::Nothing
     buffer =
         Matrix{Float64}(undef, length(residual.Rv), min(length(rows), KLU_RHS_PER_PASS))
     for block in Iterators.partition(eachindex(rows), KLU_RHS_PER_PASS)
@@ -948,22 +944,10 @@ function _forward_rows!(
         PNM.solve!(cache, Z)
         for (c, j) in enumerate(block)
             _count!(data, SENSITIVITY_SOLVES, ts)
-            z = view(Z, :, c)
-            # A free row does not hold its actuator at `du = 1`.
-            du = z[set.tail_offset + set.tail_slot[rows[j]]]
-            if !isone(du)
-                z ./= du
-            end
-            columns = j:j
-            if full
-                columns = 1:length(rows)
-            end
-            for i in columns
-                X[j, i] = _row_dydu(residual, data, set, rows[i], z, ts) - d[i]
-            end
+            gains[j] = _row_dydu(residual, data, set, rows[j], view(Z, :, c), ts)
         end
     end
-    return d
+    return
 end
 
 # The half solves of `sel` on the current factor of `cache`.
@@ -982,79 +966,47 @@ function _reload_half_solves!(
     return h
 end
 
-"""Fill `X[j, i] = c_iᵀ A⁻¹ e_{t_j}`, as `_forward_rows!`, from half solves on the LU factors.
-With `full = false` fill only the diagonal, divided by `e_{t_j}ᵀ A⁻¹ e_{t_j}`. This divisor is 1 for a
-fixed row."""
-function _half_solve_rows!(
-    X::Matrix{Float64},
+"""Fill `gains` as `_forward_gains!` does, from half solves on the LU factors."""
+function _half_solve_gains!(
+    gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData,
     set::InnerControlSet,
     rows::Vector{Int},
     cache::PNM.LinearSolverCache,
     sel::ControlHalfSolves,
-    ts::Int;
-    full::Bool = false,
-)::Vector{Float64}
+    ts::Int,
+)::Nothing
     d = _row_direct_terms(residual, data, set, rows, ts)
-    B = _row_coefficients(residual, data, set, rows, d, ts)
+    C = _row_coefficients(residual, data, set, rows, d, ts)
     h = _reload_half_solves!(sel, cache)
     t = Int[set.tail_offset + set.tail_slot[k] for k in rows]
-    E = sparse(t, 1:length(rows), 1.0, length(residual.Rv), length(rows))
-    order = PNM.half_solve_order(h, E)
-    E = E[:, order]
+    B = sparse(t, 1:length(rows), 1.0, length(residual.Rv), length(rows))
+    order = PNM.half_solve_order(h, B)
     B = B[:, order]
-    blocks = PNM.half_solve_blocks(length(rows))
-    all_fixed = all(k -> _row_fixed(set, k, ts), rows)
-    for block in blocks
-        r = PNM.right_solve!(h, E, block)
-        if full
-            for left_block in blocks
-                l = PNM.left_solve!(h, B, left_block)
-                for j in block, i in left_block
-                    X[order[j], order[i]] = dot(l, i, r, j)
-                end
-            end
-        else
-            l = PNM.left_solve!(h, B, block)
-            for j in block
-                X[order[j], order[j]] = dot(l, j, r, j)
-            end
-            all_fixed && continue
-            l = PNM.left_solve!(h, E, block)
-            for j in block
-                X[order[j], order[j]] /= dot(l, j, r, j)
-            end
+    C = C[:, order]
+    for block in PNM.half_solve_blocks(length(rows))
+        l = PNM.left_solve!(h, C, block)
+        r = PNM.right_solve!(h, B, block)
+        for j in block
+            i = order[j]
+            gains[i] = d[i] + dot(l, j, r, j)
         end
     end
     _count!(data, SENSITIVITY_SOLVES, ts)
-    return d
+    return
 end
 
-function _adjoint_rows!(
-    X::Matrix{Float64},
-    residual::ACPowerFlowResidual,
-    data::ACPowerFlowData,
-    set::InnerControlSet,
-    rows::Vector{Int},
-    cache::PNM.LinearSolverCache,
-    sel::ControlHalfSolves,
-    ts::Int;
-    full::Bool = false,
-)::Vector{Float64}
-    if length(rows) >= HALF_SOLVE_MIN_ROWS && PNM.supports_half_solves(cache)
-        return _half_solve_rows!(X, residual, data, set, rows, cache, sel, ts; full = full)
-    end
-    return _forward_rows!(X, residual, data, set, rows, cache, ts; full = full)
-end
-
-function _adjoint_rows!(
-    X::Matrix{Float64},
+function _row_gains!(
+    gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
     data::ACPowerFlowData, set::InnerControlSet, rows::Vector{Int},
-    cache, ::ControlHalfSolves, ts::Int; full::Bool = false,
-)::Vector{Float64}
-    return _forward_rows!(X, residual, data, set, rows, cache, ts; full = full)
+    cache::PNM.LinearSolverCache, sel::ControlHalfSolves, ts::Int,
+)::Nothing
+    if length(rows) >= HALF_SOLVE_MIN_ROWS && PNM.supports_half_solves(cache)
+        return _half_solve_gains!(gains, residual, data, set, rows, cache, sel, ts)
+    end
+    return _forward_gains!(gains, residual, data, set, rows, cache, ts)
 end
 
 # Rows that need a gain: each free row outside a group, and the first member of each group
@@ -1074,6 +1026,9 @@ function _kappa_rows(set::InnerControlSet, ts::Int)::Vector{Int}
     end
     return rows
 end
+
+_rows_without_gain(set::InnerControlSet, ts::Int) =
+    filter!(k -> !set.has_gain[k, ts], _kappa_rows(set, ts))
 
 function _group_all_held(set::InnerControlSet, g::Int, ts::Int)::Bool
     for m in set.groups[g].members
@@ -1120,6 +1075,13 @@ function _against_tap_direction(
            data.controlled_devices.voltage_taps[k].tap_direction * dydu < 0.0
 end
 
+# `true` when the gain `dy/du` gives row `k` no authority over its regulated value.
+function _lacks_authority(
+    data::ACPowerFlowData, set::InnerControlSet, k::Int, dydu::Float64,
+)::Bool
+    return abs(dydu) < CONTROL_KAPPA_FLOOR || _against_tap_direction(data, set, k, dydu)
+end
+
 function _no_authority_reason(
     data::ACPowerFlowData,
     set::InnerControlSet,
@@ -1145,28 +1107,34 @@ function _compute_control_kappa!(
     step_ok::Bool,
     ts::Int,
 )::Bool
-    if !step_ok
-        @debug "engine: no usable factor; rows stay held" ts
-        return false
-    end
     set = data.inner_control
-    rows = _kappa_rows(set, ts)
+    rows = _rows_without_gain(set, ts)
     m = length(rows)
     if iszero(m)
         return true
     end
-    X = Matrix{Float64}(undef, m, m)
-    d = _adjoint_rows!(
-        X, residual, data, set, rows, linSolveCache,
+    if !step_ok
+        @debug "engine: no usable factor; rows stay held" ts
+        return false
+    end
+    gains = zeros(m)
+    _row_gains!(
+        gains, residual, data, set, rows, linSolveCache,
         _half_solves(data, linSolveCache), ts,
     )
     for i in 1:m
-        dydu = X[i, i] + d[i]
-        if abs(dydu) < CONTROL_KAPPA_FLOOR ||
-           _against_tap_direction(data, set, rows[i], dydu)
+        dydu = gains[i]
+        # Reactive power raises the voltage of a stable network. All other rows are fixed here, and
+        # that network can be past its stability limit, so a shunt or FACTS gain can be negative.
+        # Never in a first attempt: a solve that converges with the signed gain stays.
+        if set.absolute_gain[ts] && rows[i] > set.offsets.shunts
+            dydu = abs(dydu)
+        end
+        if _lacks_authority(data, set, rows[i], dydu)
             _hold_without_authority!(data, set, rows[i], dydu, ts)
         else
             set.κ[rows[i], ts] = 1 / dydu
+            set.has_gain[rows[i], ts] = true
         end
     end
     for grp in set.groups
@@ -1186,6 +1154,9 @@ still held. Return `false` when the Jacobian is singular."""
 function _fresh_control_kappa!(
     pf::AbstractACPowerFlow, data::ACPowerFlowData, ts::Int,
 )::Bool
+    if isempty(_rows_without_gain(data.inner_control, ts))
+        return true
+    end
     residual, J = _sensitivity_residual_jacobian(pf, data, ts)
     cache = try
         _local_state_factor!(J.Jv, data, ts)
@@ -1208,7 +1179,7 @@ end
 function _save_factor_state!(data::ACPowerFlowData, stateVector, ts::Int)
     if _has_control_rows(data)
         set = data.inner_control
-        if set.release_pending[ts] || set.kappa_refresh[ts] || set.gain_check[ts]
+        if set.release_pending[ts] || set.kappa_refresh[ts]
             copyto!(stateVector.x_factor, stateVector.x)
             set.f_min[ts] = min(set.f_min[ts], norm(stateVector.r, Inf))
         end
@@ -1294,52 +1265,14 @@ function _try_hold_for_kappa_refresh!(
         end
     end
     _fix_groups_at_state!(set, ts)
+    set.has_gain[:, ts] .= false
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
     return true
 end
 
-# A later Q-limit round keeps `κ`, but a bus that went from PV to PQ makes the gains near it larger.
-# Then `u + κ (y_lo - y)` passes a rail that the device does not need, and the row jumps between its
-# rails. The factor of the first step has the new bus types and gives the present gains. That step did
-# not use `κ`, because `y` was still at its solved value (a correction solve of the discrete tier can
-# move `y` before). A gain that is smaller than before, or that has the other sign, is no reason for a
-# jump: `κ` stays, and `_settle_gain_signs!` checks the sign.
-function _shorten_kept_gains!(
-    data::ACPowerFlowData,
-    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
-    linSolveCache, stateVector, x::Vector{Float64}, ts::Int,
-)::Bool
-    set = data.inner_control
-    set.gain_check[ts] = false
-    rows = _kappa_rows(set, ts)
-    if isempty(rows) || !_has_usable_factor(stateVector, linSolveCache)
-        return false
-    end
-    X = Matrix{Float64}(undef, length(rows), length(rows))
-    _read_control_tail!(set, stateVector.x_factor, ts)
-    residual(data, stateVector.x_factor, ts)
-    d = _adjoint_rows!(
-        X, residual, data, set, rows, linSolveCache,
-        _half_solves(data, linSolveCache), ts,
-    )
-    changed = false
-    for (i, k) in enumerate(rows)
-        dydu = X[i, i] + d[i]
-        if isfinite(dydu) && set.κ[k, ts] * dydu > CONTROL_KAPPA_MAX_RATIO
-            set.κ[k, ts] = 1 / dydu
-            changed = true
-        end
-    end
-    for grp in set.groups, m in grp.members
-        set.κ[m, ts] = set.κ[first(grp.members), ts]
-    end
-    residual(data, x, ts)
-    return changed
-end
-
 """The Newton loops call this after each accepted step. Return `true` when rows were
-released, held for a new `κ` or latched, or when a `κ` changed: the residual at `x` is then stale. `stateVector`
+released, held for a new `κ`, or latched: the residual at `x` is then stale. `stateVector`
 has no type annotation because LM passes its workspace."""
 function _update_control_rows!(
     data::ACPowerFlowData,
@@ -1356,8 +1289,6 @@ function _update_control_rows!(
     changed = false
     if set.release_pending[ts]
         changed = _try_release_rows!(data, residual, linSolveCache, stateVector, x, ts)
-    elseif set.gain_check[ts]
-        changed = _shorten_kept_gains!(data, residual, linSolveCache, stateVector, x, ts)
     elseif set.kappa_refresh[ts]
         changed =
             _try_hold_for_kappa_refresh!(data, residual, linSolveCache, stateVector, x, ts)
@@ -1477,7 +1408,9 @@ end
 
 """Run one counted Newton solve. When it ends with the rows still held, no accepted step had a
 usable factor (always so for LM): compute `κ` at the solved state, release the rows and solve
-again. Return `false` when a solve fails, so a held solution never counts as a result."""
+again. Return `false` when a solve fails. A solve that ends at a negative magnitude returns `true`
+with the rows still held. That is no result: `_inner_solve!` mirrors the voltage and solves again,
+and it rejects a second negative one."""
 function _newton_with_release!(
     pf::AbstractACPowerFlow,
     data::ACPowerFlowData,
@@ -1487,7 +1420,9 @@ function _newton_with_release!(
     set = data.inner_control
     _count!(data, INNER_SOLVES, ts)
     ok = _newton_power_flow(pf, data, ts; kwargs...)
-    if ok && set.release_pending[ts]
+    # A negative voltage gives wrong gains and is no start point: `_inner_solve!` then starts the
+    # whole solve again from the positive form.
+    if ok && set.release_pending[ts] && !_has_negative_voltage(data, ts)
         _fresh_control_kappa!(pf, data, ts) || return false
         set.release_pending[ts] = false
         _update_latches!(set, ts)
@@ -1550,8 +1485,6 @@ function _solve_with_inner_control!(
     cd = data.controlled_devices
     _refresh_u0!(set, cd, ts)
     carry = !iszero(data.q_limit_rounds[ts]) || set.resume[ts]
-    keep_gains = carry && !set.resume[ts] && !set.release_pending[ts]
-    last_hold = set.hold[:, ts]
     set.resume[ts] = false
     if !carry
         _reset_waiting!(set, ts)
@@ -1567,16 +1500,13 @@ function _solve_with_inner_control!(
         end
         set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
-    # A row that was free in the last round has its gain. `_settle_gain_signs!` checks the sign of
-    # each gain at the solution.
-    if keep_gains
-        keep_gains = all(eachindex(set.rows)) do k
-            set.hold[k, ts] != ROW_FREE || last_hold[k] == ROW_FREE
-        end
+    # A later round keeps the gains. But its bus types changed the gains near some buses, so when one
+    # row has no gain, all rows get new ones.
+    set.release_pending[ts] = !carry || !isempty(_rows_without_gain(set, ts))
+    if set.release_pending[ts]
+        set.has_gain[:, ts] .= false
     end
-    set.release_pending[ts] = !keep_gains
     set.kappa_refresh[ts] = false
-    set.gain_check[ts] = !set.release_pending[ts]
     set.f_min[ts] = Inf
     set.ε[ts] = 0.0
     pre = _snapshot_state(data, ts)

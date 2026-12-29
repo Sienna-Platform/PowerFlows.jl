@@ -1548,7 +1548,7 @@ function mtdc_results_dataframe(
                 Q = sys_basepower * dcn.q_c[c, time_step],
                 Vac = Vac,
                 Vdc = Vdc,
-                mode = string(dcn.converter_mode[c]),
+                mode = string(_converter_mode(dcn, c, time_step)),
             ),
         )
     end

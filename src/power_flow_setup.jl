@@ -55,16 +55,12 @@ function _dc_warm_start!(
         return
     end
     newx0 = _enhanced_flat_start(x0, data, residual, time_step)
-    ga_improved = false
     if cold
         copyto!(x0, newx0)
         residual(data, x0, time_step)
-        ga_improved = _ga_start!(x0, pf, data, residual, time_step)
     else
         _pick_better_x0(x0, newx0, time_step, residual, data, "flat-start magnitudes")
     end
-    # The DC angles do not improve a GA iterate that is already at `handoff_tol`.
-    ga_improved && norm(residual.Rv, Inf) <= params.handoff_tol && return
     # Every bus is a REF bus: there is no angle to solve for.
     _has_non_ref_bus(data) || return
     # A flat start puts zero angle across each phase shifter, which the residual sees as a
@@ -72,11 +68,11 @@ function _dc_warm_start!(
     _dc_power_flow_fallback!(data, time_step) || return
     copyto!(newx0, x0)
     _set_dc_angles!(newx0, data, residual, time_step)
-    # A GA iterate that improved the start is kept unless the DC angles do better.
-    if cold && !ga_improved
+    if cold
         copyto!(x0, newx0)
         residual(data, x0, time_step)
         @info "DC power flow angles: cold start"
+        _ga_start!(x0, pf, data, residual, time_step)
         return
     end
     # The DC solve overwrote `data`'s angles: re-establish `_pick_better_x0`'s precondition.
@@ -106,9 +102,11 @@ function _check_start_magnitudes(data::ACPowerFlowData, time_step::Int64)
     return
 end
 
-_ga_start!(x0, ::AbstractACPowerFlow, data, residual, time_step) = false
+_ga_start!(x0, ::AbstractACPowerFlow, data, residual, time_step) = nothing
 
-# GA runs before the DC angles: from the DC angles it stagnates (EI: 40 iterations, no gain).
+# GA finds the voltages for the DC angles. It can leave a block of buses, or the REF bus alone, on
+# the wrong side of a branch (an angle of 180° minus the right one). Turn these blocks back to the
+# DC angles, and let GA settle again.
 function _ga_start!(
     x0::Vector{Float64},
     pf::ACPolarPowerFlow,
@@ -116,16 +114,116 @@ function _ga_start!(
     residual::ACPowerFlowResidual,
     time_step::Int64,
 )
-    handoff_tol = get_solution_parameters(pf).handoff_tol
-    if get_ga_flat_start(pf) && norm(residual.Rv, Inf) > handoff_tol
-        backend = resolve_linear_solver_backend(get_solution_parameters(pf).linear_solver)
-        newx0 = _ga_flat_start(x0, data, residual, time_step, handoff_tol, backend)
-        # The GA stage leaves `data` and `residual` at its own iterate, not at `x0`.
+    get_ga_flat_start(pf) || return
+    # Without a PQ bus, GA cannot run: the DC start stays.
+    _, _, pq = bus_type_idx(data, time_step)
+    isempty(_ga_q_buses(pq, _ga_vsc_ac_voltage_targets(data, time_step))) && return
+    θ_dc = copy(residual.bus_state.θ)
+    _ga_step!(x0, pf, data, residual, time_step)
+    n_blocks = _turn_flipped_blocks!(x0, data, residual, θ_dc, time_step)
+    if n_blocks > 0
+        @info "Generalized-admittance flat start: turned $n_blocks block(s) of buses back"
         residual(data, x0, time_step)
-        return _pick_better_x0(x0, newx0, time_step, residual, data,
-            "generalized-admittance flat start")
+        _ga_step!(x0, pf, data, residual, time_step)
     end
-    return false
+    return
+end
+
+# One GA stage from `x0`. `x0` takes the result if it lowers the residual.
+function _ga_step!(
+    x0::Vector{Float64},
+    pf::ACPolarPowerFlow,
+    data::ACPowerFlowData,
+    residual::ACPowerFlowResidual,
+    time_step::Int64,
+)
+    params = get_solution_parameters(pf)
+    norm(residual.Rv, Inf) > params.handoff_tol || return
+    _eval_with_start_lcc_taps!(x0, data, residual, time_step)
+    backend = resolve_linear_solver_backend(params.linear_solver)
+    newx0 = _ga_flat_start(x0, data, residual, time_step, params.handoff_tol, backend)
+    # The GA stage leaves `data` and `residual` at its own iterate, not at `x0`.
+    _eval_with_start_lcc_taps!(newx0, data, residual, time_step)
+    residual(data, x0, time_step)
+    _pick_better_x0(x0, newx0, time_step, residual, data,
+        "generalized-admittance flat start")
+    return
+end
+
+# Converter taps for the voltages of `x`.
+function _eval_with_start_lcc_taps!(
+    x::Vector{Float64},
+    data::ACPowerFlowData,
+    residual::ACPowerFlowResidual,
+    time_step::Int64,
+)
+    residual(data, x, time_step)
+    if !isempty(data.lcc.bus_indices)
+        _start_lcc_taps!(data, time_step)
+        _write_lcc_state_to_x!(x, data, time_step)
+        residual(data, x, time_step)
+    end
+    return
+end
+
+# Buses belong to different blocks when, across a branch, both the angle and its drift from `θ_dc`
+# differ by more than 90°. A large drift alone can mean that the DC angles are wrong. Turn each
+# block to the drift of its larger neighbor, the strongest branch first, then shift each island so
+# that its REF bus keeps its angle. Return the number of blocks.
+function _turn_flipped_blocks!(
+    x::Vector{Float64},
+    data::ACPowerFlowData,
+    residual::ACPowerFlowResidual,
+    θ_dc::Vector{Float64},
+    time_step::Int64,
+)
+    ybus = get_power_network_matrix(data).data
+    rows = SparseArrays.rowvals(ybus)
+    values_y = SparseArrays.nonzeros(ybus)
+    θ = residual.bus_state.θ
+    drift = θ .- θ_dc
+    n = length(drift)
+    parent = collect(1:n)
+    cuts = Tuple{Float64, Int, Int}[]
+    for j in 1:n, k in SparseArrays.nzrange(ybus, j)
+        i = rows[k]
+        (i < j && !iszero(values_y[k])) || continue
+        if cos(drift[i] - drift[j]) >= 0.0 || cos(θ[i] - θ[j]) >= 0.0
+            PNM.union_sets!(parent, j, i)
+        else
+            push!(cuts, (Float64(abs(values_y[k])), i, j))
+        end
+    end
+    filter!(
+        c -> PNM.get_representative(parent, c[2]) != PNM.get_representative(parent, c[3]),
+        cuts,
+    )
+    isempty(cuts) && return 0
+    members = Dict{Int, Vector{Int}}()
+    for i in 1:n
+        push!(get!(() -> Int[], members, PNM.get_representative(parent, i)), i)
+    end
+    n_blocks = 0
+    for (_, i, j) in sort!(cuts; by = first, rev = true)
+        a, b = PNM.get_representative(parent, i), PNM.get_representative(parent, j)
+        a == b && continue
+        turn = rem2pi(drift[i] - drift[j], RoundNearest)
+        if length(members[a]) < length(members[b])
+            a, b, turn = b, a, -turn
+        end
+        drift[members[b]] .+= turn
+        append!(members[a], members[b])
+        parent[b] = a
+        n_blocks += 1
+    end
+    for (ref_ix, buses) in residual.subnetworks
+        drift[buses] .-= drift[ref_ix]
+    end
+    for (ix, bt) in enumerate(view(data.bus_type, :, time_step))
+        bt == PSY.ACBusTypes.REF && continue
+        x[2 * ix] = θ_dc[ix] + drift[ix]
+    end
+    return n_blocks
 end
 
 # Polar state: θ sits in the second slot of each PV and PQ bus.
@@ -449,7 +547,11 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
     end
     valid_ix = get_valid_ix(data)
     rows = axes(data.bus_active_power_injections, 1)[valid_ix]
-    p_inj = Float64[_net_active_power_injection(data, ix, time_step) for ix in rows]
+    p_bus =
+        [_net_active_power_injection(data, ix, time_step) for ix in axes(data.bus_type, 1)]
+    _add_converter_power!(p_bus, data, time_step)
+    _spread_surplus!(p_bus, data, time_step)
+    p_inj = p_bus[rows]
     # Threaded time-step workers share the factored ABA, and a KLU solve writes its numeric
     # workspace. One global lock is enough: the fallback runs only on a cold start or a large
     # residual.
@@ -465,6 +567,56 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
     _hold_swing_angles!(data, solver_cache, rows, ref_ix, θ_ref, time_step)
     return true
 end
+
+# A schedule covers the losses, which the DC model does not have, so the REF bus of a large island
+# absorbs that surplus. One bus then takes several GW, and the angles turn by more than a full
+# circle. Add the surplus to the loads of the island instead, up to `DC_START_LOSS_SHARE` of the
+# load. A REF bus that supplies power stays.
+function _spread_surplus!(p_bus::Vector{Float64}, data::ACPowerFlowData, time_step::Int)
+    bus_lookup = get_bus_lookup(data)
+    for island_axes in values(get_power_network_matrix(data).subnetwork_axes)
+        surplus, load = 0.0, 0.0
+        for bus in first(island_axes)
+            ix = bus_lookup[bus]
+            surplus += p_bus[ix]
+            # The output of a REF bus is a result of the last solve, not a schedule.
+            if data.bus_type[ix, time_step] == PSY.ACBusTypes.REF
+                surplus -= data.bus_active_power_injections[ix, time_step]
+            end
+            load += _dc_start_load(data, ix, time_step)
+        end
+        if surplus > 0.0 && load > 0.0
+            surplus = min(surplus, DC_START_LOSS_SHARE * load)
+            for bus in first(island_axes)
+                ix = bus_lookup[bus]
+                p_bus[ix] -= surplus * _dc_start_load(data, ix, time_step) / load
+            end
+        end
+    end
+    return
+end
+
+# The AC equations hold the LCC and VSC lines, so their power is not in the bus injections.
+function _add_converter_power!(
+    p_bus::Vector{Float64},
+    data::ACPowerFlowData,
+    time_step::Int,
+)
+    lcc = data.lcc
+    for (i, (from_ix, to_ix)) in enumerate(lcc.bus_indices)
+        p_from, p_to = _lcc_terminal_powers(lcc, i, time_step)
+        p_bus[from_ix] -= p_from
+        p_bus[to_ix] -= p_to
+    end
+    dcn = get_dc_network(data)
+    for (c, ix) in enumerate(dcn.converter_ac_bus_ix)
+        p_bus[ix] += dcn.p_c[c, time_step]
+    end
+    return
+end
+
+_dc_start_load(data::ACPowerFlowData, ix::Int, time_step::Int) =
+    max(get_bus_active_power_total_withdrawals(data, ix, time_step), 0.0)
 
 # The ABA keeps one REF bus per island and solves for the angles of the others. That REF bus then
 # supplies the full imbalance of the island, for example the losses that the schedule covers. A

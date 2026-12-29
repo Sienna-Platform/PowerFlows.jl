@@ -133,6 +133,25 @@ function _reactive_power_mode(m::VSCControlMode)
     return m
 end
 
+# The control mode at time step `t`: a converter held at a Q limit does not control |V_ac|.
+function _converter_mode(dcn::DCNetwork, c::Int, t::Int)
+    mode = dcn.converter_mode[c]
+    if iszero(dcn.q_limit_side[c, t])
+        return mode
+    end
+    return _reactive_power_mode(mode)
+end
+
+function _converter_q_target(dcn::DCNetwork, c::Int, t::Int)
+    side = dcn.q_limit_side[c, t]
+    if side > 0
+        return dcn.q_max[c]
+    elseif side < 0
+        return dcn.q_min[c]
+    end
+    return dcn.q_set[c, t]
+end
+
 # An AC-voltage-controlling converter (ControlPVac/ControlVdcQ) pins |V_ac| at its bus. At a PV/REF
 # bus the magnitude is already regulated, so the pin row would be constant in the state (a singular
 # Jacobian). When the converter's target equals the bus setpoint in the data at construction,
@@ -199,9 +218,64 @@ function _validate_ic_ac_buses(sys::PSY.System, removed_buses::Set{Int})
     return
 end
 
-# Capability limits are lowered onto `DCNetwork` but not enforced by the solver: a converged
-# solve can sit outside them, so surface one consolidated post-solve warning per time step. Return
-# `true` when a limit is violated.
+# The limit that Q of converter `c` exceeds, as in `DCNetwork.q_limit_side`.
+function _exceeded_q_limit(dcn::DCNetwork, c::Int, t::Int)
+    if dcn.q_c[c, t] > dcn.q_max[c] + BOUNDS_TOLERANCE
+        return Int8(1)
+    elseif dcn.q_c[c, t] < dcn.q_min[c] - BOUNDS_TOLERANCE
+        return Int8(-1)
+    end
+    return Int8(0)
+end
+
+# The converter form of `_should_return_to_pv`.
+function _should_return_to_ac_voltage(data::ACPowerFlowData, c::Int, t::Int)
+    dcn = get_dc_network(data)
+    dcn.q_max[c] - dcn.q_min[c] > 2 * BOUNDS_TOLERANCE || return false
+    side = dcn.q_limit_side[c, t]
+    excess = data.bus_magnitude[dcn.converter_ac_bus_ix[c], t] - dcn.vac_set[c, t]
+    return side * excess > BOUNDS_TOLERANCE
+end
+
+function _return_to_ac_voltage!(data::ACPowerFlowData, c::Int, t::Int)
+    dcn = get_dc_network(data)
+    dcn.q_limit_side[c, t] = 0
+    data.bus_magnitude[dcn.converter_ac_bus_ix[c], t] = dcn.vac_set[c, t]
+    return
+end
+
+# The converter part of `_apply_q_limits!`. Only one converter controls the voltage of a bus,
+# and only at a PQ bus, so `returns` has one count per bus for generators and converters.
+function _apply_converter_q_limits!(
+    data::ACPowerFlowData,
+    t::Int,
+    allow_return::Bool,
+    returns::Vector{Int},
+)
+    dcn = get_dc_network(data)
+    within_limits = true
+    for c in 1:n_vsc_converters(dcn)
+        ix = dcn.converter_ac_bus_ix[c]
+        if controls_ac_voltage(_converter_mode(dcn, c, t))
+            side = _exceeded_q_limit(dcn, c, t)
+            if !iszero(side)
+                within_limits = false
+                dcn.q_limit_side[c, t] = side
+                dcn.q_c[c, t] = _converter_q_target(dcn, c, t)
+            end
+        elseif allow_return && returns[ix] < MAX_Q_LIMIT_RETURNS &&
+               _should_return_to_ac_voltage(data, c, t)
+            within_limits = false
+            returns[ix] += 1
+            _return_to_ac_voltage!(data, c, t)
+        end
+    end
+    return within_limits
+end
+
+# The solver enforces only the Q limits of the converters that control an AC voltage, and only with
+# `check_reactive_power_limits`. Warn one time per time step about the limits that the solution
+# violates. Return `true` when a limit is violated.
 function _warn_vsc_limit_violations(data::ACPowerFlowData, time_step::Int64)::Bool
     dcn = get_dc_network(data)
     if !has_dc_network(dcn)
@@ -225,7 +299,7 @@ function _warn_vsc_limit_violations(data::ACPowerFlowData, time_step::Int64)::Bo
     if !isempty(violations)
         @warn(
             "Converter capability limit violations at time step $time_step " *
-            "(limits are not enforced by the solver):\n" *
+            "(the solve did not enforce these limits):\n" *
             join(violations, "\n")
         )
     end
@@ -240,10 +314,6 @@ function _push_vsc_range_violation!(
     lo::Float64,
     hi::Float64,
 )
-    # (0.0, 0.0) is PSY's "unspecified" default for TwoTerminalVSCLine limits — not a real range.
-    if iszero(lo) && iszero(hi)
-        return
-    end
     if value < lo - BOUNDS_TOLERANCE || value > hi + BOUNDS_TOLERANCE
         push!(violations, "converter at bus $bus: $quantity = $value outside [$lo, $hi]")
     end
@@ -288,6 +358,14 @@ end
 # Reactive-power limits: `InterconnectingConverter` carries them as `Union{Nothing, MinMax}`.
 _q_limits(x) = (x.min, x.max)
 _q_limits(::Nothing) = (-Inf, Inf)
+
+# (0.0, 0.0) is the "unspecified" default of `TwoTerminalVSCLine`, not a real range.
+function _line_q_limits(x::NamedTuple)
+    if iszero(x.min) && iszero(x.max)
+        return (min = -Inf, max = Inf)
+    end
+    return x
+end
 
 # Mutable accumulator for the converters/nodes/branches discovered while scanning the system.
 # Setpoints are scalar (time-invariant) here and expanded to (n_conv, n_time) matrices at the end.
@@ -564,7 +642,7 @@ function _lower_vsc_lines!(
             ),
             PSY.get_rating_from(line, u"SU"),
             _symmetric_limits(PSY.get_rating_from(line, u"SU")),
-            PSY.get_reactive_power_limits_from(line, u"SU"),
+            _line_q_limits(PSY.get_reactive_power_limits_from(line, u"SU")),
             _vsc_dc_set_from(line),
             _vsc_ac_set_from(line),
             _vsc_q_set_from(line),
@@ -583,7 +661,8 @@ function _lower_vsc_lines!(
             ),
             PSY.get_rating_to(line, u"SU"),
             _symmetric_limits(PSY.get_rating_to(line, u"SU")),
-            PSY.get_reactive_power_limits_to(line, u"SU"), _vsc_dc_set_to(line),
+            _line_q_limits(PSY.get_reactive_power_limits_to(line, u"SU")),
+            _vsc_dc_set_to(line),
             _vsc_ac_set_to(line),
             _vsc_q_set_to(line),
         )
@@ -758,6 +837,7 @@ function initialize_DCNetwork!(
         vdc_set,
         p_c = copy(p_set),
         q_c = copy(q_set),
+        q_limit_side = zeros(Int8, n_conv, n_time),
         node_is_slack = b.node_is_slack,
         node_number = b.node_number,
         node_vdc,
@@ -804,10 +884,10 @@ end
 
 # AC-voltage converters get Q_c from the AC side; the DC warm start must hold it, not reset it.
 function _vsc_warm_q_row(dcn::DCNetwork, c::Int, time_step::Int)
-    if controls_ac_voltage(dcn.converter_mode[c])
+    if controls_ac_voltage(_converter_mode(dcn, c, time_step))
         return 0.0
     end
-    return dcn.q_c[c, time_step] - dcn.q_set[c, time_step]
+    return dcn.q_c[c, time_step] - _converter_q_target(dcn, c, time_step)
 end
 function _vsc_warm_residual!(
     F::Vector{Float64},
@@ -819,7 +899,7 @@ function _vsc_warm_residual!(
     nnode = n_dc_nodes(dcn)
     @inbounds for c in 1:nconv
         node = dcn.converter_dc_node_ix[c]
-        mode = dcn.converter_mode[c]
+        mode = _converter_mode(dcn, c, time_step)
         P = dcn.p_c[c, time_step]
         Vdc = dcn.node_vdc[node, time_step]
         F[2 * c - 1] = _vsc_r1(mode, dcn, c, P, Vdc, time_step)
@@ -854,7 +934,7 @@ function _vsc_warm_jacobian!(
     @inbounds for c in 1:nconv
         node = dcn.converter_dc_node_ix[c]
         ix = dcn.converter_ac_bus_ix[c]
-        mode = dcn.converter_mode[c]
+        mode = _converter_mode(dcn, c, time_step)
         pc = 2 * c - 1
         qc = 2 * c
         vk = base + node
@@ -967,7 +1047,7 @@ function _vsc_r2(mode::VSCControlMode, dcn, c, Q, Vac, t)
     if controls_ac_voltage(mode)
         return Vac * Vac - dcn.vac_set[c, t]^2
     end
-    return Q - dcn.q_set[c, t]
+    return Q - _converter_q_target(dcn, c, t)
 end
 
 # Copy the solved VSC tail (converter P_c, Q_c; node V_dc) from the network's state mirrors into
@@ -1035,7 +1115,7 @@ function _set_vsc_tail_residuals!(
     @inbounds for c in 1:nconv
         ix = dcn.converter_ac_bus_ix[c]
         node = dcn.converter_dc_node_ix[c]
-        mode = dcn.converter_mode[c]
+        mode = _converter_mode(dcn, c, time_step)
         P = dcn.p_c[c, time_step]
         Q = dcn.q_c[c, time_step]
         Vdc = dcn.node_vdc[node, time_step]
@@ -1151,7 +1231,7 @@ function _set_vsc_tail_residuals_rect!(
     @inbounds for c in 1:nconv
         ix = dcn.converter_ac_bus_ix[c]
         node = dcn.converter_dc_node_ix[c]
-        mode = dcn.converter_mode[c]
+        mode = _converter_mode(dcn, c, time_step)
         Vm = sqrt(e_state[ix]^2 + f_state[ix]^2)
         P = dcn.p_c[c, time_step]
         Q = dcn.q_c[c, time_step]
@@ -1304,7 +1384,7 @@ function _set_vsc_tail_entries_rect!(
     @inbounds for c in 1:nconv
         ix = dcn.converter_ac_bus_ix[c]
         k = dcn.converter_dc_node_ix[c]
-        mode = dcn.converter_mode[c]
+        mode = _converter_mode(dcn, c, time_step)
         e = e_state[ix]
         f = f_state[ix]
         Vm = sqrt(max(e * e + f * f, V_FLOOR2))

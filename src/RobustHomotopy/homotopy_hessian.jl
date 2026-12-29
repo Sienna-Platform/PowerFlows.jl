@@ -647,9 +647,9 @@ function _update_hessian_lcc_contributions!(
         coef_Qi = F_Q_tb
 
         d2P_r = _d2P_lcc(V_fb, tap_r, α_r, I_dc, ϕ_r, +1)
-        d2Q_r = _d2Q_lcc(V_fb, tap_r, α_r, x_t_r, I_dc, ϕ_r, +1)
+        d2Q_r = _d2Q_lcc(V_fb, tap_r, α_r, x_t_r, I_dc)
         d2P_i = _d2P_lcc(V_tb, tap_i, α_i, I_dc, ϕ_i, -1)
-        d2Q_i = _d2Q_lcc(V_tb, tap_i, α_i, x_t_i, I_dc, ϕ_i, -1)
+        d2Q_i = _d2Q_lcc(V_tb, tap_i, α_i, x_t_i, I_dc)
 
         # Rectifier 3×3 block on (V_fb, t_r, α_r).
         if bt_fb == PSY.ACBusTypes.PQ

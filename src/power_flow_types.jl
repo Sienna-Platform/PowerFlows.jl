@@ -229,7 +229,8 @@ function _require_control_solver(::Type{ACSolver}) where {ACSolver <: ACPowerFlo
             "TrustRegionACPowerFlow, or LevenbergMarquardtACPowerFlow solver; " *
             "got $(ACSolver). Other solvers are not " *
             "validated as control inner solvers (FastDecoupled would reuse " *
-            "stale B′/B″ factorizations after tap moves).",
+            "stale B′/B″ factorizations after tap moves). Use one of these solvers, or " *
+            "give device_control = LockedControl().",
         ),
     )
 end
@@ -494,10 +495,10 @@ with the specified solver type.
     mean setpoint of the island) and the DC angles, and a warm start with a large residual tries
     both. Without the stored factor, the stage factors the ABA for that solve. Default is `true`.
 - `ga_flat_start::Bool`: Whether to run a [`GeneralizedAdmittanceACPowerFlow`](@ref) stage
-    to `handoff_tol` before the DC angles of the DC warm start, when the mismatch exceeds it,
-    there is no converged earlier time step, and the start is flat or its residual is large.
-    The DC angles are then kept only if they decrease the residual. Implies `dc_warm_start`.
-    Default is `false`.
+    to `handoff_tol` after the DC angles of a flat start, when the mismatch exceeds it. It helps
+    large systems whose flat start fails. Implies `dc_warm_start`. With device control, each
+    time step also solves first with only the FACTS devices free (see `device_control`). Default
+    is `false`.
 - `network_reductions::Vector{PNM.NetworkReduction}`: Network reductions to apply.
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge
@@ -508,7 +509,8 @@ with the specified solver type.
     keeps both its ends, so the reductions keep its arc (parallel circuits on the same bus
     pair still share one arc). See `PNM.get_irreducible_bus_numbers` for the buses each
     component type keeps. Those reductions also always keep the AC terminals of VSC lines and
-    interconnecting converters. A `PNM.WardReduction` ignores this selection and keeps only
+    interconnecting converters, and with `net_interchange_control` both ends of each in-service
+    AC branch that joins two areas. A `PNM.WardReduction` ignores this selection and keeps only
     its study buses, so a selected component outside them is folded into the Ward equivalent.
     Default selects nothing.
 - `time_steps::Int`: Number of time steps to solve. Default is `1`.
@@ -517,7 +519,11 @@ with the specified solver type.
     Default is `false`.
 - `device_control::DeviceControlMode`: How the solve treats controllable devices:
     [`LockedControl`](@ref), [`ContinuousControl`](@ref) or [`DiscreteControl`](@ref).
-    Default is `LockedControl()`.
+    Default is `LockedControl()`. A time step can solve in two stages: first with only the FACTS
+    devices free and the taps, phase shifters and switched shunts at their data settings, then
+    with all devices from that result. With `ga_flat_start` the two stages run first. Otherwise
+    they run only when the solve fails, before any area interchange is relaxed. A further attempt
+    takes the gain of a shunt or FACTS device as positive.
 - `net_interchange_control::Bool`: Whether to embed PSS/E-style per-area net-interchange
     control in the AC solve (polar formulation; NR/TR/LM/FastDecoupled solvers).
     Default is `false`.

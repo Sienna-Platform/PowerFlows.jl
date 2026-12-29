@@ -63,6 +63,92 @@ function _tie_arcs(branch::PSY.ThreeWindingTransformer)
     return arcs
 end
 
+# Whether `branch` is in service and joins two areas. The network reductions must keep its buses:
+# a merge would count the load and generation of one area in the other.
+function _joins_two_areas(branch::PSY.ACTransmission)::Bool
+    return _tie_in_service(branch) && any(_tie_arcs(branch)) do (arc, _)
+        _area_name(PSY.get_from(arc)) != _area_name(PSY.get_to(arc))
+    end
+end
+
+# The zero-impedance reduction of an area-control solve. The floor of 1e-6 gives false reactive
+# power on a branch that the solve keeps (Float32 Y-bus). A floor below `1 / threshold` keeps each
+# branch that has r = x = 0 eligible for the merge. `inv(threshold)` can round up.
+function _area_zero_impedance_reduction(pf::PowerFlowEvaluationModel)
+    (_, zir) = PNM._split_zero_impedance_reduction(get_network_reductions(pf))
+    threshold = PNM.get_susceptance_threshold(zir)
+    return PNM.ZeroImpedanceBranchReduction(;
+        susceptance_threshold = threshold,
+        minimum_retained_impedance = max(
+            PNM.get_minimum_retained_impedance(zir),
+            min(AREA_JUMPER_MIN_REACTANCE, prevfloat(inv(threshold))),
+        ),
+        resistance_tolerance = PNM.get_resistance_tolerance(zir),
+    )
+end
+
+# Whether the merge would remove the arc of `branch` with reduction `zir`. PNM never merges a
+# transformer.
+function _reduction_merges(
+    branch::PSY.ACTransmission,
+    zir::PNM.ZeroImpedanceBranchReduction,
+)::Bool
+    return _tie_in_service(branch) && PNM._is_zero_impedance_arc(
+        branch,
+        PNM.get_susceptance_threshold(zir),
+        PNM.get_minimum_retained_impedance(zir),
+        PNM.get_resistance_tolerance(zir),
+    )
+end
+
+_reduction_merges(::PSY.ThreeWindingTransformer, ::PNM.ZeroImpedanceBranchReduction) = false
+
+function _zero_impedance_arcs(zir::PNM.ZeroImpedanceBranchReduction, sys::PSY.System)
+    return (
+        PSY.get_arc(branch) for
+        branch in PSY.get_available_components(PSY.ACTransmission, sys) if
+        _reduction_merges(branch, zir)
+    )
+end
+
+# The reductions of the Y-bus. Only a system in which area control keeps a zero-impedance
+# branch gets the larger floor.
+function _area_network_reductions(pf::PowerFlowEvaluationModel, sys::PSY.System)
+    reductions = get_network_reductions(pf)
+    get_net_interchange_control(pf) || return reductions
+    zir = _area_zero_impedance_reduction(pf)
+    tie_buses = Set{Int}()
+    for branch in
+        PSY.get_available_components(_joins_two_areas, PSY.ACTransmission, sys)
+        for (arc, _) in _tie_arcs(branch)
+            push!(tie_buses, PSY.get_number(PSY.get_from(arc)))
+            push!(tie_buses, PSY.get_number(PSY.get_to(arc)))
+        end
+    end
+    kept = filter(
+        collect(PSY.get_available_components(PSY.ACTransmission, sys)),
+    ) do branch
+        _reduction_merges(branch, zir) || return false
+        arc = PSY.get_arc(branch)
+        return PSY.get_number(PSY.get_from(arc)) in tie_buses &&
+               PSY.get_number(PSY.get_to(arc)) in tie_buses
+    end
+    isempty(kept) && return reductions
+    for branch in kept
+        # The reactance floor applies only to r = x = 0, and the DC matrix needs a reactance.
+        if iszero(PSY.get_x(branch, u"SU")) && !iszero(PSY.get_r(branch, u"SU"))
+            throw(
+                ArgumentError(
+                    "Area interchange keeps $(PSY.summary(branch)), which has a resistance " *
+                    "but no reactance. Give it a reactance, or set its resistance to zero.",
+                ),
+            )
+        end
+    end
+    (others, _) = PNM._split_zero_impedance_reduction(reductions)
+    return PNM.NetworkReduction[zir; others]
+end
+
 # `(y11, y22)` of `entry`'s own primitive 2×2 block, aligned to `entry`'s own arc
 # from/to — i.e. the SAME orientation `build_area_ties` resolves `fix`/`tix` from (both read
 # `PSY.get_from(arc)`/`PSY.get_to(arc)`), so `y11` lands at `fix` and `y22` at `tix` with no
@@ -306,8 +392,7 @@ an uncontrolled or area-less bus); ties where both endpoints are `0` are not sto
 no residual row references that boundary. `lcc`/`dcn` are `data.lcc`/`get_dc_network(data)`.
 
 `nz_offsets` are cached via `_ybus_block_offsets` — offsets only, never admittance
-copies — so a controlled tap that is also a tie keeps feeding correct flows after
-`apply_parameter!` mutates the Y-bus in place. Out-of-service branches are excluded
+copies. Out-of-service branches are excluded
 (`PSY.get_available_components` already filters on `available`; `_tie_in_service` filters
 the additional discrete-control CLOSED requirement). Parallel branches between the same
 reduced bus pair are deduplicated to one `AreaTie` (see `_dedup_ties`); DC ties are never

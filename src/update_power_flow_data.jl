@@ -583,14 +583,20 @@ function exponential_load_reactive_parts(
     return _exponential_load_parts(data, load, PSY.get_beta(load), values)
 end
 
-_check_not_facts_regulated(::Nothing, ::PSY.ACBus, ::Int) = nothing
+_check_not_facts_regulated(::Nothing, ::Int, ::Int) = nothing
 
-function _check_not_facts_regulated(set::ControlledDeviceSet, bus::PSY.ACBus, bus_ix::Int)
+function _check_not_regulated(data::PowerFlowData, number::Int, bus_ix::Int)
+    _check_not_facts_regulated(get_controlled_devices(data), number, bus_ix)
+    _check_not_vsc_regulated(get_dc_network(data), number, bus_ix)
+    return
+end
+
+function _check_not_facts_regulated(set::ControlledDeviceSet, number::Int, bus_ix::Int)
     for d in set.facts
         if d.controlled_ix == bus_ix
             throw(
                 ArgumentError(
-                    "Bus $(PSY.get_number(bus)) is regulated by FACTS device $(d.name), " *
+                    "Bus $number is regulated by FACTS device $(d.name), " *
                     "which holds its enrolled setpoint. set_bus_voltage_setpoint! cannot change it.",
                 ),
             )
@@ -599,13 +605,13 @@ function _check_not_facts_regulated(set::ControlledDeviceSet, bus::PSY.ACBus, bu
     return
 end
 
-function _check_not_vsc_regulated(dcn::DCNetwork, bus::PSY.ACBus, bus_ix::Int)
+function _check_not_vsc_regulated(dcn::DCNetwork, number::Int, bus_ix::Int)
     for c in eachindex(dcn.converter_ac_bus_ix, dcn.converter_mode)
         if dcn.converter_ac_bus_ix[c] == bus_ix &&
            controls_ac_voltage(dcn.converter_mode[c])
             throw(
                 ArgumentError(
-                    "Bus $(PSY.get_number(bus)) is regulated by VSC converter " *
+                    "Bus $number is regulated by VSC converter " *
                     "$(dcn.converter_name[c]), which holds its setpoint from the build. " *
                     "set_bus_voltage_setpoint! cannot change it.",
                 ),
@@ -651,10 +657,12 @@ setpoint on the next solve. For a bus without a voltage setpoint in the `System`
 voltage target that an AC solve needs ([`get_unscheduled_buses`](@ref)). On DC data the function validates the arguments and writes nothing.
 
 The function throws `ArgumentError` for a value that is not finite and positive, and for a bus that
-a FACTS device or a VSC converter regulates.
+a FACTS device or a VSC converter regulates, or for a bus that a kept zero-impedance branch joins
+to such a bus.
 
 Call the function only for the bus that sets the voltage of its node: `PV` or `REF` in the
-`System`. Buses that a network reduction merges share one setpoint, so the last write applies. For
+`System`. Buses that a network reduction merges share one setpoint, so the last write applies. Under
+`net_interchange_control`, the same applies to buses that a kept zero-impedance branch joins. For
 a `PQ` bus, write the start value to `bus_magnitude`.
 """
 function set_bus_voltage_setpoint!(
@@ -665,8 +673,12 @@ function set_bus_voltage_setpoint!(
     _check_net_injection_length(data, vset, "vset")
     _check_voltage_setpoint(bus, vset)
     _with_bus_ix(data, bus) do bus_ix
-        _check_not_facts_regulated(get_controlled_devices(data), bus, bus_ix)
-        _check_not_vsc_regulated(get_dc_network(data), bus, bus_ix)
+        _check_not_regulated(data, PSY.get_number(bus), bus_ix)
+        groups = filter(rows -> bus_ix in rows, data.area_interchange.jumper_groups)
+        # The write goes to the whole group, so no bus of the group can be regulated.
+        for rows in groups, row in rows
+            _check_not_regulated(data, get_bus_axis(data)[row], row)
+        end
         for t in eachindex(vset)
             data.bus_voltage_setpoint[bus_ix, t] = vset[t]
             if data.bus_type[bus_ix, t] in (PSY.ACBusTypes.PV, PSY.ACBusTypes.REF)
@@ -674,6 +686,9 @@ function set_bus_voltage_setpoint!(
             end
         end
         _mark_supplied_target!(data, bus)
+        for rows in groups
+            _share_setpoint!(data, rows, (bus_ix,))
+        end
     end
     return
 end

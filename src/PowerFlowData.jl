@@ -833,6 +833,7 @@ function PowerFlowData(
             Dict{Int, Vector{RelaxedAreaRecord}}(),
             OffAreaLoad[],
             OffAreaLoad[],
+            Vector{Int}[],
         ), # area_interchange (populated in initialize_power_flow_data!)
         Base.RefValue{DCNetwork}(DCNetwork()), # dc_network (built in initialize_DCNetwork!)
         arc_lossy_admittance_from_to,
@@ -1101,10 +1102,16 @@ function make_and_initialize_power_flow_data(
     return data
 end
 
-# The components whose buses every network reduction keeps for `pf`: those `pf` selects, and the
-# converter AC terminals whatever the solve mode.
-_irreducible_component_selector(pf::PowerFlowEvaluationModel) =
-    PSY.make_selector(_dc_converter_selector(), get_irreducible_components(pf))
+# The components whose buses every network reduction keeps for `pf`: those `pf` selects, the
+# converter AC terminals whatever the solve mode, and the area ties under area control.
+function _irreducible_component_selector(pf::PowerFlowEvaluationModel)
+    selector = PSY.make_selector(_dc_converter_selector(), get_irreducible_components(pf))
+    if get_net_interchange_control(pf)
+        return PSY.make_selector(
+            selector, PSY.make_selector(_joins_two_areas, PSY.ACTransmission))
+    end
+    return selector
+end
 
 # `PNM.find_subnetworks(sys)` builds a second, default Ybus only to find the islands; a matrix
 # already built stores them, keyed by reference bus. A reduced matrix has reduced bus axes, so
@@ -1201,7 +1208,7 @@ function PowerFlowData(
     network_reduction_message(network_reductions, pf)
     power_network_matrix = PNM.Ybus(
         sys;
-        network_reductions = network_reductions,
+        network_reductions = _area_network_reductions(pf, sys),
         irreducible_components = _irreducible_component_selector(pf),
         make_arc_admittance_matrices = true,
         include_constant_impedance_loads = false,

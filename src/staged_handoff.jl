@@ -63,7 +63,7 @@ function _new_handoff_cache(
     return _solve_cache(
         pf, data.ac_jacobian_structure_cache[],
         resolve_linear_solver_backend(linear_solver), J.Jv,
-        view(data.bus_type, :, time_step))
+        view(data.bus_type, :, time_step); single_block = _has_control_rows(data))
 end
 
 # A stage cache without a handoff slot (GA, fixed-Jacobian FD) builds the cache per solve.

@@ -148,17 +148,135 @@ _branch_array(
 _solver_name(::AbstractACPowerFlow{S}) where {S} = string(nameof(S))
 _solver_name(pf::AbstractDCPowerFlow) = string(nameof(typeof(pf)))
 
-# Tolerance and iteration cap of the solve. A DC solve is direct and has neither.
-function _solver_settings(pf::AbstractACPowerFlow)
-    params = get_solver_kwargs(pf)
-    return Dict{String, Any}(
-        "solver" => _solver_name(pf),
-        "tolerance" => params.tol,
-        "max_iterations" => params.maxIterations,
-    )
+# Readers use these keys for the two fields.
+const _SETTING_KEYS = (tol = "tolerance", maxIterations = "max_iterations")
+
+_setting_key(name::Symbol) = string(get(_SETTING_KEYS, name, name))
+
+# The settings of an outputs document are flat: the schema does not permit an object, an array,
+# or null. A struct gives its type name at `key` and each field at `<key>_<field>`.
+function _add_setting!(settings::Dict{String, Any}, key::String, value)
+    settings[key] = string(nameof(typeof(value)))
+    for name in fieldnames(typeof(value))
+        _add_setting!(settings, "$(key)_$(name)", getfield(value, name))
+    end
+    return settings
 end
-_solver_settings(pf::AbstractDCPowerFlow) =
-    Dict{String, Any}("solver" => _solver_name(pf))
+
+_add_setting!(settings::Dict{String, Any}, ::String, ::Nothing) = settings
+
+function _add_setting!(
+    settings::Dict{String, Any},
+    key::String,
+    value::Union{Integer, AbstractString},
+)
+    settings[key] = value
+    return settings
+end
+
+# JSON has no Inf and no NaN.
+function _add_setting!(settings::Dict{String, Any}, key::String, value::AbstractFloat)
+    if isfinite(value)
+        settings[key] = value
+    else
+        settings[key] = string(value)
+    end
+    return settings
+end
+
+function _add_setting!(settings::Dict{String, Any}, key::String, value::Symbol)
+    settings[key] = string(value)
+    return settings
+end
+
+function _add_setting!(settings::Dict{String, Any}, key::String, value::Type)
+    settings[key] = string(nameof(value))
+    return settings
+end
+
+# Large data: only the number of entries.
+function _add_setting!(
+    settings::Dict{String, Any},
+    key::String,
+    value::Union{AbstractArray, AbstractDict},
+)
+    settings[key] = "$(length(value)) entries"
+    return settings
+end
+
+function _add_setting!(
+    settings::Dict{String, Any},
+    key::String,
+    value::Vector{PNM.NetworkReduction},
+)
+    settings[key] = join((nameof(typeof(r)) for r in value), ",")
+    for reduction in value, name in fieldnames(typeof(reduction))
+        _add_setting!(
+            settings,
+            "$(key)_$(nameof(typeof(reduction)))_$(name)",
+            getfield(reduction, name),
+        )
+    end
+    return settings
+end
+
+function _add_setting!(
+    settings::Dict{String, Any},
+    key::String,
+    value::NamedTuple,
+)
+    for (name, entry) in pairs(value)
+        _add_setting!(settings, "$(key)_$(name)", entry)
+    end
+    return settings
+end
+
+function _add_setting!(
+    settings::Dict{String, Any},
+    key::String,
+    value::IS.ComponentSelector,
+)
+    settings[key] = IS.get_name(value)
+    return settings
+end
+
+# Each parameter keeps its own name, without a prefix.
+function _add_setting!(
+    settings::Dict{String, Any},
+    ::String,
+    params::SolutionParameters,
+)
+    for name in fieldnames(SolutionParameters)
+        _add_setting!(settings, _setting_key(name), getfield(params, name))
+    end
+    return settings
+end
+
+# The fast decoupled variant and scheme are type parameters of the solver, not fields.
+_add_solver_variant!(settings::Dict{String, Any}, ::PowerFlowEvaluationModel) = settings
+
+function _add_solver_variant!(
+    settings::Dict{String, Any},
+    pf::AbstractACPowerFlow{S},
+) where {S <: FastDecoupledACPowerFlow}
+    _add_setting!(settings, "fd_variant", _fd_variant_from_solver(S, pf))
+    _add_setting!(settings, "fd_scheme", _fd_scheme_from_solver(S))
+    return settings
+end
+
+function _model_settings(pf::PowerFlowEvaluationModel)
+    settings = Dict{String, Any}(
+        "formulation" => string(nameof(typeof(pf))),
+        "solver" => _solver_name(pf),
+    )
+    for name in fieldnames(typeof(pf))
+        # The exporter does not change the result.
+        if name !== :exporter
+            _add_setting!(settings, _setting_key(name), getfield(pf, name))
+        end
+    end
+    return _add_solver_variant!(settings, pf)
+end
 
 _dataset_name(::Type{T}) where {T <: PowerFlowOutputType} = entry_name(T)
 _dataset_name(::Type{T}, component_type::String) where {T <: PowerFlowOutputType} =
@@ -228,6 +346,16 @@ base (SU), component base (CU), and radians. A time step whose AC solve failed w
 that the solve left in the voltages, the injections and the flows, and the last LCC state. Data
 that was never solved writes the System state with `PowerFlowConverged` false. The call does
 not write to `sys`. Return `dir`.
+
+The model settings hold `base_power`, `network_resolution`, `formulation`, `solver`,
+`time_step_count`, each field of the evaluation model of `data` except `exporter`, and, for AC
+data, each field of its [`SolutionParameters`](@ref) (`tol` as `tolerance`, `maxIterations` as
+`max_iterations`), plus `fd_variant` and `fd_scheme` for fast decoupled. A struct gives its type
+name at the field name and each of its fields at `<field>_<subfield>`. A `nothing` value has no
+key. `Inf` and `NaN` are strings. A vector or dictionary gives only its number of entries, as
+`"<n> entries"`; `network_reductions` gives the reduction names. The settings come from the
+model: keyword arguments of a solve call (for example `tol`, or `linear_solver` of a DC solve)
+are not stored in `data`, so the settings do not show them.
 
 Without `initial_timestamp` and `resolution`, the time axis is the label axis `"time_step"` with
 the time step names of `data`; PowerAnalytics cannot read that form yet. With them, the time
@@ -375,10 +503,9 @@ function _write_outputs(
             Dict{String, Any}(
                 "base_power" => PSY.get_base_power(sys, u"NU"),
                 "network_resolution" => "nodal",
-                "formulation" => string(nameof(typeof(get_pf(data)))),
                 "time_step_count" => n_time_steps,
             ),
-            _solver_settings(get_pf(data)),
+            _model_settings(get_pf(data)),
         ),
         axes = model_axes,
         datasets = datasets,

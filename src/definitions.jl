@@ -38,6 +38,9 @@ const AREA_SLACK_ABSORPTION_LIMIT = 0.9
 const FLAT_ANGLE_TOL = 1e-12 # angle spread of a flat rectangular/mixed start, radians
 const LARGE_RESIDUAL = 10 # threshold for "bad initial guess": default
 # norm(residual, 1)/length(residual) > 10.
+# Largest part of the island load that the DC start adds as losses. Losses are a few percent of
+# the load. A larger surplus is an export, which the REF bus takes.
+const DC_START_LOSS_SHARE = 0.25
 
 const ISAPPROX_ZERO_TOLERANCE = 1e-6
 # Largest difference, in per unit on the system base, between the injection of a row in the
@@ -53,7 +56,7 @@ const MIN_VOLTAGE_MAGNITUDE = 1e-4
 # FIXME really belongs in PowerFlowFileParser
 const PSSE_EXPORT_METADATA_EXTENSION = "_export_metadata.json"
 
-const LCC_sinϕ_TOLERANCE = 1e-8 # if sin(ϕ) < this, treat dQ/dV as zero to avoid singularity in Jacobian
+const LCC_sinϕ_TOLERANCE = 1e-8 # below this sin(ϕ), the chain terms of dP and d2P are zero
 const LCC_SMALL_ANGLE_THRESHOLD = deg2rad(5) # warn if converged LCC thyristor angle α_r/α_i falls outside (this, π/2 − this)
 
 # Fixed-point iteration for the sending-end DC power of a VSC line ordered at its receiving end.
@@ -128,6 +131,8 @@ const DEFAULT_Δt_k = 0.2
 
 const AC_PF_KW = []
 
+# Reactance floor, system base, for the r = x = 0 branches that area control keeps.
+const AREA_JUMPER_MIN_REACTANCE = 1e-4
 const BUS_VOLTAGE_MAGNITUDE_CUTOFF_MIN = 0.8
 const BUS_VOLTAGE_MAGNITUDE_CUTOFF_MAX = 1.2
 
@@ -288,6 +293,9 @@ const CONTROL_RELEASE_GROWTH = 1e3
 const CONTROL_KAPPA_MAX_RATIO = 2.0
 # Two control rows on one bus conflict when their bands match within this tolerance.
 const CONTROL_GROUP_BAND_TOL = 1e-9
+# A branch with at least this |y| (p.u.) joins the regulated buses at its ends to one shared bus.
+# The impedance limit, 0.002 p.u., is far below that of a transformer.
+const CONTROL_SHARED_BUS_ADMITTANCE = 500.0
 # The control gains of fewer rows than this use forward solves.
 const HALF_SOLVE_MIN_ROWS = 4
 

@@ -50,8 +50,10 @@ struct LCCParameters
     arc_reactive_power_flow_from_to::Matrix{Float64}
     arc_reactive_power_flow_to_from::Matrix{Float64}
     setpoint_at_rectifier::Vector{Bool}
+    # AC-side active power of the converter that has the set point.
     p_set::Matrix{Float64}
     i_dc::Matrix{Float64}
+    # DC line plus the commutation resistances of the two converters.
     dc_line_resistance::Vector{Float64}
     rectifier::LCCConverterParameters
     inverter::LCCConverterParameters

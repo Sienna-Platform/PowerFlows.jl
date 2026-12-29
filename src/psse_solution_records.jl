@@ -30,6 +30,9 @@ const SOLUTION_RECORD_RATING_LABELS = [
 
 # Format defaults for the fields PowerFlows does map, used when no solve is attached.
 const SOLUTION_RECORD_DEFAULT_THRSHZ = 0.0001
+# Case files also give bus jumpers an R of 1e-7 p.u. The single precision Y-bus cannot hold such a
+# branch: its rounding error is a false power of many MW.
+const SOLUTION_RECORD_ZERO_RESISTANCE = 0.9e-6
 const SOLUTION_RECORD_DEFAULT_PQBRAK = DEFAULT_LOAD_BREAK_VOLTAGE
 const SOLUTION_RECORD_DEFAULT_BLOWUP = 5.0
 const SOLUTION_RECORD_DEFAULT_ITMXN = 20
@@ -66,7 +69,8 @@ the per-unit mismatch; the two differ by the system base.
 Base.@kwdef struct SolutionRecordValues
     # PSS/E solver method code: FNSL (full Newton) or FDNS (fast-decoupled).
     solver::String = ""
-    # PSS/E zero-impedance line threshold. Round-tripped only; no PowerFlows consumer.
+    # PSS/E zero-impedance line threshold; see `read_zero_impedance_reduction`. The export writes
+    # the default.
     thrshz::Float64 = SOLUTION_RECORD_DEFAULT_THRSHZ
     # Voltage (pu) below which PSS/E reduces a constant-power load; see `EllipticalLoadModel`.
     pqbrak::Float64 = SOLUTION_RECORD_DEFAULT_PQBRAK
@@ -371,7 +375,7 @@ end
     read_solution_records(path) -> Union{Nothing, SolutionRecordValues}
 
 The mapped solution-record fields of a case file, or `nothing` when the file carries none
-— a format revision below 35, or a revision 35 file whose block is absent. `nothing`
+— a format revision below 34, or a later file whose block is absent. `nothing`
 rather than defaults: defaults would be indistinguishable from parsed values.
 
 Unrecognized records and unrecognized field names are ignored, so a case written by a
@@ -390,7 +394,7 @@ function _read_solution_records(header::AbstractString, block::Vector{<:Abstract
     fields = _split_record(header)
     length(fields) >= 3 || return nothing
     revision = tryparse(Int, strip(first(split(strip(fields[3]), '/'))))
-    (isnothing(revision) || revision < 35) && return nothing
+    (isnothing(revision) || revision < 34) && return nothing
 
     values = SolutionRecordValues()
     found = false
@@ -504,19 +508,6 @@ function solution_parameters(values::SolutionRecordValues, base_power::Float64)
     if values.actaps != 0 || values.swshnt != 0
         device_control = DiscreteControl()
     end
-    # Discrete control is a Newton/trust-region continuation; the model constructor
-    # rejects it under fast-decoupled solving, so a case that requests both is read with
-    # the control flag dropped rather than producing a `SolutionParameters` that fails to
-    # build a model.
-    if fd && _controls_devices(device_control)
-        @warn(
-            "The solution records request discrete-device control (ACTAPS/SWSHNT) under " *
-            "fast-decoupled solving (FDNS); PowerFlows does not support discrete control " *
-            "as a fast-decoupled continuation, so it is being dropped.",
-            maxlog = 1,
-        )
-        device_control = LockedControl()
-    end
 
     return SolutionParameters(;
         tol = tol,
@@ -555,6 +546,13 @@ The export after an AC solve writes `PQBRAK = 0` for [`StrictConstantPower`](@re
 for the other models. The reader selects [`EllipticalLoadModel`](@ref) for the `v_break` of
 [`ConstantImpedanceLoadModel`](@ref), so that model does not survive a round trip.
 
+A file with `ACTAPS` or `SWSHNT` selects `DiscreteControl`, also when its solver is `FDNS`. A
+[`FastDecoupledACPowerFlow`](@ref) model rejects device control: use a Newton solver, or give
+`device_control = LockedControl()`.
+
+`THRSHZ` belongs to the network, not to the solve: read it with
+[`read_zero_impedance_reduction`](@ref).
+
 Parameters the format cannot express — the formulation, the linear-solver backend, slack
 distribution, refinement settings — keep their defaults.
 """
@@ -587,4 +585,40 @@ function _case_base_power(header::AbstractString)
     isnothing(sbase) &&
         error("Case identification record SBASE field is not a number: \"$header\"")
     return sbase
+end
+
+"""
+    read_zero_impedance_reduction(path) -> PNM.ZeroImpedanceBranchReduction
+
+The zero-impedance rule of a PSS/E case file. A line with `|X| <= THRSHZ` and an `R` of zero
+(at most 0.9e-6 p.u.) joins its two buses:
+
+```julia
+pf = ACPowerFlow(;
+    network_reductions = PNM.NetworkReduction[read_zero_impedance_reduction("case.raw")],
+)
+```
+
+For a `THRSHZ` below 0.0001 p.u., a line with a nonzero `R` must also have
+`|R + jX| <= hypot(THRSHZ, 0.009 * THRSHZ)`.
+
+A file without a `THRSHZ` gives the PSS/E default, 0.0001 p.u. `THRSHZ = 0` joins no buses.
+"""
+function read_zero_impedance_reduction(path::AbstractString)
+    values = something(read_solution_records(path), SolutionRecordValues())
+    susceptance_threshold = Inf
+    x_floor = PNM.ZERO_IMPEDANCE_X_EPSILON
+    if values.thrshz > 0.0
+        # The rule of the reduction uses |R + jX|. The factor is for the rounding of the inverse.
+        # The R margin shrinks with a small THRSHZ (0.009 * 1e-4 = 0.9e-6), else it sets the rule.
+        r_margin = min(SOLUTION_RECORD_ZERO_RESISTANCE, 0.009 * values.thrshz)
+        susceptance_threshold = (1 - 1e-9) / hypot(values.thrshz, r_margin)
+        # PNM gives an r = x = 0 line this reactance, which must obey the rule.
+        x_floor = min(x_floor, values.thrshz)
+    end
+    return PNM.ZeroImpedanceBranchReduction(;
+        susceptance_threshold = susceptance_threshold,
+        minimum_retained_impedance = x_floor,
+        resistance_tolerance = SOLUTION_RECORD_ZERO_RESISTANCE,
+    )
 end

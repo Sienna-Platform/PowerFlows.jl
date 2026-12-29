@@ -33,11 +33,9 @@ An AC branch whose endpoints straddle a controlled-area boundary (or touch one).
   the corridor's OWN self-admittance from the aggregate Y-bus diagonal, which sums EVERY
   branch/shunt incident at that bus, not just this tie's members. Cached once at tie-build
   time as `ybus_diag − Σ_{corridor members} y11/y22_primitive`; live evaluation then does
-  `ybus_nzval[o[1]] − diag_pollution[1]` (and the `to`-side analog). This keeps flows exact
-  under a controlled tap ON the corridor (the tap's own delta cancels against the live
-  diagonal read, so live−constant stays exact) while still being exact for any static
-  topology; a non-member device mutating an endpoint diagonal is out of scope and fenced by
-  an enrollment-time `@warn` (see `enrollment.jl`), not corrected here.
+  `ybus_nzval[o[1]] − diag_pollution[1]` (and the `to`-side analog). It stays exact because a
+  solve never writes the Y-bus: controlled branches and shunts enter as injections, and
+  [`_add_tie_branch_changes!`](@ref) adds the change of a controlled branch on the tie.
 """
 struct AreaTie
     from_bus_ix::Int
@@ -198,6 +196,8 @@ mutable struct AreaInterchangeData
     relaxed::Dict{Int, Vector{RelaxedAreaRecord}}
     off_area_loads::Vector{OffAreaLoad}
     pristine_off_area_loads::Vector{OffAreaLoad}
+    "Rows with a fixed magnitude that kept zero-impedance branches join; the setpoint owner is first."
+    jumper_groups::Vector{Vector{Int}}
 end
 
 n_controlled_areas(aid::AreaInterchangeData) = length(aid.areas)

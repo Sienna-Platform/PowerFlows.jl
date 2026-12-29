@@ -1131,13 +1131,7 @@ function _fd_area_substep!(
         t = tie.to_bus_ix
         (_, dPm_dθf, _, dPm_dθt) =
             _tie_metered_active_power_partials(tie, Vm[f], θ[f], Vm[t], θ[t], ybus_nzval)
-        if tie.metered_from
-            metered_tail = tie.from_area_tail
-            other_tail = tie.to_area_tail
-        else
-            metered_tail = tie.to_area_tail
-            other_tail = tie.from_area_tail
-        end
+        metered_tail, other_tail = _tie_tails(tie)
         kf = pos[f]
         kt = pos[t]
         if !iszero(metered_tail)

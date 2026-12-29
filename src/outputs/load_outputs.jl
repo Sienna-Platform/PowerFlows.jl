@@ -1274,6 +1274,7 @@ function load_outputs!(
         _hold_loaded_lcc_angles!(data)
     end
     if has_magnitudes
+        _share_jumper_setpoints!(data)
         _start_from_loaded_voltages!(data, isempty(lcc_states))
     end
     if !isempty(loaded)

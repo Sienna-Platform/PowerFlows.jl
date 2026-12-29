@@ -2883,6 +2883,7 @@ function _compute_vsc_converter_fields(
             vscline, _vsc_power_axis_loss(vscline, converter_loss), u"SU",
         ),
     )
+    _warn_dropped_loss_term(vscline, fd)
     vdc_base = PSY.get_rated_dc_voltage(vscline)
     BLOSS = if iszero(vdc_base)
         PSY.get_proportional_term(fd)
@@ -2912,6 +2913,20 @@ function _compute_vsc_converter_fields(
         IBUS, TYPE, MODE, DCSET, ACSET, ALOSS, BLOSS, MINLOSS,
         SMAX, IMAX, PWF, MAXQ, MINQ, REMOT, RMPCT,
     )
+end
+
+# ALOSS and BLOSS hold a linear loss only.
+_warn_dropped_loss_term(::PSY.TwoTerminalVSCLine, ::IS.LinearFunctionData) = nothing
+
+function _warn_dropped_loss_term(
+    vscline::PSY.TwoTerminalVSCLine,
+    fd::IS.QuadraticFunctionData,
+)
+    if !iszero(PSY.get_quadratic_term(fd))
+        @warn "The PSS/E format has no quadratic converter loss: the export drops that " *
+              "term of TwoTerminalVSCLine $(PSY.get_name(vscline))."
+    end
+    return
 end
 
 """Write one VSC converter sub-record. v35 places `NREG` (the regulated node, 0 for none)

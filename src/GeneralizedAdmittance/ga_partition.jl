@@ -16,17 +16,21 @@ function _ga_vsc_ac_voltage_targets(data::ACPowerFlowData, time_step::Int)
     dcn = get_dc_network(data)
     targets = Dict{Int, Float64}()
     for c in 1:n_vsc_converters(dcn)
-        if controls_ac_voltage(dcn.converter_mode[c])
+        if controls_ac_voltage(_converter_mode(dcn, c, time_step))
             targets[dcn.converter_ac_bus_ix[c]] = dcn.vac_set[c, time_step]
         end
     end
     return targets
 end
 
+# The PQ buses that no converter holds at a voltage. The GA stage needs at least one.
+_ga_q_buses(pq::Vector{<:Integer}, ac_vset::Dict{Int, Float64}) =
+    filter(ix -> !haskey(ac_vset, ix), pq)
+
 function GAPartition(data::ACPowerFlowData, time_step::Int, ac_vset::Dict{Int, Float64})
     ref, pv, pq = bus_type_idx(data, time_step)
     vsc_ac = filter(ix -> haskey(ac_vset, ix), pq)
-    q = filter(ix -> !haskey(ac_vset, ix), pq)
+    q = _ga_q_buses(pq, ac_vset)
     if isempty(ref)
         error("GeneralizedAdmittanceACPowerFlow: no REF bus at time step $time_step.")
     end
