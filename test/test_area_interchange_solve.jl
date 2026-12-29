@@ -3036,6 +3036,63 @@ end
     end
 end
 
+@testset "area interchange: an unavailable jumper joins no buses" begin
+    sys = _jumper_area_system(;
+        bus2 = ACBusTypes.PV, bus3 = ACBusTypes.PV, vset3 = 1.05)
+    jumper = only(
+        l for l in get_components(Line, sys) if iszero(PSY.get_x(l, u"SU"))
+    )
+    PSY.set_available!(jumper, false)
+    data = PowerFlowData(_controlled_area_tie_pf(), sys)
+    @test isempty(data.area_interchange.jumper_groups)
+    @test solve_power_flow!(data)
+    @test PF.get_bus_magnitude(data)[PF.get_bus_lookup(data)[3], 1] == 1.05
+end
+
+@testset "area interchange: a jumper merges no r = x = 0 branch at a rounded threshold" begin
+    # `inv(inv(1e5))` is below 1e5.
+    sys = _jumper_area_system(;
+        bus2 = ACBusTypes.PV, bus3 = ACBusTypes.PV, vset3 = 1.03)
+    reductions(threshold; kwargs...) =
+        PNM.NetworkReduction[PNM.ZeroImpedanceBranchReduction(;
+            susceptance_threshold = threshold, kwargs...)]
+    pf = ACPolarPowerFlow(;
+        net_interchange_control = true, network_reductions = reductions(1e5))
+    data = PowerFlowData(pf, sys)
+    @test length(data.area_interchange.jumper_groups) == 1
+    @test solve_power_flow!(data)
+    rows = [PF.get_bus_lookup(data)[n] for n in (2, 3)]
+    @test allequal(PF.get_bus_magnitude(data)[rows, 1])
+
+    rng = Random.MersenneTwister(1)
+    thresholds = [10.0^(2 + 7 * rand(rng)) for _ in 1:100_000]
+    @test all(thresholds) do threshold
+        zir = PF._area_zero_impedance_reduction(
+            ACPolarPowerFlow(;
+                network_reductions = reductions(
+                    threshold; minimum_retained_impedance = 1e-12)))
+        floor = PNM.get_minimum_retained_impedance(zir)
+        return abs(PNM._series_admittance(0.0, 0.0, floor)) >= threshold
+    end
+end
+
+@testset "area interchange: a FACTS-regulated bus rejects a setpoint of its jumper group" begin
+    sys = _jumper_area_system(; bus2 = ACBusTypes.PV, bus3 = ACBusTypes.PV)
+    _add_facts_shunt!(sys, 2; voltage_setpoint = 1.01)
+    pf = ACPolarPowerFlow(;
+        net_interchange_control = true, device_control = PF.ContinuousControl())
+    data = PowerFlowData(pf, sys)
+    setpoint = copy(PF.get_bus_voltage_setpoint(data))
+    magnitude = copy(PF.get_bus_magnitude(data))
+    for number in (2, 3)
+        bus = PSY.get_component(PSY.ACBus, sys, "bus_$number")
+        @test_throws "Bus 2 is regulated by FACTS device" PF.set_bus_voltage_setpoint!(
+            data, bus, [1.03])
+    end
+    @test PF.get_bus_voltage_setpoint(data) == setpoint
+    @test PF.get_bus_magnitude(data) == magnitude
+end
+
 @testset "area interchange rejects a jumper with a resistance and no reactance" begin
     pf = ACPolarPowerFlow(;
         solution_parameters = SolutionParameters(; net_interchange_control = true),

@@ -72,8 +72,8 @@ function _joins_two_areas(branch::PSY.ACTransmission)::Bool
 end
 
 # The zero-impedance reduction of an area-control solve. The floor of 1e-6 gives false reactive
-# power on a branch that the solve keeps (Float32 Y-bus). `inv(threshold)` keeps each branch that
-# has r = x = 0 eligible for the merge.
+# power on a branch that the solve keeps (Float32 Y-bus). A floor below `1 / threshold` keeps each
+# branch that has r = x = 0 eligible for the merge. `inv(threshold)` can round up.
 function _area_zero_impedance_reduction(pf::PowerFlowEvaluationModel)
     (_, zir) = PNM._split_zero_impedance_reduction(get_network_reductions(pf))
     threshold = PNM.get_susceptance_threshold(zir)
@@ -81,7 +81,7 @@ function _area_zero_impedance_reduction(pf::PowerFlowEvaluationModel)
         susceptance_threshold = threshold,
         minimum_retained_impedance = max(
             PNM.get_minimum_retained_impedance(zir),
-            min(AREA_JUMPER_MIN_REACTANCE, inv(threshold)),
+            min(AREA_JUMPER_MIN_REACTANCE, prevfloat(inv(threshold))),
         ),
         resistance_tolerance = PNM.get_resistance_tolerance(zir),
     )
@@ -106,7 +106,7 @@ _reduction_merges(::PSY.ThreeWindingTransformer, ::PNM.ZeroImpedanceBranchReduct
 function _zero_impedance_arcs(zir::PNM.ZeroImpedanceBranchReduction, sys::PSY.System)
     return (
         PSY.get_arc(branch) for
-        branch in PSY.get_components(PSY.ACTransmission, sys) if
+        branch in PSY.get_available_components(PSY.ACTransmission, sys) if
         _reduction_merges(branch, zir)
     )
 end
@@ -118,13 +118,16 @@ function _area_network_reductions(pf::PowerFlowEvaluationModel, sys::PSY.System)
     get_net_interchange_control(pf) || return reductions
     zir = _area_zero_impedance_reduction(pf)
     tie_buses = Set{Int}()
-    for branch in PSY.get_components(_joins_two_areas, PSY.ACTransmission, sys)
+    for branch in
+        PSY.get_available_components(_joins_two_areas, PSY.ACTransmission, sys)
         for (arc, _) in _tie_arcs(branch)
             push!(tie_buses, PSY.get_number(PSY.get_from(arc)))
             push!(tie_buses, PSY.get_number(PSY.get_to(arc)))
         end
     end
-    kept = filter(collect(PSY.get_components(PSY.ACTransmission, sys))) do branch
+    kept = filter(
+        collect(PSY.get_available_components(PSY.ACTransmission, sys)),
+    ) do branch
         _reduction_merges(branch, zir) || return false
         arc = PSY.get_arc(branch)
         return PSY.get_number(PSY.get_from(arc)) in tie_buses &&

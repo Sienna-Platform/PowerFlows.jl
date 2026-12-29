@@ -599,18 +599,26 @@ pf = ACPowerFlow(;
 )
 ```
 
+For a `THRSHZ` below 0.0001 p.u., a line with a nonzero `R` must also have
+`|R + jX| <= hypot(THRSHZ, 0.009 * THRSHZ)`.
+
 A file without a `THRSHZ` gives the PSS/E default, 0.0001 p.u. `THRSHZ = 0` joins no buses.
 """
 function read_zero_impedance_reduction(path::AbstractString)
     values = something(read_solution_records(path), SolutionRecordValues())
     susceptance_threshold = Inf
+    x_floor = PNM.ZERO_IMPEDANCE_X_EPSILON
     if values.thrshz > 0.0
         # The rule of the reduction uses |R + jX|. The factor is for the rounding of the inverse.
-        susceptance_threshold =
-            (1 - 1e-9) / hypot(values.thrshz, SOLUTION_RECORD_ZERO_RESISTANCE)
+        # The R margin shrinks with a small THRSHZ (0.009 * 1e-4 = 0.9e-6), else it sets the rule.
+        r_margin = min(SOLUTION_RECORD_ZERO_RESISTANCE, 0.009 * values.thrshz)
+        susceptance_threshold = (1 - 1e-9) / hypot(values.thrshz, r_margin)
+        # PNM gives an r = x = 0 line this reactance, which must obey the rule.
+        x_floor = min(x_floor, values.thrshz)
     end
     return PNM.ZeroImpedanceBranchReduction(;
         susceptance_threshold = susceptance_threshold,
+        minimum_retained_impedance = x_floor,
         resistance_tolerance = SOLUTION_RECORD_ZERO_RESISTANCE,
     )
 end

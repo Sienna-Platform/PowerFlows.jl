@@ -283,6 +283,29 @@ end
     end
 end
 
+@testset "A small THRSHZ keeps a line with a larger reactance" begin
+    path = joinpath(mktempdir(), "case.raw")
+    write(path, "0, 100.0, 35, 0, 1, 60.0\na case\n\nGENERAL, THRSHZ=1e-7\n0 / END\n")
+    reduction = read_zero_impedance_reduction(path)
+    threshold = PNM.get_susceptance_threshold(reduction)
+    @test inv(5e-7) < threshold
+    @test inv(1e-7) >= threshold
+    for thrshz in ("1e-7", "5e-7", "1e-6")
+        write(
+            path,
+            "0, 100.0, 35, 0, 1, 60.0\na case\n\nGENERAL, THRSHZ=$thrshz\n0 / END\n",
+        )
+        small = read_zero_impedance_reduction(path)
+        floor = PNM.get_minimum_retained_impedance(small)
+        # A line with r = x = 0 joins its buses.
+        @test abs(PNM._series_admittance(0.0, 0.0, floor)) >=
+              PNM.get_susceptance_threshold(small)
+    end
+    write(path, "0, 100.0, 35, 0, 1, 60.0\na case\n\nGENERAL, THRSHZ=0.0001\n0 / END\n")
+    @test PNM.get_susceptance_threshold(read_zero_impedance_reduction(path)) ===
+          (1 - 1e-9) / hypot(1e-4, 0.9e-6)
+end
+
 @testset "An unparseable case SBASE errors instead of defaulting to 100 MVA" begin
     dir = mktempdir()
     path = joinpath(dir, "case.raw")
