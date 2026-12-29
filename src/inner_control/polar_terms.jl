@@ -27,6 +27,8 @@ function _effective_rails(::ControlledSwitchedShunt, row::ControlRow, ::Float64)
 end
 
 function _effective_rails(d::ControlledFACTS, row::ControlRow, vmag::Float64)
+    # `q_cap` limits Q. An SVC gives Q = u·Vt² (u is b), and a STATCOM gives Q = u·Vt (u is
+    # a current).
     Vt = max(vmag, FACTS_VM_FLOOR)
     rail = d.q_cap / Vt
     drail = -d.q_cap / (Vt * Vt)
@@ -119,7 +121,7 @@ function _member_range_slope(set::InnerControlSet, m::Int, ts::Int, up::Bool)::F
     return du0 - set.member_rails[3, m, ts]
 end
 
-function _refresh_group_rails!(set::InnerControlSet, Vm, ts::Int, devs, off::Int)
+function _refresh_family_member_rails!(set::InnerControlSet, Vm, ts::Int, devs, off::Int)
     for (i, d) in enumerate(devs)
         k = off + i
         if !iszero(set.row_group[k])
@@ -136,8 +138,8 @@ end
 
 # Evaluate the voltage-dependent rails of the group members at the terminal voltages `Vm`.
 function _refresh_member_rails!(set::InnerControlSet, cd::ControlledDeviceSet, Vm, ts::Int)
-    _refresh_group_rails!(set, Vm, ts, cd.shunts, set.offsets.shunts)
-    _refresh_group_rails!(set, Vm, ts, cd.facts, set.offsets.facts)
+    _refresh_family_member_rails!(set, Vm, ts, cd.shunts, set.offsets.shunts)
+    _refresh_family_member_rails!(set, Vm, ts, cd.facts, set.offsets.facts)
     return
 end
 
@@ -238,7 +240,7 @@ function _group_fixed(set::InnerControlSet, g::ControlGroup, ts::Int)::Bool
     return true
 end
 
-function _add_group_injections!(F, Vm, set, x, ts, devs, off)
+function _add_family_injections!(F, Vm, set, x, ts, devs, off)
     for (i, d) in enumerate(devs)
         k = off + i
         t = set.rows[k].terminal_ix
@@ -257,8 +259,8 @@ function _add_control_injections!(F, R::ACPowerFlowResidual, data, x, ts::Int)
     cd = data.controlled_devices
     Vm = R.bus_state.Vm
     _refresh_member_rails!(set, cd, Vm, ts)
-    _add_group_injections!(F, Vm, set, x, ts, cd.shunts, set.offsets.shunts)
-    _add_group_injections!(F, Vm, set, x, ts, cd.facts, set.offsets.facts)
+    _add_family_injections!(F, Vm, set, x, ts, cd.shunts, set.offsets.shunts)
+    _add_family_injections!(F, Vm, set, x, ts, cd.facts, set.offsets.facts)
     return
 end
 
@@ -275,7 +277,7 @@ function _branch_currents(dYff, dYft, dYtf, Vf::ComplexF64, Vt::ComplexF64)
     return ComplexF64(dYff * Vf + dYft * Vt), ComplexF64(dYtf * Vf)
 end
 
-function _add_branch_group_injections!(F, bs::PolarBusState, set, x, ts, devs, off)
+function _add_branch_family_injections!(F, bs::PolarBusState, set, x, ts, devs, off)
     for (i, d) in enumerate(devs)
         p = x[set.tail_offset + set.tail_slot[off + i]]
         f, t = d.from_ix, d.to_ix
@@ -304,9 +306,17 @@ function _add_branch_control_injections!(F, R::ACPowerFlowResidual, data, x, ts:
     cd = data.controlled_devices
     offs = set.offsets
     bs = R.bus_state
-    _add_branch_group_injections!(F, bs, set, x, ts, cd.voltage_taps, 0)
-    _add_branch_group_injections!(F, bs, set, x, ts, cd.flow_taps, offs.flow_taps)
-    _add_branch_group_injections!(F, bs, set, x, ts, cd.phase_shifters, offs.phase_shifters)
+    _add_branch_family_injections!(F, bs, set, x, ts, cd.voltage_taps, 0)
+    _add_branch_family_injections!(F, bs, set, x, ts, cd.flow_taps, offs.flow_taps)
+    _add_branch_family_injections!(
+        F,
+        bs,
+        set,
+        x,
+        ts,
+        cd.phase_shifters,
+        offs.phase_shifters,
+    )
     return
 end
 
@@ -346,7 +356,7 @@ function _add_member_row!(F, bs, set, x, ts, ε, d, k::Int, g::Int)
     return
 end
 
-function _add_group_rows!(F, bs, set, x, ts, ε, devs, off)
+function _add_family_rows!(F, bs, set, x, ts, ε, devs, off)
     for (i, d) in enumerate(devs)
         k = off + i
         g = set.row_group[k]
@@ -391,18 +401,18 @@ function _add_control_rows!(F, R::ACPowerFlowResidual, data, x, ts::Int)
     if isempty(set.rows)
         return
     end
-    _add_all_group_rows!(F, R.bus_state, set, x, ts, data.controlled_devices)
+    _add_all_family_rows!(F, R.bus_state, set, x, ts, data.controlled_devices)
     return
 end
 
-function _add_all_group_rows!(F, bs, set, x, ts::Int, cd::ControlledDeviceSet)
+function _add_all_family_rows!(F, bs, set, x, ts::Int, cd::ControlledDeviceSet)
     ε = set.ε[ts]
     offs = set.offsets
-    _add_group_rows!(F, bs, set, x, ts, ε, cd.voltage_taps, 0)
-    _add_group_rows!(F, bs, set, x, ts, ε, cd.flow_taps, offs.flow_taps)
-    _add_group_rows!(F, bs, set, x, ts, ε, cd.phase_shifters, offs.phase_shifters)
-    _add_group_rows!(F, bs, set, x, ts, ε, cd.shunts, offs.shunts)
-    _add_group_rows!(F, bs, set, x, ts, ε, cd.facts, offs.facts)
+    _add_family_rows!(F, bs, set, x, ts, ε, cd.voltage_taps, 0)
+    _add_family_rows!(F, bs, set, x, ts, ε, cd.flow_taps, offs.flow_taps)
+    _add_family_rows!(F, bs, set, x, ts, ε, cd.phase_shifters, offs.phase_shifters)
+    _add_family_rows!(F, bs, set, x, ts, ε, cd.shunts, offs.shunts)
+    _add_family_rows!(F, bs, set, x, ts, ε, cd.facts, offs.facts)
     return
 end
 
@@ -503,7 +513,7 @@ function _zero_group_slots!(Jv, set::InnerControlSet)
     return
 end
 
-function _set_group_jacobian!(Jv, Vm, set, data, ts, devs, off)
+function _set_family_jacobian!(Jv, Vm, set, data, ts, devs, off)
     for (i, d) in enumerate(devs)
         k = off + i
         g = set.row_group[k]
@@ -548,7 +558,7 @@ end
 
 # The bus sweep already wrote the Y-bus entries of the rows `rp`, `rq`, so the injection
 # partials add to them.
-function _set_branch_group_jacobian!(J::ACPowerFlowJacobian, set, data, ts, devs, off)
+function _set_branch_family_jacobian!(J::ACPowerFlowJacobian, set, data, ts, devs, off)
     Jv = J.Jv
     bs = J.bus_state
     for (i, d) in enumerate(devs)
@@ -561,6 +571,8 @@ function _set_branch_group_jacobian!(J::ACPowerFlowJacobian, set, data, ts, devs
         dYff, dYft, dYtf = _branch_delta_terms(d, p)
         dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
         dθf, dθt, dVmf, dVmt = _flow_partials_polar(Vf, Vt, dYff, dYft, dIf)
+        # `e*` are the partials of S_t. The call swaps the two ends, so the results come in
+        # the order (t, f).
         eθt, eθf, eVmt, eVmf = _flow_partials_polar(Vt, Vf, zero(ComplexF64), dYtf, dIt)
         dYff_du, dYft_du, dYtf_du = _branch_dY(d, p)
         dIf_du, dIt_du = _branch_currents(dYff_du, dYft_du, dYtf_du, Vf, Vt)
@@ -628,17 +640,17 @@ function _set_entries_for_control(data, J::ACPowerFlowJacobian, ts::Int)
     Vm = J.bus_state.Vm
     offs = set.offsets
     _zero_group_slots!(J.Jv, set)
-    _set_branch_group_jacobian!(J, set, data, ts, cd.voltage_taps, 0)
-    _set_branch_group_jacobian!(J, set, data, ts, cd.flow_taps, offs.flow_taps)
-    _set_branch_group_jacobian!(J, set, data, ts, cd.phase_shifters, offs.phase_shifters)
-    _set_group_jacobian!(J.Jv, Vm, set, data, ts, cd.shunts, offs.shunts)
-    _set_group_jacobian!(J.Jv, Vm, set, data, ts, cd.facts, offs.facts)
+    _set_branch_family_jacobian!(J, set, data, ts, cd.voltage_taps, 0)
+    _set_branch_family_jacobian!(J, set, data, ts, cd.flow_taps, offs.flow_taps)
+    _set_branch_family_jacobian!(J, set, data, ts, cd.phase_shifters, offs.phase_shifters)
+    _set_family_jacobian!(J.Jv, Vm, set, data, ts, cd.shunts, offs.shunts)
+    _set_family_jacobian!(J.Jv, Vm, set, data, ts, cd.facts, offs.facts)
     return
 end
 
-"""Copy the control band of the state `x` into `set.u[:, ts]`. A group slot holds `ξ`, which goes
-to `set.ξ[:, ts]`. Each member gets its actuator `u_k(ξ)`."""
-function _write_control_tail!(set::InnerControlSet, x::AbstractVector{Float64}, ts::Int)
+"""Copy the control tail of the state `x` into `set.u[:, ts]`. A group slot holds `ξ`, which
+goes to `set.ξ[:, ts]`. Each member gets its actuator `u_k(ξ)`."""
+function _read_control_tail!(set::InnerControlSet, x::AbstractVector{Float64}, ts::Int)
     for row in eachindex(set.rows)
         g = set.row_group[row]
         if !iszero(g)
@@ -653,7 +665,7 @@ end
 pinned. At a PV or REF terminal bus the Q row solves for the generator Q, so the actuator has
 no effect on the voltage. A flow row (`regulated_ix == 0`) and a branch row (`terminal_ix == 0`)
 fail the matching test."""
-function _hold_device_row(data, row::ControlRow, ts::Int)::Bool
+function _pv_bus_rule_holds(data, row::ControlRow, ts::Int)::Bool
     regulated =
         !iszero(row.regulated_ix) &&
         _reactive_power_is_state(data.bus_type[row.regulated_ix, ts])
@@ -666,8 +678,8 @@ end
 # Slots of the state that `_row_dydu` reads.
 _bus_state_slots(::ACPowerFlowResidual, b::Int) = (2 * b - 1, 2 * b)
 
-"""The device of row `row`, by the group ranges of `offs`."""
-function _row_device(cd::ControlledDeviceSet, offs::GroupOffsets, row::Int)
+"""The device of row `row`, by the row ranges of the families in `offs`."""
+function _row_device(cd::ControlledDeviceSet, offs::FamilyOffsets, row::Int)
     return _with_row_device(identity, cd, offs, row)
 end
 
@@ -676,7 +688,7 @@ end
 function _with_row_device(
     f::F,
     cd::ControlledDeviceSet,
-    offs::GroupOffsets,
+    offs::FamilyOffsets,
     row::Int,
 ) where {F}
     if row <= offs.flow_taps
@@ -718,8 +730,8 @@ function _row_state_slots(
     )
 end
 
-"""Change of the regulated quantity of row `row` per unit of its tail state, read from the
-solution `z` of the transposed-adjoint solve. It is linear in `z`, plus a constant direct term."""
+"""Change of the regulated quantity of row `row` per unit of its tail state, from the
+forward solve `z = dx/du`. It is linear in `z`, plus a constant direct term."""
 function _row_dydu(
     residual,
     data,
@@ -1076,7 +1088,7 @@ function _kappa_at_factor!(
 )::Bool
     set = data.inner_control
     if step_ok
-        _write_control_tail!(set, stateVector.x_factor, ts)
+        _read_control_tail!(set, stateVector.x_factor, ts)
         residual(data, stateVector.x_factor, ts)
     end
     done = _compute_control_kappa!(residual, data, linSolveCache, step_ok, ts)
@@ -1095,7 +1107,7 @@ function _try_release_rows!(
     set = data.inner_control
     f = norm(residual.Rv, Inf)
     step_ok =
-        _control_step_ok(stateVector, linSolveCache) &&
+        _has_usable_factor(stateVector, linSolveCache) &&
         f <= CONTROL_RELEASE_GROWTH * set.f_min[ts]
     released = _kappa_at_factor!(
         residual, data, linSolveCache, stateVector, x, step_ok, ts)
@@ -1123,15 +1135,15 @@ end
 # The first gain comes from a far state and can have the wrong sign. Hold every row at its
 # present value, so that the next accepted step computes the gain again on a factor with held
 # rows. A row without authority gets another check.
-function _try_refresh_kappa!(
+function _try_hold_for_kappa_refresh!(
     data, residual, linSolveCache, stateVector, x::Vector{Float64}, ts::Int,
 )::Bool
     set = data.inner_control
     if !(norm(residual.Rv, Inf) < CONTROL_KAPPA_REFRESH_NORM) ||
-       !_control_step_ok(stateVector, linSolveCache)
+       !_has_usable_factor(stateVector, linSolveCache)
         return false
     end
-    _write_control_tail!(set, x, ts)
+    _read_control_tail!(set, x, ts)
     for k in eachindex(set.rows)
         if set.hold[k, ts] == ROW_NO_AUTHORITY
             set.hold[k, ts] = _structural_hold(data, set, k, ts)
@@ -1146,10 +1158,10 @@ function _try_refresh_kappa!(
     return true
 end
 
-"""Hook that the Newton loops call after each accepted step. Return `true` when the rows were
-released or `κ` was refreshed: the residual at `x` is then stale. `stateVector` has
-no type annotation because LM passes its workspace."""
-function _after_accepted_step!(
+"""The Newton loops call this after each accepted step. Return `true` when rows were
+released, held for a new `κ`, or latched: the residual at `x` is then stale. `stateVector`
+has no type annotation because LM passes its workspace."""
+function _update_control_rows!(
     data,
     residual,
     linSolveCache,
@@ -1165,12 +1177,13 @@ function _after_accepted_step!(
     if set.release_pending[ts]
         changed = _try_release_rows!(data, residual, linSolveCache, stateVector, x, ts)
     elseif set.kappa_refresh[ts]
-        changed = _try_refresh_kappa!(data, residual, linSolveCache, stateVector, x, ts)
+        changed =
+            _try_hold_for_kappa_refresh!(data, residual, linSolveCache, stateVector, x, ts)
     end
     if !set.release_pending[ts]
         changed |= _update_latches!(set, ts)
     end
-    _write_control_tail!(set, x, ts)
+    _read_control_tail!(set, x, ts)
     return changed
 end
 
@@ -1318,7 +1331,7 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     carry = !iszero(data.q_limit_rounds[ts]) || set.resume[ts]
     set.resume[ts] = false
     if !carry
-        _start_waiting!(set, ts)
+        _reset_waiting!(set, ts)
     end
     _hold_rows_at_start!(get_device_control(pf), set, data, cd, ts, carry)
     for g in eachindex(set.groups)

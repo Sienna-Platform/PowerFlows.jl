@@ -89,7 +89,7 @@ function StateVectorCache(x0::Vector{Float64}, f0::Vector{Float64})
 end
 
 """`true` when `linSolveCache` holds an accepted factor of the last step."""
-_control_step_ok(stateVector::StateVectorCache, linSolveCache) =
+_has_usable_factor(stateVector::StateVectorCache, linSolveCache) =
     stateVector.last_step_ok[] && PNM.is_factored(linSolveCache)
 
 # Reset the buffers a fresh StateVectorCache starts with, so a reused solve is bit-identical:
@@ -1522,7 +1522,7 @@ function _run_power_flow_method(time_step::Int,
             )
             if accepted
                 Threads.atomic_add!(_CHORD_STEPS, 1)
-                if _after_accepted_step!(
+                if _update_control_rows!(
                     data, residual, linSolveCache, stateVector, stateVector.x, time_step,
                 )
                     _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
@@ -1586,7 +1586,7 @@ function _run_power_flow_method(time_step::Int,
             J(data, time_step)
         end
         if made_progress
-            if _after_accepted_step!(
+            if _update_control_rows!(
                 data, residual, linSolveCache, stateVector, stateVector.x, time_step,
             )
                 _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
@@ -1683,7 +1683,7 @@ function _run_power_flow_method(time_step::Int,
             iwamoto_fallback,
         )
         if step_accepted
-            changed = _after_accepted_step!(
+            changed = _update_control_rows!(
                 data, residual, linSolveCache, stateVector, stateVector.x, time_step,
             )
             if changed

@@ -38,7 +38,7 @@ function _accumulate_dS!(F, off::Int, bt::PSY.ACBusTypes.Value, dS::ComplexF64)
     return
 end
 
-function _add_group_injections_rect!(F, R, bus_types, Vm, set, x, ts, devs, off)
+function _add_family_injections_rect!(F, R, bus_types, Vm, set, x, ts, devs, off)
     for (i, d) in enumerate(devs)
         k = off + i
         t = set.rows[k].terminal_ix
@@ -57,7 +57,7 @@ function _add_control_injections_rect!(F, R::ACRectangularCIResidual, data, x, t
     Vm = RectMagnitudes(R.e_state, R.f_state)
     bus_types = view(data.bus_type, :, ts)
     _refresh_member_rails!(set, cd, Vm, ts)
-    _add_group_injections_rect!(
+    _add_family_injections_rect!(
         F,
         R,
         bus_types,
@@ -68,7 +68,7 @@ function _add_control_injections_rect!(F, R::ACRectangularCIResidual, data, x, t
         cd.shunts,
         set.offsets.shunts,
     )
-    _add_group_injections_rect!(
+    _add_family_injections_rect!(
         F,
         R,
         bus_types,
@@ -82,7 +82,7 @@ function _add_control_injections_rect!(F, R::ACRectangularCIResidual, data, x, t
     return
 end
 
-function _add_branch_group_injections_rect!(F, R, bus_types, set, x, ts, devs, off)
+function _add_branch_family_injections_rect!(F, R, bus_types, set, x, ts, devs, off)
     for (i, d) in enumerate(devs)
         p = x[set.tail_offset + set.tail_slot[off + i]]
         f, t = d.from_ix, d.to_ix
@@ -110,11 +110,11 @@ function _add_branch_control_injections_rect!(
     cd = data.controlled_devices
     offs = set.offsets
     bus_types = view(data.bus_type, :, ts)
-    _add_branch_group_injections_rect!(F, R, bus_types, set, x, ts, cd.voltage_taps, 0)
-    _add_branch_group_injections_rect!(
+    _add_branch_family_injections_rect!(F, R, bus_types, set, x, ts, cd.voltage_taps, 0)
+    _add_branch_family_injections_rect!(
         F, R, bus_types, set, x, ts, cd.flow_taps, offs.flow_taps,
     )
-    _add_branch_group_injections_rect!(
+    _add_branch_family_injections_rect!(
         F, R, bus_types, set, x, ts, cd.phase_shifters, offs.phase_shifters,
     )
     return
@@ -127,7 +127,7 @@ function _add_control_terms_rect!(F, R::ACRectangularCIResidual, data, x, ts::In
     _add_branch_control_injections_rect!(F, R, data, x, ts)
     set = data.inner_control
     bs = RectBusState(R.e_state, R.f_state)
-    _add_all_group_rows!(F, bs, set, x, ts, data.controlled_devices)
+    _add_all_family_rows!(F, bs, set, x, ts, data.controlled_devices)
     return
 end
 
@@ -356,7 +356,18 @@ function _set_device_control_rect!(
     return n
 end
 
-function _set_device_group_rect!(Jvnz, nz, n::Int, set, bus_types, e, f, ts, devs, off)::Int
+function _set_device_family_rect!(
+    Jvnz,
+    nz,
+    n::Int,
+    set,
+    bus_types,
+    e,
+    f,
+    ts,
+    devs,
+    off,
+)::Int
     for (i, d) in enumerate(devs)
         n = _set_device_control_rect!(Jvnz, nz, n, set, bus_types, e, f, ts, d, off + i)
     end
@@ -406,6 +417,8 @@ function _set_branch_control_rect!(
     Vt = complex(e[tb], f[tb])
     dYff, dYft, dYtf = _branch_delta_terms(d, p)
     dIf, dIt = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
+    # a = ∂S_f/∂(e_f, f_f, e_t, f_t) and b = ∂S_t/∂(e_t, f_t, e_f, f_f): the first bus of
+    # each call comes first.
     a1, a2, a3, a4 = _flow_partials_rect(Vf, dYff, dYft, dIf)
     b1, b2, b3, b4 = _flow_partials_rect(Vt, zero(ComplexF64), dYtf, dIt)
     dYff_du, dYft_du, dYtf_du = _branch_dY(d, p)
@@ -430,7 +443,18 @@ function _set_branch_control_rect!(
     )
 end
 
-function _set_branch_group_rect!(Jvnz, nz, n::Int, set, bus_types, e, f, ts, devs, off)::Int
+function _set_branch_family_rect!(
+    Jvnz,
+    nz,
+    n::Int,
+    set,
+    bus_types,
+    e,
+    f,
+    ts,
+    devs,
+    off,
+)::Int
     for (i, d) in enumerate(devs)
         n = _set_branch_control_rect!(Jvnz, nz, n, set, bus_types, e, f, ts, d, off + i)
     end
@@ -459,21 +483,21 @@ function _set_entries_for_control_rect!(
         end
     end
     n = 1
-    n = _set_device_group_rect!(
+    n = _set_device_family_rect!(
         Jvnz, control_nz, n, set, bus_types, e_state, f_state, ts, cd.shunts,
         offs.shunts,
     )
-    n = _set_device_group_rect!(
+    n = _set_device_family_rect!(
         Jvnz, control_nz, n, set, bus_types, e_state, f_state, ts, cd.facts, offs.facts,
     )
-    n = _set_branch_group_rect!(
+    n = _set_branch_family_rect!(
         Jvnz, control_nz, n, set, bus_types, e_state, f_state, ts, cd.voltage_taps, 0,
     )
-    n = _set_branch_group_rect!(
+    n = _set_branch_family_rect!(
         Jvnz, control_nz, n, set, bus_types, e_state, f_state, ts, cd.flow_taps,
         offs.flow_taps,
     )
-    _set_branch_group_rect!(
+    _set_branch_family_rect!(
         Jvnz, control_nz, n, set, bus_types, e_state, f_state, ts, cd.phase_shifters,
         offs.phase_shifters,
     )
@@ -511,7 +535,7 @@ function _device_dI(d, V::ComplexF64, Δu::Float64)::ComplexF64
     return im * Δu * _injection_weight(d, V) * V
 end
 
-function _add_group_injections_mixed!(F, bs, offs, bus_types, set, x, ts, devs, off)
+function _add_family_injections_mixed!(F, bs, offs, bus_types, set, x, ts, devs, off)
     for (i, d) in enumerate(devs)
         k = off + i
         t = set.rows[k].terminal_ix
@@ -529,16 +553,16 @@ function _add_control_injections_mixed!(F, bs::RectBusState, offs, data, x, ts::
     cd = data.controlled_devices
     bus_types = view(data.bus_type, :, ts)
     _refresh_member_rails!(set, cd, bs.Vm, ts)
-    _add_group_injections_mixed!(
+    _add_family_injections_mixed!(
         F, bs, offs, bus_types, set, x, ts, cd.shunts, set.offsets.shunts,
     )
-    _add_group_injections_mixed!(
+    _add_family_injections_mixed!(
         F, bs, offs, bus_types, set, x, ts, cd.facts, set.offsets.facts,
     )
     return
 end
 
-function _add_branch_group_injections_mixed!(F, bs, offs, bus_types, set, x, ts, devs, off)
+function _add_branch_family_injections_mixed!(F, bs, offs, bus_types, set, x, ts, devs, off)
     for (i, d) in enumerate(devs)
         p = x[set.tail_offset + set.tail_slot[off + i]]
         f, t = d.from_ix, d.to_ix
@@ -559,13 +583,13 @@ function _add_branch_control_injections_mixed!(F, bs::RectBusState, offs, data, 
     set = data.inner_control
     cd = data.controlled_devices
     bus_types = view(data.bus_type, :, ts)
-    _add_branch_group_injections_mixed!(
+    _add_branch_family_injections_mixed!(
         F, bs, offs, bus_types, set, x, ts, cd.voltage_taps, 0,
     )
-    _add_branch_group_injections_mixed!(
+    _add_branch_family_injections_mixed!(
         F, bs, offs, bus_types, set, x, ts, cd.flow_taps, set.offsets.flow_taps,
     )
-    _add_branch_group_injections_mixed!(
+    _add_branch_family_injections_mixed!(
         F, bs, offs, bus_types, set, x, ts, cd.phase_shifters, set.offsets.phase_shifters,
     )
     return
@@ -630,7 +654,7 @@ function _add_control_terms_mixed!(
     bs = RectBusState(e_state, f_state)
     _add_control_injections_mixed!(F, bs, bus_state_offset, data, x, ts)
     _add_branch_control_injections_mixed!(F, bs, bus_state_offset, data, x, ts)
-    _add_all_group_rows!(F, bs, set, x, ts, data.controlled_devices)
+    _add_all_family_rows!(F, bs, set, x, ts, data.controlled_devices)
     return
 end
 
@@ -823,7 +847,7 @@ function _set_device_control_mixed!(
     return n
 end
 
-function _set_device_group_mixed!(
+function _set_device_family_mixed!(
     Jvnz,
     nz,
     n::Int,
@@ -878,7 +902,7 @@ function _set_branch_control_mixed!(
     )
 end
 
-function _set_branch_group_mixed!(
+function _set_branch_family_mixed!(
     Jvnz,
     nz,
     n::Int,
@@ -920,21 +944,21 @@ function _set_entries_for_control_mixed!(
         end
     end
     n = 1
-    n = _set_device_group_mixed!(
+    n = _set_device_family_mixed!(
         Jvnz, control_nz, n, set, bus_types, e_state, f_state, ts, cd.shunts,
         offs.shunts,
     )
-    n = _set_device_group_mixed!(
+    n = _set_device_family_mixed!(
         Jvnz, control_nz, n, set, bus_types, e_state, f_state, ts, cd.facts, offs.facts,
     )
-    n = _set_branch_group_mixed!(
+    n = _set_branch_family_mixed!(
         Jvnz, control_nz, n, set, bus_types, e_state, f_state, ts, cd.voltage_taps, 0,
     )
-    n = _set_branch_group_mixed!(
+    n = _set_branch_family_mixed!(
         Jvnz, control_nz, n, set, bus_types, e_state, f_state, ts, cd.flow_taps,
         offs.flow_taps,
     )
-    _set_branch_group_mixed!(
+    _set_branch_family_mixed!(
         Jvnz, control_nz, n, set, bus_types, e_state, f_state, ts, cd.phase_shifters,
         offs.phase_shifters,
     )

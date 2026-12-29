@@ -1002,12 +1002,13 @@ function _set_dead_end_voltages!(data::ACPowerFlowData, ts::Int)
             !iszero(data.bus_reactive_power_injections[ix, ts]) ||
             !iszero(get_bus_active_power_total_withdrawals(data, ix, ts)) ||
             !iszero(get_bus_reactive_power_total_withdrawals(data, ix, ts))
-        if data.bus_type[ix, ts] != PSY.ACBusTypes.PQ || injects ||
-           count(
-               p ->
-                   SparseArrays.rowvals(Y)[p] != ix && !iszero(SparseArrays.nonzeros(Y)[p]),
-               SparseArrays.nzrange(Y, ix),
-           ) != 1
+        n_neighbors = count(
+            p ->
+                SparseArrays.rowvals(Y)[p] != ix &&
+                    !iszero(SparseArrays.nonzeros(Y)[p]),
+            SparseArrays.nzrange(Y, ix),
+        )
+        if data.bus_type[ix, ts] != PSY.ACBusTypes.PQ || injects || n_neighbors != 1
             continue
         end
         V = -_transfer_current(data, ix, ts) / Y[ix, ix]
@@ -1056,7 +1057,7 @@ function _start_facts_from_balance!(data::ACPowerFlowData, ts::Int)
     if isempty(set.rows)
         return
     end
-    _start_waiting!(set, ts)
+    _reset_waiting!(set, ts)
     set.ξ[:, ts] .= 0.5
     for (i, d) in enumerate(data.controlled_devices.facts)
         k = set.offsets.facts + i

@@ -97,7 +97,7 @@ end
             @test PF.solve_power_flow!(data)
             c = data.polar_nr_cache[]
             bad, visited = _guard_dynamic_calls(
-                PF._after_accepted_step!,
+                PF._update_control_rows!,
                 data, c.residual, c.linSolveCache, c.stateVector, copy(x0), 1,
             )
             @test isempty(bad)

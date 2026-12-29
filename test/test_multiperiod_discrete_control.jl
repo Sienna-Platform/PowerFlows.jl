@@ -41,8 +41,9 @@ end
 
 @testset "Multiperiod reactive-power limits enforced at every step (not just ts=1)" begin
     # Regression: `bus_reactive_power_bounds` was seeded only into column 1 (otherwise `(-Inf,Inf)`),
-    # so `_check_q_limit_bounds!` never fired the PV→PQ switch for `ts≥2`. c_sys14 + correct_bustypes
-    # makes Bus8's PV gen violate its Q limit; every identical step must reproduce the switch.
+    # so `_apply_q_limits!` never fired the PV→PQ switch for `ts≥2`. c_sys14 +
+    # correct_bustypes makes Bus8's PV gen violate its Q limit; every identical step must
+    # reproduce the switch.
     time_steps = 3
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;

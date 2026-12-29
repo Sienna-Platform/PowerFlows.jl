@@ -12,9 +12,9 @@ struct LCCConverterParameters
     # `tap` is the ratio of the DC to the AC voltage of the converter without load, per unit. It is
     # `tap_base / TAP` for the tap setting `TAP` of the transformer.
     tap_base::Vector{Float64}
-    # Scheduled tap setting (time-invariant). Used to pin the tap state when the
-    # converter carries no DC current (i_dc = 0, e.g. a 0-MW transfer setpoint):
-    # P_lcc ≡ 0 makes the P-setpoint / DC-line-balance equations vacuous and the
+    # `tap` at the scheduled tap setting, `tap_base / TAP` (time-invariant). Used to pin the
+    # tap state when the converter carries no DC current (i_dc = 0, e.g. a 0-MW transfer
+    # setpoint): P_lcc ≡ 0 makes the P-setpoint / DC-line-balance equations vacuous and the
     # tap states unconstrained, so they are replaced by `tap - tap_setpoint`.
     tap_setpoint::Vector{Float64}
 end

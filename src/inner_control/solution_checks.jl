@@ -42,7 +42,8 @@ function _set_waiting!(set::InnerControlSet, unit::Vector{Int}, ts::Int)
     return
 end
 
-function _start_waiting!(set::InnerControlSet, ts::Int)
+function _reset_waiting!(set::InnerControlSet, ts::Int)
+    # The first unit of each shared bus is free, and the other units wait at `u0`.
     set.waiting[:, ts] .= false
     for units in set.shared_buses, unit in Iterators.drop(units, 1)
         _set_waiting!(set, unit, ts)
@@ -56,27 +57,27 @@ _is_clamped(set::InnerControlSet, k::Int, ts::Int) =
 
 _is_waiting(set::InnerControlSet, unit::Vector{Int}, ts::Int) = set.waiting[first(unit), ts]
 
-# `true` when no row of the unit can move further: up for `dir > 0`, down for `dir < 0`. A row that
-# another rule holds cannot move.
-function _unit_at_rail(
+# `true` when a row of the unit can move further: up for `dir > 0`, down for `dir < 0`. A
+# row that another rule holds cannot move.
+function _unit_can_move(
     set::InnerControlSet, data, unit::Vector{Int}, dir::Float64, ts::Int,
 )::Bool
     Vm = view(data.bus_magnitude, :, ts)
     for k in unit
         row = set.rows[k]
-        if _hold_device_row(data, row, ts) || set.hold[k, ts] == ROW_NO_AUTHORITY ||
+        if _pv_bus_rule_holds(data, row, ts) || set.hold[k, ts] == ROW_NO_AUTHORITY ||
            set.pinned[k, ts]
             continue
         end
         d = _row_device(data.controlled_devices, set.offsets, k)
         u_lo, u_hi, _, _ = _effective_rails(d, row, _terminal_vm(d, row, Vm))
         if dir > 0.0 && set.u[k, ts] < u_hi - BOUNDS_TOLERANCE
-            return false
+            return true
         elseif dir < 0.0 && set.u[k, ts] > u_lo + BOUNDS_TOLERANCE
-            return false
+            return true
         end
     end
-    return true
+    return false
 end
 
 # The rail of a FACTS device with a reactive power limit moves with the terminal voltage, also when
@@ -96,9 +97,9 @@ function _unit_must_act(
     y_lo, y_hi = _row_band(set, first(unit), ts)
     κ = set.κ[first(unit), ts]
     if y < y_lo - BOUNDS_TOLERANCE
-        return !freed[first(unit)] || !_unit_at_rail(set, data, unit, κ, ts)
+        return !freed[first(unit)] || _unit_can_move(set, data, unit, κ, ts)
     elseif y > y_hi + BOUNDS_TOLERANCE
-        return !freed[first(unit)] || !_unit_at_rail(set, data, unit, -κ, ts)
+        return !freed[first(unit)] || _unit_can_move(set, data, unit, -κ, ts)
     end
     at_edge = y < y_lo + BOUNDS_TOLERANCE || y > y_hi - BOUNDS_TOLERANCE
     return !at_edge &&
@@ -142,8 +143,8 @@ function _update_waiting!(
         for unit in units
             if _is_waiting(set, unit, ts)
                 continue
-            elseif _unit_at_rail(set, data, unit, 1.0, ts) ||
-                   _unit_at_rail(set, data, unit, -1.0, ts)
+            elseif !_unit_can_move(set, data, unit, 1.0, ts) ||
+                   !_unit_can_move(set, data, unit, -1.0, ts)
                 set.waiting[unit, ts] .=
                     _has_fixed_rails(set, data.controlled_devices, unit)
             else
@@ -195,9 +196,9 @@ function _state_residual_jacobian(pf, data, ts::Int, entry::PolarNRCache)
     return entry.residual, entry.J
 end
 
-"""Factor of `Jv`, the Jacobian at the solved state with other control rows than the last Newton
-factor. The Newton cache of a polar KLU solve refactors in place. Throw `SingularException` when
-the factor is singular."""
+"""Factor `Jv`, the Jacobian at the solved state. Its control rows differ from those of the
+last Newton factor, so that factor does not apply. A polar KLU solve refactors its Newton
+cache in place. Throw `SingularException` when the factor is singular."""
 _state_factor!(Jv, data, ts::Int) = _state_factor!(data.polar_nr_cache[], Jv, data, ts)
 
 _state_factor!(::Nothing, Jv, data, ts::Int) =
@@ -345,7 +346,7 @@ function _settle_gain_signs!(pf, data, ts::Int; kwargs...)::Bool
         else
             @debug "engine: wrong gain sign at the solution; solve again" ts devices = names
             if any(k -> set.waiting[k, ts], wrong)
-                _start_waiting!(set, ts)
+                _reset_waiting!(set, ts)
             end
         end
         set.resume[ts] = true

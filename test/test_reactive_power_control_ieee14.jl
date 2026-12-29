@@ -54,7 +54,7 @@ const IEEE14_CAP_BUS13_MVAR = 18.35
 # Generators/synchronous condensers the reference reports as pinned at Q_max ("(H)") once
 # Q-limits are enforced under the 40% load increase -- Buses 6 and 8 are the synchronous
 # condensers (P_gen = 0), Buses 2 and 3 are the two PV generators. The slack (Bus 1) is never
-# Q-limit-checked at all (`_check_q_limit_bounds!` only inspects `ACBusTypes.PV` buses), so it's
+# Q-limit-checked at all (`_apply_q_limits!` only inspects `ACBusTypes.PV` buses), so it's
 # intentionally excluded here.
 const IEEE14_PV_QMAX_MVAR = Dict(2 => 50.0, 3 => 40.0, 6 => 24.0, 8 => 24.0)
 
@@ -289,7 +289,7 @@ end
     data.bus_magnitude[ix, 1] = 1.03
     data.bus_reactive_power_injections[ix, 1] = data.bus_reactive_power_bounds[ix, 1][2]
     @test !hasfield(typeof(data), :q_limit_vset)
-    @test !PF._check_q_limit_bounds!(data, 1)
+    @test !PF._apply_q_limits!(data, 1)
     @test data.bus_type[ix, 1] == ACBusTypes.PV
     @test !data.q_limit_flipped[ix, 1]
     @test data.bus_magnitude[ix, 1] == 1.02
@@ -300,7 +300,7 @@ end
     data.bus_type[ix, 1] = ACBusTypes.PQ
     data.q_limit_flipped[ix, 1] = true
     data.bus_magnitude[ix, 1] = 1.03
-    PF._check_q_limit_bounds!(data, 1, true, returns)
+    PF._apply_q_limits!(data, 1, true, returns)
     @test data.bus_type[ix, 1] == ACBusTypes.PQ
 
     data.q_limit_rounds[1] = 3
@@ -361,11 +361,11 @@ end
         data.bus_reactive_power_injections[ix, 1] =
             data.bus_reactive_power_bounds[ix, 1][limit]
         data.bus_magnitude[ix, 1] = vset + side * 1e-9
-        @test !PF._returns_to_pv(data, ix, 1)
+        @test !PF._should_return_to_pv(data, ix, 1)
         data.bus_magnitude[ix, 1] = vset + side * 1e-4
-        @test PF._returns_to_pv(data, ix, 1)
+        @test PF._should_return_to_pv(data, ix, 1)
         data.bus_magnitude[ix, 1] = vset - side * 1e-4
-        @test !PF._returns_to_pv(data, ix, 1)
+        @test !PF._should_return_to_pv(data, ix, 1)
     end
 end
 
@@ -519,15 +519,15 @@ end
 
     data.bus_reactive_power_injections[ix, 1] = Q_max
     data.bus_magnitude[ix, 1] = vset
-    @test !PF._returns_to_pv(data, ix, 1)
+    @test !PF._should_return_to_pv(data, ix, 1)
     data.bus_magnitude[ix, 1] = vset + 1e-5
-    @test PF._returns_to_pv(data, ix, 1)
+    @test PF._should_return_to_pv(data, ix, 1)
 
     data.bus_reactive_power_injections[ix, 1] = Q_min
     data.bus_magnitude[ix, 1] = vset
-    @test !PF._returns_to_pv(data, ix, 1)
+    @test !PF._should_return_to_pv(data, ix, 1)
     data.bus_magnitude[ix, 1] = vset - 1e-5
-    @test PF._returns_to_pv(data, ix, 1)
+    @test PF._should_return_to_pv(data, ix, 1)
 end
 
 @testset "flipped PV bus uses updated setpoint on re-solve" begin

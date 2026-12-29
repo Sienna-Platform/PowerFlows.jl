@@ -26,10 +26,10 @@ conflict or a waiting unit holds the row at `u_fix`. `ROW_NO_AUTHORITY`: the gai
 
 """State of the inner control engine.
 
-**Goal.** For each controlled device, find the actuator value `u` (tap ratio, phase angle or
-susceptance) that keeps its regulated value `y` (bus voltage or branch flow) in the band
-`[y_lo, y_hi]`. `u` moves from its start `u0` only as far as necessary, and stays in its rails
-`[u_lo, u_hi]`.
+**Goal.** For each controlled device, find the actuator value `u` (tap ratio, phase angle,
+susceptance, or the current of a STATCOM) that keeps its regulated value `y` (bus voltage or
+branch flow) in the band `[y_lo, y_hi]`. `u` moves from its start `u0` only as far as
+necessary, and stays in its rails `[u_lo, u_hi]`.
 
 **Method.** Each `u` is a state of the Newton solve, and each device adds one residual row:
 
@@ -52,7 +52,7 @@ A row is fixed (`_row_fixed`) when it is pinned, when `release_pending[ts]` is t
 fields, so every write must name its `ts` column.
 
 Fixed at build time:
-- `rows`, `offsets`: the control rows, and the row offset of each device group.
+- `rows`, `offsets`: the control rows, and the row offset of each device family.
 - `groups`, `row_group`: the groups, and the group of each row (0 for none).
 - `tail_offset`, `tail_slot`: the state and the residual of `row` are at `tail_offset + tail_slot[row]`.
 - `conflict_held`: a voltage tap or a discrete shunt that a device conflict holds.
@@ -61,8 +61,9 @@ Fixed at build time:
 
 Actuator and row evaluation, `[row, ts]`:
 - `u0`, `u`, `y`, `κ`: the start value, actuator, regulated value and inverse gain.
-- `dr`, `u_eval`: the partials and the actuator of the last residual evaluation. The Jacobian reads
-  them.
+- `dr`: `(∂r/∂u, ∂r/∂y, ∂r/∂u_lo, ∂r/∂u_hi)` at the last residual evaluation, indexed
+  `[:, row, ts]`. The first is `∂r/∂ξ` for a group. The Jacobian reads it.
+- `u_eval`: the actuator of the last residual evaluation. The Jacobian reads it.
 - `u_slope`: `∂u/∂ξ` of a group member at that evaluation.
 - `member_rails`: `(u_lo, u_hi, ∂u_lo/∂Vt, ∂u_hi/∂Vt)` of a group member at that evaluation, indexed
   `[:, row, ts]`.
@@ -96,7 +97,7 @@ field once."""
 mutable struct InnerControlSet
     # Fixed at build time.
     rows::Vector{ControlRow}
-    offsets::GroupOffsets
+    offsets::FamilyOffsets
     groups::Vector{ControlGroup}
     row_group::Vector{Int}
     tail_slot::Vector{Int}
@@ -137,7 +138,7 @@ mutable struct InnerControlSet
     function InnerControlSet()
         set = new()
         _size_inner_control_set!(
-            set, ControlRow[], GroupOffsets(0, 0, 0, 0, 0), ControlGroup[], Bool[], 0, 0,
+            set, ControlRow[], FamilyOffsets(0, 0, 0, 0, 0), ControlGroup[], Bool[], 0, 0,
             false,
         )
         return set
@@ -235,8 +236,10 @@ end
 # Rows `cluster` regulate one bus to one band. Shunts and FACTS share a coordinator. A voltage
 # tap gives way: it is held when any other row conflicts with it, and among taps only the tap
 # with the first name stays free.
+# An offset counts the rows before a family: `taps` are voltage tap rows, `devs` are shunt
+# and FACTS rows.
 function _resolve_conflict!(
-    groups, conflict_held, offs::GroupOffsets, cd, cluster::Vector{Int},
+    groups, conflict_held, offs::FamilyOffsets, cd, cluster::Vector{Int},
 )
     taps = Int[k for k in cluster if k <= offs.flow_taps]
     devs = Int[k for k in cluster if k > offs.shunts]
@@ -256,7 +259,7 @@ end
 # One discrete shunt per regulated bus. The shunt with the largest range regulates, then the first
 # name. The others keep their data setting. Return the rows of `ks` that stay.
 function _hold_extra_discrete_shunts!(
-    conflict_held::Vector{Bool}, offs::GroupOffsets, cd, ks::Vector{Int}, bus_number::Int,
+    conflict_held::Vector{Bool}, offs::FamilyOffsets, cd, ks::Vector{Int}, bus_number::Int,
 )
     shunts = Int[
         k for k in ks if
@@ -280,7 +283,7 @@ end
 the same band. Two discrete shunts at one regulated bus always conflict, and only one regulates.
 Flow rows never conflict. Return the groups and `conflict_held`."""
 function _find_control_groups(
-    rows::Vector{ControlRow}, offsets::GroupOffsets, cd, bus_axis,
+    rows::Vector{ControlRow}, offsets::FamilyOffsets, cd, bus_axis,
 )::Tuple{Vector{ControlGroup}, Vector{Bool}}
     conflict_held = zeros(Bool, length(rows))
     by_bus = Dict{Int, Vector{Int}}()
@@ -347,7 +350,7 @@ end
 function _size_inner_control_set!(
     set::InnerControlSet,
     rows::Vector{ControlRow},
-    offsets::GroupOffsets,
+    offsets::FamilyOffsets,
     groups::Vector{ControlGroup},
     conflict_held::Vector{Bool},
     tail_offset::Int,
@@ -414,7 +417,7 @@ function _fill_inner_control_set!(
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.phase_shifters)))
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.shunts)))
     append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.facts)))
-    offsets = GroupOffsets(cd)
+    offsets = FamilyOffsets(cd)
     groups, conflict_held = _find_control_groups(rows, offsets, cd, get_bus_axis(data))
     dcn = get_dc_network(data)
     n_ts = size(data.bus_type, 2)
@@ -452,7 +455,7 @@ _is_band_midpoint(::BandMidpoint) = true
 # A row that the PV-bus rule, a device conflict or another free unit of its bus holds, from the bus
 # types of column `ts`.
 function _structural_hold(data, set::InnerControlSet, k::Int, ts::Int)::ControlRowHold
-    if _hold_device_row(data, set.rows[k], ts) || set.conflict_held[k] ||
+    if _pv_bus_rule_holds(data, set.rows[k], ts) || set.conflict_held[k] ||
        set.waiting[k, ts]
         return ROW_HELD
     end
@@ -477,10 +480,11 @@ function _has_angle_state(data, b::Int, ts::Int)
     return data.bus_type[b, ts] != PSY.ACBusTypes.REF
 end
 
-"""Number of distinct tail slots, which is the length of the control band of the state tail."""
+"""Number of distinct tail slots, which is the length of the control tail of the state
+vector."""
 control_tail_length(data) = maximum(data.inner_control.tail_slot; init = 0)
 
-"""`x`-index offset of the control band: `[bus block][LCC][VSC]` come first."""
+"""`x`-index offset of the control tail: `[bus block][LCC][VSC]` come first."""
 function control_tail_offset(data, dcn)
     return 2 * size(data.bus_type, 1) + 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn)
 end

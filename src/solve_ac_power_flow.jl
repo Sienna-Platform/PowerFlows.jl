@@ -894,13 +894,13 @@ function _run_q_limit_rounds!(
         # The last round only flips, so a bus that chatters ends PQ at a limit, not PV outside it.
         allow_return = round < MAX_REACTIVE_POWER_ITERATIONS
         if !converged || !check_reactive_power_limits ||
-           _check_q_limit_bounds!(data, time_step, allow_return, returns)
+           _apply_q_limits!(data, time_step, allow_return, returns)
             _log_q_limit_flips(data, time_step)
             return converged
         end
     end
 
-    # Iteration cap reached: the last `_check_q_limit_bounds!` flipped one or more PV buses to
+    # Iteration cap reached: the last `_apply_q_limits!` flipped one or more PV buses to
     # PQ (and clamped their Q) without a follow-up solve, so `data`'s voltages no longer match
     # its bus types. Pin that final PV/PQ assignment and solve once more so the returned state is
     # self-consistent, then return THAT solve's actual convergence (not a forced `true`) — the
@@ -979,7 +979,7 @@ function _q_limit_violations(data::ACPowerFlowData, ts::Int)
         if data.bus_type[ix, ts] == PSY.ACBusTypes.PV && outside
             push!(violations,
                 (bus_numbers[ix], Q_gen, Q_min, Q_max, "Q outside limits"))
-        elseif _returns_to_pv(data, ix, ts)
+        elseif _should_return_to_pv(data, ix, ts)
             push!(violations,
                 (bus_numbers[ix], Q_gen, Q_min, Q_max,
                     "held at a limit on the wrong side of its setpoint"))
@@ -1255,7 +1255,7 @@ setpoint in the direction that its binding limit cannot hold, unless `allow_retu
 the bus returned `MAX_Q_LIMIT_RETURNS` times (`returns` counts them): buses that are close to each
 other can return together and break their limits together in each round.
 Returns `true` when no bus changed type."""
-function _check_q_limit_bounds!(
+function _apply_q_limits!(
     data::ACPowerFlowData,
     time_step::Int64,
     allow_return::Bool = true,
@@ -1275,7 +1275,7 @@ function _check_q_limit_bounds!(
                     clamp(Q_gen, Q_min, Q_max)
             end
         elseif allow_return && returns[ix] < MAX_Q_LIMIT_RETURNS &&
-               _returns_to_pv(data, ix, time_step)
+               _should_return_to_pv(data, ix, time_step)
             within_limits = false
             returns[ix] += 1
             _return_to_pv!(data, ix, time_step)
@@ -1288,7 +1288,7 @@ end
 can correct: at Qmax with |V| above the setpoint, or at Qmin with |V| below it, by more than
 `BOUNDS_TOLERANCE`. A zero Q band never returns: the generator has no Q to move, so the bus would
 flip back each round."""
-function _returns_to_pv(data::ACPowerFlowData, ix::Int, ts::Int)
+function _should_return_to_pv(data::ACPowerFlowData, ix::Int, ts::Int)
     (data.bus_type[ix, ts] == PSY.ACBusTypes.PQ && data.q_limit_flipped[ix, ts]) ||
         return false
     Q_gen = data.bus_reactive_power_injections[ix, ts]

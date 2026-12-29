@@ -20,11 +20,11 @@ struct ActivePowerFlow <: ControlledQuantity end
 
 """Transformer circuit that moves one actuator `A` to regulate one quantity `Q`.
 `nz_offsets` are the 4 cached `nzval` linear indices of the (from,to)x(from,to) Y-bus
-block. The control orientation is NOT stored: it comes from the measured plant sensitivity
-dy/dp, which is correct for any wiring of the controlled bus.
-`setpoint` is the midpoint of the target band `[band_lo, band_hi]`. `fixed` is the part of the
-complex tap that the actuator does not move: the phase shift for `TapRatio`, the ratio for
-`PhaseAngle`. `y_fr` is the from-side shunt. It does not depend on the actuator."""
+block. The gain `∂y/∂u` at the solved state gives the direction of a move. For a voltage
+tap, `tap_direction` rejects a gain of the wrong sign. `setpoint` is the midpoint of the
+target band `[band_lo, band_hi]`. `fixed` is the part of the complex tap that the actuator
+does not move: the phase shift for `TapRatio`, the ratio for `PhaseAngle`. `y_fr` is the
+from-side shunt. It does not depend on the actuator."""
 mutable struct ControlledBranch{A <: BranchActuator, Q <: ControlledQuantity} <:
                AbstractBranchControl
     name::String
@@ -189,21 +189,27 @@ function _has_branch_devices(s::ControlledDeviceSet)
     return !(isempty(s.voltage_taps) && isempty(s.flow_taps) && isempty(s.phase_shifters))
 end
 
-"""Index offsets of each device group in the per-device bookkeeping vectors. The group
-order is `voltage_taps, flow_taps, phase_shifters, shunts, facts`, so the voltage_taps offset is 0."""
-struct GroupOffsets
+"""Row offset of each device family. The family order is `voltage_taps, flow_taps,
+phase_shifters, shunts, facts`, so the voltage_taps offset is 0."""
+struct FamilyOffsets
     flow_taps::Int
     phase_shifters::Int
     shunts::Int
     facts::Int
     total::Int
 end
-function GroupOffsets(set::ControlledDeviceSet)
+function FamilyOffsets(set::ControlledDeviceSet)
     flow_taps = length(set.voltage_taps)
     phase_shifters = flow_taps + length(set.flow_taps)
     shunts = phase_shifters + length(set.phase_shifters)
     facts = shunts + length(set.shunts)
-    return GroupOffsets(flow_taps, phase_shifters, shunts, facts, facts + length(set.facts))
+    return FamilyOffsets(
+        flow_taps,
+        phase_shifters,
+        shunts,
+        facts,
+        facts + length(set.facts),
+    )
 end
 
 """Load the persisted state of time step `ts` into the device scratch that
@@ -360,8 +366,6 @@ parameter_limits(d::ControlledSwitchedShunt) = (d.b_min, d.b_max)
 parameter_limits(d::ControlledFACTS) = (-d.b_lim, d.b_lim)
 current_parameter(d::AbstractControlledDevice) = d.current
 
-# `_measure` is the only quantity-specific seam: the control engine does not know what the
-# device regulates.
 measured_value(d::AbstractControlledDevice, data, ts::Int) =
     _measure(regulated_quantity(d), d, data, ts, current_parameter(d))
 _measure(::BusVoltage, d, data, ts::Int, ::Float64) =
@@ -448,12 +452,12 @@ function apply_parameter!(d::ControlledBranch, data, p::Float64, ::Int)
     return
 end
 
-# The device group of `d` in `set` and the branch-index offset of that group. Branch indices
-# follow the group order `voltage_taps, flow_taps, phase_shifters` of `GroupOffsets`.
-_branch_group(set::ControlledDeviceSet, ::ControlledVoltageTap) = (set.voltage_taps, 0)
-_branch_group(set::ControlledDeviceSet, ::ControlledBranch{TapRatio, ReactivePowerFlow}) =
+# The device family of `d` in `set` and the branch-index offset of that family. Branch indices
+# follow the family order `voltage_taps, flow_taps, phase_shifters` of `FamilyOffsets`.
+_branch_family(set::ControlledDeviceSet, ::ControlledVoltageTap) = (set.voltage_taps, 0)
+_branch_family(set::ControlledDeviceSet, ::ControlledBranch{TapRatio, ReactivePowerFlow}) =
     (set.flow_taps, length(set.voltage_taps))
-_branch_group(set::ControlledDeviceSet, ::ControlledBranch{PhaseAngle, ActivePowerFlow}) =
+_branch_family(set::ControlledDeviceSet, ::ControlledBranch{PhaseAngle, ActivePowerFlow}) =
     (set.phase_shifters, length(set.voltage_taps) + length(set.flow_taps))
 
 # Term `k` of `_branch_terms` of branch device `i` of `set`, at its current actuator value.
@@ -476,7 +480,7 @@ end
 # the write reads the actuator value of every device in the entry from `set`.
 function _tap_entry(set::ControlledDeviceSet, d::ControlledBranch, k::Int)
     entries = set.ybus_entries
-    devices, offset = _branch_group(set, d)
+    devices, offset = _branch_family(set, d)
     nz = d.nz_offsets[k]
     e = searchsortedfirst(entries.nz, nz)
     if e <= length(entries.nz) && entries.nz[e] == nz

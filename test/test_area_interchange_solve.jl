@@ -622,7 +622,7 @@ end
     sys = _three_area_transfer_fixture(; slack_area3 = true)
     gen6 = PSY.get_component(PSY.ThermalStandard, sys, "Bus6")
     # Natural (unconstrained) Q at Bus6 solves to about -0.0156 pu; this tightened min just
-    # barely excludes it so `_check_q_limit_bounds!` flips the bus PV -> PQ mid-solve.
+    # barely excludes it so `_apply_q_limits!` flips the bus PV -> PQ mid-solve.
     PSY.set_reactive_power_limits!(gen6, (min = -0.012 * u"SU", max = 0.24 * u"SU"))
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
         net_interchange_control = true,

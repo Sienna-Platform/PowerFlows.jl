@@ -45,7 +45,8 @@ end
     eval_control_row(u, y, y_lo, y_hi, u_lo, u_hi, u0, κ, ε)
 
 Return `(r, ∂r/∂u, ∂r/∂y, ∂r/∂u_lo, ∂r/∂u_hi)` of the complementarity row of one
-controller. `κ` has the sign of `∂y/∂u`. The base residual is
+controller. `κ` has the sign of `∂y/∂u`. It is the inverse of that gain, so `a` and `b`
+estimate the `u` that puts `y` at `y_lo` and at `y_hi`. The base residual is
 `u - clamp(clamp(u0, min(a, b), max(a, b)), u_lo, u_hi)` with
 `a = u + κ(y_lo - y)` and `b = u + κ(y_hi - y)`. `ε = 0` gives the exact clamp and its
 generalized derivative. `ε > 0` gives the smoothed row.

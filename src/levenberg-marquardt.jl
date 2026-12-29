@@ -25,7 +25,7 @@ end
 
 # LM has no plain factor of J and no StateVectorCache, so the control gains are never
 # computed inside the loop; `_fresh_control_kappa!` computes them after the held solve.
-_control_step_ok(::LMWorkspace, ::LMWorkspace) = false
+_has_usable_factor(::LMWorkspace, ::LMWorkspace) = false
 
 """Build the fixed-pattern normal-equations matrix `N = JᵀJ` (values zeroed)
 once, its CHOLMOD symbolic factorization, and the JᵀJ row-pair refill cache."""
@@ -240,7 +240,7 @@ function _run_power_flow_method(
         λ, μ, step_accepted =
             update_damping_factor!(x, residual, J, data, μ, time_step, ws, step_accepted)
         if step_accepted
-            changed = _after_accepted_step!(
+            changed = _update_control_rows!(
                 data, residual, ws, ws, x, time_step,
             )
             # The next ratio test needs residualSize and the trial value at one ε.

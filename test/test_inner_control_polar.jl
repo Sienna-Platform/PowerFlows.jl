@@ -303,7 +303,7 @@ end
         c = data.polar_nr_cache[]
         κ_before = copy(data.inner_control.κ[:, 1])
         PNM.start_sequence!(c.linSolveCache)
-        step_ok = PF._control_step_ok(c.stateVector, c.linSolveCache)
+        step_ok = PF._has_usable_factor(c.stateVector, c.linSolveCache)
         @test !PF._compute_control_kappa!(c.residual, data, c.linSolveCache, step_ok, 1)
         @test data.inner_control.κ[:, 1] == κ_before
     end
@@ -314,12 +314,12 @@ end
         κ_before = copy(data.inner_control.κ[:, 1])
         c.stateVector.last_step_ok[] = false
         @test PNM.is_factored(c.linSolveCache)
-        step_ok = PF._control_step_ok(c.stateVector, c.linSolveCache)
+        step_ok = PF._has_usable_factor(c.stateVector, c.linSolveCache)
         @test !step_ok
         @test !PF._compute_control_kappa!(c.residual, data, c.linSolveCache, step_ok, 1)
         @test data.inner_control.κ[:, 1] == κ_before
         c.stateVector.last_step_ok[] = true
-        step_ok = PF._control_step_ok(c.stateVector, c.linSolveCache)
+        step_ok = PF._has_usable_factor(c.stateVector, c.linSolveCache)
         @test PF._compute_control_kappa!(c.residual, data, c.linSolveCache, step_ok, 1)
     end
 
@@ -1059,7 +1059,7 @@ end
     end
 end
 
-PF._control_step_ok(::Val{:ok}, _) = true
+PF._has_usable_factor(::Val{:ok}, _) = true
 
 @testset "inner control polar refresh keeps structural hold" begin
     sys = _make_ieee14_scaled_load_system(1.4)
@@ -1071,14 +1071,14 @@ PF._control_step_ok(::Val{:ok}, _) = true
     set = data.inner_control
     lookup = PF.get_bus_lookup(data)
     data.bus_type[lookup[10], 1] = PSY.ACBusTypes.PV
-    pinned = [PF._hold_device_row(data, row, 1) for row in set.rows]
+    pinned = [PF._pv_bus_rule_holds(data, row, 1) for row in set.rows]
     @test any(pinned) && !all(pinned)
     structural = [PF._structural_hold(data, set, k, 1) for k in eachindex(set.rows)]
     set.release_pending[1] = true
     set.hold[:, 1] .= structural
     PF._hold_without_authority!(data, set, findfirst(!, pinned), 0.0, 1)
     @test all(==(PF.ROW_NO_AUTHORITY), view(set.hold, :, 1))
-    @test PF._try_refresh_kappa!(
+    @test PF._try_hold_for_kappa_refresh!(
         data, (; Rv = zeros(1)), nothing, Val(:ok), PF.calculate_x0(data, 1), 1,
     )
     @test collect(view(set.hold, :, 1)) == structural

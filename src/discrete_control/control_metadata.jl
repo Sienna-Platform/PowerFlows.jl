@@ -423,7 +423,7 @@ _transformer_type(branch::PSY.ACTransmission) = typeof(branch)
 _transformer_type(winding::PNM.ThreeWindingTransformerCircuit) =
     typeof(PNM.get_transformer(winding))
 
-# Enroll one regulating circuit into its device group. Any data problem de-enrolls the circuit
+# Enroll one regulating circuit into its device family. Any data problem de-enrolls the circuit
 # with a `@warn`; it stays at its current setting.
 function _enroll_circuit!(
     devices::Vector{ControlledBranch{A, Q}},

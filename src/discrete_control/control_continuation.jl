@@ -502,7 +502,7 @@ end
 # Post-solve gain refresh on the rebuilt context. A live context refreshes every moved device's
 # gain and accepts; a singular fallback accepts nothing, so the caller rolls the pass back.
 function _accept_refreshed_context!(
-    ctx::_SensitivityContext, set::ControlledDeviceSet, offs::GroupOffsets,
+    ctx::_SensitivityContext, set::ControlledDeviceSet, offs::FamilyOffsets,
     data, ts::Int, frozen::Vector{Bool}, dVdp::Vector{Float64}, did_move::Vector{Bool},
 )
     _refresh_gains_group!(set.voltage_taps, 0, data, ts, frozen, dVdp, did_move, ctx)
@@ -522,7 +522,7 @@ _accept_refreshed_context!(::FiniteDifferenceProbes, set, offs, data, ts,
 # must run the sequential path instead. `ctx` is refreshed or rebuilt in place and carried into
 # the next pass.
 function _batched_pass!(
-    set::ControlledDeviceSet, offs::GroupOffsets, data, ts::Int, S::Float64, pf,
+    set::ControlledDeviceSet, offs::FamilyOffsets, data, ts::Int, S::Float64, pf,
     snap::ControlStateSnapshot, frozen::Vector{Bool}, dVdp::Vector{Float64},
     osc::Vector{Int}, prev_sign::Vector{Int}, n_shared::Vector{Int},
     p_prev::Vector{Float64}, did_move::Vector{Bool},
@@ -595,7 +595,7 @@ end
 
 # Sequential update of every device group; returns whether all settled.
 function _step_device_groups!(
-    set::ControlledDeviceSet, offs::GroupOffsets, data, ts::Int, S::Float64, pf,
+    set::ControlledDeviceSet, offs::FamilyOffsets, data, ts::Int, S::Float64, pf,
     scratch_snap::ControlStateSnapshot, frozen::Vector{Bool}, dVdp::Vector{Float64},
     osc::Vector{Int}, prev_sign::Vector{Int}, n_shared::Vector{Int}; kwargs...,
 )
@@ -623,7 +623,7 @@ end
 # `(settled, ctx)`; `ctx` may come back refreshed, rebuilt, or fallen back to
 # `FiniteDifferenceProbes()`, which always goes sequential.
 function _control_pass!(
-    set::ControlledDeviceSet, offs::GroupOffsets, use_batched::Bool,
+    set::ControlledDeviceSet, offs::FamilyOffsets, use_batched::Bool,
     data, ts::Int, S::Float64, pf, scratch_snap::ControlStateSnapshot,
     frozen::Vector{Bool}, dVdp::Vector{Float64},
     osc::Vector{Int}, prev_sign::Vector{Int}, n_shared::Vector{Int},
@@ -641,7 +641,7 @@ function _control_pass!(
     return settled, ctx
 end
 function _control_pass!(
-    set::ControlledDeviceSet, offs::GroupOffsets, use_batched::Bool,
+    set::ControlledDeviceSet, offs::FamilyOffsets, use_batched::Bool,
     data, ts::Int, S::Float64, pf, scratch_snap::ControlStateSnapshot,
     frozen::Vector{Bool}, dVdp::Vector{Float64},
     osc::Vector{Int}, prev_sign::Vector{Int}, n_shared::Vector{Int},
@@ -711,7 +711,7 @@ function _regulate_devices!(
     scratch_snap::ControlStateSnapshot;
     kwargs...,
 )::Bool
-    offs = GroupOffsets(set)
+    offs = FamilyOffsets(set)
     n_dev = offs.total
     # Per-device state, indexed in parallel with [voltage_taps; flow_taps; phase_shifters; shunts;
     # facts]. dVdp: sign sets the negative-feedback orientation, magnitude drives ω; frozen

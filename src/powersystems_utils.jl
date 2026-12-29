@@ -196,6 +196,8 @@ _is_voltage_mode(sa::PSY.SwitchedAdmittance) =
         PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE,
     )
 function _is_voltage_mode(fd::PSY.FACTSControlDevice)
+    # In each mode except OOS the shunt link operates, also when the series link is
+    # bypassed.
     mode = PSY.get_control_mode(fd)
     return !isnothing(mode) && mode != PSY.FACTSOperationModes.OOS
 end

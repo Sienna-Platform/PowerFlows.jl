@@ -63,7 +63,8 @@ function _kkt_rows(data, ts::Int)::Vector{KKTRow}
     return out
 end
 
-"""Text table of the control rows at the final state: name, family, `u`, rails, `y` and band."""
+"""Text table of the rows and groups that the KKT check covers (`_kkt_rows`), at the present
+state: name, family, `u` (`ξ` for a group), rails, `y` and band."""
 function _control_table(data, ts::Int)::String
     io = IOBuffer()
     for r in _kkt_rows(data, ts)

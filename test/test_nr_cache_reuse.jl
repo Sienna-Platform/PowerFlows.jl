@@ -32,7 +32,7 @@
                 data_ref.polar_nr_cache[] = nothing
                 converged_ref = PowerFlows._newton_power_flow(pf, data_ref, 1)
                 if !converged_ref || !PowerFlows.get_check_reactive_power_limits(pf) ||
-                   PowerFlows._check_q_limit_bounds!(data_ref, 1)
+                   PowerFlows._apply_q_limits!(data_ref, 1)
                     break
                 end
             end

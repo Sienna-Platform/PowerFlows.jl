@@ -347,7 +347,7 @@ own vector in `ControlledDeviceSet`:
 | `REACTIVE_POWER_FLOW` | `TapRatio`   | `ReactivePowerFlow` | `flow_taps`      |
 | `ACTIVE_POWER_FLOW`   | `PhaseAngle` | `ActivePowerFlow`   | `phase_shifters` |
 
-The alias `ControlledVoltageTap` names the voltage-regulating combination. The group order in
+The alias `ControlledVoltageTap` names the voltage-regulating combination. The family order in
 every per-device bookkeeping vector is `voltage_taps`, `flow_taps`, `phase_shifters`, `shunts`,
 `facts`. The complex tap is built in one place, `_complex_tap`, and matches PowerNetworkMatrices'
 stamping `t = p·e^{iα}`. The field `fixed` holds the part of the tap that the actuator does not
@@ -442,7 +442,7 @@ device with a warning.
 
 The measured flow is `S_f = V_f·conj(Y_ff·V_f + Y_ft·V_t)`, with the from-side shunt
 included in `Y_ff`. The analytic sensitivity `dS_f/dp` adds the explicit change of
-`Y_ff`, `Y_ft` and the response of the two terminal voltages. The flow groups do not
+`Y_ff`, `Y_ft` and the response of the two terminal voltages. The flow families do not
 share a controlled bus, so they never split the correction.
 
 The solve does not write the solved setting to the `System`.

@@ -1658,6 +1658,7 @@ function lcc_results_dataframe(
     # could simply omit the key from the results dict instead.
     get_lcc_count(data) == 0 && return empty_lcc_results()
 
+    # The data holds `tap_base / TAP`. The table gives the tap setting `TAP`.
     rectifier_tap = data.lcc.rectifier.tap_base ./ data.lcc.rectifier.tap[:, time_step]
     inverter_tap = data.lcc.inverter.tap_base ./ data.lcc.inverter.tap[:, time_step]
     rectifier_angle = data.lcc.rectifier.thyristor_angle[:, time_step]
@@ -2199,7 +2200,7 @@ function write_results(
     return result_dict
 end
 
-function _add_group_withdrawals!(
+function _add_family_withdrawals!(
     Q_load_total::Vector{Float64}, data, devs, off::Int, time_step::Int,
 )
     set = data.inner_control
@@ -2222,9 +2223,9 @@ function _add_solved_shunt_withdrawals!(Q_load_total::Vector{Float64}, data, tim
     end
     set = data.inner_control
     cd = data.controlled_devices
-    _add_group_withdrawals!(
+    _add_family_withdrawals!(
         Q_load_total, data, cd.shunts, set.offsets.shunts, time_step)
-    _add_group_withdrawals!(Q_load_total, data, cd.facts, set.offsets.facts, time_step)
+    _add_family_withdrawals!(Q_load_total, data, cd.facts, set.offsets.facts, time_step)
     return
 end
 
