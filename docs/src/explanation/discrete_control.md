@@ -3,8 +3,8 @@
 PowerFlows.jl supports three families of controlled devices: **regulating transformer
 circuits** (tap changers and phase shifters), **switched (stepping) shunts**, and **shunt FACTS
 devices** (SVC/STATCOM). This page explains how the Newton solve moves these devices, what the
-control rows and their kernel are, how a device treats its deadband, how the continuation loop
-sets discrete devices, and how to check the result.
+control rows and their kernel are, how a device treats its deadband, how the discrete tier puts
+discrete devices on their grid, and how to check the result.
 
 ## What and why
 
@@ -17,11 +17,9 @@ the solved voltages can differ materially from what a commercial tool reports.
 
   - `LockedControl()` keeps every device at its data setting. This is the default.
   - `ContinuousControl()` treats every device that regulates as continuous. No discrete stage runs.
-  - `DiscreteControl()` moves the devices in an outer loop around the solve, then puts each
-    discrete device on its grid (see
-    [Discrete control by continuation](@ref discrete-control-continuation)).
+  - `DiscreteControl()` runs the continuous solve first, then the discrete tier.
 
-`ContinuousControl()` uses the engine inside Newton. The engine is formulation-agnostic: it works for
+Both control modes use the same engine. The engine is formulation-agnostic: it works for
 [`ACPolarPowerFlow`](@ref), [`ACRectangularPowerFlow`](@ref) and [`ACMixedPowerFlow`](@ref).
 
 ## The engine
@@ -47,7 +45,7 @@ Five rules complete the picture:
     taps on one bus, only the tap with the first name stays free.
   - **Discrete shunts on one bus.** When two or more discrete shunts regulate one bus, only the
     shunt with the largest range regulates. The others keep their data setting, and a warning names
-    them. This is a modeling
+    them. This rule is the same in `ContinuousControl` and `DiscreteControl`. It is a modeling
     choice.
   - **Generator limits.** Generator reactive power limits stay in the outer loop
     (`check_reactive_power_limits`). The engine runs inside each round of that loop.
@@ -90,195 +88,47 @@ The `BandMidpoint` target depends on the solution path. A device latches when th
 band at the start of a release, so the result can differ with the start point. `BandEdge` has no
 such dependence, so it is the default.
 
-## [Discrete control by continuation](@id discrete-control-continuation)
+## The discrete tier
 
-`DiscreteControl()` does not use the engine rows. `_control_continuation!` calls the solver as
-a black box. Between the solves it changes the Y-bus entries of the tap devices and the
-susceptance withdrawals of the shunt and FACTS devices.
+`DiscreteControl()` runs `_discrete_tier!` after a converged engine solve. The tier puts each
+discrete device (switched shunt, voltage tap, flow tap, phase shifter) on its grid. Continuous
+rows stay free throughout. Every solve of the tier goes through the generator-limit path, like the
+engine solve. The steps are:
 
-### The sigmoid control law
+ 1. **Pin.** Each discrete row is pinned at its solved value: the row becomes `r = u − level`.
+    A discrete member of a group is pinned in the same way, and the continuous members stay free.
+ 2. **Sensitivities.** One factorization of the Jacobian at the pinned state gives the matrix
+    `G[i, j] = ∂y_i/∂u_j` of the discrete rows. With a KLU factor that permits half solves,
+    PowerNetworkMatrices gives `G` from half solves on `L` and `U`. Other factors and backends use
+    one plain solve per row. For a discrete member of
+    a group, one more solve gives its column, with the group coordinator frozen.
+ 3. **First pin.** Take the devices in order of the gap to the nearest level, largest first, and
+    break ties by name. Each device takes one of the two grid levels around its solved value. The
+    prediction `y_now + Σ_j G[i, j](level_j − p_j)` picks the level: a level in the band wins, then
+    the nearer level, then the smaller violation. A device that barely moved from its data setting
+    keeps that setting, also when it is off the grid. Then one engine solve runs.
+ 4. **Correct.** A device that is out of band moves up to three grid steps toward the band, for up
+    to ten passes. A device does not move to a level that it already visited.
+ 5. **Settle.** A device that visited two levels is pinned at the visited level with the smaller
+    violation.
+ 6. **Check.** The tier warns once ("cannot reach band") with the names of the devices that stay
+    out of band at the final state.
 
-The continuous target for each device is a sigmoid function of the regulated
-quantity ``y`` (the controlled-bus voltage magnitude, or the from-bus reactive or
-active power flow of a flow-regulating circuit, in per unit on the system base):
-
-```math
-\sigma(\ell, h, S, y, y_\text{set}) = \frac{h - \ell}{1 + e^{S(y - y_\text{set})}} + \ell
-```
-
-The steepness ``S`` controls how closely the smooth sigmoid approximates the
-step function.
-
-```@eval
-using Markdown, PowerFlows
-Markdown.parse(
-    "It starts at `INITIAL_CONTROL_STEEPNESS = $(PowerFlows.INITIAL_CONTROL_STEEPNESS)` and is " *
-    "ramped by `CONTROL_STEEPNESS_GROWTH = $(PowerFlows.CONTROL_STEEPNESS_GROWTH)` after each " *
-    "settling phase, up to `MAX_CONTROL_STEEPNESS = $(PowerFlows.MAX_CONTROL_STEEPNESS)` " *
-    "(values from paper equation 10 / thesis).",
-)
-```
-
-The ramp happens only after the devices have settled at the current ``S``, so the
-solver is never asked to handle a stiff sigmoid before the network state is
-compatible with it.
-
-#### Plant-sign orientation and gain tracking
-
-The orientation of the control law comes **entirely from the measured plant
-sensitivity**, not from the device's wiring. `_plant_sign` measures
-``dy/dp`` by a small parameter perturbation at the converged base point (one
-inner solve per device; the full pre-probe state — voltages, bus types, and
-injections — is restored afterward, so a probe can never permanently flip a
-marginal generator PV→PQ). `_control_target` then evaluates the sigmoid with
-its limits ordered so the closed-loop gain ``\sigma'(y)\cdot dy/dp`` is
-non-positive (negative feedback): measured ``dy/dp > 0`` selects the
-decreasing orientation ``(\ell, h) = (p_\min, p_\max)``; measured
-``dy/dp \le 0`` selects the increasing orientation ``(h, \ell)``. There is no
-stored flip flag and no wiring-based (primary/secondary) orientation logic.
-
-The gain is not frozen at its probed value: every accepted step refreshes it
-with a **secant estimate** from the parameter/response pair the step just
-produced (zero extra solves). Three conditions freeze a device at its current
-parameter with a warning (PSS/E lock-and-continue): a failed probe solve
-(orientation unknown), a full-range effectiveness below `CONTROL_GAIN_FLOOR`
-(e.g. a PV-pinned controlled bus, which probes exactly 0 — stepping it would
-slam the parameter to a rail with no feedback), and a detected **sign
-reversal** of the sensitivity along the trajectory (OLTC reverse action —
-continuing would be positive feedback). Devices sharing a controlled bus
-split the correction (``\omega / n_\text{shared}``), since N co-located
-controllers stepping the full error together have an in-phase gain ≈ N× the
-measured self-gain.
-
-### The continuation engine
-
-The outer loop `_control_continuation!` runs a steepness ladder of ~7 stages,
-each with its own budget of `MAX_CONTROL_PASSES_PER_STAGE = 20` passes. Each
-pass:
-
- 1. Computes the sigmoid target ``p^*`` for every device given the current
-    regulated quantity and steepness ``S``.
- 2. Applies an **adaptive under-relaxation** step
-    ``p \leftarrow p + \omega(p^* - p)``.
- 3. Applies each update via `_continuation_to!`, the incremental robust
-    applicator.
-
-**Under-relaxation.** The damped iteration ``p \leftarrow p + \omega(p^* - p)`` has
-local slope ``m = 1 + \omega(g' - 1)``, where ``g' = \sigma'(y)\cdot dy/dp \le 0``
-after sign correction. The factor ``\omega`` is chosen to keep ``m`` non-negative
-(monotone, ``0 \le m < 1``) with target ``m \ge \theta``, i.e.
-
-```math
-\omega \leq \frac{1 - \theta}{1 + |g'|}
-```
-
-where `CONTROL_CONTRACTION = 0.5` is the contraction target ``\theta`` and ``g'`` is
-the closed-loop gain bound ``|h - \ell| \cdot S/4 \cdot |dy/dp|``
-(the maximum sigmoid derivative times the plant gain). This bound holds at the
-setpoint, where the sigmoid is steepest. Away from the setpoint the sigmoid is
-flatter, so `_local_relaxation` computes the same bound from the sigmoid slope at
-the current regulated value, and ``\omega`` is the larger of the two. The local
-value is shortened so the linear prediction covers at most ``1-\theta`` of the
-distance to the setpoint. Both
-formulas cap ``\omega \le 1-\theta = 0.5``, so far from the setpoint ``\omega`` can
-reach 0.5. The guarantee is conditional on the plant gain measured at the base
-point remaining representative along the trajectory, and the oscillation
-safeguard below is the backstop — it is a safeguard, not an unconditional
-convergence proof.
-
-**Deadband.** A switched shunt whose controlled voltage is anywhere inside its
-parsed `[VSWLO, VSWHI]` band is held, not driven toward the band midpoint —
-the PSS/E semantics. A transformer circuit has the same posture: it is held while
-its regulated quantity (voltage or from-bus flow) is anywhere inside the
-`[VMI, VMA]` band, and it regulates toward the band midpoint on an excursion.
-Other device families carry a point setpoint (the parser
-persists no band for them) and always regulate.
-
-**Scale of the regulated quantity.** The steepness ``S`` is dimensionless for every
-quantity. A voltage error enters the sigmoid as it is. A flow error is first
-expressed as a fraction of the actuator's full-range authority
-``|dy/dp|\cdot(p_\max - p_\min)``: the sigmoid and the relaxation bound use
-``S/\text{scale}`` in place of ``S``, with scale 1 for a voltage. For a flow device
-the closed-loop gain bound is then ``0.25\,S``, whatever the flow units and the
-actuator range are.
-
-**Incremental applicator.** `_continuation_to!` tries the full damped move
-first — in the common case one warm-started inner solve accepts it. Only when
-that fails does it fall back to bisection sub-stepping (starting at half the
-interval, growing by `CONTROL_STEP_GROWTH = 1.5` on success and halving on
-failure). If the step falls below `MIN_LAMBDA_STEP = 1e-3` the parameter stays
-at the last converged point; a device that could not move at all despite a
-requested move is frozen with a warning rather than counted as settled.
-Intermediate steepness stages solve at a relaxed tolerance
-(`CONTROL_STAGE_TOL = 1e-6`); the final stage and the snap/restore solves use
-the full tolerance. `get_inner_solve_count(data)` reports the
-continuation's inner-solve count — the metric its performance is measured by.
-
-**Settling and steepness ramp.** A pass is considered settled when every device
-moves by less than its scale-aware tolerance
-``\max(10^{-5},\ 10^{-4}\cdot(p_\max - p_\min))``. Each steepness stage has
-its own budget of `MAX_CONTROL_PASSES_PER_STAGE = 20` passes, so a
-slow-settling early stage cannot starve the stiffer later stages; ``S`` is
-advanced when the stage settles (or its budget runs out). If the final stage
-does not settle, an honest `@warn` is emitted (regulation may be loose); the
-solver does not claim failure on account of steepness alone.
-
-**Oscillation safeguard.** If the direction of a device's parameter update
-reverses sign more than `CONTROL_OSCILLATION_LIMIT = 3` times **within one
-steepness stage** (the counter and direction memory reset at each ramp, since
-a ramp legitimately reverses the update direction once; sub-tolerance moves
-carry no direction information), the device is frozen at its current parameter
-with a `@warn`. Frozen devices count as settled — one locked device does not
-block the steepness ramp for the healthy ones. This mirrors the PSS/E behavior
-of locking oscillating adjustments after a fixed iteration count.
-
-### Snap and feasibility restoration
-
-After the continuous outer loop converges (or reaches its iteration limit),
-`snap_and_restore!` discretizes every device:
-
-  - **Branch device.** The continuous parameter is snapped to the nearest value in the
-    pre-computed `levels` vector (a uniform grid of `NTP` positions from
-    `p_min` to `p_max`, a ratio for `TapRatio` and an angle for `PhaseAngle`).
-  - **Shunt.** The target susceptance is snapped to the nearest point of the
-    PSS/E block-activation chains: capacitor blocks switch on in listed order, and
-    reactor blocks switch on in listed order in a separate chain. The realizable
-    totals are zero and the prefix sums of each chain. `block_n` records
-    the chosen per-block step counts, and `snap_to_discrete` makes no heap
-    allocations. (Continuous devices — continuous-mode shunts, FACTS — clamp
-    instead of snapping.)
-
-After snapping all devices, the inner solver is called on the discretized
-network. If it converges, the procedure is complete. If not, each device is
-individually restored toward its pre-snap continuous value using the same
-bisection sub-stepping as `_continuation_to!` (`_restore_one!`). If any
-device cannot be restored to a converged state, `data.converged[ts] = false`
-is set and an `@error` is emitted with the device names; no non-physical
-solution is silently returned.
-
-#### State checkpoint and rollback during continuation
-
-The outer loop maintains a checkpoint at the beginning of each continuation
-attempt: V/θ, `bus_type`, the two bus injection columns, and, for systems
-carrying HVDC, the VSC DC-network columns and the LCC converter columns
-(per-time-step taps, thyristor angles, and DC current). It does not cover
-Ybus tap entries, shunt/FACTS withdrawal vectors, or device parameters — those
-are restored separately, at the call sites, by `apply_parameter!` resetting
-each device to its pre-attempt value. The orientation-probe phase
-(`_plant_sign`) captures and restores this checkpoint unconditionally on
-every control-enabled solve, not only when an attempt fails; when a
-continuation attempt itself fails to converge, the checkpoint is restored to
-roll back the bus/DC-network/LCC mutations the attempt made. When the
-checkpoint is restored, the derived LCC caches (`phi`, `branch_admittances`)
-are re-derived from the restored converter parameters at the restored
-network state, rather than snapshotted.
+If the first pinned solve fails, the failure rule applies. The devices are sorted by the gap to
+their level, largest first. Trial `j` moves the first `j` devices to their other bracket level,
+for at most `CONTROL_SNAP_MAX_TRIALS` trials. The first trial that converges stays. If none
+converges, or if the pinned Jacobian is singular, the tier restores the state from before the
+tier, logs one `@error` with the device names and the continuous values, and returns `false`.
+A solve is never reported converged with a device off the grid, except a device that keeps its data
+setting (step 3).
 
 ## The KKT check
 
 At the final state, the control rows must satisfy their complementarity conditions. The internal
 function `_kkt_rows` lists the free rows with their actuator, rails, regulated value and band. It
-skips rows that the PV-bus rule holds, and it lists a group once, on its coordinator. A row
-passes when the exact kernel residual is zero within a tolerance.
+skips rows that the PV-bus rule holds and rows that the discrete tier pins, and it lists a group
+once, on its coordinator. A row passes when the exact kernel residual is zero within a tolerance.
+The tier checks its pinned rows itself, in Step 6.
 
 ## [Scope and guards](@id discrete-control-guards)
 
@@ -286,8 +136,7 @@ passes when the exact kernel residual is zero within a tolerance.
 and rejected with an `ArgumentError` for combinations that are not supported:
 
   - **Solvers:** `NewtonRaphsonACPowerFlow`, `TrustRegionACPowerFlow` and
-    `LevenbergMarquardtACPowerFlow` for `ContinuousControl`. `DiscreteControl` takes the first
-    two only. FastDecoupled factors B′/B″
+    `LevenbergMarquardtACPowerFlow` for both modes. FastDecoupled factors B′/B″
     once and would silently reuse them after a device move. GD and Homotopy are not validated.
 
 `time_steps > 1` is supported for every device family (see
@@ -309,7 +158,8 @@ metadata sourcing caveats are in
 Each time step regulates independently. `ControlledDeviceSet` carries a per-time-step store (one
 column per step). The engine state (`u`, `ξ`, the held, pinned and latched flags) has one column
 per time step, and every write names its column, so parallel time steps do not share mutable
-state. Branch flows are computed inside the time-step
+state. The tier clears the pins of a time step at the start of its solve, so a solve never
+depends on an earlier solve of the same `data`. Branch flows are computed inside the time-step
 loop, so every step's flows reflect that step's actuator positions.
 
 The solve never writes to the `System`, for one time step or many.
@@ -358,7 +208,7 @@ switch on in listed order, and reactor blocks (negative step) switch on in liste
 separate chain. Both chains start from the all-off base. The realizable totals are zero, the
 prefix sums of the capacitor steps, and the prefix sums of the reactor steps. For blocks
 `[-0.1, +0.2]` with one step each, the totals are `0`, `-0.1` and `+0.2`. `block_n` records
-the per-block step counts of the solved level, which `write_device_settings!` writes back.
+the per-block step counts of the pinned level, which `write_device_settings!` writes back.
 A continuous device (a continuous-mode shunt, a FACTS device) clamps instead of snapping.
 
 ## [Metadata sourcing](@id discrete-control-metadata)
