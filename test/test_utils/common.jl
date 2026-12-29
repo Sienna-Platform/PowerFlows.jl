@@ -2026,13 +2026,40 @@ function _without_lean(f)
     end
 end
 
+# The stored KKT rows, and the same rows with `κ` computed again at the solved state with every
+# row held.
+function _stored_and_fresh_kkt_rows(pf, data, ts::Int)
+    set = data.inner_control
+    stored = PF._kkt_rows(data, ts)
+    saved = (copy(set.κ), copy(set.hold), set.release_pending[ts])
+    set.release_pending[ts] = true
+    fresh = try
+        @test PF._fresh_control_kappa!(pf, data, ts)
+        PF._kkt_rows(data, ts)
+    finally
+        set.κ .= saved[1]
+        set.hold .= saved[2]
+        set.release_pending[ts] = saved[3]
+    end
+    return stored, fresh
+end
+
+# A wrong stored sign of `κ` can drive a device to the wrong limit with a zero residual.
+function _kappa_sign_violations(stored, fresh)
+    return String[
+        "$(r.name) κ sign" for (s, r) in zip(stored, fresh) if sign(s.κ) != sign(r.κ)
+    ]
+end
+
 """Names of the control rows whose exact kernel residual is above `tol` or not finite at the final state."""
-function control_residual_violations(data, ts::Int; tol::Float64)
-    out = String[]
-    for r in PF._kkt_rows(data, ts)
+function control_residual_violations(pf, data, ts::Int; tol::Float64)
+    stored, fresh = _stored_and_fresh_kkt_rows(pf, data, ts)
+    out = _kappa_sign_violations(stored, fresh)
+    for r in stored
         res = PF.eval_control_row(r.u, r.y, r.y_lo,
             r.y_hi, r.u_lo, r.u_hi, r.u0, r.κ, 0.0)[1]
-        if !(abs(res) <= tol)
+        # `clamp` can hide a NaN value of `y`.
+        if !(abs(res) <= tol) || isnan(r.y)
             push!(out, r.name)
         end
     end

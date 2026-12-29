@@ -500,9 +500,8 @@ end
         polar = PF.PowerFlowData(
             _form_pf(PF.ACPolarPowerFlow; check = true, kw...), _form_multikind_system(),
         )
-        other = PF.PowerFlowData(
-            _form_pf(F; check = true, kw...), _form_multikind_system(),
-        )
+        other_pf = _form_pf(F; check = true, kw...)
+        other = PF.PowerFlowData(other_pf, _form_multikind_system())
         @test length(polar.controlled_devices.voltage_taps) == 1
         @test PF.control_tail_length(other) == PF.control_tail_length(polar) > 0
         @test PF.solve_power_flow!(polar; maxIterations = 200)
@@ -524,7 +523,7 @@ end
             other.arc_active_power_flow_from_to[:, 1] .-
             polar.arc_active_power_flow_from_to[:, 1],
         ) <= 1e-6
-        @test isempty(control_residual_violations(other, 1; tol = 1e-6))
+        @test isempty(control_residual_violations(other_pf, other, 1; tol = 1e-6))
     end
 end
 

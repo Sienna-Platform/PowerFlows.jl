@@ -395,21 +395,9 @@ end
 # points to. `κ` is computed again at the solved state with every row held, so a wrong stored
 # sign shows as a mismatch.
 function _control_root_violations(pf, data, ts::Int; tol = 1e-6)
-    set = data.inner_control
-    stored = PF._kkt_rows(data, ts)
-    saved = (copy(set.κ), copy(set.hold), set.release_pending[ts])
-    set.release_pending[ts] = true
-    fresh = try
-        @test PF._fresh_control_kappa!(pf, data, ts)
-        PF._kkt_rows(data, ts)
-    finally
-        set.κ .= saved[1]
-        set.hold .= saved[2]
-        set.release_pending[ts] = saved[3]
-    end
-    bad = String[]
-    for (s, r) in zip(stored, fresh)
-        sign(s.κ) == sign(r.κ) || push!(bad, "$(r.name) κ sign")
+    stored, fresh = _stored_and_fresh_kkt_rows(pf, data, ts)
+    bad = _kappa_sign_violations(stored, fresh)
+    for r in fresh
         moved = abs(r.u - r.u0) > tol
         railed = abs(r.u - r.u_lo) <= tol || abs(r.u - r.u_hi) <= tol
         inside = r.y_lo + tol < r.y < r.y_hi - tol
@@ -835,7 +823,7 @@ end
         data = PF.PowerFlowData(pf, _psse14_tap_system())
         @test PF.solve_power_flow!(data; tol = 1e-8)
         set = data.inner_control
-        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+        @test isempty(control_residual_violations(pf, data, 1; tol = 1e-8))
         edge = findall(
             k ->
                 set.rows[k].u_lo < set.u[k, 1] < set.rows[k].u_hi &&
@@ -846,7 +834,7 @@ end
         row = first(edge)
         d = PF._row_device(data.controlled_devices, set.offsets, row)
         data.bus_magnitude[set.rows[row].regulated_ix, 1] += 0.01
-        v = control_residual_violations(data, 1; tol = 1e-8)
+        v = control_residual_violations(pf, data, 1; tol = 1e-8)
         @test d.name in v
     end
 
@@ -858,7 +846,7 @@ end
         @test PF.solve_power_flow!(data; tol = 1e-8)
         row = first(data.inner_control.offsets.phase_shifters .+ (1:1))
         @test abs(data.inner_control.κ[row, 1]) < 1
-        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+        @test isempty(control_residual_violations(_engine_pf(), data, 1; tol = 1e-8))
     end
 
     @testset "KKT: a tap with authority is certified at a rail" begin
@@ -903,7 +891,7 @@ end
                 PF._control_device_name(data.controlled_devices, set, k) for
                 k in 1:(set.offsets.flow_taps) if PF._is_held(set, k, 1)
             ]
-            violations = control_residual_violations(data, 1; tol = 1e-8)
+            violations = control_residual_violations(pf, data, 1; tol = 1e-8)
             @test issubset(violations, held_names)
             @test issubset(held_names, violations)
         end
@@ -937,7 +925,7 @@ end
         )
         @test PF._control_epsilon_continuation!(pf, data, 1, pre)
         @test data.inner_control.epsilon_continuations[1] == 2
-        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+        @test isempty(control_residual_violations(pf, data, 1; tol = 1e-8))
     end
 
     @testset "engine: a solve that fails plain is rescued by the ε-continuation" begin
@@ -961,7 +949,7 @@ end
         for (k, row) in enumerate(set.rows)
             @test row.u_lo - 1e-9 <= set.u[k, 1] <= row.u_hi + 1e-9
         end
-        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+        @test isempty(control_residual_violations(_engine_pf(), data, 1; tol = 1e-8))
         # A solve with a loose cap needs no continuation and reaches the same state.
         ok_ref, ref = rescued(50)
         @test ok_ref
@@ -996,7 +984,7 @@ end
         set.release_pending[1] = false
         @test PF._control_epsilon_continuation!(_engine_pf(), data, 1, pre)
         @test !set.release_pending[1]
-        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+        @test isempty(control_residual_violations(_engine_pf(), data, 1; tol = 1e-8))
     end
 
     @testset "engine: ε-continuation releases the rows after stages that take no step" begin
@@ -1020,7 +1008,7 @@ end
             k -> PF._row_fixed(set, k, 1) == PF._is_held(set, k, 1),
             eachindex(set.rows),
         )
-        @test isempty(control_residual_violations(data, 1; tol = 1e-8))
+        @test isempty(control_residual_violations(pf, data, 1; tol = 1e-8))
     end
 
     @testset "engine: ε-continuation start recomputes hold and clears no_authority" begin

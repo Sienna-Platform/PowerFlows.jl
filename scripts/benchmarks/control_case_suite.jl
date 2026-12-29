@@ -84,15 +84,13 @@ build_case(::Val{:Base_Eastern_Interconnect_515GW}) =
     PSB.build_system(PSB.PSSEParsingTestSystems, "Base_Eastern_Interconnect_515GW")
 build_case(::Val{:psse_ACTIVSg2000_sys}) =
     PSB.build_system(PSB.PSSEParsingTestSystems, "psse_ACTIVSg2000_sys")
-build_case(::Val{:pti_modified_case25_v35_sys}) =
-    PSB.build_system(PSB.PSSEParsingTestSystems, "pti_modified_case25_v35_sys")
 build_case(::Val{:psse_14_tap_correction_test_system}) =
     PSB.build_system(PSB.PSSEParsingTestSystems, "psse_14_tap_correction_test_system")
 
 const CASE_KEYS = (
     "ieee14_controlled", "issue562", "matpower_ACTIVSg10k_sys",
     "Base_Eastern_Interconnect_515GW", "psse_ACTIVSg2000_sys",
-    "pti_modified_case25_v35_sys", "psse_14_tap_correction_test_system",
+    "psse_14_tap_correction_test_system",
 )
 
 function build_case(key::String)
@@ -261,6 +259,7 @@ const STUDY_CONFIGS = (
 
 has_devices(key::String) = key in (
     "ieee14_controlled", "issue562", "psse_ACTIVSg2000_sys", "Base_Eastern_Interconnect_515GW",
+    "psse_14_tap_correction_test_system",
 )
 runs_config(key::String, label::String) = has_devices(key) || !startswith(label, "cont")
 
@@ -418,7 +417,7 @@ end
 # ---------- solver comparison ----------
 const COMPARISON_CASES = (
     "ieee14_controlled", "issue562", "psse_ACTIVSg2000_sys",
-    "pti_modified_case25_v35_sys", "psse_14_tap_correction_test_system",
+    "psse_14_tap_correction_test_system",
 )
 const COMPARISON_SOLVERS = (
     ("NR", PF.NewtonRaphsonACPowerFlow),
@@ -436,13 +435,25 @@ const COMPARISON_COLUMNS = (
 )
 
 # Same test as `control_residual_violations` in `test/test_utils/common.jl`.
-function kkt_violations(data, ts::Int, tol::Float64)
-    n = 0
-    for r in PF._kkt_rows(data, ts)
+function kkt_violations(pf, data, ts::Int, tol::Float64)
+    set = data.inner_control
+    # Without rows the set has no time steps.
+    isempty(set.rows) && return 0
+    stored = PF._kkt_rows(data, ts)
+    saved = (copy(set.κ), copy(set.hold), set.release_pending[ts])
+    set.release_pending[ts] = true
+    # A failed computation keeps the stored gains. The residual test still applies.
+    PF._fresh_control_kappa!(pf, data, ts)
+    fresh = PF._kkt_rows(data, ts)
+    set.κ .= saved[1]
+    set.hold .= saved[2]
+    set.release_pending[ts] = saved[3]
+    n = count(((s, r),) -> sign(s.κ) != sign(r.κ), zip(stored, fresh))
+    for r in stored
         res = PF.eval_control_row(r.u, r.y, r.y_lo,
             r.y_hi, r.u_lo, r.u_hi, r.u0, r.κ, 0.0)[1]
         # A failed solve leaves NaN, which must count.
-        n += Int(!(abs(res) <= tol * max(1.0, abs(r.κ))) || isnan(r.y))
+        n += Int(!(abs(res) <= tol) || isnan(r.y))
     end
     return n
 end
@@ -462,7 +473,7 @@ function _comparison_first_run(F, S, sys, kw)
         numeric_refactors = num, sensitivity_refactors = sens, factorizations = num + sens,
         repivots = PF.get_repivot_count(data),
         replaced_factors = PF._factor_counts(data).replaced,
-        kkt_violations = kkt_violations(data, 1, PF.get_solution_parameters(pf).tol),
+        kkt_violations = kkt_violations(pf, data, 1, PF.get_solution_parameters(pf).tol),
         fallback_ran = any(>(0), data.inner_control.epsilon_continuations),
     )
 end

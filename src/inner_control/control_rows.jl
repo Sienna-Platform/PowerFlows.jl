@@ -235,7 +235,8 @@ end
 
 # Rows `cluster` regulate one bus to one band. Shunts and FACTS share a coordinator. A voltage
 # tap gives way: it is held when any other row conflicts with it, and among taps only the tap
-# with the first name stays free.
+# with the first name stays free. The held tap does not act when the other device reaches its limit
+# (issue #581).
 # An offset counts the rows before a family: `taps` are voltage tap rows, `devs` are shunt
 # and FACTS rows.
 function _resolve_conflict!(

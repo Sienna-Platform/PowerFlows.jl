@@ -48,7 +48,7 @@ Five rules complete the picture:
   - **Discrete shunts on one bus.** When two or more discrete shunts regulate one bus, only the
     shunt with the largest range regulates. The others keep their data setting, and a warning names
     them. This is a modeling
-    choice: how commercial tools treat this case is not known.
+    choice.
   - **Generator limits.** Generator reactive power limits stay in the outer loop
     (`check_reactive_power_limits`). The engine runs inside each round of that loop.
     After the last round, the `q_limit_violation` keyword selects what happens if a generator
@@ -464,6 +464,9 @@ For a single-time-step solve, [`update_exporter!`](@ref) writes it to the privat
 otherwise `Σ number_engaged · Y_increase`. If the baseline is outside the
 range of the blocks, the build gives a warning and extends the range to include it.
 The controller then starts from the susceptance that the network holds.
+The range includes this value because a smaller range would make the reported setting differ from
+the network. So a continuous shunt can move outside the range of its blocks. The warning says
+that the initial susceptance "lies outside the block-reachable range".
 
 ### `FACTSControlDevice` → `ControlledFACTS`
 
