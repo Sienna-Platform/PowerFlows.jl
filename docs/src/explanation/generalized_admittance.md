@@ -193,7 +193,10 @@ Its largest change of converter active power enters the gap.
 
 The `flat_start_stage` setting of [`ACPowerFlow`](@ref) selects the stage between the DC angles
 of a flat start and a Newton-type solve. The values of [`FlatStartStage`](@ref) are `NONE` (the
-default) and `GA`, which is this stage. With a stage and device control, each time step can solve in two stages. The first
+default), `GA`, which is this stage, and `FDNR`, which is a fast decoupled stage (see
+[Fast/Fixed Decoupled Power Flow](@ref)). The rest of this section applies to `GA` and `FDNR`.
+
+With a stage and device control, each time step can solve in two stages. The first
 stage holds the taps, phase shifters and switched shunts at their data settings, and only the
 FACTS devices regulate. PSS/E also solves FACTS devices whatever its tap and shunt options are.
 The second stage releases all devices and solves from the result of the first stage.
@@ -201,10 +204,10 @@ The second stage releases all devices and solves from the result of the first st
 The attempts of a time step run in this order. Each one starts from the start of the time step,
 and only a failure starts the next one.
 
-  - With a `flat_start_stage`: the two stages; the two stages with the absolute gain; the solve without
-    the stages.
-  - Without a `flat_start_stage`: the solve without the stages; the two stages with the absolute gain.
-    This happens before any area interchange is relaxed.
+  - With a `flat_start_stage`: the two stages; the two stages with the absolute gain; the solve
+    without the stages.
+  - Without a `flat_start_stage`: the solve without the stages; the two stages with the absolute
+    gain. This happens before any area interchange is relaxed.
 
 With the absolute gain, the gain of a shunt or FACTS device is positive, because reactive power
 raises the voltage of a stable network. Both attempts with the two stages also fail when the

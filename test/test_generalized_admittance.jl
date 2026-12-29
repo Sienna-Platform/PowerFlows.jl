@@ -782,6 +782,98 @@ end
         @test typeof(data_fd.solver_cache[]) !== PF.GeneralizedAdmittanceCache
     end
 
+    @testset "NR FDNR flat start" begin
+        for (make, kw) in (
+                (ga_sys14, (;)),
+                (ga_vsc_ac_voltage_system,
+                    (; solution_parameters = VSC_SOLUTION_PARAMETERS)),
+                (() -> first(simple_lcc_system()), (;)),
+            ),
+            solver in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow)
+
+            function solve(stage)
+                pf = ACPowerFlow{solver}(; flat_start_stage = stage, kw...)
+                data = PowerFlowData(pf, make())
+                ga_true_flat_start!(data)
+                @test solve_power_flow!(data; pf = pf)
+                return data
+            end
+            fdnr = solve(PF.FlatStartStage.FDNR)
+            ga_compare(solve(PF.FlatStartStage.GA), fdnr)
+            # A solve that does not take the stage voltages needs as many iterations as `NONE`.
+            if make === ga_sys14
+                @test fdnr.iterations[1] < solve(PF.FlatStartStage.NONE).iterations[1]
+            end
+        end
+
+        # The stage leaves `data` and its cache slot as they were.
+        data = PowerFlowData(
+            ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS),
+            ga_vsc_ac_voltage_system())
+        ga_true_flat_start!(data)
+        dcn = PF.get_dc_network(data)
+        state() = map(
+            copy,
+            (data.bus_type, data.bus_magnitude, data.bus_angles,
+                data.bus_active_power_injections, data.bus_reactive_power_injections,
+                dcn.p_c, dcn.q_c, dcn.node_vdc, data.iterations),
+        )
+        before = state()
+        slot = data.solver_cache[]
+        ok, _, _ = PF._fdnr_voltages(data, VSC_SOLUTION_PARAMETERS, 1)
+        @test ok
+        @test state() == before
+        @test data.solver_cache[] === slot
+    end
+
+    # Each count changes without its rule: the stage tolerance is `handoff_tol` (c_sys14), and the
+    # stage backtracks and stops when a cycle does not halve the mismatch (LCC).
+    @testset "the FDNR stage stops at its rules" begin
+        for (sys, message) in (
+            (ga_sys14(), "converged = true after 2 iterations"),
+            (first(simple_lcc_system()), "converged = false after 2 iterations"),
+        )
+            pf = ACPowerFlow(;
+                flat_start_stage = PF.FlatStartStage.FDNR,
+                solution_parameters = SolutionParameters(; fd_non_divergent = false),
+            )
+            data = PowerFlowData(pf, sys)
+            ga_true_flat_start!(data)
+            @test_logs (:info, "Fast decoupled flat start: $message.") match_mode = :any min_level =
+                Logging.Info @test solve_power_flow!(data; pf = pf)
+        end
+    end
+
+    @testset "a singular B″ keeps the DC start" begin
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_source!(sys, b1, 0.0, 0.0)
+        _add_simple_line!(sys, b1, b2, 0.3, 0.1, 0.0)
+        _add_mp_load!(sys, b2, 0.1, 0.02)
+        # The shunt cancels the only B″ entry.
+        add_component!(sys,
+            FixedAdmittance(; name = "sh", available = true, bus = b2, Y = 0.0 + 1.0im))
+        pf = ACPowerFlow(; flat_start_stage = PF.FlatStartStage.FDNR)
+        data = PowerFlowData(pf, sys)
+        @test_logs (:warn, r"B′ or B″ is singular") match_mode = :any min_level =
+            Logging.Warn @test solve_power_flow!(data)
+    end
+
+    @testset "the FDNR stage has no area interchange" begin
+        voltages = map((true, false)) do control
+            data = PowerFlowData(
+                ACPowerFlow(; net_interchange_control = control),
+                _three_area_transfer_fixture())
+            @test (PF.n_controlled_areas(data) > 0) == control
+            areas = copy(data.area_interchange.areas)
+            out = PF._fdnr_voltages(data, SolutionParameters(), 1)
+            @test data.area_interchange.areas == areas
+            return out
+        end
+        @test voltages[1] == voltages[2]
+    end
+
     @testset "handoff paths on c_sys14" begin
         pf = ACPowerFlow{GA}()
         data_nr = PowerFlowData(ACPowerFlow{NewtonRaphsonACPowerFlow}(), GA_SYS14)

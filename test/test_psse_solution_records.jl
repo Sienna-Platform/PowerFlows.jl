@@ -329,7 +329,11 @@ end
 end
 
 @testset "FLATST is 1 when a flat_start_stage implies the DC warm start" begin
-    for (stage, flatst) in ((PF.FlatStartStage.GA, 1), (PF.FlatStartStage.NONE, 0))
+    for (stage, flatst) in (
+        (PF.FlatStartStage.GA, 1),
+        (PF.FlatStartStage.FDNR, 1),
+        (PF.FlatStartStage.NONE, 0),
+    )
         pf = ACPowerFlow(; dc_warm_start = false, flat_start_stage = stage)
         values = PF.solution_record_values(pf, PF.get_solution_parameters(pf), 100.0)
         @test values.flatst == flatst

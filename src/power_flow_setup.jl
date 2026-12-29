@@ -115,6 +115,8 @@ function _start_stage!(
     stage = get_flat_start_stage(pf)
     if stage == FlatStartStage.GA
         _ga_start!(x0, pf, data, residual, time_step)
+    elseif stage == FlatStartStage.FDNR
+        _fdnr_start!(x0, pf, data, residual, time_step)
     end
     return
 end
@@ -171,6 +173,91 @@ function _ga_step!(
     _pick_better_x0(x0, newx0, time_step, residual, data,
         "generalized-admittance flat start")
     return
+end
+
+# One fast decoupled stage from the voltages of `data`. `x0` takes the result if it lowers the
+# residual. The taps, phase shifters, shunts and FACTS devices stay held. The stage solves the DC
+# converters, but `x0` takes only |V| and θ.
+function _fdnr_start!(
+    x0::Vector{Float64},
+    pf::ACPolarPowerFlow,
+    data::ACPowerFlowData,
+    residual::ACPowerFlowResidual,
+    time_step::Int64,
+)
+    params = get_solution_parameters(pf)
+    norm(residual.Rv, Inf) > params.handoff_tol || return
+    _eval_with_start_lcc_taps!(x0, data, residual, time_step)
+    ok, vm, θ = _fdnr_voltages(data, params, time_step)
+    ok || return
+    newx0 = copy(x0)
+    for (ix, bus_type) in enumerate(view(data.bus_type, :, time_step))
+        bus_type == PSY.ACBusTypes.REF && continue
+        newx0[2 * ix] = θ[ix]
+        if bus_type == PSY.ACBusTypes.PQ
+            newx0[2 * ix - 1] = vm[ix]
+        end
+    end
+    newx0 = _close_explicit_state(newx0, data, residual, time_step)
+    _eval_with_start_lcc_taps!(newx0, data, residual, time_step)
+    residual(data, x0, time_step)
+    _pick_better_x0(x0, newx0, time_step, residual, data, "fast decoupled flat start")
+    return
+end
+
+# `(ok, |V|, θ)` of the stage. `data` keeps its state and its solver cache. The stage has no area
+# interchange (as GA). `ok` is `false` when B′ or B″ does not factor.
+function _fdnr_voltages(
+    data::ACPowerFlowData,
+    params::SolutionParameters,
+    time_step::Int64,
+)
+    start = _snapshot_state(data, time_step)
+    # A view with its own cache slot and no controlled area: the other time steps can share both.
+    data = _override(data;
+        solver_cache = Base.RefValue{Union{Nothing, SolverCache}}(nothing),
+        area_interchange = _override(data.area_interchange;
+            areas = ControlledArea[], ties = AreaTie[], dc_ties = DCTie[],
+            off_area_loads = OffAreaLoad[]))
+    try
+        residual, x = _eval_polar_residual(data, time_step)
+        sv = StateVectorCache(x, residual.Rv)
+        cache = _get_or_build_fd_cache!(data, time_step, FDSchemeXB(),
+            _fd_backend_id(params.linear_solver), params.linear_solver)
+        pqdata = _get_pq_data!(cache, data, time_step, params.linear_solver)
+        converged, iters = _fd_decoupled_stage!(
+            sv, cache, pqdata, residual, data, time_step;
+            solver_name = "Fast decoupled flat start", stage_tol = params.handoff_tol,
+            params.maxIterations,
+            stop_on_stall = true,
+            # A file can set NONDIV off. The stage then stops at BLOWUP on large systems.
+            fd_non_divergent = true,
+            params.fd_blowup, params.fd_dvlim, params.fd_vm_abort, params.fd_ndvfct,
+            params.fd_max_step_halvings, params.validate_voltage_magnitudes,
+            params.vm_validation_range,
+        )
+        @info "Fast decoupled flat start: converged = $converged after $iters iterations."
+        return true, data.bus_magnitude[:, time_step], data.bus_angles[:, time_step]
+    catch e
+        _is_failed_factor(e, get_power_network_matrix(data).data) || rethrow()
+        @warn "Fast decoupled flat start: B′ or B″ is singular. The start stays."
+        return false, Float64[], Float64[]
+    finally
+        _restore_state!(data, time_step, start)
+    end
+end
+
+# Close the REF and PV rows of `x`.
+function _close_explicit_state(
+    x::Vector{Float64},
+    data::ACPowerFlowData,
+    residual::ACPowerFlowResidual,
+    time_step::Int64,
+)
+    residual(data, x, time_step)
+    sv = StateVectorCache(x, residual.Rv)
+    _sync_explicit_state!(sv, residual, data, time_step)
+    return sv.x
 end
 
 # Evaluate the residual at `x`, after the start taps of the LCC converters for these

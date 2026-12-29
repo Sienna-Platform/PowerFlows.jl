@@ -826,8 +826,10 @@ function _flat_start_system()
             (3, (1.0159884136937463, 1.0159884136937463), 2.0)))
 end
 
-_ga_control_pf(; time_steps::Int = 1, n_threads::Int = 1) = ACPolarPowerFlow(;
-    device_control = PF.ContinuousControl(), flat_start_stage = PF.FlatStartStage.GA,
+_ga_control_pf(;
+    time_steps::Int = 1, n_threads::Int = 1, stage = PF.FlatStartStage.GA,
+) = ACPolarPowerFlow(;
+    device_control = PF.ContinuousControl(), flat_start_stage = stage,
     check_reactive_power_limits = true, time_steps = time_steps,
     solution_parameters = SolutionParameters(;
         linear_solver = "KLU", n_threads = n_threads))
@@ -857,6 +859,48 @@ _ga_control_pf(; time_steps::Int = 1, n_threads::Int = 1) = ACPolarPowerFlow(;
         end
         @test !any(steps.inner_control.facts_only)
     end
+end
+
+@testset "FDNR flat start with two FACTS devices gives the GA solution" begin
+    sys = _radial_system(
+        (0.1, 0.1, 0.1), ((0.5, 0.3), (0.6, 0.3), (0.4, 0.2)),
+        ((2, 1.03, 500.0), (4, 1.02, 500.0)), ())
+    reference = PowerFlowData(_ga_control_pf(), sys)
+    @test solve_power_flow!(reference)
+    for n_threads in (1, 2)
+        pf = _ga_control_pf(;
+            time_steps = 2, n_threads = n_threads, stage = PF.FlatStartStage.FDNR)
+        data = PowerFlowData(pf, sys)
+        _replicate_col1_to_all_steps!(data, 2)
+        @test_logs (:info, r"Fast decoupled flat start") match_mode =
+            :any min_level = Logging.Info @test solve_power_flow!(data)
+        for t in 1:2
+            @test data.bus_magnitude[:, t] ≈ reference.bus_magnitude[:, 1] atol = 1e-6
+            @test data.bus_angles[:, t] ≈ reference.bus_angles[:, 1] atol = 1e-6
+        end
+    end
+end
+
+@testset "a rejected FDNR start keeps the start and the device settings" begin
+    sys = _radial_system(
+        (0.4, 0.1), ((0.4, 0.5), (0.35, -0.1)), ((2, 1.049, 500.0),),
+        ((3, (1.0, 1.0), 2.0),))
+    pf = _ga_control_pf(; stage = PF.FlatStartStage.FDNR)
+    data = PowerFlowData(pf, sys)
+    data.bus_active_power_withdrawals .*= 20
+    data.bus_reactive_power_withdrawals .*= 20
+    set = data.inner_control
+    PF._hold_rows_at_start!(
+        PF.ContinuousControl(), set, data, data.controlled_devices, 1, false)
+    set.release_pending[1] = true
+    x0 = PF.calculate_x0(data, 1)
+    residual = PF.ACPowerFlowResidual(data, 1)
+    residual(data, x0, 1)
+    before = (copy(x0), copy(set.u), copy(set.u_fix), copy(set.ξ), copy(set.ξ_fix),
+        copy(data.bus_type), copy(data.bus_magnitude), copy(data.bus_angles))
+    PF._fdnr_start!(x0, pf, data, residual, 1)
+    @test (x0, set.u, set.u_fix, set.ξ, set.ξ_fix,
+        data.bus_type, data.bus_magnitude, data.bus_angles) == before
 end
 
 @testset "flat start: without FACTS devices the first stage is a locked solve" begin

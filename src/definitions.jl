@@ -244,6 +244,7 @@ IS.@scoped_enum(
     FlatStartStage,
     NONE = 0,
     GA = 1,
+    FDNR = 2,
 )
 @doc "
   FlatStartStage
@@ -252,6 +253,7 @@ Enumeration of the middle stage of a flat start: the stage between the DC angles
 
   - NONE = 0: No stage.
   - GA = 1: A [`GeneralizedAdmittanceACPowerFlow`](@ref) stage.
+  - FDNR = 2: A fast decoupled (XB) stage.
 " FlatStartStage
 
 IS.@scoped_enum(

@@ -497,9 +497,9 @@ with the specified solver type.
 - `flat_start_stage::FlatStartStage`: The stage that runs to `handoff_tol` after the DC angles of
     a flat start, when the mismatch exceeds it. [`FlatStartStage`](@ref)`.GA` is a
     [`GeneralizedAdmittanceACPowerFlow`](@ref) stage, which helps large systems whose flat start
-    fails. A stage other than `NONE` implies `dc_warm_start`. With device control, each time step
-    then also solves first with only the FACTS devices free (see `device_control`). Default is
-    `FlatStartStage.NONE`.
+    fails. `FDNR` is a fast decoupled (XB) stage. A stage other than `NONE` implies
+    `dc_warm_start`. With device control, each time step then also solves first with only the FACTS
+    devices free (see `device_control`). Default is `FlatStartStage.NONE`.
 - `network_reductions::Vector{PNM.NetworkReduction}`: Network reductions to apply.
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge

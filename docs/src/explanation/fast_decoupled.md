@@ -23,6 +23,17 @@ The bare `FastDecoupledACPowerFlow` (no type parameters) picks these
 per-formulation defaults; write `FastDecoupledACPowerFlow{FDDecoupled, FDSchemeBX}`
 to choose explicitly.
 
+## The start stage for Newton-type solvers
+
+With `flat_start_stage = FlatStartStage.FDNR`, a polar Newton-type solve runs the XB iterations
+between the DC angles of a flat start and the solve. The stage runs at each flat start of an
+attempt (see [Flat start with device control](@ref)). It uses the fast decoupled settings,
+`maxIterations` and `handoff_tol` of the model. The taps, phase shifters, shunts and FACTS devices stay held. The stage
+solves the DC converters, but the solve takes only ``|V|`` and ``\theta``. The stage does not enforce area interchange. It always uses the non-divergent
+backtracking. It stops when a cycle does not halve the largest mismatch. The solve takes the stage
+voltages when they lower the residual, also without convergence. It keeps the DC start when B′ or
+B″ is singular.
+
 ## The exactness-of-fixed-point argument
 
 The single most important property of this solver — the one that de-risks the

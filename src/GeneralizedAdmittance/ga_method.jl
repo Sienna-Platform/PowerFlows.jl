@@ -159,7 +159,7 @@ end
 # those converge. The sync plus one re-evaluation makes the polar residual the true
 # residual of the best state.
 function _ga_polar_state(data::ACPowerFlowData, time_step::Int64)
-    residual, x = _ga_eval_polar_residual(data, time_step)
+    residual, x = _eval_polar_residual(data, time_step)
     sv = StateVectorCache(x, residual.Rv)
     _sync_explicit_state!(sv, residual, data, time_step)
     residual(data, sv.x, time_step)
@@ -337,8 +337,5 @@ function _ga_flat_start(
         end
         newx0[2 * ix] = angle(ws.u_best[j])
     end
-    residual(data, newx0, time_step)
-    sv = StateVectorCache(newx0, residual.Rv)
-    _sync_explicit_state!(sv, residual, data, time_step)
-    return sv.x
+    return _close_explicit_state(newx0, data, residual, time_step)
 end

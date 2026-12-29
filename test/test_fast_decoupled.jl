@@ -974,10 +974,9 @@ end
 end
 
 @testset "FastDecoupled stage hands off once contraction is lost" begin
-    @test !PF._fd_stage_stalled(PF.NoHandoff, 0.9, 1.0)
-    @test PF._fd_stage_stalled(NewtonRaphsonACPowerFlow, 0.9, 1.0)
-    @test !PF._fd_stage_stalled(NewtonRaphsonACPowerFlow, 0.1, 1.0)
-    @test PF._fd_stage_stalled(NewtonRaphsonACPowerFlow, NaN, 1.0)
+    @test PF._fd_stage_stalled(0.9, 1.0)
+    @test !PF._fd_stage_stalled(0.1, 1.0)
+    @test PF._fd_stage_stalled(NaN, 1.0)
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = _fd_handoff_pf(:decoupled, NewtonRaphsonACPowerFlow)
     data = PowerFlowData(pf, sys)

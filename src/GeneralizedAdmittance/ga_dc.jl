@@ -65,7 +65,7 @@ function _ga_dc_finalize!(::GANoDC, ::ACPowerFlowData, ::Int)
     return
 end
 
-function _ga_eval_polar_residual(data::ACPowerFlowData, time_step::Int)
+function _eval_polar_residual(data::ACPowerFlowData, time_step::Int)
     x = calculate_x0(data, time_step)
     residual = ACPowerFlowResidual(data, time_step)
     residual(data, x, time_step)
@@ -75,7 +75,7 @@ end
 # At the final V: close each AC-voltage converter's own AC Q row (its F_Q falls by Q_c), then
 # settle P_c and V_dc.
 function _ga_dc_finalize!(ctx::GAVSCSubstep, data::ACPowerFlowData, time_step::Int)
-    residual, _ = _ga_eval_polar_residual(data, time_step)
+    residual, _ = _eval_polar_residual(data, time_step)
     dcn = ctx.dcn
     for c in 1:n_vsc_converters(dcn)
         if controls_ac_voltage(_converter_mode(dcn, c, time_step))
