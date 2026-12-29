@@ -3,7 +3,8 @@
 _grid(d::ControlledBranch) = sort(d.levels)
 _grid(d::ControlledSwitchedShunt) = sort!(unique(_grid_levels(d)))
 
-"""Rows of `G`: the discrete devices that the PV-bus rule does not hold."""
+"""Rows of the discrete devices that are not held (`_is_held`). The tier chooses a level for
+each."""
 function _discrete_rows(set::InnerControlSet, data::ACPowerFlowData, ts::Int)::Vector{Int}
     rows = Int[]
     for k in eachindex(set.rows)
@@ -33,8 +34,8 @@ function _clear_pins!(data::ACPowerFlowData, ts::Int)::Nothing
     return
 end
 
-# Discrete devices that the PV-bus rule holds. A Q-limit round can free their bus, so the tier
-# pins them at the held value.
+# Rows of the discrete devices that are held (`_is_held`). A Q-limit round can free such a
+# row, so the tier pins it at the held value.
 function _discrete_held(set::InnerControlSet, data::ACPowerFlowData, ts::Int)::Vector{Int}
     held = Int[]
     for k in eachindex(set.rows)
@@ -230,9 +231,9 @@ function _row_y(
     return _measure(regulated_quantity(d), d, data, ts, u)
 end
 
-# Rows in the order that the prediction rule and the failure rule use: the gap to the nearest
-# level, largest first, then the device name, then the row. The order never depends on the
-# device vector.
+# Positions in `rows`, in the order that `_first_pin!` and `_failure_trials!` use: the gap
+# to the nearest level, largest first, then the device name, then the row. The order never
+# depends on the device vector.
 function _tier_order(
     set::InnerControlSet,
     data::ACPowerFlowData,

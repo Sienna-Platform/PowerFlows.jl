@@ -252,7 +252,8 @@ IS.@scoped_enum(
   - CONVERGED = 1: The solve converged and the check found no limit violation.
   - CONVERGED_OUT_OF_BOUNDS = 2: The solve converged, and a generator reactive power limit or a VSC
     converter limit is violated.
-  - FAILED = 3: The solve did not converge, or a voltage magnitude is not positive.
+  - FAILED = 3: The solve did not converge, or a check of the final voltages rejected the
+    solution.
  " ExitStatus
 
 _is_converged(status::ExitStatus.Value) =

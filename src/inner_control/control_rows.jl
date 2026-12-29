@@ -486,7 +486,7 @@ end
 vector."""
 control_tail_length(data) = maximum(data.inner_control.tail_slot; init = 0)
 
-"""`x`-index offset of the control band: `[bus block][LCC][VSC]` come first."""
+"""`x`-index offset of the control tail: `[bus block][LCC][VSC]` come first."""
 function control_tail_offset(data, dcn::DCNetwork)
     return 2 * size(data.bus_type, 1) + 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn)
 end

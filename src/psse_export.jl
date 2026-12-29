@@ -427,6 +427,7 @@ function _count_export_mismatch(m::LowVoltageLoadModel, loads::Vector{NTuple{2, 
         loads,
     )
 end
+# PSS/E uses this load model itself, so the file gives the load of the solve.
 _count_export_mismatch(::EllipticalLoadModel, loads::Vector{NTuple{2, Float64}}) = 0
 
 function _warn_export_load_model(exporter::PSSEExporter)

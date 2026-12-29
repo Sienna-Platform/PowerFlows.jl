@@ -1070,6 +1070,7 @@ function _set_jacobian_tails!(
     time_step::Int64,
 )
     num_buses = first(size(data.bus_type))
+    # Not a tail entry. It is here because both Jacobian updates call this function.
     _subtract_load_cut_slope!(
         SparseArrays.nonzeros(J.Jv),
         J.diag_jnz,

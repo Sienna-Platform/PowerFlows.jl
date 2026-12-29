@@ -93,6 +93,7 @@ function _subtract_load_cut_slope!(
 )
     v_max = _threshold(data.load_cut)
     iszero(v_max) && return
+    # Only a PQ bus has |V| as a state.
     @inbounds for ix in eachindex(Vm)
         if Vm[ix] < v_max && data.bus_type[ix, ts] == PSY.ACBusTypes.PQ
             dP, dQ = _bus_load_cut_slope(data, Vm[ix], ix, ts)

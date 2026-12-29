@@ -208,9 +208,9 @@ function _state_residual_jacobian(
     return entry.residual, entry.J
 end
 
-"""Factor of `Jv`, the Jacobian at the solved state with other control rows than the last Newton
-factor. The Newton cache of a polar KLU solve refactors in place. Throw `SingularException` when
-the factor is singular."""
+"""Factor `Jv`, the Jacobian at the solved state. Its control rows differ from those of the
+last Newton factor, so that factor does not apply. A polar KLU solve refactors its Newton
+cache in place. Throw `SingularException` when the factor is singular."""
 _state_factor!(Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE}, data::ACPowerFlowData, ts::Int) =
     _state_factor!(data.polar_nr_cache[], Jv, data, ts)
 
