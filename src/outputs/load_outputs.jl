@@ -1096,6 +1096,35 @@ function _hold_loaded_lcc_angles!(data::PowerFlowData)
     return
 end
 
+# The values that `array` of `data` has after the load.
+function _after_load(loaded, array::Matrix{Float64})
+    values = copy(array)
+    for (dest, buffer, writes) in loaded
+        if dest === array
+            values .= ifelse.(writes, buffer, values)
+        end
+    end
+    return values
+end
+
+# The load computes the DC state from the converter states after it writes them. Do the
+# calculation before, so that an error leaves `data` unchanged.
+function _check_loaded_lcc_states(data::ACPowerFlowData, loaded)
+    inv = data.lcc.inverter
+    vm = _after_load(loaded, data.bus_magnitude)
+    tap = _after_load(loaded, inv.tap)
+    α = _after_load(loaded, inv.thyristor_angle)
+    i_dc = _after_load(loaded, data.lcc.i_dc)
+    for ts in axes(vm, 2), (i, o) in enumerate(data.lcc.order)
+        if !iszero(i_dc[i, ts])
+            _lcc_point_from_state(
+                o, vm[inv.bus[i], ts], tap[i, ts], α[i, ts],
+                inv.transformer_reactance[i])
+        end
+    end
+    return
+end
+
 # What a stored voltage solution implies for the states that it does not hold.
 function _start_from_loaded_voltages!(data::ACPowerFlowData, set_lcc_angles::Bool)
     for ts in axes(data.bus_magnitude, 2)
@@ -1265,6 +1294,9 @@ function load_outputs!(
     append!(loaded,
         _read_generator_injections(listed, reader, model_name, data, sys, execution))
 
+    if has_magnitudes && !isempty(lcc_states)
+        _check_loaded_lcc_states(data, loaded)
+    end
     reset_nan_voltages!(data)
     for (dest, buffer, writes) in loaded
         dest .= ifelse.(writes, buffer, dest)

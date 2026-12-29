@@ -850,19 +850,31 @@ schedule is `v0 = 1` with the compounding resistance. `p_set` is the AC-side pow
 that has the set point, so it includes the loss in its commutation resistance.
 """
 function _lcc_operating_point(o::LCCOrder, v0::Float64, rcomp::Float64)
-    # `r·I` is the rise of the voltage at the set-point side with the current.
-    if o.at_rectifier
-        r = o.line_resistance - rcomp
-        rc = o.rectifier_resistance
-    else
-        r = -rcomp
-        rc = -o.inverter_resistance
-    end
+    (r, rc) = _lcc_side_resistances(o, rcomp)
     if o.current_control
         return (v0 * o.value + (r + rc) * o.value^2, o.value)
     end
+    v0 > 0.0 || error(
+        "LCC \"$(o.name)\": the DC voltage is $v0 p.u. and must be positive. Check the \
+        voltage, tap, and angle of the inverter.",
+    )
     i_dc = _lcc_i_dc_from_p_set(r / v0, o.value / v0, o.name)
     return (o.value + rc * i_dc^2, i_dc)
+end
+
+# `r·I` is the rise of the voltage at the set-point side with the current. `rc` is the commutation
+# resistance of that side, with its sign.
+function _lcc_side_resistances(o::LCCOrder, rcomp::Float64)
+    if o.at_rectifier
+        return (o.line_resistance - rcomp, o.rectifier_resistance)
+    end
+    return (-rcomp, -o.inverter_resistance)
+end
+
+# `true` when `_lcc_operating_point` has a real current at the voltage `v0`.
+function _lcc_has_current(o::LCCOrder, v0::Float64, rcomp::Float64)
+    r = first(_lcc_side_resistances(o, rcomp))
+    return v0 > 0.0 && (o.current_control || 1.0 + 4.0 * (r / v0) * (o.value / v0) >= 0.0)
 end
 
 """
@@ -948,7 +960,7 @@ function _set_lcc_operating_point!(data::ACPowerFlowData, ts::Int)
                     vm_i, inv.min_tap[i], inv.max_thyristor_angle[i], x_i, 0.0),
             )
         end
-        if v0 != schedule
+        if v0 != schedule && _lcc_has_current(o, v0, k - o.inverter_resistance)
             (p_new, i_new) = _lcc_operating_point(o, v0, k - o.inverter_resistance)
             r_total = data.lcc.dc_line_resistance[i]
             p_r = first(_lcc_terminal_powers(o.at_rectifier, p_new, r_total, i_new))
@@ -966,6 +978,14 @@ function _set_lcc_operating_point!(data::ACPowerFlowData, ts::Int)
     return
 end
 
+# Power and current of an LCC at the DC voltage of the inverter state.
+function _lcc_point_from_state(
+    o::LCCOrder, vm::Float64, tap::Float64, α::Float64, x_t::Float64,
+)
+    v0 = _lcc_dc_voltage(vm, tap, α, x_t, 0.0)
+    return _lcc_operating_point(o, v0, SQRT6_DIV_PI * x_t / sqrt(2) - o.inverter_resistance)
+end
+
 # A load with converter states: the DC voltage is the one that the loaded inverter state gives. It is
 # the schedule, or the limit that the writer of the states applied.
 function _set_lcc_operating_point_from_states!(data::ACPowerFlowData, ts::Int)
@@ -974,13 +994,10 @@ function _set_lcc_operating_point_from_states!(data::ACPowerFlowData, ts::Int)
         if iszero(data.lcc.i_dc[i, ts])
             continue
         end
-        x_i = inv.transformer_reactance[i]
-        v0 = _lcc_dc_voltage(
-            _lcc_start_magnitude(data, inv.bus[i], ts), inv.tap[i, ts],
-            inv.thyristor_angle[i, ts], x_i, 0.0,
+        (p_set, i_dc) = _lcc_point_from_state(
+            o, _lcc_start_magnitude(data, inv.bus[i], ts), inv.tap[i, ts],
+            inv.thyristor_angle[i, ts], inv.transformer_reactance[i],
         )
-        rcomp = SQRT6_DIV_PI * x_i / sqrt(2) - o.inverter_resistance
-        (p_set, i_dc) = _lcc_operating_point(o, v0, rcomp)
         data.lcc.p_set[i, ts] = p_set
         data.lcc.i_dc[i, ts] = i_dc
     end
@@ -1029,8 +1046,27 @@ function _set_lcc_angles_from_taps!(data::ACPowerFlowData, ts::Int)
             converter.thyristor_angle_setpoint[i, ts] = α
             converter.thyristor_angle[i, ts] = α
             converter.tap[i, ts] = tap
+            _warn_lcc_outside_range(data.lcc.names[i], converter, i, tap, α)
         end
     end
+    return
+end
+
+# The angle and tap rules can end outside a range. `tap` is a DC to AC ratio, so the report
+# gives the tap setting `tap_base / tap` of the transformer.
+function _warn_lcc_outside_range(
+    name::String, converter::LCCConverterParameters, i::Int, tap::Float64, α::Float64,
+)
+    α_min, α_max = converter.min_thyristor_angle[i], converter.max_thyristor_angle[i]
+    tap_min, tap_max = converter.min_tap[i], converter.max_tap[i]
+    if α_min - BOUNDS_TOLERANCE <= α <= α_max + BOUNDS_TOLERANCE &&
+       tap_min - BOUNDS_TOLERANCE <= tap <= tap_max + BOUNDS_TOLERANCE
+        return
+    end
+    base = converter.tap_base[i]
+    @warn "LCC \"$name\": a converter ends outside its range. Thyristor angle $α rad \
+        (range [$α_min, $α_max]), tap setting $(base / tap) (range \
+        [$(base / tap_max), $(base / tap_min)])."
     return
 end
 

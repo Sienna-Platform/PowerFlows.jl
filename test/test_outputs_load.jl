@@ -468,6 +468,16 @@ end
     @test isequal(_load_state(data), before)
 end
 
+@testset "load_outputs! that fails in the LCC state leaves data" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    dir = write_outputs(mktempdir(), _solved_two_step_data(pf, sys), sys)
+    data = PowerFlowData(pf, sys)
+    # A power order that no DC current can supply.
+    data.lcc.order[1] = PF.LCCOrder("line", false, false, 1.0e6, 0.01, 0.0, 0.0, 0.0)
+    _test_failed_load_keeps_data(r"cannot transfer its power setpoint", data, dir, sys)
+end
+
 @testset "load_outputs! maps the LCC state by name" begin
     sys = system_from_openapi(
         PFP.PowerModelsData(joinpath(TEST_DATA_DIR, "case5_2_lcc.raw"));

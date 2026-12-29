@@ -120,11 +120,20 @@ function _ga_start!(
     isempty(_ga_q_buses(pq, _ga_vsc_ac_voltage_targets(data, time_step))) && return
     θ_dc = copy(residual.bus_state.θ)
     _ga_step!(x0, pf, data, residual, time_step)
+    x_first = copy(x0)
     n_blocks = _turn_flipped_blocks!(x0, data, residual, θ_dc, time_step)
     if n_blocks > 0
         @info "Generalized-admittance flat start: turned $n_blocks block(s) of buses back"
         residual(data, x0, time_step)
         _ga_step!(x0, pf, data, residual, time_step)
+        # The turned blocks and the second stage can end above the first GA result.
+        _eval_with_start_lcc_taps!(x_first, data, residual, time_step)
+        first_size = sum(abs, residual.Rv)
+        _eval_with_start_lcc_taps!(x0, data, residual, time_step)
+        if first_size < sum(abs, residual.Rv)
+            copyto!(x0, x_first)
+            _eval_with_start_lcc_taps!(x0, data, residual, time_step)
+        end
     end
     return
 end

@@ -305,3 +305,29 @@ end
     evaluate!(residual, jac, data, x0)
     @test iszero(@allocated evaluate!(residual, jac, data, x0))
 end
+
+@testset "LCC range warning and DC voltage check" begin
+    sys, _ = _psse_lcc_system()
+    data = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+    rec = data.lcc.rectifier
+    α = rec.min_thyristor_angle[1]
+    tap = rec.max_tap[1]
+    @test_logs PF._warn_lcc_outside_range(data.lcc.names[1], rec, 1, tap, α)
+    @test_logs (:warn, Regex(data.lcc.names[1])) PF._warn_lcc_outside_range(
+        data.lcc.names[1], rec, 1, 2 * tap, α)
+    order = PF.LCCOrder("line", false, true, 1.0, 0.01, 0.0, 0.0, 0.0)
+    @test_throws r"line.*must be positive" PF._lcc_operating_point(order, 0.0, 0.0)
+end
+
+@testset "a candidate DC voltage without a real current keeps the schedule" begin
+    sys, _ = _psse_lcc_system()
+    data = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+    inv = data.lcc.inverter
+    data.lcc.order[1] = PF.LCCOrder("line", false, true, 0.5, 0.01, 0.0, 0.0, 0.0)
+    inv.transformer_reactance[1] = 0.3 * sqrt(2) / PF.SQRT6_DIV_PI
+    data.bus_magnitude[inv.bus[1], 1] =
+        0.5 / (PF.SQRT6_DIV_PI * inv.max_tap[1] * cos(inv.min_thyristor_angle[1]))
+    PF._set_lcc_operating_point!(data, 1)
+    @test data.lcc.p_set[1, 1] ≈ 0.5
+    @test data.lcc.i_dc[1, 1] ≈ 1.0 / (1.0 + sqrt(1.02))
+end
