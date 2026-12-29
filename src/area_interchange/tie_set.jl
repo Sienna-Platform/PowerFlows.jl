@@ -74,7 +74,7 @@ end
 # The zero-impedance reduction of an area-control solve. The floor of 1e-6 gives false reactive
 # power on a branch that the solve keeps (Float32 Y-bus). `inv(threshold)` keeps each branch that
 # has r = x = 0 eligible for the merge.
-function _area_zero_impedance(pf::PowerFlowEvaluationModel)
+function _area_zero_impedance_reduction(pf::PowerFlowEvaluationModel)
     (_, zir) = PNM._split_zero_impedance_reduction(get_network_reductions(pf))
     threshold = PNM.get_susceptance_threshold(zir)
     return PNM.ZeroImpedanceBranchReduction(;
@@ -89,7 +89,7 @@ end
 
 # Whether the merge would remove the arc of `branch` with reduction `zir`. PNM never merges a
 # transformer.
-function _merges(
+function _reduction_merges(
     branch::PSY.ACTransmission,
     zir::PNM.ZeroImpedanceBranchReduction,
 )::Bool
@@ -101,12 +101,13 @@ function _merges(
     )
 end
 
-_merges(::PSY.ThreeWindingTransformer, ::PNM.ZeroImpedanceBranchReduction) = false
+_reduction_merges(::PSY.ThreeWindingTransformer, ::PNM.ZeroImpedanceBranchReduction) = false
 
 function _zero_impedance_arcs(zir::PNM.ZeroImpedanceBranchReduction, sys::PSY.System)
     return (
         PSY.get_arc(branch) for
-        branch in PSY.get_components(PSY.ACTransmission, sys) if _merges(branch, zir)
+        branch in PSY.get_components(PSY.ACTransmission, sys) if
+        _reduction_merges(branch, zir)
     )
 end
 
@@ -115,7 +116,7 @@ end
 function _area_network_reductions(pf::PowerFlowEvaluationModel, sys::PSY.System)
     reductions = get_network_reductions(pf)
     get_net_interchange_control(pf) || return reductions
-    zir = _area_zero_impedance(pf)
+    zir = _area_zero_impedance_reduction(pf)
     tie_buses = Set{Int}()
     for branch in PSY.get_components(_joins_two_areas, PSY.ACTransmission, sys)
         for (arc, _) in _tie_arcs(branch)
@@ -124,7 +125,7 @@ function _area_network_reductions(pf::PowerFlowEvaluationModel, sys::PSY.System)
         end
     end
     kept = filter(collect(PSY.get_components(PSY.ACTransmission, sys))) do branch
-        _merges(branch, zir) || return false
+        _reduction_merges(branch, zir) || return false
         arc = PSY.get_arc(branch)
         return PSY.get_number(PSY.get_from(arc)) in tie_buses &&
                PSY.get_number(PSY.get_to(arc)) in tie_buses

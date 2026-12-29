@@ -139,11 +139,11 @@ function _ga_step!(
 )
     params = get_solution_parameters(pf)
     norm(residual.Rv, Inf) > params.handoff_tol || return
-    _start_lcc_state!(x0, data, residual, time_step)
+    _eval_with_start_taps!(x0, data, residual, time_step)
     backend = resolve_linear_solver_backend(params.linear_solver)
     newx0 = _ga_flat_start(x0, data, residual, time_step, params.handoff_tol, backend)
     # The GA stage leaves `data` and `residual` at its own iterate, not at `x0`.
-    _start_lcc_state!(newx0, data, residual, time_step)
+    _eval_with_start_taps!(newx0, data, residual, time_step)
     residual(data, x0, time_step)
     _pick_better_x0(x0, newx0, time_step, residual, data,
         "generalized-admittance flat start")
@@ -151,7 +151,7 @@ function _ga_step!(
 end
 
 # Converter taps for the voltages of `x`.
-function _start_lcc_state!(
+function _eval_with_start_taps!(
     x::Vector{Float64},
     data::ACPowerFlowData,
     residual::ACPowerFlowResidual,
@@ -199,9 +199,9 @@ function _turn_flipped_blocks!(
         cuts,
     )
     isempty(cuts) && return 0
-    members = [Int[] for _ in 1:n]
+    members = Dict{Int, Vector{Int}}()
     for i in 1:n
-        push!(members[PNM.get_representative(parent, i)], i)
+        push!(get!(() -> Int[], members, PNM.get_representative(parent, i)), i)
     end
     n_blocks = 0
     for (_, i, j) in sort!(cuts; by = first, rev = true)
@@ -570,9 +570,9 @@ end
 # load. A REF bus that supplies power stays.
 function _spread_surplus!(p_bus::Vector{Float64}, data::ACPowerFlowData, time_step::Int)
     bus_lookup = get_bus_lookup(data)
-    for axes_of_island in values(get_power_network_matrix(data).subnetwork_axes)
+    for island_axes in values(get_power_network_matrix(data).subnetwork_axes)
         surplus, load = 0.0, 0.0
-        for bus in first(axes_of_island)
+        for bus in first(island_axes)
             ix = bus_lookup[bus]
             surplus += p_bus[ix]
             # The output of a REF bus is a result of the last solve, not a schedule.
@@ -583,7 +583,7 @@ function _spread_surplus!(p_bus::Vector{Float64}, data::ACPowerFlowData, time_st
         end
         if surplus > 0.0 && load > 0.0
             surplus = min(surplus, DC_START_LOSS_SHARE * load)
-            for bus in first(axes_of_island)
+            for bus in first(island_axes)
                 ix = bus_lookup[bus]
                 p_bus[ix] -= surplus * _dc_start_load(data, ix, time_step) / load
             end
@@ -600,7 +600,7 @@ function _add_converter_power!(
 )
     lcc = data.lcc
     for (i, (from_ix, to_ix)) in enumerate(lcc.bus_indices)
-        p_from, p_to = _ga_lcc_powers(lcc, i, time_step)
+        p_from, p_to = _lcc_terminal_powers(lcc, i, time_step)
         p_bus[from_ix] -= p_from
         p_bus[to_ix] -= p_to
     end

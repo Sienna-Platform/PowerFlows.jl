@@ -778,12 +778,26 @@ function initialize_LCCParameters!(
     return
 end
 
+# Terminal powers are withdrawals (positive = absorbed).
+function _lcc_terminal_powers(setpoint_at_rectifier::Bool, p_set::Float64, R::Float64,
+    I::Float64)
+    if setpoint_at_rectifier
+        return (p_set, R * I^2 - p_set)
+    end
+    return (p_set + R * I^2, -p_set)
+end
+
+function _lcc_terminal_powers(lcc::LCCParameters, l::Int, time_step::Int)
+    return _lcc_terminal_powers(lcc.setpoint_at_rectifier[l], lcc.p_set[l, time_step],
+        lcc.dc_line_resistance[l], lcc.i_dc[l, time_step])
+end
+
 # The DC formulations hold an LCC at the schedule the AC model solves to. Losses are the
 # R·i_dc² of the DC line and the commutation resistances only, as in AC; neither model uses the
 # LCC `loss` curve.
 function _lcc_scheduled_flows(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
     (at_rectifier, p_set, i_dc, r_total) = _lcc_schedule(lcc, base_power)
-    return _ga_lcc_powers(at_rectifier, p_set, r_total, i_dc)
+    return _lcc_terminal_powers(at_rectifier, p_set, r_total, i_dc)
 end
 
 """
@@ -872,7 +886,7 @@ function _set_lcc_angles_from_taps!(data::ACPowerFlowData, ts::Int)
         if iszero(i_dc)
             continue
         end
-        P_r, P_i = _ga_lcc_powers(data.lcc, i, ts)
+        P_r, P_i = _lcc_terminal_powers(data.lcc, i, ts)
         for (converter, p) in ((data.lcc.rectifier, P_r), (data.lcc.inverter, -P_i))
             vt = data.bus_magnitude[converter.bus[i], ts] * converter.tap_setpoint[i]
             x = converter.transformer_reactance[i]
@@ -898,7 +912,7 @@ function _start_lcc_taps!(data::ACPowerFlowData, ts::Int)
         if iszero(i_dc)
             continue
         end
-        P_r, P_i = _ga_lcc_powers(data.lcc, i, ts)
+        P_r, P_i = _lcc_terminal_powers(data.lcc, i, ts)
         for (converter, p) in ((data.lcc.rectifier, P_r), (data.lcc.inverter, -P_i))
             vt =
                 p / (SQRT6_DIV_PI * i_dc) +

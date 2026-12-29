@@ -4,19 +4,6 @@
 # are fixed per time step and fold into the constant sP terms. Terminal powers are
 # withdrawals (positive = absorbed).
 
-function _ga_lcc_powers(setpoint_at_rectifier::Bool, p_set::Float64, R::Float64,
-    I::Float64)
-    if setpoint_at_rectifier
-        return (p_set, R * I^2 - p_set)
-    end
-    return (p_set + R * I^2, -p_set)
-end
-
-function _ga_lcc_powers(lcc::LCCParameters, l::Int, time_step::Int)
-    return _ga_lcc_powers(lcc.setpoint_at_rectifier[l], lcc.p_set[l, time_step],
-        lcc.dc_line_resistance[l], lcc.i_dc[l, time_step])
-end
-
 function _ga_lcc_q(vt::Float64, I::Float64, x_t::Float64, α::Float64, P::Float64, l::Int,
     side::String)
     S = vt * SQRT6_DIV_PI * I
@@ -36,7 +23,7 @@ function _ga_add_lcc_terms!(conv::GAConverterTerms, data::ACPowerFlowData, time_
         if iszero(I)
             continue
         end
-        P_r, P_i = _ga_lcc_powers(data.lcc, l, time_step)
+        P_r, P_i = _lcc_terminal_powers(data.lcc, l, time_step)
         KI = SQRT6_DIV_PI * I
         x_r = get_lcc_rectifier_transformer_reactance(data)[l]
         x_i = get_lcc_inverter_transformer_reactance(data)[l]

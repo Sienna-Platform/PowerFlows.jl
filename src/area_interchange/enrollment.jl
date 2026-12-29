@@ -578,13 +578,6 @@ function _warn_generic_hvdc_ties(sys::PSY.System)
     return
 end
 
-function _jumper_root(parent::Dict{Int, Int}, row::Int)
-    while haskey(parent, row)
-        row = parent[row]
-    end
-    return row
-end
-
 # Buses with a fixed magnitude that kept zero-impedance branches join must have one setpoint: a
 # difference drives a large false reactive flow through the branch. The owner is the bus that
 # survives the merge: REF over PV over PQ, and the from-bus on a tie
@@ -599,27 +592,27 @@ function _initialize_jumper_setpoints!(
     reverse_map = PNM.get_reverse_bus_search_map(nrd)
     bus_lookup = get_bus_lookup(data)
     rank(row) = BUS_TYPE_PRIORITIES[data.start_bus_type[row]]
-    parent = Dict{Int, Int}()
+    parent = collect(1:size(data.bus_type, 1))
     joined = Set{Int}()
-    for arc in _zero_impedance_arcs(_area_zero_impedance(pf), sys)
+    for arc in _zero_impedance_arcs(_area_zero_impedance_reduction(pf), sys)
         ends = map((PSY.get_from(arc), PSY.get_to(arc))) do bus
             number = PSY.get_number(bus)
             return get(bus_lookup, get(reverse_map, number, number), 0)
         end
         any(iszero, ends) && continue
-        (from, to) = map(row -> _jumper_root(parent, row), ends)
+        (from, to) = map(row -> PNM.get_representative(parent, row), ends)
         from == to && continue
         if rank(to) > rank(from)
             (from, to) = (to, from)
         end
-        parent[to] = from
+        PNM.union_sets!(parent, from, to)
         push!(joined, from, to)
     end
     number_of = Dict(row => number for (number, row) in bus_lookup)
     groups = Dict{Int, Vector{Int}}()
     for row in joined
         if data.start_bus_type[row] != PSY.ACBusTypes.PQ
-            push!(get!(() -> Int[], groups, _jumper_root(parent, row)), row)
+            push!(get!(() -> Int[], groups, PNM.get_representative(parent, row)), row)
         end
     end
     differ = Int[]
@@ -647,22 +640,26 @@ function _share_jumper_setpoints!(data::PowerFlowData)
     return
 end
 
-# Give `rows` the setpoint of the first row of `sources` that has one, at each time step.
+# Give `rows` the setpoint of the first row of `sources` that has one, at each time step. A bus
+# that gets a target here counts as scheduled, so an AC solve accepts it.
 function _share_setpoint!(data::PowerFlowData, rows::Vector{Int}, sources)
     setpoints = data.bus_voltage_setpoint
     for t in axes(setpoints, 2)
-        any(row -> !isnan(setpoints[row, t]), sources) || continue
-        target = setpoints[sources[findfirst(row -> !isnan(setpoints[row, t]), sources)], t]
-        for row in rows
-            setpoints[row, t] = target
-            if data.bus_type[row, t] != PSY.ACBusTypes.PQ
-                data.bus_magnitude[row, t] = target
+        source = findfirst(row -> !isnan(setpoints[row, t]), sources)
+        if !isnothing(source)
+            target = setpoints[sources[source], t]
+            for row in rows
+                setpoints[row, t] = target
+                if data.bus_type[row, t] != PSY.ACBusTypes.PQ
+                    data.bus_magnitude[row, t] = target
+                end
             end
         end
     end
-    for (number, row) in get_bus_lookup(data)
-        if row in rows && haskey(data.unscheduled_buses, number) &&
-           !any(isnan, view(setpoints, row, :))
+    bus_numbers = get_bus_axis(data)
+    for row in rows
+        number = bus_numbers[row]
+        if haskey(data.unscheduled_buses, number) && !any(isnan, view(setpoints, row, :))
             mark_scheduled!(data, number)
         end
     end

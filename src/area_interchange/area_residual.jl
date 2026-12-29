@@ -70,7 +70,7 @@ function _metered_at_from(tie::AreaTie, d::ControlledBranch)
     return d.from_ix == tie.to_bus_ix
 end
 
-function _add_tie_branch_group!(
+function _add_tie_branches!(
     ni::Vector{Float64},
     ties::Vector{AreaTie},
     data::ACPowerFlowData,
@@ -116,9 +116,9 @@ function _add_tie_branch_changes!(
     _has_control_rows(data) || return
     cd = data.controlled_devices
     offs = data.inner_control.offsets
-    _add_tie_branch_group!(ni, ties, data, u, time_step, cd.voltage_taps, 0)
-    _add_tie_branch_group!(ni, ties, data, u, time_step, cd.flow_taps, offs.flow_taps)
-    _add_tie_branch_group!(
+    _add_tie_branches!(ni, ties, data, u, time_step, cd.voltage_taps, 0)
+    _add_tie_branches!(ni, ties, data, u, time_step, cd.flow_taps, offs.flow_taps)
+    _add_tie_branches!(
         ni, ties, data, u, time_step, cd.phase_shifters, offs.phase_shifters)
     return
 end
@@ -279,6 +279,7 @@ function _area_net_interchange(
         other_tail == tail_ix && (ni -= P_m)
     end
     if _has_control_rows(data)
+        # The tails of `ties` can be pristine tails, so use the pristine size.
         changes = zeros(length(data.area_interchange.pristine_areas))
         _add_tie_branch_changes!(changes, ties, data, data.inner_control.u, time_step)
         ni += changes[tail_ix]

@@ -2109,6 +2109,7 @@ function _plan_rect_mixed_at_solved!(
     set = data.inner_control
     saved_hold = copy(view(set.hold, :, time_step))
     saved_dr = copy(view(set.dr, :, :, time_step))
+    # The later steps also start with no converter held at a Q limit.
     q_limit_side = get_dc_network(data).q_limit_side
     solved_side = copy(q_limit_side)
     fill!(q_limit_side, 0)

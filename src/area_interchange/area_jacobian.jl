@@ -200,7 +200,7 @@ function _accumulate_area_row!(
     return
 end
 
-# Partials of `_add_tie_branch_group!`, at the actuators of the last residual evaluation.
+# Partials of `_add_tie_branches!`, at the actuators of the last residual evaluation.
 function _accumulate_tie_branches!(
     Jv::SparseArrays.SparseMatrixCSC{Float64, J_INDEX_TYPE},
     data::ACPowerFlowData,
