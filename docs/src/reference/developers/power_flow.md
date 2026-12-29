@@ -74,7 +74,9 @@ when you already have a `System` in memory.
 ### What the outputs artifact holds
 
 [`write_outputs`](@ref) writes one model `"model"` of type `"power_flow"`.
-Its settings name the formulation and the solver, and for AC data the tolerance and the iteration cap.
+Its settings hold the fields of the evaluation model, and for AC data each solution parameter, such as `tolerance`, `max_iterations`, and `device_control`.
+The settings are flat: `low_voltage_load_model` holds the model name, and `low_voltage_load_model_v_break` holds its threshold.
+They do not show the keyword arguments of a solve call; [`write_outputs`](@ref) gives the full rules.
 Each dataset is named `<entry type>__<component type>`, on the time axis and one component axis:
 
   - `PowerFlowVoltageMagnitude__ACBus` and `PowerFlowVoltageAngle__ACBus`, on the `ACBus` axis, and the loss and voltage stability factors when the data holds them.

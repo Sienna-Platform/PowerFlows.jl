@@ -102,11 +102,10 @@ engine solve. The steps are:
 
  1. **Pin.** Each discrete row is pinned at its solved value: the row becomes `r = u − level`.
     A discrete member of a group is pinned in the same way, and the continuous members stay free.
- 2. **Sensitivities.** One factorization of the Jacobian at the pinned state gives the matrix
-    `G[i, j] = ∂y_i/∂u_j` of the discrete rows. With a KLU factor that permits half solves,
-    PowerNetworkMatrices gives `G` from half solves on `L` and `U`. Other factors and backends use
-    one plain solve per row. For a discrete member of
-    a group, one more solve gives its column, with the group coordinator frozen.
+ 2. **Sensitivities.** One factorization of the Jacobian at the pinned state gives the gains
+    `G[i, j] = ∂y_i/∂u_j` of the discrete rows. PowerFlows builds no dense `G`: the first pin
+    reads the entries from half solves on `L` and `U` (PowerNetworkMatrices `HalfSolves`). The
+    group coordinator is frozen, so a discrete member of a group has the gain of the device alone.
  3. **First pin.** Take the devices in order of the gap to the nearest level, largest first, and
     break ties by name. Each device takes one of the two grid levels around its solved value. The
     prediction `y_now + Σ_j G[i, j](level_j − p_j)` picks the level. The

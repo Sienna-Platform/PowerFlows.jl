@@ -30,7 +30,7 @@ LCC extensions are implemented for all three AC formulations —
 see [Mixed Current-Power Balance Formulation](@ref) for mixed-formulation parity
 notes.
 
-The complex apparent power for a rectifier or inverter is calculated as $S = V t \frac{\sqrt{6}}{\pi} I_{dc} e^{j \phi}$, where $V$ is the magnitude of AC voltage at the terminal, $I_{dc}$ is the DC current in the LCC system (positive for flow direction rectifier to inverter, and vice versa), and $\phi$ is the angle between AC voltage and current.
+The active power for a rectifier or inverter is calculated as $P = V t \frac{\sqrt{6}}{\pi} I_{dc} \cos(\phi)$, where $V$ is the magnitude of AC voltage at the terminal, $I_{dc}$ is the DC current in the LCC system (positive for flow direction rectifier to inverter, and vice versa), and $\phi$ is the angle between AC voltage and current.
 
 The state $t$ is not the tap setting itself. It is the ratio of the no-load DC voltage of the converter to the AC voltage, per unit, and it holds the number of bridges and the transformer ratio:
 
@@ -42,39 +42,73 @@ where $N$ is the number of bridges in series, $V_{base}$ the base voltage of the
 
 After [`load_outputs!`](@ref) of a solution without converter states, such as a parsed PSS/E case, each converter starts at its tap setting. The angles that transfer the scheduled power at the loaded voltages, inside their limits, take the place of the minimum angles as the target of the solve.
 
-To allow for the Jacobian implementation, a simplified calculation of the angle between the AC current and voltage at the LCC terminals was used. The equation below represents the calculation used for the angle:
+The angle that gives the active power is
 
 ```math
-\phi = \arccos\left(\operatorname{sign}(I_{dc})\left(\cos(\alpha) - \frac{x I_{dc}}{\sqrt{2} t V}\right)\right)
+\phi = \arccos\left(\operatorname{sign}(I_{dc})\left(\cos(\alpha) - \frac{x |I_{dc}|}{\sqrt{2} t V}\right)\right)
 ```
 
-where, by convention, we flip the sign of $I_{dc}$ on the inverter side. The net effect of the flip is an overall negation of the $\arccos$ argument at the inverter, which is what produces the negative signs on the $\partial P_i/\partial\cdot$ rows and on $\partial Q_i/\partial\alpha_i$ in the Jacobian below. The $\operatorname{sign}(I_{dc})$ factor appears the same way in the derivative rows.
+where, by convention, we flip the sign of $I_{dc}$ on the inverter side. The net effect of the flip is an overall negation of the $\arccos$ argument at the inverter, which is what produces the negative signs on the $\partial P_i/\partial\cdot$ rows in the Jacobian below.
 
 In the equation above, the variable $\alpha$ represents the thyristor angle. The active and reactive powers for a converter station are
 
 ```math
 \begin{aligned}
-P &= V t \frac{\sqrt{6}}{\pi} I_{dc} \cos(\phi) = V t \frac{\sqrt{6}}{\pi} I_{dc} \cos(\alpha) - \frac{\sqrt{6}}{\pi} x I_{dc}^2 \\
-Q &= V t \frac{\sqrt{6}}{\pi} I_{dc} \sin(\phi) = V t \frac{\sqrt{6}}{\pi} I_{dc} \sin\left(\arccos\left(\cos(\alpha) \text{sign}(I_{dc}) - \frac{x I_{dc}}{\sqrt{2} t V}\right)\right)
+P &= V t \frac{\sqrt{6}}{\pi} I_{dc} \cos(\phi) = V t \frac{\sqrt{6}}{\pi} I_{dc} \cos(\alpha) - \frac{\sqrt{3}}{\pi} x I_{dc}^2 \\
+Q &= |P| \tan(\phi_o), \qquad \tan(\phi_o) = \frac{2u + \sin 2\alpha - \sin 2(\alpha + u)}{\cos 2\alpha - \cos 2(\alpha + u)}
 \end{aligned}
 ```
+
+The second form of $P$ is for the rectifier. The inverter $P$ has the opposite sign.
+
+The commutation overlap $u$ sets the reactive power. With $w = V t$, the overlap ends at the angle $d = \alpha + u$:
+
+```math
+\cos d = \cos \alpha - \frac{\sqrt{2}\, x I_{dc}}{w}, \qquad
+Q = \frac{\sqrt{6}}{\pi} \frac{w^2}{4 \sqrt{2}\, x} \left(2 (d - \alpha) + \sin 2\alpha - \sin 2d\right)
+```
+
+A converter absorbs $Q$ at both ends. The inverter uses its extinction angle in the place of $\alpha$. When $x$ goes to zero, $Q$ goes to $\frac{\sqrt{6}}{\pi} I_{dc} w \sin \alpha$. When $\cos d$ would be less than $-1$, $d$ stays at $\pi$.
+
+## DC line and schedule
+
+Each converter with $N$ series bridges has the DC voltage
+
+```math
+\begin{aligned}
+V_{dr} &= N_r \left(\frac{3\sqrt{2}}{\pi} E_r \cos \alpha_r - \frac{3}{\pi} X_{c,r} I_{dc} - 2 R_{c,r} I_{dc}\right) \\
+V_{di} &= N_i \left(\frac{3\sqrt{2}}{\pi} E_i \cos \alpha_i - \frac{3}{\pi} X_{c,i} I_{dc} + 2 R_{c,i} I_{dc}\right)
+\end{aligned}
+```
+
+so its commutation resistance $R_c$ adds $2 N R_c$ ohms in series with the resistance of the DC line. The total of the line and the two converters is $R_{dc}$ in the equations below. All DC values are per unit on the scheduled DC voltage $V_{SCHD}$.
+
+The inverter holds the compounded voltage: $V_{di} + R_{comp} I_{dc} = 1$. With the line resistance $R_{line}$, the setpoint $p$ gives the DC current:
+
+  - Power control at the rectifier: $(R_{line} - R_{comp}) I_{dc}^2 + I_{dc} - p = 0$.
+  - Power control at the inverter: $-R_{comp} I_{dc}^2 + I_{dc} - p = 0$.
+  - Current control: $I_{dc}$ is the setpoint.
+
+The setpoint is the DC power at the converter terminal. The AC-side power $P_{\text{set}}$ also includes the loss in the commutation resistance of that converter: $p + 2 N_r R_{c,r} I_{dc}^2$ at the rectifier and $p - 2 N_i R_{c,i} I_{dc}^2$ at the inverter. A setpoint that no DC current can transfer is an error.
+
+## Jacobian and residuals
 
 The relevant non-zero entries in the Jacobian matrix for the rectifier (r) and inverter (i) sides are:
 
 ```math
 \begin{aligned}
 \frac{\partial P_r}{\partial V_r} &= t_r \frac{\sqrt{6}}{\pi} I_{dc} \cos(\alpha_r) \\
-\frac{\partial Q_r}{\partial V_r} &= t_r \frac{\sqrt{6}}{\pi} I_{dc} \sin(\phi_r) - \frac{\sqrt{6}}{\pi} \cos(\phi_r) \frac{\operatorname{sign}(I_{dc})\,x_r I_{dc}^2}{\sqrt{2} V_r \sin(\phi_r)} \\
-\frac{\partial Q_r}{\partial t_r} &= V_r \frac{\sqrt{6}}{\pi} I_{dc} \sin(\phi_r) - \frac{\sqrt{6}}{\pi} \cos(\phi_r) \frac{\operatorname{sign}(I_{dc})\,x_r I_{dc}^2}{\sqrt{2} t_r \sin(\phi_r)} \\
-\frac{\partial Q_r}{\partial \alpha_r} &= V_r t_r \frac{\sqrt{6}}{\pi} I_{dc} \frac{\cos(\phi_r) \sin(\alpha_r)}{\sin(\phi_r)} \\
+\frac{\partial Q_r}{\partial V_r} &= t_r \left(\frac{2 Q_r}{V_r t_r} - \frac{\sqrt{6}}{\pi} I_{dc} \sin d_r\right) \\
+\frac{\partial Q_r}{\partial t_r} &= V_r \left(\frac{2 Q_r}{V_r t_r} - \frac{\sqrt{6}}{\pi} I_{dc} \sin d_r\right) \\
+\frac{\partial Q_r}{\partial \alpha_r} &= \frac{\sqrt{6}}{\pi} \frac{(V_r t_r)^2}{\sqrt{2}\, x_r} \sin \alpha_r \left(\sin d_r - \sin \alpha_r\right) \\
 \frac{\partial P_r}{\partial t_r} &= V_r \frac{\sqrt{6}}{\pi} I_{dc} \cos(\alpha_r) \\
 \frac{\partial P_r}{\partial \alpha_r} &= -V_r \frac{\sqrt{6}}{\pi} I_{dc} t_r \sin(\alpha_r) \\
 \frac{\partial P_i}{\partial V_i} &= -t_i \frac{\sqrt{6}}{\pi} I_{dc} \cos(\alpha_i) \\
 \frac{\partial P_i}{\partial t_i} &= -V_i \frac{\sqrt{6}}{\pi} I_{dc} \cos(\alpha_i) \\
 \frac{\partial P_i}{\partial \alpha_i} &= V_i \frac{\sqrt{6}}{\pi} I_{dc} t_i \sin(\alpha_i) \\
-\frac{\partial Q_i}{\partial V_i} &= t_i \frac{\sqrt{6}}{\pi} I_{dc} \sin(\phi_i) - \frac{\sqrt{6}}{\pi} \cos(\phi_i) \frac{\operatorname{sign}(I_{dc})\,x_i I_{dc}^2}{\sqrt{2} V_i \sin(\phi_i)} \\
-\frac{\partial Q_i}{\partial t_i} &= V_i \frac{\sqrt{6}}{\pi} I_{dc} \sin(\phi_i) - \frac{\sqrt{6}}{\pi} \cos(\phi_i) \frac{\operatorname{sign}(I_{dc})\,x_i I_{dc}^2}{\sqrt{2} t_i \sin(\phi_i)} \\
-\frac{\partial Q_i}{\partial \alpha_i} &= -V_i t_i \frac{\sqrt{6}}{\pi} I_{dc} \frac{\cos(\phi_i) \sin(\alpha_i)}{\sin(\phi_i)} \\
+\frac{\partial Q_i}{\partial V_i} &= t_i \left(\frac{2 Q_i}{V_i t_i} - \frac{\sqrt{6}}{\pi} I_{dc} \sin d_i\right) \\
+\frac{\partial Q_i}{\partial t_i} &= V_i \left(\frac{2 Q_i}{V_i t_i} - \frac{\sqrt{6}}{\pi} I_{dc} \sin d_i\right) \\
+\frac{\partial Q_i}{\partial \alpha_i} &= \frac{\sqrt{6}}{\pi} \frac{(V_i t_i)^2}{\sqrt{2}\, x_i} \sin \alpha_i \left(\sin d_i - \sin \alpha_i\right) \\
 \frac{\partial F_{t_i}}{\partial V_i} &= t_i \frac{\sqrt{6}}{\pi} (-I_{dc}) \cos(\alpha_i) \\
 \frac{\partial F_{t_r}}{\partial t_r} &= V_r \frac{\sqrt{6}}{\pi} I_{dc} \cos(\alpha_r) \\
 \frac{\partial F_{t_r}}{\partial \alpha_r} &= -V_r \frac{\sqrt{6}}{\pi} I_{dc} t_r \sin(\alpha_r) \\
@@ -94,7 +128,7 @@ The residuals are defined as follows:
 ```math
 \begin{aligned}
 F_{t_r} &= P_r - P_{\text{set}, r} \\
-F_{t_i} &= P_r + P_i - I_{dc} R_{dc}^2 \\
+F_{t_i} &= P_r + P_i - R_{dc} I_{dc}^2 \\
 F_{\alpha_r} &= \alpha_r - \alpha_{r, \min} \\
 F_{\alpha_i} &= \alpha_i - \alpha_{i, \min}
 \end{aligned}

@@ -121,117 +121,63 @@ terms):
 
 ## Reactive power: derivation and Hessian
 
-`Q_s = V_s t_s\, K I_{dc} \sin\phi_s`. With `C := \cos\phi_s = u_s`,
-`S := \sin\phi_s = \sqrt{1-u_s^2}`, and using `\partial S/\partial x = -(C/S)\,\partial u_s/\partial x`, write `Q_s = K I_{dc}\, A\, S` where
-`A := V_s t_s` (so `\partial A/\partial V_s = t_s`, `\partial A/\partial t_s = V_s`, `\partial A/\partial \alpha_s = 0`, `\partial^2 A/\partial V_s\partial t_s = 1`, all other second partials of `A` are zero).
-
-Differentiating once, then again, gives the product/chain expansion
+The reactive power includes the commutation overlap (see [lcc_model.md](lcc_model.md)). It has
+the same form at the rectifier and at the inverter, with the extinction angle as `\alpha_i`. With
+`w := V_s t_s` and the overlap end angle `d`,
 
 ```math
-\frac{\partial^2 Q_s}{\partial x\,\partial y}
-= K I_{dc}\Bigl[\,\frac{\partial^2 A}{\partial x \partial y}\, S
-  + \frac{\partial A}{\partial x}\, \frac{\partial S}{\partial y}
-  + \frac{\partial A}{\partial y}\, \frac{\partial S}{\partial x}
-  + A\, \frac{\partial^2 S}{\partial x \partial y} \Bigr],
+\cos d = \cos\alpha_s - \varepsilon, \qquad \varepsilon := \frac{2\beta_s}{w}, \qquad
+Q_s = \frac{K I_{dc}\, w}{4\,\varepsilon}\, W, \qquad W := 2(d - \alpha_s) + \sin 2\alpha_s - \sin 2d .
 ```
 
-with
-
-```math
-\frac{\partial^2 S}{\partial x\,\partial y}
-= -\frac{1}{S^3}\,\frac{\partial u_s}{\partial x}\,\frac{\partial u_s}{\partial y}
-  - \frac{C}{S}\,\frac{\partial^2 u_s}{\partial x \partial y}.
-```
-
-(The `1/S^3` form comes from `u^2 + S^2 = 1`, which collapses the
-`(1/S + u^2/S^3)` algebra to `1/S^3`.) Carrying out the substitution and
-collecting yields the closed-form entries below. Let `\sigma_s = +1` for
-the rectifier, `\sigma_s = -1` for the inverter — this encodes
-`\partial u_s/\partial \alpha_s = -\sigma_s \sin\alpha_s` and
-`\partial^2 u_s/\partial \alpha_s^2 = -\sigma_s \cos\alpha_s`. (The `V`/`t`
-derivatives of `u_s` are sign-invariant in `\sigma_s`, so all entries
-without an `\alpha`-derivative come out side-symmetric.)
-
-**Pure `V_s`, `t_s` block (no `\alpha`).** Two of the three entries
-collapse to single-term expressions because the `(\partial A/\partial x) \cdot (\partial S/\partial x)` term cancels the leading piece of `A \cdot (\partial^2 S/\partial x^2)`:
+The first partials follow from `\partial d/\partial w = -\varepsilon/(w \sin d)` and
+`\partial d/\partial \alpha_s = \sin\alpha_s/\sin d`:
 
 ```math
 \begin{aligned}
-\frac{\partial^2 Q_s}{\partial V_s^2}
-&= -\frac{K I_{dc}\, \beta_s^2}{V_s^3 t_s\, S^3}, \\[4pt]
-\frac{\partial^2 Q_s}{\partial t_s^2}
-&= -\frac{K I_{dc}\, \beta_s^2}{V_s t_s^3\, S^3}, \\[4pt]
-\frac{\partial^2 Q_s}{\partial V_s\,\partial t_s}
-&= K I_{dc}\, S
-  - \frac{K I_{dc}\, \cos\phi_s\, \beta_s}{V_s\, t_s\, S}
-  - \frac{K I_{dc}\, \beta_s^2}{V_s^2 t_s^2\, S^3}.
+\frac{\partial Q_s}{\partial w} &= \frac{2 Q_s}{w} - K I_{dc} \sin d, \\
+\frac{\partial Q_s}{\partial \alpha_s}
+&= \frac{K I_{dc}\, w}{\varepsilon} \sin\alpha_s\,(\sin d - \sin\alpha_s)
+= K I_{dc}\, w \sin\alpha_s \cot m, \qquad m := \frac{\alpha_s + d}{2} .
 \end{aligned}
 ```
 
-(The `\partial^2 Q/\partial V^2` and `\partial^2 Q/\partial t^2`
-single-term forms come from `2(\partial A/\partial V)(\partial S/\partial V) + A \cdot \partial^2 S/\partial V^2 = -2u\beta/(V^2 S) + (-\beta^2/(V^3 t S^3) + 2u\beta/(V^2 S)) = -\beta^2/(V^3 t S^3)`. The
-collapse is unconditional in `\sigma_s`.)
+The last form uses `\varepsilon = \cos\alpha_s - \cos d = 2 \sin m \sin(\delta/2)` with
+`\delta := d - \alpha_s`. It has no cancellation for a small overlap. The same identity gives
 
-**Mixed with `\alpha_s`:**
+```math
+Q_s = K I_{dc}\, w \left[\cos\tfrac{\delta}{2} \sin m + \frac{\delta - \sin\delta}{4 \sin m \sin(\delta/2)}\right],
+```
+
+which goes to `K I_{dc} w \sin\alpha_s` when `x_s` goes to zero. The code uses these forms.
+
+Differentiating once more:
 
 ```math
 \begin{aligned}
-\frac{\partial^2 Q_s}{\partial V_s\,\partial \alpha_s}
-&= \sigma_s\, K I_{dc}\, \sin\alpha_s \left[
-   \frac{t_s\, \cos\phi_s}{S}
-   + \frac{\beta_s}{V_s\, S^3}
-\right], \\[4pt]
-\frac{\partial^2 Q_s}{\partial t_s\,\partial \alpha_s}
-&= \sigma_s\, K I_{dc}\, \sin\alpha_s \left[
-   \frac{V_s\, \cos\phi_s}{S}
-   + \frac{\beta_s}{t_s\, S^3}
-\right].
-\end{aligned}
-```
-
-**Pure `\alpha_s \alpha_s`:**
-
-```math
+\frac{\partial^2 Q_s}{\partial w^2}
+&= \frac{2 Q_s}{w^2} - \frac{2 K I_{dc} \sin d}{w} + \frac{K I_{dc}\,\varepsilon \cot d}{w}, \\
+\frac{\partial^2 Q_s}{\partial w\,\partial \alpha_s}
+&= K I_{dc} \sin\alpha_s\,(2 \cot m - \cot d), \\
 \frac{\partial^2 Q_s}{\partial \alpha_s^2}
-= -\frac{K I_{dc}\, V_s\, t_s\, \sin^2\alpha_s}{S^3}
-  + \sigma_s\,\frac{K I_{dc}\, V_s\, t_s\, \cos\phi_s\, \cos\alpha_s}{S}.
-```
-
-(The first term, `-V t K I \sin^2\alpha / S^3`, is sign-invariant in
-`\sigma`: it picks up `(\partial u/\partial \alpha)^2 = \sin^2\alpha`
-either way. The second term carries `\partial^2 u/\partial \alpha^2 = -\sigma_s \cos\alpha_s`, which through the outer `-\cos\phi_s/S` factor
-becomes `+\sigma_s \cos\phi_s \cos\alpha_s / S`.)
-
-### Sanity check against the Jacobian
-
-The existing Jacobian entry from `_calculate_dQ_dV_lcc` is
-
-```math
-\frac{\partial Q_s}{\partial V_s}
-= t_s K I_{dc}\, S - \frac{K I_{dc}\, \beta_s\, \cos\phi_s}{V_s\, S}.
-```
-
-Differentiating once more w.r.t. `V_s` (treating `u_s = \cos\phi_s` and
-`S = \sin\phi_s` as functions of `V_s`) reproduces the
-`\partial^2 Q_s/\partial V_s^2 = -K I_{dc} \beta_s^2 / (V_s^3 t_s S^3)`
-formula above. Specifically:
-
-```math
-\begin{aligned}
-\frac{\partial}{\partial V_s}\Bigl(\frac{\beta_s \cos\phi_s}{V_s S}\Bigr)
-&= \frac{\beta_s}{V_s} \cdot \frac{\partial(u_s/S)}{\partial V_s}
-  - \frac{\beta_s u_s}{V_s^2 S} \\
-&= \frac{\beta_s}{V_s} \cdot \frac{\beta_s}{V_s^2 t_s S^3}
-  - \frac{\beta_s u_s}{V_s^2 S}
+&= K I_{dc}\, w \left[\cos\alpha_s \cot m - \frac{\sin\alpha_s \cos(\delta/2)}{\sin m \sin d}\right].
 \end{aligned}
 ```
 
-(using `\partial(u/S)/\partial V = \beta/(V^2 t S^3)` from `u^2 + S^2 =1`),
-and `\partial(t_s S)/\partial V_s = -t_s u_s \beta/(V_s^2 t_s S) =-u_s \beta/(V_s^2 S)`.
-Combining and simplifying gives the
-single-term result. The recommended numerical check is finite differences;
-this hand check is shown to demonstrate the cancellation that produces
-the clean `-K I_{dc} \beta^2/(V^3 t S^3)` form.
+The chain rule for `w = V_s t_s` gives the block in the solver coordinates:
+
+```math
+\begin{aligned}
+\frac{\partial^2 Q_s}{\partial V_s^2} &= t_s^2 \frac{\partial^2 Q_s}{\partial w^2}, &
+\frac{\partial^2 Q_s}{\partial t_s^2} &= V_s^2 \frac{\partial^2 Q_s}{\partial w^2}, &
+\frac{\partial^2 Q_s}{\partial V_s\,\partial t_s}
+&= \frac{\partial Q_s}{\partial w} + w \frac{\partial^2 Q_s}{\partial w^2}, \\
+\frac{\partial^2 Q_s}{\partial V_s\,\partial \alpha_s}
+&= t_s \frac{\partial^2 Q_s}{\partial w\,\partial \alpha_s}, &
+\frac{\partial^2 Q_s}{\partial t_s\,\partial \alpha_s}
+&= V_s \frac{\partial^2 Q_s}{\partial w\,\partial \alpha_s}.
+\end{aligned}
+```
 
 ## Hessian contributions per residual row
 
@@ -314,43 +260,32 @@ slots.
 
 ## Clamp regime
 
-When `\sin\phi_s <` `LCC_sinϕ_TOLERANCE`, the
-residual treats `\phi_s` as locally pinned and the Jacobian helpers drop
-the chain term (see [`_dphi_dV_lcc`](@ref) and [`_dphi_dt_lcc`](@ref)). The
-corresponding Hessian behavior:
+`P_s` and `Q_s` have separate limits.
 
-  - `P_s` becomes linear in `(V_s, t_s)` with no `α`-dependence (since
-    `\cos\phi_s = \pm 1` constant): the *only* non-zero second partial is
-    `\partial^2 P_s / \partial V_s \partial t_s = \pm K I_{dc}`. All
-    `α`-mixed and `α^2` partials vanish.
-  - `Q_s = 0` at the clamp boundary (since `\sin\phi_s = 0`) and the
-    derivative is pinned to 0 in the residual: drop **all** second
-    partials of `Q_s` on the clamp branch.
+When `\sin\phi_s <` `LCC_sinϕ_TOLERANCE`, the residual treats `\phi_s` as locally pinned and the
+`P_s` helpers drop the chain term. `P_s` becomes linear in `(V_s, t_s)` with no `α`-dependence
+(since `\cos\phi_s = \pm 1` constant): the *only* non-zero second partial is
+`\partial^2 P_s / \partial V_s \partial t_s = \pm K I_{dc}`.
 
-Both clamp branches are degenerate one-sided regimes — the analytic
-formulas above have `1/S` and `1/S^3` factors that blow up. Matching the
-Jacobian's clamp guard, the implementation should test `\sin\phi_s` and
-return zero (or the simple `\pm K I_{dc}` mixed-`Vt` entry for `P_s`)
-when below the tolerance.
+When `\cos\alpha_s - \varepsilon < -1`, the overlap end angle stays at `d = \pi`. Then
+`Q_s = \frac{K I_{dc} w}{4\varepsilon}(2(\pi - \alpha_s) + \sin 2\alpha_s)` is quadratic in `w`, and
+
+```math
+\frac{\partial^2 Q_s}{\partial w^2} = \frac{2 Q_s}{w^2}, \qquad
+\frac{\partial^2 Q_s}{\partial w\,\partial \alpha_s} = -\frac{2 K I_{dc}}{\varepsilon} \sin^2\alpha_s, \qquad
+\frac{\partial^2 Q_s}{\partial \alpha_s^2} = -\frac{K I_{dc}\, w}{\varepsilon} \sin 2\alpha_s .
+```
 
 ## Side comparison
 
 A compact side-by-side reference for the most error-prone entries:
 
-| Entry                                                                          | Rectifier (`s = r`)                               | Inverter (`s = i`)                                |
-|:------------------------------------------------------------------------------ |:------------------------------------------------- |:------------------------------------------------- |
-| `\partial u_s/\partial \alpha_s`                                               | `-\sin\alpha_r`                                   | `+\sin\alpha_i`                                   |
-| `\partial^2 u_s/\partial \alpha_s^2`                                           | `-\cos\alpha_r`                                   | `+\cos\alpha_i`                                   |
-| `\partial^2 P_s/\partial V_s \partial t_s`                                     | `+K I_{dc} \cos\alpha_r`                          | `-K I_{dc} \cos\alpha_i`                          |
-| `\partial^2 P_s/\partial V_s \partial \alpha_s`                                | `-K I_{dc} t_r \sin\alpha_r`                      | `+K I_{dc} t_i \sin\alpha_i`                      |
-| `\partial^2 P_s/\partial t_s \partial \alpha_s`                                | `-K I_{dc} V_r \sin\alpha_r`                      | `+K I_{dc} V_i \sin\alpha_i`                      |
-| `\partial^2 P_s/\partial \alpha_s^2`                                           | `-K I_{dc} V_r t_r \cos\alpha_r`                  | `+K I_{dc} V_i t_i \cos\alpha_i`                  |
-| `\partial^2 Q_s/\partial V_s^2`, `\partial t_s^2`, `\partial V_s \partial t_s` | same formula both sides                           | same formula both sides                           |
-| `\partial^2 Q_s/\partial V_s \partial \alpha_s`                                | sign of `+\sin\alpha_r` (overall `\sigma_r = +1`) | sign of `-\sin\alpha_i` (overall `\sigma_i = -1`) |
-| `\partial^2 Q_s/\partial \alpha_s^2`                                           | use `\sigma_r = +1`                               | use `\sigma_i = -1`                               |
-
-The `V_s, t_s`-only second partials of `Q_s` are identical on both sides
-because they depend only on `(V_s, t_s, \cos\phi_s, \sin\phi_s, \beta_s)`
-— quantities whose **dependence** on side enters only through the value
-of `\cos\phi_s = u_s` (whose sign already lives in `\cos\phi_s` itself
-and does not need an extra `\sigma_s`).
+| Entry                                           | Rectifier (`s = r`)              | Inverter (`s = i`)               |
+|:----------------------------------------------- |:-------------------------------- |:-------------------------------- |
+| `\partial u_s/\partial \alpha_s`                | `-\sin\alpha_r`                  | `+\sin\alpha_i`                  |
+| `\partial^2 u_s/\partial \alpha_s^2`            | `-\cos\alpha_r`                  | `+\cos\alpha_i`                  |
+| `\partial^2 P_s/\partial V_s \partial t_s`      | `+K I_{dc} \cos\alpha_r`         | `-K I_{dc} \cos\alpha_i`         |
+| `\partial^2 P_s/\partial V_s \partial \alpha_s` | `-K I_{dc} t_r \sin\alpha_r`     | `+K I_{dc} t_i \sin\alpha_i`     |
+| `\partial^2 P_s/\partial t_s \partial \alpha_s` | `-K I_{dc} V_r \sin\alpha_r`     | `+K I_{dc} V_i \sin\alpha_i`     |
+| `\partial^2 P_s/\partial \alpha_s^2`            | `-K I_{dc} V_r t_r \cos\alpha_r` | `+K I_{dc} V_i t_i \cos\alpha_i` |
+| every second partial of `Q_s`                   | same formula both sides          | same formula both sides          |
