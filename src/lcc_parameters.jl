@@ -5,6 +5,13 @@ struct LCCConverterParameters
     phi::Matrix{Float64}
     transformer_reactance::Vector{Float64}
     min_thyristor_angle::Vector{Float64}
+    max_thyristor_angle::Vector{Float64}
+    # Angle that the solve holds while the tap moves: the minimum, or the angle of a loaded
+    # solution (`load_outputs!`).
+    thyristor_angle_setpoint::Matrix{Float64}
+    # `tap` is the ratio of the DC to the AC voltage of the converter without load, per unit. It is
+    # `tap_base / TAP` for the tap setting `TAP` of the transformer.
+    tap_base::Vector{Float64}
     # Scheduled tap setting (time-invariant). Used to pin the tap state when the
     # converter carries no DC current (i_dc = 0, e.g. a 0-MW transfer setpoint):
     # P_lcc ≡ 0 makes the P-setpoint / DC-line-balance equations vacuous and the
@@ -19,6 +26,9 @@ LCCConverterParameters(n_time_steps::Int, n_lccs::Int) = LCCConverterParameters(
     zeros(Float64, n_lccs, n_time_steps),
     zeros(Float64, n_lccs),
     zeros(Float64, n_lccs),
+    zeros(Float64, n_lccs),
+    zeros(Float64, n_lccs, n_time_steps),
+    ones(Float64, n_lccs),
     zeros(Float64, n_lccs),
 )
 

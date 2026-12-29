@@ -29,12 +29,18 @@ function partition_state(x::Vector{Float64},
 end
 
 """
-Length of the shared non-bus state tail (LCC + VSC + area interchange), identical across
+Length of the shared non-bus state tail (LCC + VSC + control + area interchange), identical across
 polar/rectangular/mixed formulations. The ONLY place the tail composition is defined — every
 state/residual sizing site calls this.
 """
 function state_tail_length(data::ACPowerFlowData, dcn::DCNetwork)
-    return 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn) +
+    return _state_tail_length(data, dcn, control_tail_length(data))
+end
+
+# `n_control` is the length of the control band.
+# The inner control set calls this while it is built.
+function _state_tail_length(data::ACPowerFlowData, dcn::DCNetwork, n_control::Int)
+    return 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn) + n_control +
            area_tail_length(data.area_interchange)
 end
 
@@ -44,8 +50,25 @@ end
 row `r_a` at the same index.
 """
 function area_tail_offset(data::ACPowerFlowData, dcn::DCNetwork)
-    n_buses = size(data.bus_type, 1)
-    return 2 * n_buses + 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn)
+    return control_tail_offset(data, dcn) + control_tail_length(data)
+end
+
+"""Write the control tail of `x` from column `time_step`: the held setting `u` of each inner-engine
+row, or `ξ` for a group slot. Return the number of slots written."""
+function _fill_control_tail!(x::Vector{Float64}, set, time_step::Int)
+    n = 0
+    for row in eachindex(set.rows)
+        g = set.row_group[row]
+        slot = set.tail_offset + set.tail_slot[row]
+        if iszero(g)
+            x[slot] = set.u[row, time_step]
+            n += 1
+        elseif row == first(set.groups[g].members)
+            x[slot] = set.ξ[g, time_step]
+            n += 1
+        end
+    end
+    return n
 end
 
 """Update state vector based on values of fields of data.
@@ -107,6 +130,7 @@ function update_state!(x::Vector{Float64},
         x[state_variable_count] = dcn.node_vdc[k, time_step]
         state_variable_count += 1
     end
+    state_variable_count += _fill_control_tail!(x, data.inner_control, time_step)
     # Area-interchange tail (ΔP_a): mirrored on `delta_p` every residual evaluation and
     # read back here (time-step indexed, like the LCC/VSC tails above) so a warm re-solve
     # resumes from the converged ΔP_a instead of resetting to 0.

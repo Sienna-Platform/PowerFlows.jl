@@ -27,19 +27,27 @@ end
 
 # One bus rule for every writer, the same rule as the System build. A bus that the network
 # reduction removed is skipped. A bus that is not in the power flow and not removed is an error.
-function _with_bus_ix(f, data::PowerFlowData, component::PSY.StaticInjection)
+_with_bus_ix(f, data::PowerFlowData, component::PSY.StaticInjection) =
+    _with_bus_ix(f, data, PSY.get_bus(component), component)
+
+_with_bus_ix(f, data::PowerFlowData, bus::PSY.ACBus) = _with_bus_ix(f, data, bus, bus)
+
+_not_in_power_flow_message(component::PSY.StaticInjection, bus_number::Int) =
+    "$(typeof(component)) $(PSY.get_name(component)) is at bus $(bus_number), " *
+    "which is not in the power flow."
+_not_in_power_flow_message(::PSY.ACBus, bus_number::Int) =
+    "Bus $(bus_number) is not in the power flow."
+
+function _with_bus_ix(f, data::PowerFlowData, bus::PSY.ACBus, owner)
     nrd = get_network_reduction_data(data)
-    bus_number = PSY.get_number(PSY.get_bus(component))
+    bus_number = PSY.get_number(bus)
     if bus_number in PNM.get_removed_buses(nrd)
         return
     end
     key = get(PNM.get_reverse_bus_search_map(nrd), bus_number, bus_number)
     bus_lookup = get_bus_lookup(data)
     if !haskey(bus_lookup, key)
-        error(
-            "$(typeof(component)) $(PSY.get_name(component)) is at bus $(bus_number), " *
-            "which is not in the power flow.",
-        )
+        error(_not_in_power_flow_message(owner, bus_number))
     end
     f(bus_lookup[key])
     return
@@ -335,16 +343,26 @@ end
     add_reactive_power!(data::PowerFlowData, fd::PSY.FACTSControlDevice,
         q::AbstractVector{Float64})
 
-Check the length of `q` and add nothing. The System build does not count the reactive power of a
-FACTS device as an injection. The FACTS device holds its voltage setpoint, and the power flow
-solves its reactive power.
+Add the locked reactive power of a FACTS device to `data` for every time step.
+
+`q[t]` is the reactive power that `fd` injects at time step `t`, in p.u. on the system base. The
+function subtracts `q` from `bus_reactive_power_withdrawals`. The `FACTSControlDevice` has no
+reactive power field, so this is the only path that gives a locked FACTS a reactive power. It does
+this in every control mode, for a device that the control set does not hold. When the control set holds `fd`, the function checks the length of `q` and adds
+nothing. The control set owns the FACTS device then.
 """
 function add_reactive_power!(
     data::PowerFlowData,
-    ::PSY.FACTSControlDevice,
+    fd::PSY.FACTSControlDevice,
     q::AbstractVector{Float64},
 )
     _check_net_injection_length(data, q)
+    if considers_reactive_power(get_pf(data)) &&
+       _is_locked_facts(get_device_control(get_pf(data)), get_controlled_devices(data), fd)
+        _with_bus_ix(data, fd) do bus_ix
+            @views get_bus_reactive_power_withdrawals(data)[bus_ix, :] .-= q
+        end
+    end
     return
 end
 
@@ -382,6 +400,29 @@ function add_switched_admittance!(data::PowerFlowData, sa::PSY.SwitchedAdmittanc
             get_controlled_devices(data),
             sa,
             fill(-q, get_time_steps(data)),
+        )
+    end
+    return
+end
+
+_check_shunt_range(::Nothing, ::PSY.SwitchedAdmittance, ::AbstractVector{Float64}) = nothing
+
+# A held controller keeps the seeded value, so a seed outside the range stays outside it.
+function _check_shunt_range(
+    set::ControlledDeviceSet,
+    sa::PSY.SwitchedAdmittance,
+    b::AbstractVector{Float64},
+)
+    name = PSY.get_name(sa)
+    for d in set.shunts
+        d.name == name || continue
+        t = findfirst(
+            x -> !(d.b_min - BOUNDS_TOLERANCE <= x <= d.b_max + BOUNDS_TOLERANCE), b)
+        isnothing(t) || throw(
+            ArgumentError(
+                "The susceptance $(b[t]) p.u. of SwitchedAdmittance \"$name\" at time step $t is \
+                outside its range [$(d.b_min), $(d.b_max)].",
+            ),
         )
     end
     return
@@ -428,7 +469,9 @@ nearest realizable susceptance. The controller does not start from the susceptan
 `System`.
 
 The function throws `DimensionMismatch` when the length of `b` is not the number of time steps of
-`data`. The bus rule of [`add_active_power!`](@ref) applies. The function adds to the arrays.
+`data`. When the data holds a shunt controller for `sa`, the function throws `ArgumentError` for a
+`b[t]` outside the susceptance range of `sa`. The bus rule of [`add_active_power!`](@ref) applies.
+The function adds to the arrays.
 Call `clear_injection_data!` before the first call.
 """
 function add_switched_admittance!(
@@ -437,6 +480,7 @@ function add_switched_admittance!(
     b::AbstractVector{Float64},
 )
     _check_net_injection_length(data, b, "b")
+    _check_shunt_range(get_controlled_devices(data), sa, b)
     _with_bus_ix(data, sa) do bus_ix
         (p, _) = _switched_admittance_withdrawal(sa)
         @views _switched_admittance_active_withdrawals(data)[bus_ix, :] .+= p
@@ -534,4 +578,119 @@ function exponential_load_reactive_parts(
     values::AbstractVector{Float64},
 )
     return _exponential_load_parts(data, load, PSY.get_beta(load), values)
+end
+
+_check_not_facts_regulated(::Nothing, ::PSY.ACBus, ::Int) = nothing
+
+function _check_not_facts_regulated(set::ControlledDeviceSet, bus::PSY.ACBus, bus_ix::Int)
+    for d in set.facts
+        if d.controlled_ix == bus_ix
+            throw(
+                ArgumentError(
+                    "Bus $(PSY.get_number(bus)) is regulated by FACTS device $(d.name), " *
+                    "which holds its enrolled setpoint. set_bus_voltage_setpoint! cannot change it.",
+                ),
+            )
+        end
+    end
+    return
+end
+
+function _check_not_vsc_regulated(dcn::DCNetwork, bus::PSY.ACBus, bus_ix::Int)
+    for c in eachindex(dcn.converter_ac_bus_ix, dcn.converter_mode)
+        if dcn.converter_ac_bus_ix[c] == bus_ix &&
+           controls_ac_voltage(dcn.converter_mode[c])
+            throw(
+                ArgumentError(
+                    "Bus $(PSY.get_number(bus)) is regulated by VSC converter " *
+                    "$(dcn.converter_name[c]), which holds its setpoint from the build. " *
+                    "set_bus_voltage_setpoint! cannot change it.",
+                ),
+            )
+        end
+    end
+    return
+end
+
+function _check_voltage_setpoint(bus::PSY.ACBus, vset::AbstractVector{Float64})
+    t = findfirst(v -> !(isfinite(v) && v > 0.0), vset)
+    isnothing(t) || throw(
+        ArgumentError(
+            "The voltage setpoint $(vset[t]) p.u. of bus $(PSY.get_number(bus)) at time " *
+            "step $t is not finite and positive.",
+        ),
+    )
+    return
+end
+
+# A bus that had no voltage setpoint at the build has its target now.
+function _mark_supplied_target!(data::PowerFlowData, bus::PSY.ACBus)
+    nrd = get_network_reduction_data(data)
+    number = PNM.get_mapped_bus_number(nrd, PSY.get_number(bus))
+    if haskey(data.unscheduled_buses, number)
+        mark_scheduled!(data, number)
+    end
+    return
+end
+
+"""
+    set_bus_voltage_setpoint!(data::PowerFlowData, bus::PSY.ACBus, vset::AbstractVector{Float64})
+    set_bus_voltage_setpoint!(data::PowerFlowData, component::PSY.StaticInjection, vset::AbstractVector{Float64})
+
+Set the voltage setpoint of a bus for every time step of AC `data`. The `StaticInjection` method
+uses the bus of the component.
+
+The function throws `DimensionMismatch` when the length of `vset` is not the number of time steps
+of `data`. The bus rule of [`add_active_power!`](@ref) applies. The function writes
+`bus_voltage_setpoint`. At each time step where the bus is `PV` or `REF`, it also writes
+`bus_magnitude`. A `PV` bus that the Q-limit check holds as `PQ` returns to `PV` at the new
+setpoint on the next solve. For a bus without a voltage setpoint in the `System`, `vset` is the
+voltage target that an AC solve needs ([`get_unscheduled_buses`](@ref)). On DC data the function validates the arguments and writes nothing.
+
+The function throws `ArgumentError` for a value that is not finite and positive, and for a bus that
+a FACTS device or a VSC converter regulates.
+
+Call the function only for the bus that sets the voltage of its node: `PV` or `REF` in the
+`System`. Buses that a network reduction merges share one setpoint, so the last write applies. For
+a `PQ` bus, write the start value to `bus_magnitude`.
+"""
+function set_bus_voltage_setpoint!(
+    data::PowerFlowData{<:AbstractACPowerFlow},
+    bus::PSY.ACBus,
+    vset::AbstractVector{Float64},
+)
+    _check_net_injection_length(data, vset, "vset")
+    _check_voltage_setpoint(bus, vset)
+    _with_bus_ix(data, bus) do bus_ix
+        _check_not_facts_regulated(get_controlled_devices(data), bus, bus_ix)
+        _check_not_vsc_regulated(get_dc_network(data), bus, bus_ix)
+        for t in eachindex(vset)
+            data.bus_voltage_setpoint[bus_ix, t] = vset[t]
+            if data.bus_type[bus_ix, t] in (PSY.ACBusTypes.PV, PSY.ACBusTypes.REF)
+                data.bus_magnitude[bus_ix, t] = vset[t]
+            end
+        end
+        _mark_supplied_target!(data, bus)
+    end
+    return
+end
+
+function set_bus_voltage_setpoint!(
+    data::PowerFlowData{<:AbstractDCPowerFlow},
+    bus::PSY.ACBus,
+    vset::AbstractVector{Float64},
+)
+    _check_net_injection_length(data, vset, "vset")
+    _check_voltage_setpoint(bus, vset)
+    _with_bus_ix(data, bus) do _
+    end
+    return
+end
+
+function set_bus_voltage_setpoint!(
+    data::PowerFlowData,
+    component::PSY.StaticInjection,
+    vset::AbstractVector{Float64},
+)
+    return set_bus_voltage_setpoint!(data, PSY.get_bus(component), vset)
 end

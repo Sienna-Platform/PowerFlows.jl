@@ -45,6 +45,7 @@ function initialize_power_flow_data!(
         sys,
         correct_bustypes;
         subnetworks = subnetworks,
+        controlled_devices = get_controlled_devices(data),
     )
     # initialize for all time steps, or just the first?
     data.bus_type[:, :] .= bus_type
@@ -57,6 +58,8 @@ function initialize_power_flow_data!(
     for bus in keys(data.unscheduled_buses)
         data.bus_voltage_setpoint[bus_lookup[bus], :] .= NaN
     end
+    fill!(data.q_limit_flipped, false)
+    fill!(data.q_limit_start, 0.0)
 
     # active, reactive power injections, withdrawals
     bus_active_power_injections = zeros(Float64, n_buses)
@@ -128,6 +131,7 @@ function initialize_power_flow_data!(
         reverse_bus_search_map,
         removed_buses,
         sys,
+        get_controlled_devices(data),
     )
     data.bus_active_power_withdrawals .= bus_active_power_withdrawals
     data.bus_reactive_power_withdrawals .= bus_reactive_power_withdrawals
@@ -174,7 +178,8 @@ function initialize_power_flow_data!(
     # Headroom-proportional distributed slack: overwrite bus_slack_participation_factors
     # with R_k = P_max - P_setpoint values. This makes the standard distributed slack
     # machinery distribute slack proportional to headroom automatically.
-    # Also populate computed_generator_slack_participation_factors.
+    # The per-generator factors split the slack of a bus among its generators: the DC slack,
+    # the generator rows, `update_system!`, and POM read them.
     if get_distribute_slack_proportional_to_headroom(pf)
         n_time_steps = length(get_time_step_map(data))
         for ix in 1:n_buses
@@ -232,6 +237,7 @@ function initialize_power_flow_data!(
         data.area_interchange.pristine_delta_p = aid.pristine_delta_p
         append!(data.area_interchange.off_area_loads, aid.off_area_loads)
         append!(data.area_interchange.pristine_off_area_loads, aid.pristine_off_area_loads)
+        _reject_controlled_area_ties(get_device_control(pf), data)
     end
     return data
 end

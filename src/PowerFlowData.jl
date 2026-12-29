@@ -26,6 +26,128 @@ WorkerSlot() = WorkerSlot(
     Base.RefValue{Union{Nothing, AbstractNRCache}}(nothing),
 )
 
+# Row indices of `SolveCounters.counts`.
+const INNER_SOLVES = 1
+const SYMBOLIC_FACTORS = 2
+const NUMERIC_REFACTORS = 3
+const SENSITIVITY_REFACTORS = 4
+const SENSITIVITY_SOLVES = 5
+const REPIVOTS = 6
+const N_SOLVE_COUNTERS = 6
+
+"""Per-time-step solve counts: counts, not wall-clock. `counts[counter, ts]` holds one count, with
+the time step as the column index, so parallel workers write only the columns of their own time
+steps. `_solve_column!` resets a column only when its time step solves, so after a partial
+`time_steps` call the one-argument accessors sum each step's latest solve. See
+[`get_inner_solve_count`](@ref) and the other accessors."""
+struct SolveCounters
+    counts::Matrix{Int}
+end
+SolveCounters(n_time_steps::Int) = SolveCounters(zeros(Int, N_SOLVE_COUNTERS, n_time_steps))
+
+@inline function _count!(data, counter::Int, ts::Int)
+    data.solve_counters.counts[counter, ts] += 1
+    return
+end
+
+_solve_count(data, counter::Int) = sum(view(data.solve_counters.counts, counter, :))
+_solve_count(data, counter::Int, ts::Int) = data.solve_counters.counts[counter, ts]
+
+@inline function _count_q_limit_round!(data, ts::Int)
+    data.q_limit_rounds[ts] += 1
+    return
+end
+
+"""Number of inner solves of the Q-limit loop in time step `ts`, summed over every
+`_solve_with_q_limits!` call of the last attempt of `ts`. An area-relax retry restarts the count.
+0 with Q limits off."""
+function get_q_limit_round_count(data, ts::Int)
+    return data.q_limit_rounds[ts]
+end
+
+function _reset_solve_counters!(data, ts::Int)
+    data.solve_counters.counts[:, ts] .= 0
+    if _has_control_rows(data)
+        data.inner_control.epsilon_continuations[ts] = 0
+    end
+    return
+end
+
+"""
+    get_inner_solve_count(data)
+    get_inner_solve_count(data, ts)
+
+Number of inner Newton, TR, and LM solves inside `_solve_with_inner_control!` and
+`_control_epsilon_continuation!`, including the discrete-tier solves. 0 when the inner control engine
+does not run.
+
+See `SolveCounters` for the reset rule.
+"""
+get_inner_solve_count(data) = _solve_count(data, INNER_SOLVES)
+get_inner_solve_count(data, ts::Int) = _solve_count(data, INNER_SOLVES, ts)
+
+"""
+    get_symbolic_factor_count(data)
+    get_symbolic_factor_count(data, ts)
+
+Number of symbolic factorizations of the AC Newton cache (polar, rectangular, mixed) and of
+the discrete-tier and gain factors. It excludes the singular-Jacobian fallback, Levenberg-Marquardt damped
+factorizations, Fast Decoupled, Generalized Admittance, DC power flow, and diagnostics.
+
+See `SolveCounters` for the reset rule.
+"""
+get_symbolic_factor_count(data) = _solve_count(data, SYMBOLIC_FACTORS)
+get_symbolic_factor_count(data, ts::Int) = _solve_count(data, SYMBOLIC_FACTORS, ts)
+
+"""
+    get_numeric_refactor_count(data)
+    get_numeric_refactor_count(data, ts)
+
+Number of numeric refactorization attempts of the main AC Newton path (`_set_Δx_nr!`, polar
+`_state_factor!`). It excludes the singular-Jacobian fallback, Levenberg-Marquardt damped
+factorizations, Fast Decoupled, Generalized Admittance, DC power flow, and diagnostics.
+
+See `SolveCounters` for the reset rule.
+"""
+get_numeric_refactor_count(data) = _solve_count(data, NUMERIC_REFACTORS)
+get_numeric_refactor_count(data, ts::Int) = _solve_count(data, NUMERIC_REFACTORS, ts)
+
+"""
+    get_sensitivity_refactor_count(data)
+    get_sensitivity_refactor_count(data, ts)
+
+Number of discrete-tier and gain factorizations.
+
+See `SolveCounters` for the reset rule.
+"""
+get_sensitivity_refactor_count(data) = _solve_count(data, SENSITIVITY_REFACTORS)
+get_sensitivity_refactor_count(data, ts::Int) =
+    _solve_count(data, SENSITIVITY_REFACTORS, ts)
+
+"""
+    get_sensitivity_solve_count(data)
+    get_sensitivity_solve_count(data, ts)
+
+Number of discrete-tier and gain `solve!` calls.
+
+See `SolveCounters` for the reset rule.
+"""
+get_sensitivity_solve_count(data) = _solve_count(data, SENSITIVITY_SOLVES)
+get_sensitivity_solve_count(data, ts::Int) = _solve_count(data, SENSITIVITY_SOLVES, ts)
+
+"""
+    get_repivot_count(data)
+    get_repivot_count(data, ts)
+
+Number of factorizations of the main AC Newton path that were repeated or replaced their pivots
+(a repeated step in `_set_Δx_nr!`, polar `_state_factor!`). Each also counts in the numeric
+refactor count.
+
+See `SolveCounters` for the reset rule.
+"""
+get_repivot_count(data) = _solve_count(data, REPIVOTS)
+get_repivot_count(data, ts::Int) = _solve_count(data, REPIVOTS, ts)
+
 """
     PowerFlowData{M <: PNM.PowerNetworkMatrix, N <: Union{PNM.PowerNetworkMatrix, Nothing}}
 
@@ -73,11 +195,11 @@ the respective type of power flow evaluations.
 - `bus_type::Matrix{PSY.ACBusTypes.Value}`:
         matrix containing type of buses present in the system.
 - `bus_magnitude::Matrix{Float64}`:
-        solved bus voltage magnitudes. Also the REF setpoint, and the PV setpoint
-        under polar.
+        solved bus voltage magnitudes.
 - `bus_voltage_setpoint::Matrix{Float64}`:
-        PV voltage setpoints read by rect and mixed. Never written by a solve. To change
-        a PV setpoint, write this and `bus_magnitude`.
+        REF and PV voltage setpoints for every formulation. Never written by a solve.
+        `set_bus_voltage_setpoint!` writes it. NaN at a bus of `unscheduled_buses` until its
+        target is supplied.
 - `unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}}`:
         the PV and REF buses that have no voltage setpoint, each with the
         `(type, name)` of the available machines at it. Filled at build; a reduced node is
@@ -146,6 +268,13 @@ the respective type of power flow evaluations.
         the factor of the ABA matrix for the DC start of an AC solve. It is `nothing` when
         `PowerFlowData` does not build it.
 - `neighbors::Vector{Set{Int}}`: Vector with the sets of adjacent buses.
+- `solve_counters::SolveCounters`: per-time-step counts of solves and factorizations.
+- `q_limit_start::Matrix{Float64}`: per `[bus, ts]`, the `|V|` of a loaded solution at each PV bus that
+        it leaves at a Q limit. Zero at the other buses. A solve that enforces Q
+        limits starts such a bus PQ at that limit.
+- `q_limit_flipped::Matrix{Bool}`: per `[bus, ts]`, the PV buses that the Q-limit check flipped
+        to PQ. Their voltage setpoint stays in `bus_voltage_setpoint`. `0 × 0` for DC data.
+- `q_limit_rounds::Vector{Int}`: per time step, the number of inner solves of the Q-limit loop.
 """
 struct PowerFlowData{
     T <: PowerFlowEvaluationModel,
@@ -169,7 +298,7 @@ struct PowerFlowData{
     }
     bus_type::Matrix{PSY.ACBusTypes.Value}
     bus_magnitude::Matrix{Float64}
-    # PV voltage setpoint. Rect and mixed read it; `bus_magnitude` holds the solved |V|.
+    # REF and PV voltage setpoint for every formulation; `bus_magnitude` holds the solved |V|.
     bus_voltage_setpoint::Matrix{Float64}
     unscheduled_buses::Dict{Int, Vector{Tuple{DataType, String}}}
     filled_buses::Set{Int}
@@ -205,7 +334,15 @@ struct PowerFlowData{
     dc_start_factor::Union{Nothing, PNM.LinearSolverCache}
     neighbors::Vector{Set{Int}}
     converged::BitVector
+    # Written after the solves, from the results of the workers.
+    exit_status::Vector{ExitStatus.Value}
     iterations::Vector{Int}
+    solve_counters::SolveCounters
+    # `[bus, ts]`: PV buses flipped to PQ by the Q-limit check.
+    # `Matrix{Bool}`, not `BitMatrix`: parallel time steps write neighbouring entries.
+    q_limit_flipped::Matrix{Bool}
+    q_limit_start::Matrix{Float64}
+    q_limit_rounds::Vector{Int}
     loss_factors::Union{Matrix{Float64}, Nothing}
     voltage_stability_factors::Union{Matrix{Float64}, Nothing}
     arc_active_power_losses::Union{Matrix{Float64}, Nothing}
@@ -224,6 +361,7 @@ struct PowerFlowData{
     # `RectMixedNRCache`.
     solver_cache::Base.RefValue{Union{Nothing, SolverCache}}
     controlled_devices::Union{Nothing, ControlledDeviceSet}
+    inner_control::InnerControlSet
     # Memoized NR/TR AC-Jacobian sparse structure. Its OWN slot (not `solver_cache`) because the
     # AC Jacobian and a `solver_cache` entry can both be live in one solve (FastDecoupled handing
     # off to NR), so they must not contend. Lazily populated; see `_get_or_build_jacobian_structure`.
@@ -451,6 +589,18 @@ get_aux_network_matrix(pfd::PowerFlowData) = pfd.aux_network_matrix
 get_neighbor(pfd::PowerFlowData) = pfd.neighbors
 supports_multi_period(::PowerFlowData) = true
 get_converged(pfd::PowerFlowData) = pfd.converged
+"""
+    get_exit_status(data::PowerFlowData)
+
+Return the [`ExitStatus`](@ref) of each time step of `data`.
+
+The AC solve checks the VSC converter limits, and the generator reactive power limits when
+`check_reactive_power_limits` is true. A violation gives `CONVERGED_OUT_OF_BOUNDS`, and
+`data.converged` stays true. Under [`StrictViolation`](@ref) a generator violation gives the same
+status, `data.converged` is false, and the solve throws. The DC solve checks no limits. A controlled
+device that does not reach its band does not change the status.
+"""
+get_exit_status(pfd::PowerFlowData) = pfd.exit_status
 """Iterations per time step of the latest AC solve, summed over every iterative solve that step
 ran (Q-limit and area-interchange passes). 0 for a start already within tolerance and
 for DC power flows."""
@@ -459,6 +609,7 @@ get_loss_factors(pfd::PowerFlowData) = pfd.loss_factors
 get_voltage_stability_factors(pfd::PowerFlowData) = pfd.voltage_stability_factors
 get_arc_active_power_losses(pfd::PowerFlowData) = pfd.arc_active_power_losses
 get_controlled_devices(pfd::PowerFlowData) = pfd.controlled_devices
+get_inner_control(pfd::PowerFlowData) = pfd.inner_control
 
 # Field getter for expanded slack participation factors (one dict per time step)
 # Named "computed" to distinguish from the user-supplied pf.generator_slack_participation_factors
@@ -568,6 +719,11 @@ _make_arc_active_power_losses(::AbstractDCPowerFlow, n_arcs, n_time_steps) =
     zeros(n_arcs, n_time_steps)
 _make_arc_active_power_losses(::PowerFlowEvaluationModel, n_arcs, n_time_steps) = nothing
 
+_make_q_limit_flipped(::AbstractACPowerFlow, n_buses, n_time_steps) =
+    fill(false, n_buses, n_time_steps)
+_make_q_limit_flipped(::PowerFlowEvaluationModel, n_buses, n_time_steps) =
+    fill(false, 0, 0)
+
 """
 Sets the two `PowerNetworkMatrix` fields and a few others (`time_steps`, `time_step_map`),
 then creates arrays of default values (usually zeros) for the rest.
@@ -647,7 +803,12 @@ function PowerFlowData(
         dc_start_factor,
         neighbors,
         falses(n_time_steps), # converged
+        fill(ExitStatus.NOT_SOLVED, n_time_steps), # exit_status
         zeros(Int, n_time_steps), # iterations
+        SolveCounters(n_time_steps), # solve_counters
+        _make_q_limit_flipped(pf, n_buses, n_time_steps), # q_limit_flipped
+        zeros(size(_make_q_limit_flipped(pf, n_buses, n_time_steps))), # q_limit_start
+        zeros(Int, n_time_steps), # q_limit_rounds
         calculate_loss_factors ? zeros(n_buses, n_time_steps) : nothing, # loss_factors
         calculate_voltage_stability_factors ? zeros(n_buses, n_time_steps) : nothing, # voltage_stability_factors
         _make_arc_active_power_losses(pf, n_arcs, n_time_steps), # arc_active_power_losses
@@ -672,6 +833,7 @@ function PowerFlowData(
         arc_lossy_admittance_to_from,
         Base.RefValue{Union{Nothing, SolverCache}}(nothing), # solver_cache (lazily populated)
         controlled_devices,
+        InnerControlSet(), # inner_control (built in make_and_initialize_power_flow_data)
         Base.RefValue{Union{Nothing, ACJacobianStructureCache}}(nothing), # ac_jacobian_structure_cache
         Base.RefValue{Union{Nothing, AbstractNRCache}}(nothing), # polar_nr_cache (lazily populated)
         WorkerSlot[], # worker_slots
@@ -762,6 +924,15 @@ end
 
 _clear_off_area_loads!(::PowerFlowData) = nothing
 
+_reset_all_q_limit_states!(::PowerFlowData) = nothing
+function _reset_all_q_limit_states!(pfd::ACPowerFlowData)
+    for ts in axes(pfd.q_limit_flipped, 2)
+        _reset_q_limit_state!(pfd, ts)
+    end
+    fill!(pfd.q_limit_start, 0.0)
+    return
+end
+
 """
     reset_nan_voltages!(data::PowerFlowData)
 
@@ -795,7 +966,7 @@ end
     clear_injection_data!(pfd::PowerFlowData)
 
 Set the injections and the withdrawals of `pfd` to zero, so that a caller can add new ones. Also
-reset the NaN voltages that a failed solve left ([`reset_nan_voltages!`](@ref)), the off-area
+return the buses that a Q limit switched to PV, reset the NaN voltages that a failed solve left ([`reset_nan_voltages!`](@ref)), the off-area
 loads and the FACTS state, and forget the active powers that [`add_active_power!`](@ref)
 supplied.
 """
@@ -809,6 +980,7 @@ function clear_injection_data!(pfd::PowerFlowData)
     pfd.bus_reactive_power_constant_current_withdrawals .= 0.0
     pfd.bus_reactive_power_constant_impedance_withdrawals .= 0.0
     empty!(pfd.supplied_active_inputs)
+    _reset_all_q_limit_states!(pfd)
     reset_nan_voltages!(pfd)
     _clear_off_area_loads!(pfd)
     _reset_facts_state!(get_controlled_devices(pfd))
@@ -885,9 +1057,9 @@ function make_and_initialize_power_flow_data(
     controlled_devices::Union{Nothing, ControlledDeviceSet} = nothing,
     subnetworks::Dict{Int, Set{Int}} = PNM.find_subnetworks(sys),
 ) where {M <: PNM.PowerNetworkMatrix, N <: Union{PNM.PowerNetworkMatrix, Nothing}}
-    if isnothing(controlled_devices) && get_control_discrete_devices(pf)
-        @warn "control_discrete_devices=true, but no controlled_devices were supplied \
-            to make_and_initialize_power_flow_data — discrete device control will NOT \
+    if isnothing(controlled_devices) && _controls_devices(get_device_control(pf))
+        @warn "device_control is not LockedControl, but no controlled_devices were supplied \
+            to make_and_initialize_power_flow_data — device control will NOT \
             run. Construct via PowerFlowData(pf, sys), or pass a ControlledDeviceSet \
             built with build_controlled_device_set." maxlog = 1
     end
@@ -919,6 +1091,7 @@ function make_and_initialize_power_flow_data(
         correct_bustypes = get_correct_bustypes(pf),
         subnetworks = subnetworks,
     )
+    build_inner_control_set!(data, pf)
     return data
 end
 
@@ -960,7 +1133,7 @@ function _signed_arc_bus_incidence(ybus::PNM.Ybus, metadata_matrix::PNM.PowerNet
     return inc.data[arc_perm, bus_perm]
 end
 
-# Build the controlled-device set for a solve, or `nothing` when discrete control is off or the
+# Build the controlled-device set for a solve, or `nothing` when device control is locked or the
 # system has no enrollable devices. Taps support time_steps>1 via reset-to-baseline
 # (`load_device_state!` resets the shared Y-bus to `d.initial` before each step).
 function _build_controlled_devices(
@@ -968,9 +1141,12 @@ function _build_controlled_devices(
     sys::PSY.System,
     power_network_matrix,
 )
-    if !get_control_discrete_devices(pf)
-        return nothing
-    end
+    return _build_controlled_devices(get_device_control(pf), pf, sys, power_network_matrix)
+end
+
+_build_controlled_devices(::LockedControl, pf, sys, power_network_matrix) = nothing
+
+function _build_controlled_devices(::DeviceControlMode, pf, sys, power_network_matrix)
     n_time_steps = get_time_steps(pf)
     nrd = PNM.get_network_reduction_data(power_network_matrix)
     set = build_controlled_device_set(

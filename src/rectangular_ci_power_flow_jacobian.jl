@@ -18,6 +18,9 @@ the distributed-slack cross-terms follow the participation factors. Per-iteratio
 - `slack_nz_idx_e`, `slack_nz_idx_f`, `slack_c_k` — distributed-slack
   cross-terms (see [`_build_slack_nz_cache`](@ref))
 - `lcc_nz::Matrix{Int}`, `vsc_nz::VSCJacobianNZCache` — tail entries
+- `control_nz::Vector{Int}`, `control_own::Vector{Bool}` — inner-engine control entries, in the
+  order of `_create_jacobian_matrix_structure_control_rect`, and whether the Y-bus sweep leaves
+  each one alone
 """
 struct ACRectangularCIJacobian
     Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE}
@@ -38,6 +41,8 @@ struct ACRectangularCIJacobian
     slack_c_k::Vector{Float64}
     lcc_nz::Matrix{Int}
     vsc_nz::VSCJacobianNZCache
+    control_nz::Vector{Int}
+    control_own::Vector{Bool}
 end
 
 function ACRectangularCIJacobian(
@@ -67,6 +72,11 @@ function ACRectangularCIJacobian(
         Jv0, get_dc_network(data), residual.bus_state_offset,
         residual.total_bus_state, n_lccs,
     )
+    control_rows, control_cols =
+        _create_jacobian_matrix_structure_control_rect(data, residual)
+    control_nz, control_own = _build_control_nz_cache(
+        Jv0, control_rows, control_cols, residual, view(data.bus_type, :, time_step),
+    )
     J = ACRectangularCIJacobian(
         Jv0,
         residual.Y_bus_eff,
@@ -86,6 +96,8 @@ function ACRectangularCIJacobian(
         slack_c_k,
         lcc_nz,
         vsc_nz,
+        control_nz,
+        control_own,
     )
     J(data, time_step)
     return J
@@ -183,6 +195,13 @@ function _create_rect_ci_jacobian_structure(
             rows, cols, vals, dcn, bus_state_offset, total_bus_state, n_lccs,
         )
     end
+
+    # Inner control engine entries; empty when the engine is off.
+    control_rows, control_cols =
+        _create_jacobian_matrix_structure_control_rect(data, residual)
+    append!(rows, J_INDEX_TYPE.(control_rows))
+    append!(cols, J_INDEX_TYPE.(control_cols))
+    append!(vals, zeros(length(control_rows)))
 
     return SparseArrays.sparse(rows, cols, vals, total_state, total_state)
 end
@@ -324,6 +343,17 @@ function _update_rect_ci_jacobian_values!(
             e_state,
             f_state,
             bus_types,
+            time_step,
+        )
+    end
+    if _has_control_rows(data)
+        _set_entries_for_control_rect!(
+            Jvnz,
+            J.control_nz,
+            J.control_own,
+            data,
+            e_state,
+            f_state,
             time_step,
         )
     end

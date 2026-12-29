@@ -36,6 +36,9 @@ struct ACMixedCPBJacobian
     slack_c_k::Vector{Float64}       # c_k = bus_slack_participation_factors[bus_k]
     lcc_nz::Matrix{Int}              # 24 × n_lccs; nzval indices for the LCC entries
     vsc_nz::VSCJacobianNZCache       # nzval indices for the VSC tail entries
+    control_nz::Vector{Int}          # nzval indices of the inner-engine control entries
+    control_reset::Vector{Bool}      # entry is restored to `control_base` before the control terms add
+    control_base::Vector{Float64}    # value the Y-bus sweep leaves in a reset entry (constant Y-bus block or 0)
 end
 
 function ACMixedCPBJacobian(
@@ -51,6 +54,7 @@ function ACMixedCPBJacobian(
         residual.bus_state_offset,
         residual.total_bus_state,
         time_step,
+        residual,
     )
     # Populate the constant entries: Y_bus off-diagonal blocks for PQ rows ONLY
     # (PV off-diagonals are nonlinear and are written per-iteration by
@@ -90,6 +94,11 @@ function ACMixedCPBJacobian(
         Jv0, get_dc_network(data), residual.bus_state_offset,
         residual.total_bus_state, n_lccs,
     )
+    control_rows, control_cols =
+        _create_jacobian_matrix_structure_control_mixed(data, residual)
+    control_nz, control_reset, control_base = _build_control_nz_cache_mixed(
+        Jv0, control_rows, control_cols, residual, view(data.bus_type, :, time_step),
+    )
     J = ACMixedCPBJacobian(
         Jv0,
         residual.Y_bus_eff,
@@ -117,6 +126,9 @@ function ACMixedCPBJacobian(
         slack_c_k,
         lcc_nz,
         vsc_nz,
+        control_nz,
+        control_reset,
+        control_base,
     )
     J(data, time_step)  # populate state-dependent entries (diagonals, PV off-diag, slack, LCC tail)
     return J
@@ -130,7 +142,7 @@ function (J::ACMixedCPBJacobian)(data::ACPowerFlowData, time_step::Int64)
         J.bus_state_offset, J.total_bus_state,
         J.diag_base_nz, J.offdiag_pv_nz, J.offdiag_pv_i, J.offdiag_pv_k, J.offdiag_pv_y,
         J.slack_nz_idx_e, J.slack_nz_idx_f, J.slack_c_k,
-        J.lcc_nz, J.vsc_nz, time_step)
+        J.lcc_nz, J.vsc_nz, J.control_nz, J.control_reset, J.control_base, time_step)
     return
 end
 
@@ -146,7 +158,7 @@ function (J::ACMixedCPBJacobian)(
         J.bus_state_offset, J.total_bus_state,
         J.diag_base_nz, J.offdiag_pv_nz, J.offdiag_pv_i, J.offdiag_pv_k, J.offdiag_pv_y,
         J.slack_nz_idx_e, J.slack_nz_idx_f, J.slack_c_k,
-        J.lcc_nz, J.vsc_nz, time_step)
+        J.lcc_nz, J.vsc_nz, J.control_nz, J.control_reset, J.control_base, time_step)
     copyto!(Jv, J.Jv)
     return
 end
@@ -166,6 +178,7 @@ function _create_mixed_cpb_jacobian_structure(
     bus_state_offset::Vector{REC_INDEX_TYPE},
     total_bus_state::Int,
     time_step::Int64,
+    residual::ACMixedCPBResidual,
 )
     rows = J_INDEX_TYPE[]
     cols = J_INDEX_TYPE[]
@@ -246,6 +259,13 @@ function _create_mixed_cpb_jacobian_structure(
             rows, cols, vals, dcn, bus_state_offset, total_bus_state, n_lccs,
         )
     end
+
+    # Inner control engine entries; empty when the engine is off.
+    control_rows, control_cols =
+        _create_jacobian_matrix_structure_control_mixed(data, residual)
+    append!(rows, J_INDEX_TYPE.(control_rows))
+    append!(cols, J_INDEX_TYPE.(control_cols))
+    append!(vals, zeros(length(control_rows)))
 
     return SparseArrays.sparse(rows, cols, vals, total_state, total_state)
 end
@@ -422,6 +442,9 @@ function _update_mixed_cpb_jacobian_values!(
     slack_c_k::Vector{Float64},
     lcc_nz::Matrix{Int},
     vsc_nz::VSCJacobianNZCache,
+    control_nz::Vector{Int},
+    control_reset::Vector{Bool},
+    control_base::Vector{Float64},
     time_step::Int64,
 )
     n_buses = first(size(data.bus_type))
@@ -490,6 +513,12 @@ function _update_mixed_cpb_jacobian_values!(
         _set_entries_for_vsc_mixed!(
             Jvnz, diag_base_nz, vsc_nz, dcn, e_state, f_state,
             view(data.bus_type, :, time_step), time_step,
+        )
+    end
+    if _has_control_rows(data)
+        _set_entries_for_control_mixed!(
+            Jvnz, control_nz, control_reset, control_base, data, e_state, f_state,
+            time_step,
         )
     end
     return

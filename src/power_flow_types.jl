@@ -107,30 +107,6 @@ function _reject_fd_decoupled_on_nonpolar(
     return
 end
 
-# Discrete device control is validated only for NR/TR inner solvers (FD reuses stale B′/B″
-# after tap moves; LM/GD/Homotopy are unvalidated). All device families support multiple
-# time steps: shunts/FACTS via the per-ts state store, taps via the reset-to-baseline Y-bus
-# design (see `ControlledDeviceSet`/`load_device_state!`). Centralized so the three
-# formulation constructors cannot drift. NR/TR types are defined later in this file —
-# references resolve at call time.
-function _validate_discrete_control_settings(
-    control_discrete_devices::Bool,
-    ::Type{ACSolver},
-) where {ACSolver <: ACPowerFlowSolverType}
-    control_discrete_devices || return
-    if !(ACSolver <: Union{NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow})
-        throw(
-            ArgumentError(
-                "control_discrete_devices=true requires a NewtonRaphsonACPowerFlow or " *
-                "TrustRegionACPowerFlow solver; got $(ACSolver). Other solvers are not " *
-                "validated as continuation inner solvers (FastDecoupled would reuse " *
-                "stale B′/B″ factorizations after tap moves).",
-            ),
-        )
-    end
-    return
-end
-
 function _validate_n_threads(n_threads::Int)
     n_threads >= 1 || throw(ArgumentError("n_threads must be >= 1, got $n_threads."))
     return
@@ -233,6 +209,31 @@ See also: [`ACPowerFlow`](@ref).
 """
 struct TrustRegionACPowerFlow <: ACPowerFlowSolverType end
 
+# Device control is validated for NR/TR/LM inner solvers (FD reuses stale B′/B″
+# after tap moves; GD/Homotopy are unvalidated). The three formulation constructors
+# call this, so they cannot drift.
+_validate_device_control(::LockedControl, ::Type{<:ACPowerFlowSolverType}) = nothing
+function _validate_device_control(
+    ::DeviceControlMode,
+    ::Type{ACSolver},
+) where {ACSolver <: ACPowerFlowSolverType}
+    return _require_control_solver(ACSolver)
+end
+
+_require_control_solver(::Type{NewtonRaphsonACPowerFlow}) = nothing
+_require_control_solver(::Type{TrustRegionACPowerFlow}) = nothing
+function _require_control_solver(::Type{ACSolver}) where {ACSolver <: ACPowerFlowSolverType}
+    throw(
+        ArgumentError(
+            "device_control requires a NewtonRaphsonACPowerFlow, " *
+            "TrustRegionACPowerFlow, or LevenbergMarquardtACPowerFlow solver; " *
+            "got $(ACSolver). Other solvers are not " *
+            "validated as control inner solvers (FastDecoupled would reuse " *
+            "stale B′/B″ factorizations after tap moves).",
+        ),
+    )
+end
+
 """
     LevenbergMarquardtACPowerFlow <: ACPowerFlowSolverType
 
@@ -257,6 +258,9 @@ solvers numerically unchanged.
 See also: [`ACPowerFlow`](@ref).
 """
 struct LevenbergMarquardtACPowerFlow <: ACPowerFlowSolverType end
+
+_validate_device_control(::ContinuousControl, ::Type{LevenbergMarquardtACPowerFlow}) =
+    nothing
 
 """
     RobustHomotopyPowerFlow <: ACPowerFlowSolverType
@@ -413,16 +417,26 @@ _default_max_iterations(::Type{GeneralizedAdmittanceACPowerFlow}) = DEFAULT_GA_M
 _validate_solver_specific_settings(::Type{<:ACPowerFlowSolverType}, ::SolutionParameters,
     ::Any, ::Bool) = nothing
 
-function _validate_solver_specific_settings(::Type{GeneralizedAdmittanceACPowerFlow},
-    params::SolutionParameters, generator_slack_participation_factors,
-    distribute_slack_proportional_to_headroom::Bool)
-    if params.check_reactive_power_limits
+_solver_type(::AbstractACPowerFlow{S}) where {S <: ACPowerFlowSolverType} = S
+
+_validate_q_limits_supported(::Type{<:ACPowerFlowSolverType}, ::Bool) = nothing
+
+function _validate_q_limits_supported(::Type{GeneralizedAdmittanceACPowerFlow}, check::Bool)
+    if check
         throw(
             ArgumentError(
                 "GeneralizedAdmittanceACPowerFlow does not support check_reactive_power_limits=true " *
                 "yet."),
         )
     end
+    return
+end
+
+function _validate_solver_specific_settings(::Type{GeneralizedAdmittanceACPowerFlow},
+    params::SolutionParameters, generator_slack_participation_factors,
+    distribute_slack_proportional_to_headroom::Bool)
+    _validate_q_limits_supported(
+        GeneralizedAdmittanceACPowerFlow, params.check_reactive_power_limits)
     if !isnothing(generator_slack_participation_factors) ||
        distribute_slack_proportional_to_headroom
         throw(
@@ -449,6 +463,8 @@ with the specified solver type.
     If not specified, defaults to [`NewtonRaphsonACPowerFlow`](@ref).
 - `check_reactive_power_limits::Bool`: Whether to check reactive power limits during the power flow solution.
     Default is `false`.
+- `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
+    after the final Q-limit solve. Two kinds count: a PV bus with Q outside its limits, and a held bus on the wrong side of its voltage setpoint. The REF bus is not checked. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: An optional exporter for the power flow results.
     If not `nothing`, it should be a [`PSSEExportPowerFlow`](@ref). Default is `nothing`.
 - `calculate_loss_factors::Bool`: Whether to calculate loss factors during the power flow solution.
@@ -487,8 +503,9 @@ with the specified solver type.
 - `time_step_names::Vector{String}`: Names for each time step. Default is an empty vector.
 - `correct_bustypes::Bool`: Whether to automatically correct bus types based on available generation.
     Default is `false`.
-- `control_discrete_devices::Bool`: Whether to run discrete device control (tap changers, switched
-    shunts) via λ-continuation. Default is `false`.
+- `device_control::DeviceControlMode`: How the solve treats controllable devices:
+    [`LockedControl`](@ref), [`ContinuousControl`](@ref) or [`DiscreteControl`](@ref).
+    Default is `LockedControl()`.
 - `net_interchange_control::Bool`: Whether to embed PSS/E-style per-area net-interchange
     control in the AC solve (polar formulation; NR/TR/LM/FastDecoupled solvers).
     Default is `false`.
@@ -500,7 +517,7 @@ with the specified solver type.
     counts each area's `out_of_area_loads`. Default is `LinesOnly()`.
 - `solution_parameters::SolutionParameters`: The solve parameters — convergence targets,
     step-control limits, network controls and the linear-solver backend. Also the home of
-    `check_reactive_power_limits`, `dc_warm_start`, `control_discrete_devices`,
+    `check_reactive_power_limits`, `dc_warm_start`, `device_control`,
     `net_interchange_control`, `interchange_tolerance` and `tie_definition`, which remain
     accepted as keywords here and are folded into the stored parameters.
 """
@@ -547,6 +564,8 @@ with the specified solver type.
     Default is [`NewtonRaphsonACPowerFlow`](@ref).
 - `check_reactive_power_limits::Bool`: Whether to check reactive power limits during the power flow solution.
     Default is `false`.
+- `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
+    after the final Q-limit solve. Two kinds count: a PV bus with Q outside its limits, and a held bus on the wrong side of its voltage setpoint. The REF bus is not checked. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: An optional exporter for the power flow results. 
     If not `nothing`, it should be a [`PSSEExportPowerFlow`](@ref).
 - `calculate_loss_factors::Bool`: Whether to calculate loss factors during the power flow solution.
@@ -559,6 +578,7 @@ with the specified solver type.
 """
 function ACPolarPowerFlow{ACSolver}(;
     check_reactive_power_limits::Union{Nothing, Bool} = nothing,
+    q_limit_violation::Union{Nothing, QLimitViolationPolicy} = nothing,
     exporter::Union{Nothing, PowerFlowEvaluationModel} = nothing,
     calculate_loss_factors::Bool = false,
     calculate_voltage_stability_factors::Bool = false,
@@ -576,7 +596,7 @@ function ACPolarPowerFlow{ACSolver}(;
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
-    control_discrete_devices::Union{Nothing, Bool} = nothing,
+    device_control::Union{Nothing, DeviceControlMode} = nothing,
     net_interchange_control::Union{Nothing, Bool} = nothing,
     interchange_tolerance::Union{Nothing, Float64} = nothing,
     tie_definition::Union{Nothing, TieDefinition} = nothing,
@@ -589,8 +609,9 @@ function ACPolarPowerFlow{ACSolver}(;
     params = _apply_legacy_kwargs(
         solution_parameters;
         check_reactive_power_limits,
+        q_limit_violation,
         dc_warm_start,
-        control_discrete_devices,
+        device_control,
         net_interchange_control,
         interchange_tolerance,
         tie_definition,
@@ -600,7 +621,7 @@ function ACPolarPowerFlow{ACSolver}(;
         generator_slack_participation_factors,
         time_steps,
     )
-    _validate_discrete_control_settings(params.control_discrete_devices, ACSolver)
+    _validate_device_control(params.device_control, ACSolver)
     _validate_solver_specific_settings(
         ACSolver,
         params,
@@ -651,6 +672,8 @@ get_solution_parameters(::PowerFlowEvaluationModel) = SolutionParameters()
 
 get_check_reactive_power_limits(pf::PowerFlowEvaluationModel) =
     get_solution_parameters(pf).check_reactive_power_limits
+get_q_limit_violation(pf::AbstractACPowerFlow) =
+    get_solution_parameters(pf).q_limit_violation
 get_dc_warm_start(pf::AbstractACPowerFlow) =
     get_solution_parameters(pf).dc_warm_start || get_ga_flat_start(pf)
 get_distribute_slack_proportional_to_headroom(::PowerFlowEvaluationModel) = false
@@ -680,9 +703,9 @@ get_calculate_voltage_stability_factors(pf::ACPolarPowerFlow) =
 get_log_solver_diagnostics(::PowerFlowEvaluationModel) = false
 get_log_solver_diagnostics(pf::AbstractACPowerFlow) = pf.log_solver_diagnostics
 
-get_control_discrete_devices(pf::AbstractACPowerFlow) =
-    get_solution_parameters(pf).control_discrete_devices
-get_control_discrete_devices(::PowerFlowEvaluationModel) = false
+get_device_control(pf::AbstractACPowerFlow) = get_solution_parameters(pf).device_control
+get_device_control(::PowerFlowEvaluationModel) = LockedControl()
+get_band_target(pf::AbstractACPowerFlow) = get_solution_parameters(pf).band_target
 
 get_net_interchange_control(pf::AbstractACPowerFlow) =
     get_solution_parameters(pf).net_interchange_control
@@ -721,6 +744,8 @@ rectangular equivalent.
 
 # Arguments
 - `check_reactive_power_limits::Bool`: Default `false`.
+- `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
+    after the final Q-limit solve. Two kinds count: a PV bus with Q outside its limits, and a held bus on the wrong side of its voltage setpoint. The REF bus is not checked. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: Default `nothing`.
 - `generator_slack_participation_factors`: Same semantics as
     [`ACPolarPowerFlow`](@ref). Default `nothing`.
@@ -739,8 +764,7 @@ rectangular equivalent.
 - `time_steps::Int`: Default `1`.
 - `time_step_names::Vector{String}`: Default empty.
 - `correct_bustypes::Bool`: Default `false`.
-- `control_discrete_devices::Bool`: Whether to run discrete device control via λ-continuation.
-    Default `false`.
+- `device_control::DeviceControlMode`: Default `LockedControl()`.
 - `net_interchange_control::Bool`: Not supported on this formulation (area interchange control is polar-only);
     passing `true` throws `ArgumentError`. Default `false`.
 - `solution_parameters::SolutionParameters`: The solve parameters; see
@@ -766,6 +790,7 @@ end
 
 function ACRectangularPowerFlow{ACSolver}(;
     check_reactive_power_limits::Union{Nothing, Bool} = nothing,
+    q_limit_violation::Union{Nothing, QLimitViolationPolicy} = nothing,
     exporter::Union{Nothing, PowerFlowEvaluationModel} = nothing,
     generator_slack_participation_factors::Union{
         Nothing,
@@ -780,7 +805,7 @@ function ACRectangularPowerFlow{ACSolver}(;
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
-    control_discrete_devices::Union{Nothing, Bool} = nothing,
+    device_control::Union{Nothing, DeviceControlMode} = nothing,
     net_interchange_control::Union{Nothing, Bool} = nothing,
     interchange_tolerance::Union{Nothing, Float64} = nothing,
     tie_definition::Union{Nothing, TieDefinition} = nothing,
@@ -806,8 +831,9 @@ function ACRectangularPowerFlow{ACSolver}(;
     params = _apply_legacy_kwargs(
         solution_parameters;
         check_reactive_power_limits,
+        q_limit_violation,
         dc_warm_start,
-        control_discrete_devices,
+        device_control,
         net_interchange_control,
         interchange_tolerance,
         tie_definition,
@@ -821,7 +847,7 @@ function ACRectangularPowerFlow{ACSolver}(;
         generator_slack_participation_factors,
         time_steps,
     )
-    _validate_discrete_control_settings(params.control_discrete_devices, ACSolver)
+    _validate_device_control(params.device_control, ACSolver)
     _validate_threading_settings(params)
     params = _resolve_solver_defaults(
         params,
@@ -871,6 +897,8 @@ mixed current-power equivalent.
 
 # Arguments
 - `check_reactive_power_limits::Bool`: Default `false`.
+- `q_limit_violation::QLimitViolationPolicy`: What to do when a generator Q is outside its limits
+    after the final Q-limit solve. Two kinds count: a PV bus with Q outside its limits, and a held bus on the wrong side of its voltage setpoint. The REF bus is not checked. Default is [`WarnViolation`](@ref).
 - `exporter::Union{Nothing, PowerFlowEvaluationModel}`: Default `nothing`.
 - `generator_slack_participation_factors`: Same semantics as
     [`ACPolarPowerFlow`](@ref). Default `nothing`.
@@ -889,8 +917,7 @@ mixed current-power equivalent.
 - `time_steps::Int`: Default `1`.
 - `time_step_names::Vector{String}`: Default empty.
 - `correct_bustypes::Bool`: Default `false`.
-- `control_discrete_devices::Bool`: Whether to run discrete device control via λ-continuation.
-    Default `false`.
+- `device_control::DeviceControlMode`: Default `LockedControl()`.
 - `net_interchange_control::Bool`: Not supported on this formulation (area interchange control is polar-only);
     passing `true` throws `ArgumentError`. Default `false`.
 - `solution_parameters::SolutionParameters`: The solve parameters; see
@@ -916,6 +943,7 @@ end
 
 function ACMixedPowerFlow{ACSolver}(;
     check_reactive_power_limits::Union{Nothing, Bool} = nothing,
+    q_limit_violation::Union{Nothing, QLimitViolationPolicy} = nothing,
     exporter::Union{Nothing, PowerFlowEvaluationModel} = nothing,
     generator_slack_participation_factors::Union{
         Nothing,
@@ -930,7 +958,7 @@ function ACMixedPowerFlow{ACSolver}(;
     time_steps::Int = 1,
     time_step_names::Vector{String} = String[],
     correct_bustypes::Bool = false,
-    control_discrete_devices::Union{Nothing, Bool} = nothing,
+    device_control::Union{Nothing, DeviceControlMode} = nothing,
     net_interchange_control::Union{Nothing, Bool} = nothing,
     interchange_tolerance::Union{Nothing, Float64} = nothing,
     tie_definition::Union{Nothing, TieDefinition} = nothing,
@@ -957,8 +985,9 @@ function ACMixedPowerFlow{ACSolver}(;
     params = _apply_legacy_kwargs(
         solution_parameters;
         check_reactive_power_limits,
+        q_limit_violation,
         dc_warm_start,
-        control_discrete_devices,
+        device_control,
         net_interchange_control,
         interchange_tolerance,
         tie_definition,
@@ -972,7 +1001,7 @@ function ACMixedPowerFlow{ACSolver}(;
         generator_slack_participation_factors,
         time_steps,
     )
-    _validate_discrete_control_settings(params.control_discrete_devices, ACSolver)
+    _validate_device_control(params.device_control, ACSolver)
     _validate_threading_settings(params)
     params = _resolve_solver_defaults(params, ACMixedPowerFlow, ACSolver, marquardt_scaling)
     return ACMixedPowerFlow{ACSolver}(

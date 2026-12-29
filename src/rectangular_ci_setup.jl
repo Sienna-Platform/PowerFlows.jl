@@ -115,6 +115,9 @@ function _rect_fill_state!(
     for k in 1:n_dc_nodes(dcn)
         x[vsc_off + 2 * nconv + k] = dcn.node_vdc[k, value_time_step]
     end
+    # Control tail: the setting of each inner-engine row, or `ξ` for a group slot. It is read at
+    # `type_time_step`: a time step never inherits the device settings of another step.
+    _fill_control_tail!(x, data.inner_control, type_time_step)
     return
 end
 
@@ -163,8 +166,7 @@ function rect_update_data!(
         off = Int(bus_state_offset[i])
         bt = bus_types[i]
         if bt == PSY.ACBusTypes.REF
-            # REF voltage is fixed (V_set, θ_set); bus_magnitude/bus_angles
-            # were initialized at PowerFlowData construction and stay constant.
+            data.bus_magnitude[i, time_step] = data.bus_voltage_setpoint[i, time_step]
         else
             e = x[off]
             f = x[off + 1]
@@ -221,6 +223,11 @@ function rect_finalize_bus_injections!(
     spf = residual.bus_slack_participation_factors
     e_state = residual.e_state
     f_state = residual.f_state
+    if _has_control_rows(data)
+        _add_control_delta_currents!(
+            residual.Ir_acc, residual.Ii_acc, data, e_state, f_state, x, time_step,
+        )
+    end
     for (ref_bus, subnetwork_buses) in residual.subnetworks
         ref_off = Int(residual.bus_state_offset[ref_bus])
         P_slack_total = x[ref_off] - P_net_set[ref_bus]

@@ -1,7 +1,6 @@
-# Analytic sensitivity for the discrete-control continuation: dy/dp from the factored power
-# flow Jacobian instead of a finite-difference probe.
+# Per-formulation residual/Jacobian pairs and ∂S/∂p terms for the inner-control rows.
 
-function _sensitivity_residual_jacobian(::ACPolarPowerFlow, data, ts::Int)
+function _sensitivity_residual_jacobian(::ACPolarPowerFlow, data::ACPowerFlowData, ts::Int)
     residual = ACPowerFlowResidual(data, ts)
     # Not `initialize_power_flow_variables`: `improve_x0` would move x off the converged base.
     x = _sensitivity_x0(residual, data, ts)
@@ -9,6 +8,133 @@ function _sensitivity_residual_jacobian(::ACPolarPowerFlow, data, ts::Int)
     J = ACPowerFlowJacobian(data, residual, ts)
     J(data, ts)
     return residual, J
+end
+
+_sensitivity_x0(::ACPowerFlowResidual, data::ACPowerFlowData, ts::Int) =
+    calculate_x0(data, ts)
+
+# ∂Y/∂p of the from-side terms (t = p·cis(α)); Y_tt = yt is p-independent (see `_branch_terms`).
+function _branch_dY(d::ControlledBranch{TapRatio}, p::Float64)
+    a = d.fixed
+    dYff = -2.0 * d.yt / p^3
+    dYft = d.yt * cis(a) / p^2
+    dYtf = d.yt * cis(-a) / p^2
+    return dYff, dYft, dYtf
+end
+
+# The phase-angle actuator moves α at a fixed ratio p, so |t| and Y_ff do not change.
+function _branch_dY(d::ControlledBranch{PhaseAngle}, a::Float64)
+    p = d.fixed
+    dYff = 0.0 + 0.0im
+    c = cis(a)
+    dYft = -im * d.yt * c / p
+    dYtf = im * d.yt * conj(c) / p
+    return dYff, dYft, dYtf
+end
+
+# Explicit part of ∂S_f/∂p: V_f·conj(∂I_f/∂p) at fixed voltages.
+function _explicit_dSf(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64, p::Float64)
+    dYff, dYft, dYtf = _branch_dY(d, p)
+    dIf, _ = _branch_currents(dYff, dYft, dYtf, Vf, Vt)
+    return Vf * conj(dIf)
+end
+
+# Polar: x[2b−1] is Vm directly, so dVm/dp = −sol[2b−1] (dx/dp = −J⁻¹·∂F/∂p).
+_dVm_from_sol(
+    ::ACPowerFlowResidual,
+    sol::AbstractVector{Float64},
+    cbus::Int,
+) =
+    -sol[2 * cbus - 1]
+
+# ∂S_f/∂(θ_f, θ_t, Vm_f, Vm_t) in polar coordinates.
+function _flow_partials_polar(
+    Vf::ComplexF64, Vt::ComplexF64, Yff::ComplexF64, Yft::ComplexF64, If::ComplexF64,
+)
+    cross = Vf * conj(Yft * Vt)
+    dθf = im * cross
+    dθt = -im * cross
+    dVmf = (Vf / abs(Vf)) * conj(If + Yff * Vf)
+    dVmt = Vf * conj(Yft * Vt / abs(Vt))
+    return dθf, dθt, dVmf, dVmt
+end
+
+# ∂S_f/∂(e_f, f_f, e_t, f_t) in rectangular coordinates, V = e + jf.
+function _flow_partials_rect(
+    Vf::ComplexF64, Yff::ComplexF64, Yft::ComplexF64, If::ComplexF64,
+)
+    de_f = conj(If) + Vf * conj(Yff)
+    df_f = im * conj(If) - im * Vf * conj(Yff)
+    de_t = Vf * conj(Yft)
+    df_t = -im * Vf * conj(Yft)
+    return de_f, df_f, de_t, df_t
+end
+
+# ── Rectangular CI and MCPB ───────────────────────────────────────────────────────────────
+
+const _RectOrMixedResidual = Union{ACRectangularCIResidual, ACMixedCPBResidual}
+
+function _sensitivity_x0(r::ACRectangularCIResidual, data::ACPowerFlowData, ts::Int)
+    x = zeros(length(r.Rv))
+    rect_initial_state!(x, data, r.bus_state_offset, ts)
+    return x
+end
+function _sensitivity_x0(r::ACMixedCPBResidual, data, ts::Int)
+    x = zeros(length(r.Rv))
+    mixed_initial_state!(x, data, r.bus_state_offset, ts)
+    return x
+end
+
+_state_offset(r::_RectOrMixedResidual, i::Int) = Int(r.bus_state_offset[i])
+
+# Use `e_state`/`f_state`, the values the Jacobian was built from, so the terms and J stay
+# consistent.
+_bus_voltage(r::_RectOrMixedResidual, i::Int) = complex(r.e_state[i], r.f_state[i])
+
+# dVm/dp = (e·de/dp + f·df/dp)/Vm from |V|² = e²+f², with dx/dp = −sol. `V_FLOOR2` matches the
+# residuals' own guard — never binds at a converged base.
+function _dVm_from_sol(
+    r::_RectOrMixedResidual,
+    sol::AbstractVector{Float64},
+    cbus::Int,
+)
+    off = _state_offset(r, cbus)
+    e, f = r.e_state[cbus], r.f_state[cbus]
+    Vm = sqrt(max(e^2 + f^2, V_FLOOR2))
+    return -(e * sol[off] + f * sol[off + 1]) / Vm
+end
+
+function _sensitivity_residual_jacobian(
+    ::ACRectangularPowerFlow,
+    data::ACPowerFlowData,
+    ts::Int,
+)
+    residual = ACRectangularCIResidual(data, ts)
+    x = _sensitivity_x0(residual, data, ts)
+    residual(data, x, ts)
+    J = ACRectangularCIJacobian(data, residual, ts)
+    return residual, J
+end
+
+function _sensitivity_residual_jacobian(::ACMixedPowerFlow, data, ts::Int)
+    residual = ACMixedCPBResidual(data, ts)
+    x = _sensitivity_x0(residual, data, ts)
+    residual(data, x, ts)
+    J = ACMixedCPBJacobian(data, residual, ts)
+    return residual, J
+end
+
+# Sensitivities of the `DiscreteControl` continuation loop.
+
+_branch_dY(d::ControlledBranch) = _branch_dY(d, d.current)
+_explicit_dSf(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64) =
+    _explicit_dSf(d, Vf, Vt, d.current)
+_from_side_terms(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64) =
+    _from_side_terms(d, Vf, Vt, d.current)
+
+function _refresh_sensitivity_setpoints!(r::ACPowerFlowResidual, data, ts::Int)::Bool
+    _refresh_residual_setpoints!(r, data, ts)
+    return true
 end
 
 # `pf` is always one of the three formulations below — every `AbstractACPowerFlow` subtype
@@ -21,8 +147,7 @@ function _sensitivity_context(
 )
     backend = resolve_linear_solver_backend(get(kwargs, :linear_solver, nothing))
     residual, J = _sensitivity_residual_jacobian(pf, data, ts)
-    lin_cache =
-        _nr_linear_solver_cache!(data, J, backend, residual.bus_slack_participation_factors)
+    lin_cache = PNM.LinearSolverCache(backend, J.Jv)
     try
         PNM.factor!(lin_cache, J.Jv)
     catch e
@@ -34,7 +159,7 @@ function _sensitivity_context(
     _singular_base_solve!(probe, lin_cache, J) && return FiniteDifferenceProbes()
     # One registration per continuation — `_refresh_sensitivity_context!` reuses this
     # topology-invariant factorization on every batched pass without counting again.
-    _count_symbolic_factor!(data)
+    _count!(data, SYMBOLIC_FACTORS, ts)
     return _SensitivityContext(
         lin_cache, residual, J, zeros(n), zeros(n), copy(view(data.bus_type, :, ts)), probe,
     )
@@ -65,16 +190,14 @@ _maybe_repromote(ctx::_SensitivityContext, pf, data, ts::Int; kwargs...) = ctx
 _maybe_repromote(::FiniteDifferenceProbes, pf, data, ts::Int; kwargs...) =
     _sensitivity_context(pf, data, ts; kwargs...)
 
-_sensitivity_x0(::ACPowerFlowResidual, data, ts::Int) = calculate_x0(data, ts)
-
 # `ACPowerFlowJacobian`'s p-dependent fields are the SAME vectors as the residual's (passed by
-# reference at construction), already current after `_refresh_residual_setpoints!`: nothing to do.
+# reference at construction), already current after `_refresh_sensitivity_setpoints!`: nothing to do.
 _refresh_jacobian_yb_caches!(J, data, ::ACPowerFlowResidual, ts::Int) = return
 
 function _refresh_sensitivity_context!(ctx::_SensitivityContext, data, ts::Int)::Bool
     view(data.bus_type, :, ts) == ctx.bus_type || return false
     residual = ctx.residual
-    _refresh_residual_setpoints!(residual, data, ts) || return false
+    _refresh_sensitivity_setpoints!(residual, data, ts) || return false
     _refresh_jacobian_yb_caches!(ctx.J, data, residual, ts)
     x = _sensitivity_x0(residual, data, ts)
     ctx.residual(data, x, ts)
@@ -98,31 +221,6 @@ function _refresh_or_rebuild_context(
 )
     _refresh_sensitivity_context!(ctx, data, ts) && return ctx
     return _sensitivity_context(pf, data, ts; kwargs...)
-end
-
-# ∂Y/∂p of the from-side terms (t = p·cis(α)); Y_tt = yt is p-independent (see `_branch_terms`).
-function _branch_dY(d::ControlledBranch{TapRatio})
-    p, a = d.current, d.fixed
-    dYff = -2.0 * d.yt / p^3
-    dYft = d.yt * cis(a) / p^2
-    dYtf = d.yt * cis(-a) / p^2
-    return dYff, dYft, dYtf
-end
-
-# The phase-angle actuator moves α at a fixed ratio p, so |t| and Y_ff do not change.
-function _branch_dY(d::ControlledBranch{PhaseAngle})
-    p, a = d.fixed, d.current
-    dYff = 0.0 + 0.0im
-    c = cis(a)
-    dYft = -im * d.yt * c / p
-    dYtf = im * d.yt * conj(c) / p
-    return dYff, dYft, dYtf
-end
-
-# Explicit part of ∂S_f/∂p: V_f·conj(∂I_f/∂p) at fixed voltages.
-function _explicit_dSf(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64)
-    dYff, dYft, _ = _branch_dY(d)
-    return Vf * conj(dYff * Vf + dYft * Vt)
 end
 
 # Row convention: F[2b−1] active, F[2b] reactive balance at bus b (see `_update_residual_values!`).
@@ -167,10 +265,6 @@ function _dF_dp!(
     return true
 end
 
-# Polar: x[2b−1] is Vm directly, so dVm/dp = −sol[2b−1] (dx/dp = −J⁻¹·∂F/∂p).
-_dVm_from_sol(::ACPowerFlowResidual, sol::Vector{Float64}, cbus::Int, data, ts::Int) =
-    -sol[2 * cbus - 1]
-
 function _linear_plant_sign(d, data, ts::Int, ctx::_SensitivityContext)
     _dF_dp!(ctx.rhs, d, ctx.residual, data, ts) || return 0.0, false
     return _quantity_sensitivity(regulated_quantity(d), d, ctx, data, ts)
@@ -185,7 +279,7 @@ function _quantity_sensitivity(::BusVoltage, d, ctx::_SensitivityContext, data, 
     end
     copyto!(ctx.sol, ctx.rhs)
     PNM.solve!(ctx.lin_cache, ctx.sol)        # sol = J⁻¹·(∂F/∂p)
-    return _dVm_from_sol(ctx.residual, ctx.sol, cbus, data, ts), true
+    return _dVm_from_sol(ctx.residual, ctx.sol, cbus), true
 end
 
 function _quantity_sensitivity(
@@ -198,29 +292,6 @@ function _quantity_sensitivity(
     copyto!(ctx.sol, ctx.rhs)
     PNM.solve!(ctx.lin_cache, ctx.sol)        # sol = J⁻¹·(∂F/∂p)
     return _flow_component(q, _dSf_dp(d, ctx.residual, ctx.sol, data, ts)), true
-end
-
-# ∂S_f/∂(θ_f, θ_t, Vm_f, Vm_t) in polar coordinates.
-function _flow_partials_polar(
-    Vf::ComplexF64, Vt::ComplexF64, Yff::ComplexF64, Yft::ComplexF64, If::ComplexF64,
-)
-    cross = Vf * conj(Yft * Vt)
-    dθf = im * cross
-    dθt = -im * cross
-    dVmf = (Vf / abs(Vf)) * conj(If + Yff * Vf)
-    dVmt = Vf * conj(Yft * Vt / abs(Vt))
-    return dθf, dθt, dVmf, dVmt
-end
-
-# ∂S_f/∂(e_f, f_f, e_t, f_t) in rectangular coordinates, V = e + jf.
-function _flow_partials_rect(
-    Vf::ComplexF64, Yff::ComplexF64, Yft::ComplexF64, If::ComplexF64,
-)
-    de_f = conj(If) + Vf * conj(Yff)
-    df_f = im * conj(If) - im * Vf * conj(Yff)
-    de_t = Vf * conj(Yft)
-    df_t = -im * Vf * conj(Yft)
-    return de_f, df_f, de_t, df_t
 end
 
 # ∂S_f/∂p = ∂S_f/∂Y·dY/∂p (explicit) + Σ ∂S_f/∂x_b·dx_b/dp, with dx/dp = −sol.
@@ -254,17 +325,11 @@ function _polar_bus_term(
     return 0.0 + 0.0im
 end
 
-# ── Rectangular CI and MCPB ───────────────────────────────────────────────────────────────
-# Shared primitive: ΔI_i = ∂(Y_bus_eff·V)_i/∂p, from which each formulation's rows follow.
-# Power rows (polar, rect, MCPB PV) take V_i·conj(ΔI_i); MCPB current rows take −ΔI_i.
-
-const _RectOrMixedResidual = Union{ACRectangularCIResidual, ACMixedCPBResidual}
-
 # `Y_bus_eff` must be rebuilt fresh from `data` each refresh, not re-folded onto the old copy —
 # tap/shunt moves edit the source Y-bus and withdrawals in place. The structure check catches a
 # `fold_zip_constant_z!`-inserted diagonal a plain `nonzeros` copy would silently misalign; on
 # mismatch, fall back to FD probes.
-function _refresh_residual_setpoints!(r::_RectOrMixedResidual, data, ts::Int)::Bool
+function _refresh_sensitivity_setpoints!(r::_RectOrMixedResidual, data, ts::Int)::Bool
     Y = data.power_network_matrix.data
     if SparseArrays.getcolptr(r.Y_bus_eff) != SparseArrays.getcolptr(Y) ||
        SparseArrays.rowvals(r.Y_bus_eff) != SparseArrays.rowvals(Y)
@@ -294,23 +359,6 @@ function _refresh_jacobian_yb_caches!(J, data, r::ACMixedCPBResidual, ts::Int)
     end
     return
 end
-
-function _sensitivity_x0(r::ACRectangularCIResidual, data, ts::Int)
-    x = zeros(length(r.Rv))
-    rect_initial_state!(x, data, r.bus_state_offset, ts)
-    return x
-end
-function _sensitivity_x0(r::ACMixedCPBResidual, data, ts::Int)
-    x = zeros(length(r.Rv))
-    mixed_initial_state!(x, data, r.bus_state_offset, ts)
-    return x
-end
-
-_state_offset(r::_RectOrMixedResidual, i::Int) = Int(r.bus_state_offset[i])
-
-# Use `e_state`/`f_state`, the values the Jacobian was built from, so ∂F/∂p and J stay
-# consistent.
-_bus_voltage(r::_RectOrMixedResidual, i::Int) = complex(r.e_state[i], r.f_state[i])
 
 # ── ∂I/∂p, per device family ──────────────────────────────────────────────────────────────
 # The buses a parameter move touches, each with its `ΔI`. Formulation-free: this is the
@@ -389,39 +437,6 @@ function _dF_dp!(
         _stamp_dI!(rhs, r, i, dI, bus_types[i])
     end
     return true
-end
-
-# dVm/dp = (e·de/dp + f·df/dp)/Vm from |V|² = e²+f², with dx/dp = −sol. `V_FLOOR2` matches the
-# residuals' own guard — never binds at a converged base.
-function _dVm_from_sol(
-    r::_RectOrMixedResidual,
-    sol::Vector{Float64},
-    cbus::Int,
-    data,
-    ts::Int,
-)
-    off = _state_offset(r, cbus)
-    e, f = r.e_state[cbus], r.f_state[cbus]
-    Vm = sqrt(max(e^2 + f^2, V_FLOOR2))
-    return -(e * sol[off] + f * sol[off + 1]) / Vm
-end
-
-function _sensitivity_residual_jacobian(::ACRectangularPowerFlow, data, ts::Int)
-    residual = ACRectangularCIResidual(data, ts)
-    x = _sensitivity_x0(residual, data, ts)
-    residual(data, x, ts)
-    J = ACRectangularCIJacobian(data, residual, ts)
-    J(data, ts)
-    return residual, J
-end
-
-function _sensitivity_residual_jacobian(::ACMixedPowerFlow, data, ts::Int)
-    residual = ACMixedCPBResidual(data, ts)
-    x = _sensitivity_x0(residual, data, ts)
-    residual(data, x, ts)
-    J = ACMixedCPBJacobian(data, residual, ts)
-    J(data, ts)
-    return residual, J
 end
 
 # Rect/mixed: (e, f) are free states at PQ and PV; REF slots hold (P, Q), so its voltage is fixed.

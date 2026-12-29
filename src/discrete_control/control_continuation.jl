@@ -1,60 +1,27 @@
+# Scale-aware settle tolerance: 1e-5 absolute is 5e-5 relative for a 0.2-wide tap band
+# but only 1e-6 relative for a 10 p.u. shunt; a relative floor lets wide-range devices
+# settle in comparable pass counts. Sub-grid precision is wasted anyway — final values
+# snap to discrete grids.
+@inline function _param_tol(d::AbstractControlledDevice)
+    lo, hi = parameter_limits(d)
+    return max(CONTROL_PARAM_TOL, CONTROL_PARAM_RTOL * (hi - lo))
+end
+
+_is_continuous(::ControlledBranch) = false
+_is_continuous(d::ControlledSwitchedShunt) = d.continuous
+_is_continuous(::ControlledFACTS) = true
+
 # Target slope of the local iteration map near the fixed point (0<m<1 ⇒ monotone,
 # non-oscillatory). 0.5 trades settling speed for a 2× margin on the worst-case gain bound.
 # It also bounds the relaxation factor itself: ω = (1−θ)/(1+gbound) ≤ 1−θ = 0.5.
 const CONTROL_CONTRACTION = 0.5
 
-# State a rolled-back trial must restore. `bus_type` is here because the inner solve's Q-limit
-# logic makes one-way PV→PQ flips. An absent VSC or LCC subsystem is carried as empty vectors,
-# which is what the capture/restore guards test.
-struct ControlStateSnapshot
-    vmag::Vector{Float64}
-    vang::Vector{Float64}
-    btype::Vector{PSY.ACBusTypes.Value}
-    pinj::Vector{Float64}
-    qinj::Vector{Float64}
-    dc_p::Vector{Float64}
-    dc_q::Vector{Float64}
-    dc_v::Vector{Float64}
-    lcc_rectifier_tap::Vector{Float64}
-    lcc_inverter_tap::Vector{Float64}
-    lcc_rectifier_angle::Vector{Float64}
-    lcc_inverter_angle::Vector{Float64}
-    lcc_i_dc::Vector{Float64}
-end
-
-@inline function _dc_state_cols(data, ts::Int)
-    dcn = get_dc_network(data)
-    if has_dc_network(dcn)
-        return dcn.p_c[:, ts], dcn.q_c[:, ts], dcn.node_vdc[:, ts]
-    end
-    return Float64[], Float64[], Float64[]
-end
-@inline function _lcc_state_cols(data, ts::Int)
-    if get_lcc_count(data) > 0
-        lcc = data.lcc
-        return lcc.rectifier.tap[:, ts], lcc.inverter.tap[:, ts],
-        lcc.rectifier.thyristor_angle[:, ts], lcc.inverter.thyristor_angle[:, ts],
-        lcc.i_dc[:, ts]
-    end
-    return Float64[], Float64[], Float64[], Float64[], Float64[]
-end
-@inline function _snapshot_state(data, ts::Int)
-    dc_p, dc_q, dc_v = _dc_state_cols(data, ts)
-    lcc_rt, lcc_it, lcc_ra, lcc_ia, lcc_idc = _lcc_state_cols(data, ts)
-    return ControlStateSnapshot(
-        data.bus_magnitude[:, ts],
-        data.bus_angles[:, ts],
-        data.bus_type[:, ts],
-        data.bus_active_power_injections[:, ts],
-        data.bus_reactive_power_injections[:, ts],
-        dc_p, dc_q, dc_v,
-        lcc_rt, lcc_it, lcc_ra, lcc_ia, lcc_idc,
-    )
-end
 @inline function _capture_state!(snap::ControlStateSnapshot, data, ts::Int)
     snap.vmag .= view(data.bus_magnitude, :, ts)
     snap.vang .= view(data.bus_angles, :, ts)
     snap.btype .= view(data.bus_type, :, ts)
+    snap.q_flipped .= view(data.q_limit_flipped, :, ts)
+    snap.area_dp .= view(data.area_interchange.delta_p, :, ts)
     snap.pinj .= view(data.bus_active_power_injections, :, ts)
     snap.qinj .= view(data.bus_reactive_power_injections, :, ts)
     if !isempty(snap.dc_v)
@@ -73,36 +40,10 @@ end
     end
     return
 end
-@inline function _restore_state!(data, ts::Int, snap::ControlStateSnapshot)
-    data.bus_magnitude[:, ts] .= snap.vmag
-    data.bus_angles[:, ts] .= snap.vang
-    data.bus_type[:, ts] .= snap.btype
-    data.bus_active_power_injections[:, ts] .= snap.pinj
-    data.bus_reactive_power_injections[:, ts] .= snap.qinj
-    if !isempty(snap.dc_v)
-        dcn = get_dc_network(data)
-        dcn.p_c[:, ts] .= snap.dc_p
-        dcn.q_c[:, ts] .= snap.dc_q
-        dcn.node_vdc[:, ts] .= snap.dc_v
-    end
-    if !isempty(snap.lcc_i_dc)
-        lcc = data.lcc
-        lcc.rectifier.tap[:, ts] .= snap.lcc_rectifier_tap
-        lcc.inverter.tap[:, ts] .= snap.lcc_inverter_tap
-        lcc.rectifier.thyristor_angle[:, ts] .= snap.lcc_rectifier_angle
-        lcc.inverter.thyristor_angle[:, ts] .= snap.lcc_inverter_angle
-        lcc.i_dc[:, ts] .= snap.lcc_i_dc
-        # Re-derive phi/branch_admittances at the restored state.
-        _update_ybus_lcc!(data, ts)
-    end
-    return
-end
-
 # Counting wrapper around the inner solve: iteration counts are the repo's robust
 # performance metric, and the continuation's cost IS its inner-solve count.
 @inline function _ctrl_solve!(pf, data, ts::Int; kwargs...)
-    cd = data.controlled_devices
-    isnothing(cd) || (cd.inner_solves[] += 1)
+    _count!(data, INNER_SOLVES, ts)
     return _solve_with_q_limits!(pf, data, ts; kwargs...)
 end
 
@@ -132,15 +73,6 @@ _quantity_scale(::BusVoltage, d, dydp::Float64) = 1.0
 function _quantity_scale(::Union{ReactivePowerFlow, ActivePowerFlow}, d, dydp::Float64)
     lo, hi = parameter_limits(d)
     return max(abs(dydp) * (hi - lo), CONTROL_GAIN_FLOOR)
-end
-
-# Scale-aware settle tolerance: 1e-5 absolute is 5e-5 relative for a 0.2-wide tap band
-# but only 1e-6 relative for a 10 p.u. shunt; a relative floor lets wide-range devices
-# settle in comparable pass counts. Sub-grid precision is wasted anyway — final values
-# snap to discrete grids.
-@inline function _param_tol(d)
-    lo, hi = parameter_limits(d)
-    return max(CONTROL_PARAM_TOL, CONTROL_PARAM_RTOL * (hi - lo))
 end
 
 # Measure dy/dp (sensitivity of the regulated quantity to the parameter) by a small
@@ -728,9 +660,6 @@ function _control_continuation!(
     kwargs...,
 )::Bool
     set = data.controlled_devices::ControlledDeviceSet
-    set.inner_solves[] = 0
-    set.symbolic_factors[] = 0
-    set.numeric_refactors[] = 0
     # Same kwargs keys on every call, so the retry reuses the compiled regulation call tree.
     q_limits =
         get(kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
@@ -999,106 +928,4 @@ function snap_and_restore!(
         return false
     end
     return true
-end
-
-"""Reporting family of a controlled device. Branch devices report the PSY object that actually
-carries the control — the `TransformerCircuit` — not the owning transformer, so a 2W and a 3W
-winding land in the same family."""
-control_family(::ControlledBranch) = "TransformerCircuit"
-control_family(::ControlledSwitchedShunt) = "SwitchedAdmittance"
-control_family(::ControlledFACTS) = "FACTSControlDevice"
-
-"""Quantity that a controlled device moves: the unit of its limits, `initial` and `final`
-results. `"TapRatio"` is a ratio, `"PhaseAngle"` is in radians, `"Susceptance"` is in p.u. on
-the system base."""
-control_actuator(::ControlledBranch{TapRatio}) = "TapRatio"
-control_actuator(::ControlledBranch{PhaseAngle}) = "PhaseAngle"
-control_actuator(::AbstractShuntControl) = "Susceptance"
-
-# Owning-component address, reported so a tap row resolves to its circuit for either arity
-# (`PSY.get_circuits(device_name)[circuit_index]`). Families with no sub-component address
-# report `missing` rather than a fabricated index.
-_report_device_name(d::ControlledBranch) = d.device_name
-_report_device_name(::ControlledSwitchedShunt) = missing
-_report_device_name(::ControlledFACTS) = missing
-
-_report_circuit_index(d::ControlledBranch) = d.circuit_index
-_report_circuit_index(::ControlledSwitchedShunt) = missing
-_report_circuit_index(::ControlledFACTS) = missing
-
-"""
-    get_controlled_device_results(data) -> DataFrames.DataFrame
-
-Solved discrete-control device settings: one row per enrolled device per time step, with
-its family, actuator, name, time step, control band, enrollment-time (`initial`) and solved
-(`final`) parameter for that step. Every family reports its own per-time-step state.
-
-The `actuator` column names the quantity that the device moves, which sets the unit of
-`lower_limit`, `upper_limit`, `initial` and `final`: `"TapRatio"` (ratio), `"PhaseAngle"`
-(radians) or `"Susceptance"` (p.u., system base). Shunt and FACTS rows report
-`"Susceptance"`.
-
-Tap rows are reported at the `PSY.TransformerCircuit` level and are identical in shape for
-both transformer arities: `family` is `"TransformerCircuit"`, and `device_name` +
-`circuit_index` address the owning circuit as `PSY.get_circuits(device_name)[circuit_index]`
-(`circuit_index == 1` for a two-winding transformer). `name` is the control's own name,
-which for a three-winding winding is suffixed per circuit. Non-transformer families leave
-`device_name`/`circuit_index` `missing`.
-
-For a single-time-step solve (`time_steps == 1`), [`update_exporter!`](@ref) applies the
-solved settings to the PSS/E export. The system is never changed. For `time_steps > 1`, a PSY
-component cannot hold a per-time-step schedule, so this DataFrame is the only place the full
-per-step results are available. Returns an empty frame when the data was built without discrete control.
-"""
-function get_controlled_device_results(data)
-    family = String[]
-    name = String[]
-    device_name = Union{String, Missing}[]
-    circuit_index = Union{Int, Missing}[]
-    actuator = String[]
-    time_step = Int[]
-    lower = Float64[]
-    upper = Float64[]
-    initial = Float64[]
-    final = Float64[]
-    delivered_q_mvar = Union{Float64, Missing}[]
-    saturated = Bool[]
-    set = get_controlled_devices(data)
-    if !isnothing(set)
-        for ts in 1:get_time_steps(data)
-            for devices in (
-                set.voltage_taps, set.flow_taps, set.phase_shifters, set.shunts, set.facts,
-            )
-                for (i, d) in enumerate(devices)
-                    lo, hi = stored_parameter_limits(set, d, i, ts)
-                    push!(family, control_family(d))
-                    push!(name, d.name)
-                    push!(device_name, _report_device_name(d))
-                    push!(circuit_index, _report_circuit_index(d))
-                    push!(actuator, control_actuator(d))
-                    push!(time_step, ts)
-                    push!(lower, lo)
-                    push!(upper, hi)
-                    push!(initial, stored_initial(set, d, i, ts))
-                    push!(final, stored_current(set, d, i, ts))
-                    push!(delivered_q_mvar, stored_delivered_q_mvar(set, d, i, data, ts))
-                    push!(saturated, stored_saturated(set, d, i, ts))
-                end
-            end
-        end
-    end
-    return DataFrames.DataFrame(
-        "family" => family,
-        "name" => name,
-        "device_name" => device_name,
-        "circuit_index" => circuit_index,
-        "actuator" => actuator,
-        "time_step" => time_step,
-        "lower_limit" => lower,
-        "upper_limit" => upper,
-        "initial" => initial,
-        "final" => final,
-        "delivered_q_mvar" => delivered_q_mvar,
-        "saturated" => saturated,
-    )
 end

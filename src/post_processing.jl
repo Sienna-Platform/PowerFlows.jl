@@ -850,7 +850,7 @@ function _reactive_power_redistribution_pv(
 end
 
 """
-    _solve_series_interior_voltages(segment_sequence, equivalent_arc, V_endpoints)
+    _solve_series_interior_voltages(segment_sequence, equivalent_arc, V_endpoints, nrd)
 
 Solve for the complex voltages at the interior nodes of a series chain by constructing and
 solving the tridiagonal system. Returns a `Vector{ComplexF64}` of length `n-1` where `n`
@@ -1658,8 +1658,8 @@ function lcc_results_dataframe(
     # could simply omit the key from the results dict instead.
     get_lcc_count(data) == 0 && return empty_lcc_results()
 
-    rectifier_tap = data.lcc.rectifier.tap[:, time_step]
-    inverter_tap = data.lcc.inverter.tap[:, time_step]
+    rectifier_tap = data.lcc.rectifier.tap_base ./ data.lcc.rectifier.tap[:, time_step]
+    inverter_tap = data.lcc.inverter.tap_base ./ data.lcc.inverter.tap[:, time_step]
     rectifier_angle = data.lcc.rectifier.thyristor_angle[:, time_step]
     inverter_angle = data.lcc.inverter.thyristor_angle[:, time_step]
     P_from_to = data.lcc.arc_active_power_flow_from_to[:, time_step]
@@ -2199,6 +2199,31 @@ function write_results(
     return result_dict
 end
 
+# The engine solves each shunt and FACTS row at a value that differs from the base Y-bus by
+# `u − u0`. The device withdraws `−(u − u0)·scale` of reactive power on top of the base withdrawals.
+# This reads `data` and does not change it.
+function _add_solved_shunt_withdrawals!(Q_load_total::Vector{Float64}, data, time_step::Int)
+    if !_has_control_rows(data)
+        return
+    end
+    set = data.inner_control
+    for (i, d) in enumerate(data.controlled_devices.shunts)
+        k = set.offsets.shunts + i
+        t = set.rows[k].terminal_ix
+        Q_load_total[t] -=
+            (set.u[k, time_step] - set.u0[k, time_step]) *
+            _injection_scale(d, data.bus_magnitude[t, time_step])
+    end
+    for (i, d) in enumerate(data.controlled_devices.facts)
+        k = set.offsets.facts + i
+        t = set.rows[k].terminal_ix
+        Q_load_total[t] -=
+            (set.u[k, time_step] - set.u0[k, time_step]) *
+            _injection_scale(d, data.bus_magnitude[t, time_step])
+    end
+    return
+end
+
 """
     write_results(
         ::AbstractACPowerFlow{<:ACPowerFlowSolverType},
@@ -2277,6 +2302,8 @@ function write_results(
         P_load_total[bus_ix] += fa_power[1]
         Q_load_total[bus_ix] += fa_power[2]
     end
+
+    _add_solved_shunt_withdrawals!(Q_load_total, data, time_step)
 
     results = _allocate_results_data(
         data,

@@ -11,6 +11,27 @@ struct LinesOnly <: TieDefinition end
 `AREAIN = 2`)."""
 struct LinesAndLoads <: TieDefinition end
 
+"""
+What a Q-limit solve does after the final solve when a generator breaks its Q limits.
+Two kinds count: a PV bus with Q outside its limits, and a bus the Q-limit loop holds at a
+limit on the wrong side of its voltage setpoint (Q inside its limits). The REF bus is not
+checked.
+Subtypes: [`IgnoreViolation`](@ref), [`WarnViolation`](@ref), [`StrictViolation`](@ref).
+"""
+abstract type QLimitViolationPolicy end
+
+"""Return the result with no generator warning. [`get_exit_status`](@ref) reports the violation.
+Converter capability violations always log a warning."""
+struct IgnoreViolation <: QLimitViolationPolicy end
+
+"""Return the result and log one `@warn` that names the buses. The check runs once per time
+step, after the solve converges."""
+struct WarnViolation <: QLimitViolationPolicy end
+
+"""Throw an error that names the buses. The check runs once per time step, after the solve
+converges."""
+struct StrictViolation <: QLimitViolationPolicy end
+
 """Default [`SolutionParameters`](@ref) `handoff_solver`: the staged solver (fast decoupled or
 generalized admittance) runs without a handoff. A singleton type, not `nothing`, keeps the
 field concrete."""
@@ -31,20 +52,19 @@ Attach one to an evaluation model with the `solution_parameters` keyword:
 
 ```julia
 pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
-    solution_parameters = SolutionParameters(; tol = 1e-8, control_discrete_devices = true),
+    solution_parameters = SolutionParameters(; tol = 1e-8, device_control = DiscreteControl()),
 )
 ```
 
 Every solver-facing field name matches the keyword the corresponding solver already
 accepts, so a parameter may also be overridden per call — `solve_power_flow!(data; tol =
 1e-8)` wins over the stored value for that solve only. The network-control fields
-(`check_reactive_power_limits`, `dc_warm_start`, `control_discrete_devices`,
+(`dc_warm_start`, `device_control`, `band_target`,
 `net_interchange_control`, `interchange_tolerance`, `tie_definition`,
-`model_dc_network`, `n_threads`) are read from the stored parameters, not from a per-call
-keyword, because most of them shape `PowerFlowData` at construction time — a keyword passed
-to `solve_power_flow!` after that has nothing left to change. `check_reactive_power_limits`
-is the one exception: it is re-read on every Q-limit retry, so a per-call override does
-take effect.
+`model_dc_network`, `n_threads`) are read from the stored parameters. Most of them shape
+`PowerFlowData` at construction time, so `solve_power_flow!` throws `ArgumentError` when a
+call passes one of them. `check_reactive_power_limits` and `q_limit_violation` are re-read
+on every Q-limit retry, so a per-call override takes effect.
 
 # Convergence
 - `tol::Float64`: the convergence threshold on the ∞-norm of the per-unit mismatch. If you do
@@ -57,13 +77,23 @@ take effect.
 # Network controls
 - `check_reactive_power_limits::Bool`: enforce generator reactive limits by switching PV
   buses to PQ between solves.
+- `q_limit_violation::QLimitViolationPolicy`: what to do when a generator breaks its Q
+  limits after the final Q-limit solve. [`IgnoreViolation`](@ref) returns the result,
+  [`WarnViolation`](@ref) (the default) also logs a warning, and [`StrictViolation`](@ref)
+  throws an error that names the buses and the reason. Two kinds count: a PV bus with Q outside its limits, and a held bus on the wrong side of its voltage setpoint. The REF bus is not checked.
 - `dc_warm_start::Bool`: factor the DC ABA matrix when `PowerFlowData` is built. A bad start
   always runs the DC stage, with this setting or not: a cold start (no converged earlier time
   step) takes the flat-start magnitudes (PV and REF at their setpoints, PQ at the mean setpoint
   of the island) and the DC angles; a warm start with a large residual tries both and keeps each
   only when it lowers the residual. Without the stored factor, the stage factors the ABA.
-- `control_discrete_devices::Bool`: run discrete device control (tap changers, switched
-  shunts) via λ-continuation.
+- `device_control::DeviceControlMode`: how the solve treats controllable devices.
+  [`LockedControl`](@ref) (the default) holds them at their data settings,
+  [`ContinuousControl`](@ref) treats each one that regulates as continuous, and
+  [`DiscreteControl`](@ref) moves the devices in a loop around the solve.
+- `band_target::BandTarget`: target of a device whose regulated value starts out of its
+  deadband. [`BandEdge`](@ref) (the default) regulates to the nearest band edge.
+  [`BandMidpoint`](@ref) regulates to the band midpoint once the value leaves the band; the
+  result then depends on the solve history.
 - `net_interchange_control::Bool`: embed per-area net-interchange control in the solve.
 - `interchange_tolerance::Float64`: interchange tolerance (pu), used for validation and
   reporting. Non-positive values are floored to `MIN_INTERCHANGE_TOLERANCE`.
@@ -76,7 +106,9 @@ take effect.
 - `validate_voltage_magnitudes::Bool`, `vm_validation_range::MinMax`.
 
 # Newton / trust region / Levenberg-Marquardt
-- `refinement_threshold`, `refinement_eps`, `iwamoto`, `stop_at_fold`.
+- `refinement_threshold`, `refinement_eps`, `iwamoto`.
+- `stop_at_fold`: stop at a fold signature of the Jacobian. With device control, a failed Newton
+  solve then also skips the continuation fallback, so an infeasible case fails early.
 - `factor`, `eta`, `autoscale`, `iwamoto_fallback`.
 - `λ_0`, `marquardt_scaling::Bool`: Marquardt diagonal column scaling. The formulation
   constructor (e.g. [`ACRectangularPowerFlow`](@ref)) resolves its own default
@@ -120,8 +152,10 @@ Base.@kwdef struct SolutionParameters
 
     # Read through the `get_*` accessors — never splatted into a solver call.
     check_reactive_power_limits::Bool = false
+    q_limit_violation::QLimitViolationPolicy = WarnViolation()
     dc_warm_start::Bool = true
-    control_discrete_devices::Bool = false
+    device_control::DeviceControlMode = LockedControl()
+    band_target::BandTarget = BandEdge()
     net_interchange_control::Bool = false
     interchange_tolerance::Float64 = DEFAULT_INTERCHANGE_TOLERANCE
     tie_definition::TieDefinition = LinesOnly()
@@ -174,8 +208,10 @@ end
 # when these were separate struct fields on the evaluation model.
 const _SOLUTION_PARAMETER_CONTROL_FIELDS = (
     :check_reactive_power_limits,
+    :q_limit_violation,
     :dc_warm_start,
-    :control_discrete_devices,
+    :device_control,
+    :band_target,
     :net_interchange_control,
     :interchange_tolerance,
     :tie_definition,
@@ -225,22 +261,24 @@ _override(x; kwargs...) = _override(x, Dict{Symbol, Any}(kwargs))
     _apply_legacy_kwargs(params; legacy_kwargs...) -> SolutionParameters
 
 Fold the per-constructor control keywords (`check_reactive_power_limits`,
-`control_discrete_devices`, ...) into `params`. These remain supported spellings —
+`device_control`, ...) into `params`. These remain supported spellings —
 a `nothing` value means "not passed", so the stored parameter is kept.
 """
 function _apply_legacy_kwargs(
     params::SolutionParameters;
     check_reactive_power_limits::Union{Nothing, Bool} = nothing,
+    q_limit_violation::Union{Nothing, QLimitViolationPolicy} = nothing,
     dc_warm_start::Union{Nothing, Bool} = nothing,
-    control_discrete_devices::Union{Nothing, Bool} = nothing,
+    device_control::Union{Nothing, DeviceControlMode} = nothing,
     net_interchange_control::Union{Nothing, Bool} = nothing,
     interchange_tolerance::Union{Nothing, Float64} = nothing,
     tie_definition::Union{Nothing, TieDefinition} = nothing,
 )
     legacy = (;
         check_reactive_power_limits,
+        q_limit_violation,
         dc_warm_start,
-        control_discrete_devices,
+        device_control,
         net_interchange_control,
         interchange_tolerance,
         tie_definition,

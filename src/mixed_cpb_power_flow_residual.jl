@@ -176,7 +176,7 @@ function _update_mixed_cpb_residual_values!(
         off = Int(bus_state_offset[i])
         bt = bus_types[i]
         if bt == PSY.ACBusTypes.REF
-            Vm = data.bus_magnitude[i, time_step]
+            Vm = data.bus_voltage_setpoint[i, time_step]
             θ = data.bus_angles[i, time_step]
             e_state[i] = Vm * cos(θ)
             f_state[i] = Vm * sin(θ)
@@ -305,6 +305,11 @@ function _update_mixed_cpb_residual_values!(
             F, dcn, e_state, f_state, bus_state_offset, bus_types, time_step,
         )
         _set_vsc_tail_residuals_rect!(F, dcn, e_state, f_state, vsc_off, time_step)
+    end
+
+    # 8) Inner control engine: actuator injections and the control rows.
+    if _has_control_rows(data)
+        _add_control_terms_mixed!(F, e_state, f_state, bus_state_offset, data, x, time_step)
     end
     return
 end

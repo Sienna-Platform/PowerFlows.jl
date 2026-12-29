@@ -21,7 +21,7 @@ struct ActivePowerFlow <: ControlledQuantity end
 """Transformer circuit that moves one actuator `A` to regulate one quantity `Q`.
 `nz_offsets` are the 4 cached `nzval` linear indices of the (from,to)x(from,to) Y-bus
 block. The control orientation is NOT stored: it comes from the measured plant sensitivity
-dy/dp (see `_control_target`), which is correct for any wiring of the controlled bus.
+dy/dp, which is correct for any wiring of the controlled bus.
 `setpoint` is the midpoint of the target band `[band_lo, band_hi]`. `fixed` is the part of the
 complex tap that the actuator does not move: the phase shift for `TapRatio`, the ratio for
 `PhaseAngle`. `y_fr` is the from-side shunt. It does not depend on the actuator."""
@@ -50,6 +50,8 @@ mutable struct ControlledBranch{A <: BranchActuator, Q <: ControlledQuantity} <:
     device_name::String
     circuit_index::Int
     transformer_type::DataType       # concrete PSY type of the parent; names are unique per type
+    # Sign of `∂V/∂tap` that the side of the regulated bus gives; 0 when the side is not known.
+    tap_direction::Float64
 end
 
 """Voltage-controlling tap transformer."""
@@ -83,7 +85,7 @@ end
 power is `b·|V|²`. Applied through the constant-Z reactive-withdrawal slot (never the
 Y-bus), so a step does not invalidate a fast-decoupled B″ factorization. `svc` selects the
 limit law (`_facts_b_limit`); `b_lim` is the current effective |b| bound, refreshed each
-outer iteration from the measured controlled-bus voltage. At a susceptance limit the clamp
+outer iteration from the measured terminal bus voltage. At a susceptance limit the clamp
 holds it there — the homotopy equivalent of the PV→PQ Q-limit release."""
 mutable struct ControlledFACTS <: AbstractShuntControl
     name::String
@@ -136,11 +138,6 @@ struct ControlledDeviceSet
     ybus_entries::TapEntries
     ft_entries::TapEntries
     tf_entries::TapEntries
-    # Perf counters for the last `_control_continuation!` (counts, not wall-clock; the regression
-    # harness). symbolic_factors stays O(1) per continuation with PolarNRCache reuse. See getters.
-    inner_solves::Base.RefValue{Int}
-    symbolic_factors::Base.RefValue{Int}
-    numeric_refactors::Base.RefValue{Int}
 end
 function ControlledDeviceSet(
     voltage_taps::Vector{ControlledVoltageTap},
@@ -177,9 +174,6 @@ function ControlledDeviceSet(
         TapEntries(),
         TapEntries(),
         TapEntries(),
-        Ref(0),
-        Ref(0),
-        Ref(0),
     )
 end
 function Base.isempty(s::ControlledDeviceSet)
@@ -213,7 +207,7 @@ function GroupOffsets(set::ControlledDeviceSet)
 end
 
 """Load the persisted state of time step `ts` into the device scratch that
-`_control_continuation!` mutates. Shunt and FACTS state is a plain scalar swap. Branch devices
+the engine mutates. Shunt and FACTS state is a plain scalar swap. Branch devices
 return to `d.initial` and the device entries of the Y-bus and the arc rows are rewritten.
 Every step then regulates from the same network, with no round-off carried over from earlier
 steps."""
@@ -246,7 +240,7 @@ function _reset_to_initial!(devices::Vector{<:ControlledBranch})
     return
 end
 
-"""Persist the device scratch for time step `ts` into the per-ts store after `_control_continuation!`
+"""Persist the device scratch for time step `ts` into the per-ts store after the engine
 runs for that step. Branch devices persist their converged position for reporting; the next
 `load_device_state!` resets the Y-bus to baseline before the next step regulates."""
 function save_device_state!(set::ControlledDeviceSet, data, ts::Int)
@@ -305,41 +299,6 @@ function validate_device_store_width(set::ControlledDeviceSet, n_time_steps::Int
     return
 end
 validate_device_store_width(::Nothing, ::Int) = nothing
-
-"""Number of inner `_solve_with_q_limits!` calls the last discrete-control continuation
-performed (0 when the data was built without discrete control)."""
-function get_control_inner_solve_count(data)
-    isnothing(data.controlled_devices) && return 0
-    return data.controlled_devices.inner_solves[]
-end
-
-"""Number of KLU/AA SYMBOLIC factorizations performed inside the last discrete-control
-continuation. With `PolarNRCache` symbolic reuse this stays O(1) per continuation even as
-`inner_solves` grows; without it, it tracks `inner_solves`. 0 when built without control."""
-function get_control_symbolic_factor_count(data)
-    isnothing(data.controlled_devices) && return 0
-    return data.controlled_devices.symbolic_factors[]
-end
-
-# Hot-path instrumentation. The `nothing` (non-control) case — every ordinary AC solve — is a
-# single branch and early return, mirroring `_ctrl_solve!`. Only the continuation path counts.
-@inline function _count_symbolic_factor!(data)
-    cd = data.controlled_devices
-    isnothing(cd) || (cd.symbolic_factors[] += 1)
-    return
-end
-@inline function _count_numeric_refactor!(data)
-    cd = data.controlled_devices
-    isnothing(cd) || (cd.numeric_refactors[] += 1)
-    return
-end
-
-"""Number of per-NR-iteration NUMERIC refactorizations performed inside the last
-discrete-control continuation. 0 when the data was built without discrete control."""
-function get_control_numeric_refactor_count(data)
-    isnothing(data.controlled_devices) && return 0
-    return data.controlled_devices.numeric_refactors[]
-end
 
 controlled_bus_ix(d::AbstractControlledDevice) = d.controlled_ix
 get_transformer_name(d::ControlledBranch) = d.device_name
@@ -401,14 +360,14 @@ parameter_limits(d::ControlledSwitchedShunt) = (d.b_min, d.b_max)
 parameter_limits(d::ControlledFACTS) = (-d.b_lim, d.b_lim)
 current_parameter(d::AbstractControlledDevice) = d.current
 
-# The continuation drives `measured_value(d, data, ts)` toward `control_setpoint(d)`.
-# `_measure` is the only quantity-specific seam: the rest of the continuation engine does not
-# know what the device regulates.
+# `_measure` is the only quantity-specific seam: the control engine does not know what the
+# device regulates.
 measured_value(d::AbstractControlledDevice, data, ts::Int) =
-    _measure(regulated_quantity(d), d, data, ts)
-_measure(::BusVoltage, d, data, ts::Int) = data.bus_magnitude[controlled_bus_ix(d), ts]
-_measure(q::Union{ReactivePowerFlow, ActivePowerFlow}, d, data, ts::Int) =
-    _flow_component(q, _from_side_flow(d, data, ts))
+    _measure(regulated_quantity(d), d, data, ts, current_parameter(d))
+_measure(::BusVoltage, d, data, ts::Int, ::Float64) =
+    data.bus_magnitude[controlled_bus_ix(d), ts]
+_measure(q::Union{ReactivePowerFlow, ActivePowerFlow}, d, data, ts::Int, u::Float64) =
+    _flow_component(q, _from_side_flow(d, data, ts, u))
 
 _flow_component(::ReactivePowerFlow, S::ComplexF64) = imag(S)
 _flow_component(::ActivePowerFlow, S::ComplexF64) = real(S)
@@ -425,8 +384,8 @@ _shares_bus(::BusVoltage) = true
 _shares_bus(::Union{ReactivePowerFlow, ActivePowerFlow}) = false
 
 """`S_f = V_f·conj(I_f)` terms: the effective `Y_ff` (with the from-side shunt), `Y_ft` and `I_f`."""
-function _from_side_terms(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64)
-    Yff, Yft, _ = _branch_terms(d, d.current)
+function _from_side_terms(d::ControlledBranch, Vf::ComplexF64, Vt::ComplexF64, p::Float64)
+    Yff, Yft, _ = _branch_terms(d, p)
     Yff += d.y_fr
     return Yff, Yft, Yff * Vf + Yft * Vt
 end
@@ -434,12 +393,12 @@ end
 _polar_bus_voltage(data, ix::Int, ts::Int) =
     ComplexF64(data.bus_magnitude[ix, ts] * cis(data.bus_angles[ix, ts]))
 
-"""Complex power into the branch at the from bus, at the applied actuator value `d.current`.
-The power is on the system base."""
-function _from_side_flow(d::ControlledBranch, data, ts::Int)
+"""Complex power into the branch at the from bus, at the actuator value `u`. The power is on the
+system base."""
+function _from_side_flow(d::ControlledBranch, data, ts::Int, u::Float64)
     Vf = _polar_bus_voltage(data, d.from_ix, ts)
     Vt = _polar_bus_voltage(data, d.to_ix, ts)
-    _, _, If = _from_side_terms(d, Vf, Vt)
+    _, _, If = _from_side_terms(d, Vf, Vt, u)
     return Vf * conj(If)
 end
 
@@ -639,7 +598,7 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
     return best
 end
 
-# Effective |b| bound at the measured controlled-bus voltage (Q = b·V²). SVC is
+# Effective |b| bound at the measured terminal bus voltage (Q = b·V²). SVC is
 # susceptance-bounded at `rating`, with an independent MVA ceiling `q_cap` that tightens the
 # bound as |Q|=b·V² approaches q_cap. STATCOM is current-limited (|Q|<=V·I_max => b<=I_max/V),
 # subject to the same MVA ceiling.
