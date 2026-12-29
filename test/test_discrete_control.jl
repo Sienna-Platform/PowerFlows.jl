@@ -802,7 +802,7 @@ end
 @testset "discrete control: SVC clamps at reactive limit (NR)" begin
     # Tight reactive capability (5 MVA ⇒ b_lim = 0.05 p.u.) cannot supply the
     # bus's reactive deficit: the SVC saturates at b_lim and the bus stays below
-    # setpoint — the homotopy equivalent of the PV→PQ Q-limit release.
+    # setpoint — the equivalent of the PV→PQ Q-limit release.
     sys = _make_svc_system(; max_shunt_current = 5.0)
     pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)

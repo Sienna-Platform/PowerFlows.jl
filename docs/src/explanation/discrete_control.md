@@ -104,9 +104,10 @@ engine solve. The steps are:
     a group, one more solve gives its column, with the group coordinator frozen.
  3. **First pin.** Take the devices in order of the gap to the nearest level, largest first, and
     break ties by name. Each device takes one of the two grid levels around its solved value. The
-    prediction `y_now + Σ_j G[i, j](level_j − p_j)` picks the level: a level in the band wins, then
-    the nearer level, then the smaller violation. A device that barely moved from its data setting
-    keeps that setting, also when it is off the grid. Then one engine solve runs.
+    prediction `y_now + Σ_j G[i, j](level_j − p_j)` picks the level. The
+    level with the smaller band violation wins. For equal violations the nearer level wins. A device
+    that barely moved from its data setting keeps that setting, also when it is off the grid. Then
+    one engine solve runs.
  4. **Correct.** A device that is out of band moves up to three grid steps toward the band, for up
     to ten passes. A device does not move to a level that it already visited.
  5. **Settle.** A device that visited two levels is pinned at the visited level with the smaller

@@ -82,11 +82,11 @@ end
 """Continuous shunt SVC/STATCOM (`FACTSControlDevice`). Holds `vset` at `controlled_ix`
 (the regulated bus, possibly remote via FCREG) by varying a symmetric shunt susceptance
 `b ∈ [-b_lim, b_lim]` (negative = inductive, positive = capacitive); the injected reactive
-power is `b·|V|²`. Applied through the constant-Z reactive-withdrawal slot (never the
-Y-bus), so a step does not invalidate a fast-decoupled B″ factorization. `svc` selects the
-limit law (`_facts_b_limit`); `b_lim` is the current effective |b| bound, which follows the
-terminal bus voltage in the solve. At a susceptance limit the clamp holds it there — the
-homotopy equivalent of the PV→PQ Q-limit release."""
+power is `b·|V|²`. The control engine adds the injection to the power balance of the
+terminal bus and does not change the Y-bus. `svc` selects the limit law (`_facts_b_limit`);
+`b_lim` is the current effective |b| bound, which follows the terminal bus voltage in the
+solve. At a susceptance limit the clamp holds it there — the equivalent of the PV→PQ Q-limit
+release."""
 mutable struct ControlledFACTS <: AbstractShuntControl
     name::String
     bus_ix::Int
@@ -675,7 +675,8 @@ function _grid_levels(d::ControlledSwitchedShunt)
 end
 
 # The level nearest `b` among the levels that keep the generator Q inside its limits. If no
-# level does, the level with the smallest Q excess.
+# level does, the level with the smallest Q excess. `d.current` must be the susceptance that
+# the generator Q in `data` belongs to.
 function _pick_level_in_q_limits(d::ControlledSwitchedShunt, data, ts::Int, b::Float64)
     ix = d.bus_ix
     q = data.bus_reactive_power_injections[ix, ts]
@@ -727,7 +728,7 @@ delivered_q_mvar(d::ControlledFACTS, vmag::Float64) =
 
 # Post-solve classification of one FACTS endpoint against its final (voltage-dependent) bound
 # and setpoint. `saturated` = pinned at the |b| bound while off setpoint — the device cannot
-# supply the bus's reactive deficit (the homotopy analogue of a PV→PQ Q-limit release). A
+# supply the bus's reactive deficit (the equivalent of a PV→PQ Q-limit release). A
 # device that reaches setpoint with headroom, or is at its limit AND at setpoint (exactly
 # enough), is not saturated. Mutates `d.saturated`; returns it. `@warn`s only on genuine
 # saturation so it stays quiet on the common regulating case.

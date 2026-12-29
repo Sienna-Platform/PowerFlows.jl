@@ -7,7 +7,8 @@ struct LockedControl <: DeviceControlMode end
 "The solve treats each device that regulates as continuous. No discrete stage runs."
 struct ContinuousControl <: DeviceControlMode end
 
-"A continuous solve runs first, then a discrete stage."
+"""A continuous solve runs first, then a discrete stage puts the discrete devices on steps. A
+device that barely moved keeps its data setting."""
 struct DiscreteControl <: DeviceControlMode end
 
 """Selects the target of a controlled value that starts out of its deadband."""

@@ -14,7 +14,7 @@ const CONTROL_PARAM_RTOL = 1e-4
 const CONTROL_SNAP_MAX_TRIALS = 4
 # Post-solve saturation classification band for a continuous FACTS device: |V−vset| within
 # this is "at setpoint". A device pinned at its V-dependent susceptance bound with |V−vset|
-# above this is reported saturated (the homotopy analogue of a PV→PQ Q-limit release). Matches
+# above this is reported saturated (the equivalent of a PV→PQ Q-limit release). Matches
 # the codebase's "setpoint unreached" threshold used elsewhere in the reactive-control tests.
 const CONTROL_FACTS_SETPOINT_BAND = 1e-3
 # Lowest terminal |V| in the FACTS susceptance limit. The limit is constant below it.
