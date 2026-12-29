@@ -180,6 +180,9 @@ from `update_exporter!` — either the `PowerFlowData` of a solve, or an evaluat
 passed directly. Without that it writes the format defaults, unchanged. The v33 raw format
 has no such section, so a v33 export warns and drops them.
 
+The `PQBRAK` field holds only the break voltage. It does not keep
+[`ConstantImpedanceLoadModel`](@ref): a reload gives [`EllipticalLoadModel`](@ref).
+
 # Arguments:
   - `base_system::PSY.System`: the system to be exported. Later updates may change power
     flow-related values but may not fundamentally alter the system
