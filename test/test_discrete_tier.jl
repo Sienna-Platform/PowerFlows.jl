@@ -16,6 +16,58 @@ end
 
 _klu_pf() = _tier_pf(; solution_parameters = PF.SolutionParameters(; linear_solver = "KLU"))
 
+function _add_step_shunt!(sys, bus_number::Int, name::String, band, b_step, n_steps::Int)
+    add_component!(
+        sys,
+        SwitchedAdmittance(;
+            name = name,
+            available = true,
+            bus = get_bus(sys, bus_number),
+            number_engaged = [0],
+            number_of_steps = [n_steps],
+            Y_increase = [b_step * im],
+            voltage_limits = (min = band[1], max = band[2]),
+            control_mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
+        ),
+    )
+    return
+end
+
+# REF(1) feeds `n_pq` PQ buses in a star. A phase shifter joins each of the first `n_shifters`
+# pairs of consecutive PQ buses.
+function _phase_shifter_star(n_pq::Int, n_shifters::Int)
+    sys = System(100.0)
+    buses = [_add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)]
+    _add_simple_source!(sys, buses[1], 0.0, 0.0)
+    for i in 2:(n_pq + 1)
+        push!(buses, _add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0))
+        _add_mp_load!(sys, buses[i], 0.1, 0.03)
+        _add_simple_line!(sys, buses[1], buses[i], 0.01, 0.1, 0.0)
+    end
+    for j in 1:n_shifters
+        add_component!(
+            sys,
+            TwoWindingTransformer(;
+                name = "ps$j",
+                circuit = TransformerCircuit(;
+                    available = true,
+                    arc = Arc(; from = buses[j + 1], to = buses[j + 2]),
+                    r = 0.01,
+                    x = 0.1,
+                    rating = 1.0,
+                    base_power = 100.0,
+                    control_objective = PSY.TransformerControlObjective.ACTIVE_POWER_FLOW,
+                    phase_angle_limits = (min = -pi / 6, max = pi / 6),
+                    controlled_active_power_flow_limits = (min = 0.02, max = 0.03),
+                    input_basis = u"CU",
+                ),
+                input_basis = u"CU",
+            ),
+        )
+    end
+    return sys
+end
+
 # The lean plan exists only after the first converged solve; the second solve uses it.
 function _solved_lean_data()
     data = _tier_ieee14_data(_klu_pf())
@@ -58,7 +110,106 @@ function _pinned_tier_state(data)
     return set, rows
 end
 
+# Dense `G` from the half solves of the tier. Return `false` when the factor is singular.
+function _gain_matrix!(G, residual, Jv, data, set, rows, ts)
+    gains = try
+        PF._discrete_sensitivities(residual, Jv, data, set, rows, ts)
+    catch e
+        e isa LinearAlgebra.SingularException || rethrow()
+        return false
+    end
+    h = gains.h
+    for js in PNM.half_solve_blocks(length(rows))
+        r = PNM.right_solve!(h, gains.B, js)
+        for is in PNM.half_solve_blocks(length(rows))
+            l = PNM.left_solve!(h, gains.C, is)
+            for j in js, i in is
+                G[i, j] = dot(l, i, r, j)
+            end
+        end
+    end
+    for i in eachindex(rows)
+        G[i, i] += gains.d[i]
+    end
+    return true
+end
+
 @testset "discrete tier" begin
+    # Six shifters give more right-hand-side entries than the system has rows.
+    @testset "dense reach: more seed entries than rows" begin
+        data = PF.PowerFlowData(_tier_pf(), _phase_shifter_star(7, 6))
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        @test all(_tier_on_grid, data.controlled_devices.phase_shifters)
+    end
+
+    @testset "a discrete device that waits on a shared bus section moves" begin
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+        b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_source!(sys, b1, 0.0, 0.0)
+        _add_simple_line!(sys, b1, b2, 0.01, 0.2, 0.0)
+        _add_simple_line!(sys, b2, b3, 0.0, 0.001, 0.0)
+        _add_mp_load!(sys, b2, 0.3, 0.25)
+        _add_step_shunt!(sys, 2, "coarse", (0.985, 0.995), 0.4, 1)
+        _add_step_shunt!(sys, 3, "fine", (0.98, 1.0), -0.02, 20)
+        data = PF.PowerFlowData(_tier_pf(), sys)
+        @test length(data.inner_control.shared_buses) == 1
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        u = Dict(d.name => d.current for d in data.controlled_devices.shunts)
+        @test u["fine"] ≈ -0.14 atol = 1e-9
+        v3 = data.bus_magnitude[PF.get_bus_lookup(data)[3], 1]
+        @test v3 ≈ 0.9967 atol = 1e-4
+    end
+
+    # The tap regulates its own supply side and feeds an unloaded bus, so its gain is rounding
+    # noise. It waits for the shunt of that bus, and the tier releases it.
+    @testset "a released tap without authority stays at its data setting" begin
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+        b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_source!(sys, b1, 0.0, 0.0)
+        _add_simple_line!(sys, b1, b2, 0.01, 0.082, 0.0)
+        _add_mp_load!(sys, b2, 0.5, 0.31)
+        add_component!(
+            sys,
+            TwoWindingTransformer(;
+                name = "tap",
+                circuit = TransformerCircuit(;
+                    available = true,
+                    arc = Arc(; from = b2, to = b3),
+                    r = 0.0,
+                    x = 0.00249,
+                    tap = 1.0,
+                    rating = 1.0,
+                    base_power = 100.0,
+                    tap_ratio_limits = (min = 0.9, max = 1.1),
+                    number_of_tap_positions = 33,
+                    regulated_bus = b2,
+                    controlled_voltage_limits = (min = 1.043, max = 1.063),
+                    control_objective = PSY.TransformerControlObjective.VOLTAGE,
+                    input_basis = u"CU",
+                ),
+                input_basis = u"CU",
+            ),
+        )
+        _add_step_shunt!(sys, 2, "cap", (0.9827, 0.9867), 0.05, 20)
+        data = PF.PowerFlowData(_tier_pf(), sys)
+        @test length(data.inner_control.shared_buses) == 1
+        @test with_logger(NullLogger()) do
+            solve_power_flow!(data)
+        end
+        @test only(data.controlled_devices.voltage_taps).current == 1.0
+        lookup = PF.get_bus_lookup(data)
+        @test data.bus_magnitude[lookup[3], 1] ≈ data.bus_magnitude[lookup[2], 1] atol =
+            1e-6
+    end
+
     @testset "LM: Q-limited shunt on grid, generator inside its limits" begin
         pf = PF.ACPolarPowerFlow{PF.LevenbergMarquardtACPowerFlow}(;
             device_control = PF.DiscreteControl(),
@@ -274,7 +425,7 @@ end
         m = length(rows)
         @test m >= PF.HALF_SOLVE_MIN_ROWS
         G = zeros(m, m)
-        @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+        @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
         F = lu(SparseMatrixCSC{Float64, Int}(J.Jv))
         n = length(residual.Rv)
         t = [set.tail_offset + set.tail_slot[k] for k in rows]
@@ -295,12 +446,13 @@ end
         @test G ≈ G_ref rtol = 1e-8
         c = PF._state_factor!(J.Jv, data, 1)
         @test PNM.supports_half_solves(c)
-        X_s = zeros(m, m)
-        X_p = zeros(m, m)
-        PF._half_solve_rows!(
-            X_s, residual, data, set, rows, c, PF._half_solves(data, c), 1; full = true)
-        PF._forward_rows!(X_p, residual, data, set, rows, c, 1; full = true)
-        @test X_s ≈ X_p rtol = 1e-8
+        gains_half = zeros(m)
+        gains_forward = zeros(m)
+        PF._half_solve_gains!(
+            gains_half, residual, data, set, rows, c, PF._half_solves(data, c), 1)
+        PF._forward_gains!(gains_forward, residual, data, set, rows, c, 1)
+        @test gains_half ≈ gains_forward rtol = 1e-8
+        @test gains_half ≈ diag(G_ref) rtol = 1e-8
     end
 
     @testset "counters follow the path" begin
@@ -312,7 +464,7 @@ end
         G = zeros(m, m)
         refactors = PF.get_sensitivity_refactor_count(data, 1)
         solves = PF.get_sensitivity_solve_count(data, 1)
-        @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+        @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
         c = data.polar_nr_cache[].linSolveCache
         @test m >= PF.HALF_SOLVE_MIN_ROWS
         @test PNM.supports_half_solves(c)
@@ -320,7 +472,7 @@ end
         @test PF.get_sensitivity_refactor_count(data, 1) == refactors
         @test PF.get_sensitivity_solve_count(data, 1) == solves + expected
         first_solve = data.polar_nr_cache[].half_solves.solves[1]
-        @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+        @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
         @test data.polar_nr_cache[].half_solves.solves[1] === first_solve
     end
 
@@ -337,9 +489,9 @@ end
             G = zeros(m, m)
             refactors = PF.get_sensitivity_refactor_count(data, 1)
             solves = PF.get_sensitivity_solve_count(data, 1)
-            @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+            @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
             @test PF.get_sensitivity_refactor_count(data, 1) == refactors + 1
-            @test PF.get_sensitivity_solve_count(data, 1) == solves + m
+            @test PF.get_sensitivity_solve_count(data, 1) == solves + 1
         end
     end
 
@@ -612,7 +764,7 @@ end
             PF._freeze_groups!(set, rows, 1)
             residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
             G = zeros(1, 1)
-            @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+            @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
             # dV/db of this bus, independent of the range of the continuous shunt.
             @test G[1, 1] ≈ 0.213 atol = 1e-3
         end
@@ -657,7 +809,7 @@ end
     residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
     m = length(rows)
     G = zeros(m, m)
-    @test PF._discrete_sensitivities!(G, residual, J.Jv, data, set, rows, 1)
+    @test _gain_matrix!(G, residual, J.Jv, data, set, rows, 1)
 
     # Reference: chord Newton with the groups held, so only the pin level moves.
     x0 = PF._sensitivity_x0(residual, data, 1)
@@ -870,23 +1022,26 @@ end
 @testset "engine: a device with a persistent wrong gain sign goes to its data setting" begin
     data = _tier_ieee14_data(PF.ACPolarPowerFlow(; device_control = PF.ContinuousControl()))
     set = data.inner_control
-    # The check is wrong for every loop, so the last loop holds row 1 and the sign is then clean.
+    # A row that regulates, so it is away from its data setting.
+    k = 3
+    # The check is wrong for every loop. After the retries the device goes to its data setting,
+    # and the wrong sign there needs no more loops.
     checks = Ref(0)
     signature = Tuple{typeof(data.pf), typeof(data), Int}
     @eval PF _rows_with_wrong_gain_sign(
         ::$(typeof(data.pf)), data::$(typeof(data)), ts::Int,
-    ) = ($checks[] += 1) <= 2 * CONTROL_GAIN_SIGN_RETRIES + 1 ? [1] : Int[]
+    ) = ($checks[] += 1; [$k])
     try
-        @test with_logger(NullLogger()) do
-            Base.invokelatest(solve_power_flow!, data)
+        @test_logs (:warn, r"its data setting and stays there") match_mode = :any begin
+            @test Base.invokelatest(solve_power_flow!, data)
         end
     finally
         Base.delete_method(
             Base.invokelatest(which, PF._rows_with_wrong_gain_sign, signature))
     end
-    @test checks[] == 2 * PF.CONTROL_GAIN_SIGN_RETRIES + 2
-    @test set.waiting[1, 1]
-    @test set.u[1, 1] == set.u0[1, 1]
+    @test checks[] == PF.CONTROL_GAIN_SIGN_RETRIES + 2
+    @test set.waiting[k, 1]
+    @test set.u[k, 1] ≈ set.u0[k, 1] atol = 1e-12
 end
 
 @testset "discrete tier: failure paths" begin
@@ -1100,7 +1255,7 @@ end
         @test set.band_pin[:, 1] == pin0
     end
 
-    @testset "a numerically singular local factor returns false from _discrete_sensitivities!" begin
+    @testset "a numerically singular local factor is an error of _discrete_sensitivities" begin
         pf = PF.ACRectangularPowerFlow(; device_control = PF.DiscreteControl())
         data = _tier_ieee14_data(pf)
         @test with_logger(NullLogger()) do
@@ -1111,6 +1266,6 @@ end
         Jv = copy(J.Jv)
         fill!(Jv.nzval, 0.0)
         G = zeros(length(rows), length(rows))
-        @test !PF._discrete_sensitivities!(G, residual, Jv, data, set, rows, 1)
+        @test !_gain_matrix!(G, residual, Jv, data, set, rows, 1)
     end
 end

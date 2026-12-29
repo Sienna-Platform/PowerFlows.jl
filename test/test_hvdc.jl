@@ -395,15 +395,17 @@ end
 end
 
 @testset "Test DC LCC arc flow sign (rectifier/inverter, with loss)" begin
-    # 30 MW scheduled through R = 0.05 pu: i_dc solves R·i² + i = 0.3 and the far end differs
-    # by R·i². A positive setpoint is the rectifier's power, a negative one the inverter's.
+    # 30 MW scheduled through R = 0.05 pu, with the inverter voltage at 1 pu. A positive setpoint
+    # is the rectifier's power, so i_dc solves R·i² + i = 0.3. A negative one is the inverter's,
+    # so i_dc = 0.3. The far end differs by R·i².
     r = 0.05
     i_dc = (-1.0 + sqrt(1.0 + 4.0 * r * 0.3)) / (2.0 * r)
     loss = r * i_dc^2
+    loss_inverter = r * 0.3^2
     for DC_type in (PF.DCPowerFlow, PF.PTDFDCPowerFlow, PF.vPTDFDCPowerFlow)
         @testset "DC Solver: $(DC_type)" begin
             for (setpoint, P_from_to, P_to_from) in
-                ((0.3, 0.3, -(0.3 - loss)), (-0.3, 0.3 + loss, -0.3))
+                ((0.3, 0.3, -(0.3 - loss)), (-0.3, 0.3 + loss_inverter, -0.3))
                 sys, lcc = simple_lcc_system()
                 # `r` is per unit; PowerSystems stores the LCC resistance in ohms.
                 set_r!(

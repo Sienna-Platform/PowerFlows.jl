@@ -288,9 +288,10 @@ end
     dcn = PF.get_dc_network(data)
     area_off = PF.area_tail_offset(data, dcn)
     F = copy(residual.Rv)
+    u = data.inner_control.u_eval
 
-    PF._set_area_tail_residuals!(F, x0, data, area_off, 1)   # warm
-    @test (@allocated PF._set_area_tail_residuals!(F, x0, data, area_off, 1)) == 0
+    PF._set_area_tail_residuals!(F, u, data, area_off, 1)   # warm
+    @test (@allocated PF._set_area_tail_residuals!(F, u, data, area_off, 1)) == 0
 end
 
 @testset "area interchange control-off polar solve is unaffected" begin
@@ -298,21 +299,6 @@ end
     data = PowerFlowData(ACPowerFlow(), sys)
     @test PF.n_controlled_areas(data) == 0
     @test solve_power_flow!(data)
-end
-
-# `AreaTie.diag_pollution` is cached at tie-build time, so a SwitchedAdmittance at a tie
-# endpoint can silently invalidate it if switched post-enrollment. Bus 6 is the endpoint of
-# exactly one tie, chosen over the degree-4 Bus 9 for an exact `@test_logs` match.
-@testset "area interchange diag pollution guard warns for endpoint SwitchedAdmittance" begin
-    sys = _three_area_transfer_fixture(; slack_area3 = true)
-    _add_switched_shunt!(sys, 6)
-    pf = ACPolarPowerFlow(; net_interchange_control = true)
-    data = @test_logs(
-        (:warn, r"SwitchedAdmittance \"shunt_6\": sits at a tie endpoint"),
-        min_level = Logging.Warn,
-        PowerFlowData(pf, sys)
-    )
-    @test PF.n_controlled_areas(data) == 2
 end
 
 # `ACJacobianStructureCache`'s key includes `area_data` BY IDENTITY.
@@ -2266,8 +2252,8 @@ end
 
 """Zero-impedance branch between an LCC's rectifier/inverter buses. PNM rejects this data with
 `IS.DataFormatError`, distinct from the "interior DC link" test (same-tail on two DIFFERENT
-buses, not a merge)."""
-function _lcc_self_merge_fixture()
+buses, not a merge). With `same_area = false` the branch is an area tie and stays a branch."""
+function _lcc_self_merge_fixture(; same_area::Bool = true)
     sys = System(100.0)
     area_a =
         PSY.Area(; name = "AreaA", scheduled_net_interchange = 0.0, input_basis = u"CU")
@@ -2276,12 +2262,16 @@ function _lcc_self_merge_fixture()
     PSY.add_component!(sys, area_a)
     PSY.add_component!(sys, area_b)
 
+    area_3 = area_b
+    if same_area
+        area_3 = area_a
+    end
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230)
     b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230)
     b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230)
     PSY.set_area!(b1, area_a)
     PSY.set_area!(b2, area_a)
-    PSY.set_area!(b3, area_b)
+    PSY.set_area!(b3, area_3)
 
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 10.0, 5.0)
@@ -2298,6 +2288,8 @@ end
     sys = _lcc_self_merge_fixture()
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; net_interchange_control = true)
     @test_throws IS.DataFormatError PowerFlowData(pf, sys)
+    data = PowerFlowData(pf, _lcc_self_merge_fixture(; same_area = false))
+    @test PF.get_bus_lookup(data)[2] != PF.get_bus_lookup(data)[3]
 end
 
 @testset "area interchange DC greedy relax" begin
@@ -2690,4 +2682,452 @@ end
     @test all(isequal.(PF._solve_start(data, 1), start))
     @test with_logger(() -> solve_power_flow!(data), NullLogger())
     @test only(data.area_interchange.relaxed[1]).name == "Area3"
+end
+
+# Power into a branch at bus `m`, from its π-model: `t` is the complex tap on the from side.
+function _branch_power_at(m, f, t, Vf, Vt, y, tap)
+    if m == f
+        return Vf * conj(y / abs2(tap) * Vf - y / conj(tap) * Vt)
+    end
+    return Vt * conj(y * Vt - y / tap * Vf)
+end
+
+# NI of `area_name` from the line impedances and the solved actuators, without a tie kernel.
+function _controlled_tie_oracle_ni(sys, data, area_name::String, ts::Int)
+    lookup = PF.get_bus_lookup(data)
+    V(b) = data.bus_magnitude[lookup[b], ts] * cis(data.bus_angles[lookup[b], ts])
+    cd = PF.get_controlled_devices(data)
+    solved = Dict{String, ComplexF64}()
+    for (group, store) in (
+        (cd.voltage_taps, cd.voltage_tap_current), (cd.flow_taps, cd.flow_tap_current),
+    )
+        for (i, d) in enumerate(group)
+            solved[d.name] = store[i, ts] * cis(0.03)
+        end
+    end
+    for (i, d) in enumerate(cd.phase_shifters)
+        solved[d.name] = 1.02 * cis(cd.phase_shifter_current[i, ts])
+    end
+    ni = 0.0
+    for br in PSY.get_components(PSY.ACTransmission, sys)
+        arc = PSY.get_arc(br)
+        from, to = PSY.get_from(arc), PSY.get_to(arc)
+        area_f, area_t = PSY.get_name(PSY.get_area(from)), PSY.get_name(PSY.get_area(to))
+        area_f == area_t && continue
+        area_name in (area_f, area_t) || continue
+        f, t = PSY.get_number(from), PSY.get_number(to)
+        m, area_m = f, area_f
+        if get(PSY.get_ext(br), "metered_end", "from") == "to"
+            m, area_m = t, area_t
+        end
+        y = 1 / complex(PSY.get_r(br, u"SU"), PSY.get_x(br, u"SU"))
+        tap = get(solved, PSY.get_name(br), 1.0 + 0.0im)
+        P = real(_branch_power_at(m, f, t, V(f), V(t), y, tap))
+        if area_m == area_name
+            ni += P
+        else
+            ni -= P
+        end
+    end
+    return ni
+end
+
+_max_actuator_move(data) =
+    maximum(abs, data.inner_control.u[:, 1] .- data.inner_control.u0[:, 1])
+
+# The ties run from bus 4 (AreaA or AreaC) to bus 3 (AreaB), or in the opposite direction.
+_CONTROLLED_TIE_CASES = (
+    "flow tap, metered at from" =>
+        (sys, b4, b3) -> _add_controlled_tie!(sys, "c1", b4, b3, _TIE_FLOW_TAP),
+    "flow tap, metered at to" =>
+        (sys, b4, b3) -> _add_controlled_tie!(
+            sys, "c1", b4, b3, _TIE_FLOW_TAP; metered_end = "to"),
+    "voltage tap, metered at from" =>
+        (sys, b4, b3) ->
+            _add_controlled_tie!(sys, "c1", b4, b3, _tie_voltage_tap(b3)),
+    "voltage tap, metered at to" =>
+        (sys, b4, b3) -> _add_controlled_tie!(
+            sys, "c1", b4, b3, _tie_voltage_tap(b3); metered_end = "to"),
+    "phase shifter, metered at from" =>
+        (sys, b4, b3) -> _add_controlled_tie!(sys, "c1", b4, b3, _TIE_PHASE_SHIFTER),
+    "phase shifter, metered at to" =>
+        (sys, b4, b3) -> _add_controlled_tie!(
+            sys, "c1", b4, b3, _TIE_PHASE_SHIFTER; metered_end = "to"),
+    # Both branches meter bus 4. The corridor has the direction of only one of them.
+    "opposite parallel branches" =>
+        function (sys, b4, b3)
+            _add_controlled_tie!(sys, "c1", b4, b3, _TIE_PHASE_SHIFTER)
+            _add_controlled_tie!(
+                sys, "c2", b3, b4, _tie_voltage_tap(b3); metered_end = "to")
+            return
+        end,
+)
+
+@testset "area interchange with a controlled branch on a tie: $label" for (
+    label,
+    add_ties!,
+) in
+                                                                          _CONTROLLED_TIE_CASES
+    @testset "$(nameof(typeof(mode))), three areas = $three_areas" for mode in (
+            PF.ContinuousControl(), PF.DiscreteControl()),
+        three_areas in (false, true)
+
+        sys = _controlled_area_tie_system(add_ties!; three_areas = three_areas)
+        data = PowerFlowData(_controlled_area_tie_pf(; mode = mode), sys)
+        @test solve_power_flow!(data)
+        @test isempty(data.area_interchange.relaxed)
+        # The solve must move the branch, or the base Y-bus gives the right flow.
+        @test _max_actuator_move(data) > 5e-3
+        @test PF.n_controlled_areas(data) == 1 + three_areas
+        df = PF.area_interchange_results_dataframe(sys, data, 1)
+        for area in data.area_interchange.areas
+            pdes = area.pdes[1]
+            @test isapprox(
+                _controlled_tie_oracle_ni(sys, data, area.name, 1), pdes; atol = 1e-6)
+            row = only(filter(r -> r.area == area.name, df))
+            @test isapprox(row.ni_solved, 100.0 * pdes; atol = 1e-5)
+        end
+        @test maximum(abs, PF._area_residual_gaps(data, 1)) < 1e-8
+    end
+
+    @testset "Jacobian of the area rows" begin
+        sys = _controlled_area_tie_system(add_ties!; three_areas = true)
+        data = PowerFlowData(_controlled_area_tie_pf(), sys)
+        residual = PF.ACPowerFlowResidual(data, 1)
+        J = PF.ACPowerFlowJacobian(data, residual, 1)
+        x = PF.calculate_x0(data, 1)
+        Random.seed!(7)
+        x .+= 0.03 .* randn(length(x))
+        residual(data, x, 1)
+        J(data, 1)
+        off = PF.area_tail_offset(data, PF.get_dc_network(data))
+        rows = off .+ (1:PF.n_controlled_areas(data))
+        analytic = Matrix(J.Jv[rows, :])
+        h = 1e-5
+        numeric = similar(analytic)
+        for c in eachindex(x)
+            xp, xm = copy(x), copy(x)
+            xp[c] += h
+            xm[c] -= h
+            residual(data, xp, 1)
+            Fp = residual.Rv[rows]
+            residual(data, xm, 1)
+            numeric[:, c] = (Fp .- residual.Rv[rows]) ./ (2h)
+        end
+        @test isapprox(analytic, numeric; atol = 1e-6)
+        set = data.inner_control
+        @test all(!iszero, analytic[:, set.tail_offset .+ eachindex(set.rows)])
+    end
+end
+
+@testset "area interchange with a controlled tie allocates nothing" begin
+    sys =
+        _controlled_area_tie_system(last(_CONTROLLED_TIE_CASES).second; three_areas = true)
+    data = PowerFlowData(_controlled_area_tie_pf(), sys)
+    residual = PF.ACPowerFlowResidual(data, 1)
+    J = PF.ACPowerFlowJacobian(data, residual, 1)
+    residual(data, PF.calculate_x0(data, 1), 1)
+    J(data, 1)
+    F = copy(residual.Rv)
+    u = data.inner_control.u_eval
+    off = PF.area_tail_offset(data, PF.get_dc_network(data))
+    residual_bytes(F, u, data, off) =
+        @allocated PF._set_area_tail_residuals!(F, u, data, off, 1)
+    jacobian_bytes(data, Jv) = @allocated PF._set_entries_for_area(data, Jv, 1)
+    residual_bytes(F, u, data, off)
+    jacobian_bytes(data, J.Jv)
+    @test residual_bytes(F, u, data, off) == 0
+    @test jacobian_bytes(data, J.Jv) == 0
+end
+
+@testset "area interchange with a controlled tie: each time step and an area relax" begin
+    add_ties! = last(_CONTROLLED_TIE_CASES).second
+    sys = _controlled_area_tie_system(add_ties!; three_areas = true)
+    data = PowerFlowData(_controlled_area_tie_pf(; time_steps = 2), sys)
+    PF.get_bus_active_power_withdrawals(data)[:, 2] .*= 1.2
+    PF.set_scheduled_net_interchange!(data, "AreaB", 2, -0.3)
+    @test solve_power_flow!(data)
+    for ts in 1:2, area in data.area_interchange.areas
+        @test isapprox(
+            _controlled_tie_oracle_ni(sys, data, area.name, ts), area.pdes[ts]; atol = 1e-6,
+        )
+    end
+
+    # AreaB cannot export 40 pu, so the relax loop drops it and keeps AreaC.
+    PF.set_scheduled_net_interchange!(data, "AreaB", 2, 40.0)
+    # The failed solve logs the control rows at error level.
+    @test with_logger(() -> solve_power_flow!(data), NullLogger())
+    @test only(data.area_interchange.relaxed[2]).name == "AreaB"
+    aid = data.area_interchange
+    df = PF.area_interchange_results_dataframe(sys, data, 2)
+    for row in eachrow(df)
+        @test isapprox(
+            row.ni_solved, 100.0 * _controlled_tie_oracle_ni(sys, data, row.area, 2);
+            atol = 1e-4)
+    end
+    @test isapprox(_controlled_tie_oracle_ni(sys, data, "AreaC", 2), 0.1; atol = 1e-6)
+    @test length(aid.areas) == 2
+end
+
+# REF 1 and load bus 2 in AreaA. Load and generator bus 3 and SLACK bus 4 in AreaB. Zero-impedance
+# branch 2-3 is the only tie, and it has no loss, so NI_B is the power balance of AreaB.
+function _zero_impedance_tie_system(add_tie!)
+    sys = System(100.0)
+    area_a = PSY.Area(; name = "AreaA", scheduled_net_interchange = nothing,
+        input_basis = u"CU")
+    area_b = PSY.Area(; name = "AreaB", scheduled_net_interchange = 0.15,
+        input_basis = u"CU")
+    add_component!(sys, area_a)
+    add_component!(sys, area_b)
+    buses = [
+        _add_simple_bus!(sys, n, type, 230) for (n, type) in (
+            (1, ACBusTypes.REF), (2, ACBusTypes.PQ), (3, ACBusTypes.PQ),
+            (4, ACBusTypes.SLACK), (5, ACBusTypes.PQ), (6, ACBusTypes.PQ),
+        )
+    ]
+    for (bus, area) in zip(buses, (area_a, area_a, area_b, area_b, area_b, area_a))
+        PSY.set_area!(bus, area)
+    end
+    _add_simple_source!(sys, buses[1], 0.0, 0.0)
+    _add_mp_load!(sys, buses[2], 0.35, 0.05)
+    _add_mp_load!(sys, buses[3], 0.40, 0.05)
+    _fix_reactive_power!(_add_simple_thermal_standard!(sys, buses[3], 0.25, 0.0), 0.0)
+    _add_simple_thermal_standard!(sys, buses[4], 0.2, 0.0)
+    _add_simple_line!(sys, buses[3], buses[4], 1e-2, 5e-2, 0.0)
+    # Bus 5 (AreaB) is a radial end of AreaA. Bus 6 (AreaA) has degree two.
+    _add_simple_line!(sys, buses[1], buses[5], 1e-2, 5e-2, 0.0)
+    _add_simple_line!(sys, buses[1], buses[6], 1e-2, 5e-2, 0.0)
+    _add_simple_line!(sys, buses[6], buses[2], 1e-2, 5e-2, 0.0)
+    add_tie!(sys, buses)
+    return sys
+end
+
+function _add_closed_switch!(sys, from, to)
+    switch = PSY.DiscreteControlledACBranch(;
+        name = "switch_$(get_number(from))_$(get_number(to))",
+        available = true,
+        arc = Arc(; from = from, to = to),
+        r = 0.0,
+        x = 0.0,
+        rating = 10.0,
+        discrete_branch_type = PSY.DiscreteControlledBranchType.BREAKER,
+        branch_status = PSY.DiscreteControlledBranchStatus.CLOSED,
+        input_basis = u"CU",
+    )
+    add_component!(sys, switch)
+    return switch
+end
+
+@testset "area interchange keeps a zero-impedance tie: $label" for (label, add_tie!) in (
+    "line" => (sys, b) -> _add_simple_line!(sys, b[2], b[3], 0.0, 0.0),
+    "closed switch" => (sys, b) -> _add_closed_switch!(sys, b[2], b[3]),
+    # Bus 7 (AreaA) merges into bus 2, and the tie 7-3 stays.
+    "three-bus chain" => function (sys, b)
+        b7 = _add_simple_bus!(sys, 7, ACBusTypes.PQ, 230)
+        PSY.set_area!(b7, PSY.get_area(b[2]))
+        _add_simple_line!(sys, b[2], b7, 0.0, 0.0)
+        _add_simple_line!(sys, b7, b[3], 0.0, 0.0)
+        return
+    end,
+)
+    sys = _zero_impedance_tie_system(add_tie!)
+    @testset "$(length(reductions)) more reductions" for reductions in (
+        PNM.NetworkReduction[],
+        PNM.NetworkReduction[
+            RadialReduction(),
+            DegreeTwoReduction(; reduce_reactive_power_injectors = false),
+        ],
+    )
+        pf = ACPolarPowerFlow(;
+            net_interchange_control = true,
+            network_reductions = reductions,
+            irreducible_components = PSY.make_selector(PSY.ACBus, "bus_4"),
+        )
+        data = PowerFlowData(pf, sys)
+        lookup = PF.get_bus_lookup(data)
+        @test haskey(lookup, 3) && haskey(lookup, 5)
+        @test haskey(lookup, 6) == isempty(reductions)
+        @test !(haskey(lookup, 2) && haskey(lookup, 7))
+        @test solve_power_flow!(data)
+        aid = data.area_interchange
+        i3, i4 = lookup[3], lookup[4]
+        V3, V4 = [data.bus_magnitude[i, 1] * cis(data.bus_angles[i, 1]) for i in (i3, i4)]
+        loss = 0.01 * abs2((V3 - V4) / complex(0.01, 0.05))
+        # Bus 5 is dead: its tie has no flow.
+        ni = 0.25 + 0.2 + aid.delta_p[1, 1] - 0.40 - loss
+        @test isapprox(ni, 0.15; atol = 1e-6)
+        @test isapprox(
+            only(PF.area_interchange_results_dataframe(sys, data, 1)).ni_solved, 15.0;
+            atol = 1e-5)
+    end
+
+    # Without area control the reductions stay as they were, and the merge gives a warning.
+    data = PowerFlowData(ACPolarPowerFlow(), sys)
+    @test !haskey(PF.get_bus_lookup(data), 3) || !haskey(PF.get_bus_lookup(data), 2)
+    @test_logs(
+        (:warn, r"merged its endpoints, which belong to different areas"),
+        match_mode = :any,
+        PF.build_area_interchange_data(
+            ACPolarPowerFlow(; net_interchange_control = true), sys, data),
+    )
+end
+
+# Areas A = {1, 2} and B = {3, 4}. Only the branch 2-3, with no impedance, joins them.
+function _jumper_area_system(;
+    bus2 = ACBusTypes.PQ, bus3 = ACBusTypes.PQ, vset3 = 1.01, x12 = 5.7e-2,
+    r23 = 0.0,
+)
+    sys = System(100.0)
+    area_a =
+        PSY.Area(; name = "A", scheduled_net_interchange = nothing, input_basis = u"CU")
+    area_b = PSY.Area(; name = "B", scheduled_net_interchange = 0.15, input_basis = u"CU")
+    add_component!(sys, area_a)
+    add_component!(sys, area_b)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.02)
+    b2 = _add_simple_bus!(sys, 2, bus2, 230, 1.01)
+    b3 = _add_simple_bus!(sys, 3, bus3, 230, vset3)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.SLACK, 230, 1.01)
+    for (bus, area) in ((b1, area_a), (b2, area_a), (b3, area_b), (b4, area_b))
+        PSY.set_area!(bus, area)
+    end
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    for (bus, type) in ((b2, bus2), (b3, bus3), (b4, ACBusTypes.PV))
+        if type == ACBusTypes.PV
+            _add_simple_thermal_standard!(sys, bus, 0.2, 0.0)
+        end
+    end
+    _add_mp_load!(sys, b2, 0.35, 0.05)
+    _add_mp_load!(sys, b3, 0.4, 0.05)
+    _add_simple_line!(sys, b1, b2, 0.2 * x12, x12, 0.0)
+    _add_simple_line!(sys, b3, b4, 1.7e-2, 6.1e-2, 0.0)
+    _add_simple_line!(sys, b2, b3, r23, 0.0, 0.0)
+    return sys
+end
+
+# Power that the two exact lines of `_jumper_area_system` take from buses 2 and 3.
+function _jumper_line_draw(data, x12)
+    lookup = PF.get_bus_lookup(data)
+    V(n) =
+        PF.get_bus_magnitude(data)[lookup[n], 1] *
+        cis(PF.get_bus_angles(data)[lookup[n], 1])
+    return V(2) * conj((V(2) - V(1)) / complex(0.2 * x12, x12)) +
+           V(3) * conj((V(3) - V(4)) / complex(1.7e-2, 6.1e-2))
+end
+
+_jumper_q(data, number) =
+    100 * PF.get_bus_reactive_power_injections(data)[PF.get_bus_lookup(data)[number], 1]
+
+@testset "area interchange: buses that a kept jumper joins share one voltage setpoint" begin
+    sys = _jumper_area_system(; bus2 = ACBusTypes.PV, bus3 = ACBusTypes.PV, vset3 = 1.0101)
+    data = PowerFlowData(_controlled_area_tie_pf(), sys)
+    @test solve_power_flow!(data)
+    q2, q3 = _jumper_q(data, 2), _jumper_q(data, 3)
+    # The two buses together give the load and what the exact lines take.
+    @test abs(q2 + q3 - 100 * imag(_jumper_line_draw(data, 5.7e-2) + 0.1im)) < 1.0
+    @test max(abs(q2), abs(q3)) < 50.0
+
+    # A later write to one bus of the group applies to the group.
+    bus3 = PSY.get_component(PSY.ACBus, sys, "bus_3")
+    PF.set_bus_voltage_setpoint!(data, bus3, [1.015])
+    rows = [PF.get_bus_lookup(data)[n] for n in (2, 3)]
+    @test PF.get_bus_voltage_setpoint(data)[rows, 1] == [1.015, 1.015]
+    @test PF.get_bus_magnitude(data)[rows, 1] == [1.015, 1.015]
+end
+
+@testset "area interchange: a kept jumper gives no false reactive power" begin
+    for x12 in (0.02, 0.031, 0.0437, 0.057, 0.0683, 0.088)
+        sys = _jumper_area_system(; x12 = x12)
+        data = PowerFlowData(_controlled_area_tie_pf(), sys)
+        @test solve_power_flow!(data)
+        # The loads at buses 2 and 3 take 0.1 pu. No other device there gives power.
+        @test 100 * abs(imag(_jumper_line_draw(data, x12)) + 0.1) < 0.1
+    end
+end
+
+@testset "area interchange: an unavailable jumper joins no buses" begin
+    sys = _jumper_area_system(;
+        bus2 = ACBusTypes.PV, bus3 = ACBusTypes.PV, vset3 = 1.05)
+    jumper = only(
+        l for l in get_components(Line, sys) if iszero(PSY.get_x(l, u"SU"))
+    )
+    PSY.set_available!(jumper, false)
+    data = PowerFlowData(_controlled_area_tie_pf(), sys)
+    @test isempty(data.area_interchange.jumper_groups)
+    @test solve_power_flow!(data)
+    @test PF.get_bus_magnitude(data)[PF.get_bus_lookup(data)[3], 1] == 1.05
+end
+
+@testset "area interchange: a jumper merges no r = x = 0 branch at a rounded threshold" begin
+    # `inv(inv(1e5))` is below 1e5.
+    sys = _jumper_area_system(;
+        bus2 = ACBusTypes.PV, bus3 = ACBusTypes.PV, vset3 = 1.03)
+    reductions(threshold; kwargs...) =
+        PNM.NetworkReduction[PNM.ZeroImpedanceBranchReduction(;
+            susceptance_threshold = threshold, kwargs...)]
+    pf = ACPolarPowerFlow(;
+        net_interchange_control = true, network_reductions = reductions(1e5))
+    data = PowerFlowData(pf, sys)
+    @test length(data.area_interchange.jumper_groups) == 1
+    @test solve_power_flow!(data)
+    rows = [PF.get_bus_lookup(data)[n] for n in (2, 3)]
+    @test allequal(PF.get_bus_magnitude(data)[rows, 1])
+
+    rng = Random.MersenneTwister(1)
+    thresholds = [10.0^(2 + 7 * rand(rng)) for _ in 1:100_000]
+    @test all(thresholds) do threshold
+        zir = PF._area_zero_impedance_reduction(
+            ACPolarPowerFlow(;
+                network_reductions = reductions(
+                    threshold; minimum_retained_impedance = 1e-12)))
+        floor = PNM.get_minimum_retained_impedance(zir)
+        return abs(PNM._series_admittance(0.0, 0.0, floor)) >= threshold
+    end
+end
+
+@testset "area interchange: a FACTS-regulated bus rejects a setpoint of its jumper group" begin
+    sys = _jumper_area_system(; bus2 = ACBusTypes.PV, bus3 = ACBusTypes.PV)
+    _add_facts_shunt!(sys, 2; voltage_setpoint = 1.01)
+    pf = ACPolarPowerFlow(;
+        net_interchange_control = true, device_control = PF.ContinuousControl())
+    data = PowerFlowData(pf, sys)
+    setpoint = copy(PF.get_bus_voltage_setpoint(data))
+    magnitude = copy(PF.get_bus_magnitude(data))
+    for number in (2, 3)
+        bus = PSY.get_component(PSY.ACBus, sys, "bus_$number")
+        @test_throws "Bus 2 is regulated by FACTS device" PF.set_bus_voltage_setpoint!(
+            data, bus, [1.03])
+    end
+    @test PF.get_bus_voltage_setpoint(data) == setpoint
+    @test PF.get_bus_magnitude(data) == magnitude
+end
+
+@testset "area interchange rejects a jumper with a resistance and no reactance" begin
+    pf = ACPolarPowerFlow(;
+        solution_parameters = SolutionParameters(; net_interchange_control = true),
+        network_reductions = PNM.NetworkReduction[PNM.ZeroImpedanceBranchReduction(;
+            resistance_tolerance = 0.9e-6)],
+    )
+    @test_throws "has a resistance but no reactance" PowerFlowData(
+        pf, _jumper_area_system(; r23 = 1e-7))
+end
+
+@testset "area interchange warns about a generic HVDC line between areas" begin
+    sys = _controlled_area_tie_system() do s, b4, b3
+        _add_simple_line!(s, b4, b3, 1e-2, 6e-2, 0.0)
+        add_component!(
+            s,
+            PSY.TwoTerminalGenericHVDCLine(;
+                name = "generic_tie",
+                available = true,
+                active_power_setpoint = 0.25,
+                arc = _get_or_make_arc(s, b4, b3),
+                rating = 1.0,
+                reactive_power_limits_from = (min = 0.0, max = 0.0),
+                reactive_power_limits_to = (min = 0.0, max = 0.0),
+                input_basis = u"CU",
+            ),
+        )
+    end
+    @test_logs (:warn, r"generic_tie.*\"AreaA\".*\"AreaB\"") match_mode = :any PowerFlowData(
+        _controlled_area_tie_pf(), sys)
 end

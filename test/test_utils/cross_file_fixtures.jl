@@ -766,3 +766,87 @@ function _engine_pf(; solver = PF.NewtonRaphsonACPowerFlow, kwargs...)
         solution_parameters = PF.SolutionParameters(; kwargs...),
     )
 end
+
+"""Add a controlled transformer circuit `name` from bus `from` to bus `to`. `control` holds the
+control objective and the limit fields that go with it."""
+function _add_controlled_tie!(
+    sys, name::String, from, to, control; metered_end::String = "from",
+)
+    tx = TwoWindingTransformer(;
+        name = name,
+        circuit = TransformerCircuit(;
+            available = true,
+            arc = _get_or_make_arc(sys, from, to),
+            r = 0.01,
+            x = 0.10,
+            tap = 1.02,
+            alpha = 0.03,
+            rating = 1.0,
+            base_power = 100.0,
+            tap_ratio_limits = (min = 0.8, max = 1.2),
+            phase_angle_limits = (min = -pi / 4, max = pi / 4),
+            control...,
+            input_basis = u"CU",
+        ), input_basis = u"CU",
+    )
+    add_component!(sys, tx)
+    PSY.get_ext(tx)["metered_end"] = metered_end
+    return tx
+end
+
+const _TIE_FLOW_TAP = (
+    control_objective = PSY.TransformerControlObjective.REACTIVE_POWER_FLOW,
+    controlled_reactive_power_flow_limits = (min = 0.10, max = 0.12),
+)
+const _TIE_PHASE_SHIFTER = (
+    control_objective = PSY.TransformerControlObjective.ACTIVE_POWER_FLOW,
+    controlled_active_power_flow_limits = (min = 0.30, max = 0.32),
+)
+_tie_voltage_tap(bus) = (
+    control_objective = PSY.TransformerControlObjective.VOLTAGE,
+    regulated_bus = bus,
+    controlled_voltage_limits = (min = 1.0, max = 1.002),
+)
+
+"""Two areas: REF 1 and load bus 4 in AreaA, SLACK 2 and load bus 3 in AreaB. Line ties join 1-2
+and 1-3. `add_ties!(sys, bus4, bus3)` adds the controlled ties. Only AreaB is controlled, or both
+AreaB and AreaC (which then owns bus 4 and SLACK bus 5) with `three_areas`."""
+function _controlled_area_tie_system(
+    add_ties!; pdes_b::Float64 = -0.2, three_areas::Bool = false,
+)
+    sys = System(100.0)
+    areas = Dict(
+        name => PSY.Area(;
+            name = name, scheduled_net_interchange = pdes, input_basis = u"CU",
+        ) for (name, pdes) in (("AreaA", nothing), ("AreaB", pdes_b), ("AreaC", 0.1))
+    )
+    foreach(name -> add_component!(sys, areas[name]), ("AreaA", "AreaB", "AreaC"))
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.02)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.SLACK, 230, 1.01)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230)
+    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230)
+    for (bus, name) in ((b1, "AreaA"), (b2, "AreaB"), (b3, "AreaB"), (b4, "AreaA"))
+        PSY.set_area!(bus, areas[name])
+    end
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_thermal_standard!(sys, b2, 0.3, 0.0)
+    _add_mp_load!(sys, b3, 0.6, 0.15)
+    _add_mp_load!(sys, b4, 0.3, 0.05)
+    for (from, to) in ((b1, b2), (b1, b3), (b1, b4), (b2, b3))
+        _add_simple_line!(sys, from, to, 1e-2, 6e-2, 0.0)
+    end
+    if three_areas
+        b5 = _add_simple_bus!(sys, 5, ACBusTypes.SLACK, 230, 1.01)
+        PSY.set_area!(b4, areas["AreaC"])
+        PSY.set_area!(b5, areas["AreaC"])
+        _add_simple_thermal_standard!(sys, b5, 0.3, 0.0)
+        _add_simple_line!(sys, b4, b5, 1e-2, 6e-2, 0.0)
+    end
+    add_ties!(sys, b4, b3)
+    return sys
+end
+
+function _controlled_area_tie_pf(; mode = PF.ContinuousControl(), kwargs...)
+    return ACPolarPowerFlow(;
+        net_interchange_control = true, device_control = mode, kwargs...)
+end
