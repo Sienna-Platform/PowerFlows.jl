@@ -1991,6 +1991,18 @@ _psse_line_charging(branch::PSY.ACBranch) =
 _psse_line_charging(::PSY.SeriesCompensator) =
     ((from = 0.0, to = 0.0), (from = 0.0, to = 0.0))
 
+# `from` or `to`, the code of the metered end of `branch`. Blank when the branch does not tell it.
+function _psse_metered_end(branch::PSY.Component, from, to)
+    ext = PSY.get_ext(branch)
+    if !haskey(ext, "metered_end")
+        return PSSE_DEFAULT
+    end
+    if _metered_from(branch)
+        return from
+    end
+    return to
+end
+
 """Write a regular (Line or SeriesCompensator) branch record to the buffer."""
 function _write_regular_branch_record!(
     io::IO,
@@ -2001,7 +2013,7 @@ function _write_regular_branch_record!(
     branch::PSY.ACBranch,
 )
     ST = PSY.get_available(branch) ? 1 : 0
-    MET = PSSE_DEFAULT
+    MET = _psse_metered_end(branch, 1, 2)
     LEN = PSSE_DEFAULT
     R, X = _psse_series_impedance(branch)
     b, g = _psse_line_charging(branch)
@@ -2047,7 +2059,7 @@ function _write_discrete_branch_record!(
     branch_type::PSY.DiscreteControlledBranchType.Value,
 )
     ST = PSY.get_available(branch) ? 1 : 0
-    MET = PSSE_DEFAULT
+    MET = _psse_metered_end(branch, 1, 2)
     LEN = PSSE_DEFAULT
     R = PSY.get_r(branch, u"SU")
     X = PSY.get_x(branch, u"SU")
@@ -2196,7 +2208,7 @@ function write_to_buffers!(
 
         STAT = PSY.get_available(branch) ? 1 : 0
         NSTAT = PSSE_DEFAULT
-        MET = PSSE_DEFAULT
+        MET = _psse_metered_end(branch, 1, 2)
 
         STYPE = if branch_type == PSY.DiscreteControlledBranchType.BREAKER
             2  # Circuit breaker
@@ -2525,7 +2537,7 @@ function _compute_dcline_common_fields(
     VCMOD = PSY.get_switch_mode_voltage(dcline)
     RCOMP = PSY.get_compounding_resistance(dcline)
     DELTI = PSSE_DEFAULT
-    METER = PSSE_DEFAULT
+    METER = _psse_metered_end(dcline, "'R'", "'I'")
     DCVMIN = PSY.get_min_compounding_voltage(dcline)
     CCCITMX = PSSE_DEFAULT
     CCCACC = PSSE_DEFAULT
@@ -2796,12 +2808,13 @@ function _compute_vsc_converter_fields(
         RMPCT = PSSE_DEFAULT
     end
 
-    # Invert the parser's loss normalization: ALOSS/MINLOSS are kW normalized by
-    # 1e3 * baseMVA; BLOSS is kW-per-DC-ampere normalized by rated_dc_voltage (kV), giving a
-    # p.u. slope per p.u. current. The constant loss splits into ALOSS + MINLOSS, but only
-    # the sum is a model quantity, so it is exported as ALOSS with MINLOSS = 0 (re-parse
-    # recovers the same curve).
-    fd = PSY.get_function_data(converter_loss)
+    # ALOSS is the constant loss in kW. BLOSS is kW per DC ampere: the slope of the curve in p.u.
+    # times rated_dc_voltage (kV). The model has no loss floor, so MINLOSS = 0.
+    fd = PSY.get_function_data(
+        IS.convert_power_units(
+            vscline, _vsc_power_axis_loss(vscline, converter_loss), u"SU",
+        ),
+    )
     vdc_base = PSY.get_rated_dc_voltage(vscline)
     BLOSS = if iszero(vdc_base)
         PSY.get_proportional_term(fd)
