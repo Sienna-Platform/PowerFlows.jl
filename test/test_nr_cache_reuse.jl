@@ -226,7 +226,7 @@ end
     state = PowerFlows.StateVectorCache(x0, r)
     cache = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), J)
     step!() = PowerFlows._set_Δx_nr!(
-        state, jac, data, cache, NewtonRaphsonACPowerFlow(),
+        1, state, jac, data, cache, NewtonRaphsonACPowerFlow(),
         PowerFlows.DEFAULT_REFINEMENT_THRESHOLD, PowerFlows.DEFAULT_REFINEMENT_EPS,
     )
     singular = (:warn, r"Jacobian is singular")
@@ -276,7 +276,7 @@ end
     state = PowerFlows.StateVectorCache(x0, copy(residual.Rv))
     cache = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), jac.Jv)
     step!() = PowerFlows._set_Δx_nr!(
-        state, jac, data, cache, NewtonRaphsonACPowerFlow(),
+        1, state, jac, data, cache, NewtonRaphsonACPowerFlow(),
         PowerFlows.DEFAULT_REFINEMENT_THRESHOLD, PowerFlows.DEFAULT_REFINEMENT_EPS,
     )
     @test step!()
@@ -305,12 +305,13 @@ end
 end
 
 @testset "Discrete-control symbolic factorization count is honest" begin
-    # Each real symbolic factorization in the continuation is counted exactly once.
+    # Each real symbolic factorization is counted once: the first Newton factor and the
+    # sensitivity factor of the continuation.
     sys = _make_solvable_tap_shunt_system()
-    pf = ACPolarPowerFlow(; control_discrete_devices = true)
+    pf = ACPolarPowerFlow(; device_control = PF.DiscreteControl())
     data = PowerFlowData(pf, sys)
     @test solve_power_flow!(data)
-    @test PowerFlows.get_control_symbolic_factor_count(data) == 2
+    @test PowerFlows.get_symbolic_factor_count(data) == 2
 end
 
 @testset "NR cache reuse: rectangular/mixed formulations reuse the linear-solver cache" begin

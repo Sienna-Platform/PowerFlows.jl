@@ -429,6 +429,7 @@ end
         bus_no = bus.number
         bus_ix = PowerFlows.get_bus_lookup(data)[bus_no]
         data.bus_magnitude[bus_ix] = 100.0
+        data.bus_voltage_setpoint[bus_ix] = 100.0
         @test_logs (:warn, Regex(".*Largest residual at bus $(bus_no).*")
         ) match_mode = :any solve_power_flow!(data)
     end
@@ -634,4 +635,29 @@ end
         @test maximum(abs, residual.Rv .- r.Rv) <= 1e-12
         @test maximum(abs, J.Jv.nzval .- Jref.Jv.nzval) <= 1e-12
     end
+end
+
+@testset "NewtonRaphsonACPowerFlow stops on divergence" begin
+    # From a start with |V| close to zero at the PQ buses, the first Newton step is so large that
+    # the residual passes NR_DIVERGENCE_FACTOR times its initial norm before maxIterations.
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14")
+    max_iter = 50
+    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
+        solution_parameters = SolutionParameters(; maxIterations = max_iter))
+    data = PowerFlowData(pf, sys)
+    x0 = PF.calculate_x0(data, 1)
+    x0[PF._pq_validate_indices(PF.get_bus_type(data)[:, 1])] .= 1e-6
+    logger = Test.TestLogger(; min_level = Logging.Debug)
+    converged = Logging.with_logger(logger) do
+        solve_power_flow!(data; x0 = x0)
+    end
+    @test !converged
+    iters = [
+        parse(Int, m.captures[1]) for m in (
+            match(r"failed to converge after (\d+) iterations", string(r.message))
+            for r in logger.logs
+        ) if !isnothing(m)
+    ]
+    @test length(iters) == 1
+    @test only(iters) < max_iter
 end

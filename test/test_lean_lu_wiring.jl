@@ -554,3 +554,50 @@ end
     @test PNM.factor!(made, solved.Jv) == PNM.factor!(held, solved.Jv) == _REUSED
     @test PNM.solve!(held, copy(b)) == PNM.solve!(made, copy(b))
 end
+
+@testset "lean LU: control slots last, $(nameof(typeof(mode)))" for mode in (
+    PF.ContinuousControl(),)
+    pf = ACPolarPowerFlow(;
+        device_control = mode, check_reactive_power_limits = true,
+        correct_bustypes = true,
+        solution_parameters = _LEAN_KLU)
+    data = PowerFlowData(pf, _engine_fixture())
+    pv = findall(==(ACBusTypes.PV), data.bus_type[:, 1])
+    data.bus_reactive_power_bounds[pv, 1] .= Ref((-0.1, 0.3))
+    @test solve_power_flow!(data)
+    @test PF.control_tail_length(data) == PF._n_last_slots(data) == 2
+    # The first solve has no order during its steps, so it can replace pivots.
+    first_counts = PF._factor_counts(data)
+    # The rows change between held, regulating and at a limit. No state has a zero pivot.
+    withdrawals = copy(data.bus_reactive_power_withdrawals)
+    for scale in (0.6, 0.9, 1.2)
+        data.bus_reactive_power_withdrawals .= scale .* withdrawals
+        @test solve_power_flow!(data)
+    end
+    counts = PF._factor_counts(data)
+    @test counts.reused > first_counts.reused
+    @test counts.replaced == first_counts.replaced
+end
+
+@testset "lean LU: many control slots keep the AMD order" begin
+    sys = _make_ieee14_scaled_load_system(1.0)
+    # Each shunt has its own band, so each has its own slot.
+    for k in 1:(PF.MAX_LAST_SLOTS + 1)
+        add_component!(
+            sys,
+            SwitchedAdmittance(;
+                name = "shunt_$k",
+                available = true,
+                bus = get_bus(sys, 14),
+                number_engaged = [1],
+                number_of_steps = [1],
+                Y_increase = [0.001im],
+                voltage_limits = (min = 0.95 + 1e-4 * k, max = 1.10),
+                control_mode = PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE,
+            ),
+        )
+    end
+    data = PowerFlowData(ACPolarPowerFlow(; device_control = PF.ContinuousControl()), sys)
+    @test PF.control_tail_length(data) > PF.MAX_LAST_SLOTS
+    @test iszero(PF._n_last_slots(data))
+end

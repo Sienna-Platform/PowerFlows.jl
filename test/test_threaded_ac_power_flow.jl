@@ -49,16 +49,20 @@ function _solve_sequential_and_threaded(
     time_steps::Int,
     n_threads::Int = 4,
     ACSolver = NewtonRaphsonACPowerFlow,
+    F = ACPolarPowerFlow,
     params_kwargs = (;),
     pf_kwargs...,
 )
+    # One system for both solves: PSB builds a case on its first call and reads it from the cache
+    # after that, and the two can order the arcs differently.
+    sys = build_sys()
     return map((1, n_threads)) do n
-        pf = ACPolarPowerFlow{ACSolver}(;
+        pf = F{ACSolver}(;
             time_steps = time_steps,
             solution_parameters = _threaded_params(n; params_kwargs...),
             pf_kwargs...,
         )
-        data = PowerFlowData(pf, build_sys())
+        data = PowerFlowData(pf, sys)
         setup!(data, time_steps)
         solve_power_flow!(data)
         data
@@ -71,8 +75,26 @@ _matrix_fields(x) = [f for f in fieldnames(typeof(x)) if _is_real_matrix(getfiel
 
 """Every per-step output of `seq` and `thr` agrees: all real matrices at the top level, in
 `lcc` and in the area-interchange data, plus `converged` and the relaxed-area records."""
-function _test_threaded_parity(seq, thr; atol = THREADED_PARITY_ATOL)
+function _test_threaded_parity(
+    seq,
+    thr;
+    atol = THREADED_PARITY_ATOL,
+    counters = true,
+    warm_start_parity = true,
+)
     @test seq.converged == thr.converged
+    @test seq.bus_type == thr.bus_type
+    @test seq.q_limit_flipped == thr.q_limit_flipped
+    if counters
+        a, b = seq.solve_counters.counts, thr.solve_counters.counts
+        for c in axes(a, 1)
+            if !warm_start_parity && c in (PF.SYMBOLIC_FACTORS, PF.NUMERIC_REFACTORS)
+                @test (c, all(b[c, :] .>= a[c, :])) == (c, true)
+            else
+                @test (c, b[c, :]) == (c, a[c, :])
+            end
+        end
+    end
     for get_container in (
         d -> d,
         d -> d.lcc,
@@ -203,7 +225,9 @@ end
     slot = d.worker_slots[2]
     @test !isnothing(slot.polar_nr_cache[])
     @test_throws Exception PF._solve_columns!(
-        fill(false, 8), PF._column_worker(d, 1:8, slot), d.pf, 1:8, 5:99,
+        [PF.ColumnResult(PF.ExitStatus.NOT_SOLVED, PF.QLimitViolation[]) for _ in 1:8],
+        PF._column_worker(d, 1:8, slot),
+        d.pf, 1:8, 5:99,
         PF.resolve_linear_solver_backend("KLU"), (;); build_plan = false)
     @test isnothing(slot.polar_nr_cache[])
     @test isnothing(slot.solver_cache[])
@@ -253,7 +277,7 @@ end
 @testset "threaded parity: switched shunts" begin
     seq, thr = _solve_sequential_and_threaded(
         _make_multiperiod_shunt_system, _set_multiperiod_shunt_loads!;
-        time_steps = 6, control_discrete_devices = true,
+        time_steps = 6, device_control = PF.DiscreteControl(),
     )
     @test all(seq.converged)
     _test_threaded_parity(seq, thr)
@@ -268,7 +292,7 @@ end
 @testset "threaded taps equal the serial solve bitwise" begin
     T = 6
     function tap_data(n)
-        pf = ACPolarPowerFlow(; time_steps = T, control_discrete_devices = true,
+        pf = ACPolarPowerFlow(; time_steps = T, device_control = PF.DiscreteControl(),
             solution_parameters = _threaded_params(n))
         data = PowerFlowData(pf, _make_multiperiod_tap_system())
         _set_multiperiod_tap_loads!(data, T)
@@ -276,6 +300,12 @@ end
     end
     serial = tap_data(1)
     @test solve_power_flow!(serial)
+    resolved = tap_data(1)
+    @test solve_power_flow!(resolved)
+    @test solve_power_flow!(resolved; time_steps = [T])
+    _set_multiperiod_tap_loads!(resolved, T)
+    fill!(resolved.converged, false)
+    @test solve_power_flow!(resolved)
     for _ in 1:3
         thr = tap_data(T)
         @test solve_power_flow!(thr)
@@ -286,11 +316,13 @@ end
         @test PF.get_controlled_device_results(thr).final ==
               PF.get_controlled_device_results(serial).final
         # A single-step solve runs serially on the base Y-bus and moves its tap entries. The
-        # re-solve then copies a moved base Y-bus into the workers.
+        # re-solve then copies the moved Y-bus into the workers. A worker clears `converged`,
+        # so the serial reference clears it too. Both then start from the same point and
+        # must agree bitwise. A start from a different point differs by the solver tolerance.
         @test solve_power_flow!(thr; time_steps = [T])
         _set_multiperiod_tap_loads!(thr, T)
         @test solve_power_flow!(thr)
-        @test thr.bus_magnitude == serial.bus_magnitude
+        @test thr.bus_magnitude == resolved.bus_magnitude
     end
 end
 
@@ -298,7 +330,7 @@ end
     seq, thr = _solve_sequential_and_threaded(
         build_lcc_control_system,
         _replicate_col1_to_all_steps!;
-        time_steps = 4, control_discrete_devices = true,
+        time_steps = 4, device_control = PF.DiscreteControl(),
     )
     @test all(seq.converged)
     _test_threaded_parity(seq, thr)
@@ -431,7 +463,10 @@ end
         @test quiet_solve!(ref)
         @test quiet_solve!(thr)
         @test PF._tried(thr.ac_jacobian_structure_cache[].order)
-        _test_threaded_parity(ref, thr)
+        # Every step relaxes an area, which clears the memo and the NR cache. Serial steps 2..4
+        # re-solve from the previous step's solution and start converged. A worker's first step
+        # is a cold start by design (it warm-starts only from its own chunk), so it factors.
+        _test_threaded_parity(ref, thr; warm_start_parity = false)
         @test thr.bus_magnitude == ref.bus_magnitude
         @test thr.bus_angles == ref.bus_angles
     end
@@ -483,7 +518,7 @@ end
     other = PF.PolarNRCache(
         seed.residual, seed.J, seed.linSolveCache, seed.stateVector, seed.backend,
         seed.bus_type_snapshot, seed.arc_flows, PF.OrderSource(), seed.x0,
-        seed.partition,
+        seed.partition, PF.ControlHalfSolves(),
     )
     d.polar_nr_cache[] = nothing
     PF._seed_worker!(d, nothing, other, memo, 1)
@@ -527,7 +562,9 @@ end
     end
     thr = solve_three(2)
     ref = solve_three(1)
-    _test_threaded_parity(ref, thr)
+    # The tasks take the steps in any order. If the first worker takes none in the second call, its
+    # cache keeps the old memo, and the head step of the third call factors once more.
+    _test_threaded_parity(ref, thr; warm_start_parity = false)
     # The second call's tasks rebuilt the memo for the new slack slots but could not plan it.
     # The third call's head step planned it, and every worker now uses that plan.
     memo = thr.ac_jacobian_structure_cache[]
@@ -556,7 +593,7 @@ end
         (
             "controlled taps",
             _make_multiperiod_tap_system,
-            (; control_discrete_devices = true),
+            (; device_control = PF.DiscreteControl()),
             _set_multiperiod_tap_loads!,
         ),
     )
@@ -586,7 +623,8 @@ end
             @test !quiet_solve!(data)
         end
         @test seq.converged == thr.converged == [false; trues(T - 1)]
-        _test_threaded_parity(seq, thr)
+        # The failed head step changes which solves factor, so the counters differ.
+        _test_threaded_parity(seq, thr; counters = false)
         # The serial driver plans on the first converged step; the threaded tasks never plan.
         @test PF._tried(seq.ac_jacobian_structure_cache[].order)
         @test !PF._tried(thr.ac_jacobian_structure_cache[].order)
@@ -606,5 +644,89 @@ end
         @test quiet_solve!(thr)
         @test all(s -> s.polar_nr_cache[] in caches, thr.worker_slots)
         @test sum(c -> PF._factor_counts(c).reused, caches) > reused
+    end
+end
+
+_threaded_q_scale(t::Int) = 0.6 + 0.4 * t
+
+function _c_sys14_system()
+    return PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+end
+
+function _set_threaded_q_scaled_loads!(data, n::Int)
+    return _set_multiperiod_loads!(data, n, _threaded_q_scale)
+end
+
+# Each step has its own load, so a worker that reads another step's state gives a wrong
+# value, not only a wrong flag.
+function _solve_control_parity(build_sys, setup!, F, device_control; check_q, T = 5)
+    seq, thr = _solve_sequential_and_threaded(
+        build_sys, setup!;
+        time_steps = T, F = F, device_control = device_control,
+        check_reactive_power_limits = check_q, correct_bustypes = true,
+    )
+    @test all(seq.converged)
+    @test all(thr.converged)
+    _test_threaded_parity(seq, thr)
+    @test isequal(
+        PF.get_controlled_device_results(seq),
+        PF.get_controlled_device_results(thr),
+    )
+    return seq, thr
+end
+
+@testset "threaded parity: Q limits flip per step (polar and rectangular)" begin
+    for F in (ACPolarPowerFlow, ACRectangularPowerFlow)
+        seq, thr = _solve_control_parity(
+            _c_sys14_system, _set_threaded_q_scaled_loads!, F, PF.LockedControl();
+            check_q = true,
+        )
+        flips = vec(count(seq.q_limit_flipped; dims = 1))
+        @test flips == [1, 4, 4, 4, 4]
+        @test vec(count(thr.q_limit_flipped; dims = 1)) == flips
+        @test seq.bus_type != repeat(seq.bus_type[:, 1:1]; outer = (1, 5))
+        @test seq.iterations == thr.iterations
+    end
+end
+
+@testset "threaded parity: FACTS, per-step loads (polar, rectangular)" begin
+    cases = (
+        (ACPolarPowerFlow, PF.ContinuousControl()),
+        (ACRectangularPowerFlow, PF.ContinuousControl()),
+    )
+    for (F, control) in cases
+        seq, thr = _solve_control_parity(
+            _make_multiperiod_facts_system, _set_multiperiod_facts_loads!, F, control;
+            check_q = false,
+        )
+        final = PF.get_controlled_device_results(thr).final
+        # The SVC settles at its own, rising setting each step and holds the setpoint.
+        @test issorted(final; lt = <)
+        @test final[1] ≈ 0.2920 atol = 1e-3
+        @test final[end] ≈ 0.6520 atol = 1e-3
+        ix = PF.get_bus_lookup(thr)[2]
+        @test all(isapprox.(thr.bus_magnitude[ix, :], 1.0; atol = 1e-5))
+        @test PF.get_inner_solve_count(seq) == PF.get_inner_solve_count(thr)
+    end
+end
+
+@testset "threaded parity: shunt control with Q limits (polar, rectangular)" begin
+    for F in (ACPolarPowerFlow, ACRectangularPowerFlow)
+        seq, thr = _solve_control_parity(
+            _make_issue562_system, _set_threaded_q_scaled_loads!, F,
+            PF.ContinuousControl();
+            check_q = true,
+        )
+        final = PF.get_controlled_device_results(thr).final
+        @test length(final) == 5 * 3
+        @test all(isfinite, final)
+        @test seq.bus_magnitude == thr.bus_magnitude
+        for d in thr.controlled_devices.shunts, t in 1:5
+            ix = d.bus_ix
+            q_min, q_max = thr.bus_reactive_power_bounds[ix, t]
+            @test q_min - PF.BOUNDS_TOLERANCE <=
+                  thr.bus_reactive_power_injections[ix, t] <=
+                  q_max + PF.BOUNDS_TOLERANCE
+        end
     end
 end

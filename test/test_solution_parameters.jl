@@ -12,7 +12,7 @@
     for field in (
         :check_reactive_power_limits,
         :dc_warm_start,
-        :control_discrete_devices,
+        :device_control,
         :net_interchange_control,
         :interchange_tolerance,
         :tie_definition,
@@ -29,7 +29,7 @@ end
         tol = 1e-7,
         maxIterations = 12,
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
         dc_warm_start = false,
     )
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; solution_parameters = params)
@@ -39,26 +39,26 @@ end
 
     # DC models carry no parameters of their own, so the accessors fall back to defaults.
     @test PF.get_solution_parameters(DCPowerFlow()) == SolutionParameters()
-    @test !PF.get_control_discrete_devices(DCPowerFlow())
+    @test PF.get_device_control(DCPowerFlow()) === PF.LockedControl()
 end
 
 @testset "Legacy keywords still configure a model" begin
     # The named keywords remain a supported spelling and fold into the stored parameters.
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
         check_reactive_power_limits = true,
-        control_discrete_devices = true,
+        device_control = PF.DiscreteControl(),
         dc_warm_start = false,
     )
     @test PF.get_check_reactive_power_limits(pf)
-    @test PF.get_control_discrete_devices(pf)
+    @test PF.get_device_control(pf) === PF.DiscreteControl()
     @test !PF.get_dc_warm_start(pf)
 
     # An explicit keyword wins over `solution_parameters`.
     pf_mixed = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
-        solution_parameters = SolutionParameters(; control_discrete_devices = true),
-        control_discrete_devices = false,
+        solution_parameters = SolutionParameters(; device_control = PF.DiscreteControl()),
+        device_control = PF.LockedControl(),
     )
-    @test !PF.get_control_discrete_devices(pf_mixed)
+    @test PF.get_device_control(pf_mixed) === PF.LockedControl()
 end
 
 @testset "check_reactive_power_limits overrides per call" begin
@@ -80,9 +80,9 @@ end
 end
 
 @testset "Parameter validation still runs against the solver type" begin
-    # Discrete control is NR/TR only.
-    @test_throws ArgumentError ACPolarPowerFlow{LevenbergMarquardtACPowerFlow}(;
-        solution_parameters = SolutionParameters(; control_discrete_devices = true),
+    # Discrete control is NR/TR/LM only.
+    @test_throws ArgumentError ACPolarPowerFlow{PF.FastDecoupledACPowerFlow}(;
+        solution_parameters = SolutionParameters(; device_control = PF.DiscreteControl()),
     )
     # Area interchange is polar only.
     @test_throws ArgumentError ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
@@ -126,4 +126,33 @@ end
     @test _tol(ACPolarPowerFlow, PF.FastDecoupledXB;
         handoff_solver = NewtonRaphsonACPowerFlow) == PF.DEFAULT_NR_TOL
     @test _tol(ACPolarPowerFlow, PF.FastDecoupledXB; tol = 1e-8) == 1e-8
+end
+
+@testset "q_limit_violation reaches the field for every formulation" begin
+    @test PF.get_q_limit_violation(PF.ACPolarPowerFlow()) === PF.WarnViolation()
+    @test !haskey(PF.solver_kwargs(SolutionParameters()), :q_limit_violation)
+    for F in (PF.ACPolarPowerFlow, PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
+        pf = F(; q_limit_violation = PF.StrictViolation())
+        @test PF.get_q_limit_violation(pf) === PF.StrictViolation()
+        @test PF.get_solution_parameters(pf).q_limit_violation === PF.StrictViolation()
+    end
+end
+
+@testset "solve_power_flow! rejects construction-only keywords" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PF.PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+    for (k, v) in (
+        :dc_warm_start => false,
+        :device_control => PF.DiscreteControl(),
+        :band_target => PF.BandMidpoint(),
+        :net_interchange_control => true,
+        :interchange_tolerance => 1e-3,
+        :tie_definition => PF.LinesOnly(),
+        :model_dc_network => false,
+        :n_threads => 2,
+        :threads => 2,
+    )
+        @test_throws ArgumentError PF.solve_power_flow!(data; k => v)
+    end
+    @test PF.solve_power_flow!(data; q_limit_violation = PF.StrictViolation())
 end
