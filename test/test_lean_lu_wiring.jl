@@ -314,6 +314,31 @@ end
     @test PF._factor_counts(sv.factors[]).retries == 1
 end
 
+@testset "order: a solve with a poor step reaches the same solution ($S)" for S in (
+    NewtonRaphsonACPowerFlow,
+    TrustRegionACPowerFlow,
+)
+    function solve(damaged::Bool)
+        data = _lean_sys14_data()
+        residual = PF.ACPowerFlowResidual(data, 1)
+        J = PF.ACPowerFlowJacobian(data, residual, 1)
+        x0 = PF.calculate_x0(data, 1)
+        residual(data, x0, 1)
+        J(data, 1)
+        sv = PF.StateVectorCache(x0, residual.Rv)
+        klu = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), J.Jv)
+        cache = _DamagedCache(klu, Ref(damaged))
+        converged, iterations = PF._run_power_flow_method(
+            1, sv, cache, residual, J, data, S; tol = 1e-9, maxIterations = 50)
+        return converged, iterations, copy(sv.x), PF._factor_counts(sv.factors[]).retries
+    end
+    converged, iterations, x, retries = solve(false)
+    @test converged && iterations > 1 && iszero(retries)
+    converged_d, iterations_d, x_d, retries_d = solve(true)
+    @test converged_d && iterations_d == iterations && isone(retries_d)
+    @test isapprox(x_d, x; atol = 1e-10)
+end
+
 @testset "order: every step on reused pivots is checked" begin
     # With a negative threshold every residual check fails.
     never = SolutionParameters(; linear_solver = "KLU", refinement_threshold = -1.0)
