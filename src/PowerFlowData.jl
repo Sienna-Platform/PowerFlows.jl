@@ -913,6 +913,7 @@ function _reset_all_q_limit_states!(pfd::ACPowerFlowData)
     for ts in axes(pfd.q_limit_flipped, 2)
         _reset_q_limit_state!(pfd, ts)
     end
+    fill!(pfd.q_limit_start, 0.0)
     return
 end
 

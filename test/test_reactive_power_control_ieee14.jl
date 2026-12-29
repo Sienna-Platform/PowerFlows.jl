@@ -564,8 +564,10 @@ end
     @test solve_power_flow!(data)
     @test any(data.q_limit_flipped[:, 1])
     data.bus_magnitude[:, 1] .= NaN
+    data.q_limit_start .= 1.02
     PF.clear_injection_data!(data)
     @test !any(data.q_limit_flipped)
+    @test all(iszero, data.q_limit_start)
     @test data.bus_type == start_types
     for ix in axes(data.bus_type, 1)
         if data.bus_type[ix, 1] == ACBusTypes.PQ
@@ -610,6 +612,17 @@ end
         PSY.get_components(PSY.ACBus, PSB.build_system(PSB.PSITestSystems, "c_sys14")),
     )
     @test_throws DimensionMismatch PF.set_bus_voltage_setpoint!(data, bus, [1.0, 1.0])
+end
+
+@testset "a DC solve that throws does not keep the status of an earlier solve" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    for pf in (DCPowerFlow(), PTDFDCPowerFlow(), vPTDFDCPowerFlow())
+        data = PowerFlowData(pf, sys)
+        solve_power_flow!(data)
+        @test_throws Exception solve_power_flow!(data; linear_solver = "Dense")
+        @test get_exit_status(data) == [ExitStatus.NOT_SOLVED]
+        @test PF.get_converged(data) == [false]
+    end
 end
 
 @testset "a solve that throws leaves the status and the converged flag in agreement" begin

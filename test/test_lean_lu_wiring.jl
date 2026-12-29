@@ -743,10 +743,23 @@ end
 
 @testset "lean LU: many control slots keep the AMD order" begin
     sys = _make_ieee14_scaled_load_system(1.0)
+    # Each shunt has its own band, so each has its own slot.
     for k in 1:(PF.MAX_LAST_SLOTS + 1)
-        _add_facts_shunt!(sys, 14; name = "facts_$k", max_shunt_current = 1.0)
+        add_component!(
+            sys,
+            SwitchedAdmittance(;
+                name = "shunt_$k",
+                available = true,
+                bus = get_bus(sys, 14),
+                number_engaged = [1],
+                number_of_steps = [1],
+                Y_increase = [0.001im],
+                voltage_limits = (min = 0.95 + 1e-4 * k, max = 1.10),
+                control_mode = PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE,
+            ),
+        )
     end
     data = PowerFlowData(ACPolarPowerFlow(; device_control = PF.ContinuousControl()), sys)
-    slots = PF.control_tail_length(data)
-    @test PF._n_last_slots(data) == ifelse(slots > PF.MAX_LAST_SLOTS, 0, slots)
+    @test PF.control_tail_length(data) > PF.MAX_LAST_SLOTS
+    @test iszero(PF._n_last_slots(data))
 end

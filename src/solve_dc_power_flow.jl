@@ -348,6 +348,13 @@ function _adjust_dc_slack_injections!(
     return
 end
 
+# A call that throws must not keep the status of an earlier solve.
+function _mark_not_solved!(data::PowerFlowData)
+    fill!(get_converged(data), false)
+    fill!(get_exit_status(data), ExitStatus.NOT_SOLVED)
+    return
+end
+
 """
     solve_power_flow!(data::PTDFPowerFlowData)
 Evaluates the PTDF power flow and writes the result to the fields of the
@@ -364,6 +371,7 @@ function solve_power_flow!(
     data::PTDFPowerFlowData;
     linear_solver::Union{Nothing, AbstractString} = nothing,
 )
+    _mark_not_solved!(data)
     _check_active_power_inputs(data)
     _distribute_dc_slack!(data)
     backend = resolve_linear_solver_backend(linear_solver)
@@ -401,6 +409,7 @@ function solve_power_flow!(
     data::vPTDFPowerFlowData;
     linear_solver::Union{Nothing, AbstractString} = nothing,
 )
+    _mark_not_solved!(data)
     _check_active_power_inputs(data)
     _distribute_dc_slack!(data)
     backend = resolve_linear_solver_backend(_vptdf_linear_solver(data, linear_solver))
@@ -445,6 +454,7 @@ function solve_power_flow!(
     data::ABAPowerFlowData;
     linear_solver::Union{Nothing, AbstractString} = nothing,
 )
+    _mark_not_solved!(data)
     _check_active_power_inputs(data)
     _distribute_dc_slack!(data)
     backend = resolve_linear_solver_backend(linear_solver)

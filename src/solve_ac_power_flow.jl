@@ -277,6 +277,7 @@ It preallocates memory for the results and iterates over the sorted time steps.
     To re-solve, reset the start point and load the inputs again (for example, `clear_injection_data!`, then fill the injections and withdrawals).
     This does not reset the controlled-device store. A time step with controlled shunts or FACTS cannot be re-solved this way.
     [`get_exit_status`](@ref) tells a time step that converged inside its limits from one that converged with a limit violation.
+    If the call throws during a solve, all its time steps have `converged = false` and the status `NOT_SOLVED`. This includes the time steps that the call solved before the error.
     Under `StrictViolation`, a time step with a violation keeps its solved values and has `converged = false`. The call throws after all time steps finish.
 
 # Notes

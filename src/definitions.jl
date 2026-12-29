@@ -243,7 +243,7 @@ IS.@scoped_enum(
   Enumeration describing how the solve of a time step ended. See `get_exit_status`.
 
   Values
-  - NOT_SOLVED = 0: No solve finished for the time step.
+  - NOT_SOLVED = 0: No solve finished for the time step, or the call that solved it threw.
   - CONVERGED = 1: The solve converged and the check found no limit violation.
   - CONVERGED_OUT_OF_BOUNDS = 2: The solve converged, and a generator reactive power limit or a VSC
     converter limit is violated.
