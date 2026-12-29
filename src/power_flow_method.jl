@@ -24,7 +24,7 @@ struct StateVectorCache
     Δx_nr::Vector{Float64} # Newton-Raphson step
     d::Vector{Float64}
     r_scratch::Vector{Float64} # residual-length scratch for `_dogleg!`'s `Jv * g`
-    # Persistent regularized singular-Jacobian fallback `-(JᵀJ + λI)`, reused across repeated
+    # Persistent regularized singular-Jacobian fallback `JᵀJ + λI`, reused across repeated
     # fallbacks: `fallback_matrix` keeps a fixed pattern so values are refreshed in place and
     # `fallback_cache`'s symbolic factorization is reused; both are rebuilt only on a pattern shift.
     fallback_cache::Base.RefValue{
@@ -744,8 +744,9 @@ function _set_Δx_nr!(stateVector::StateVectorCache,
             stateVector.fallback_matrix[] = M
             stateVector.fallback_cache[] = cache
         end
-        _solve_Δx_nr!(stateVector, cache)
-        _do_refinement!(stateVector, M, cache, refinement_threshold, refinement_eps)
+        # Least-squares step: (JᵀJ + λI) Δx = Jᵀr
+        stateVector.Δx_nr .=
+            solve_w_refinement(cache, M, J.Jv' * stateVector.r, refinement_eps)
     end
     # Not rmul!: BLAS dscal wakes OpenBLAS's thread pool every Newton step, which then spins on
     # the cores that threaded callers run their workers on.
@@ -753,7 +754,7 @@ function _set_Δx_nr!(stateVector::StateVectorCache,
     return ok
 end
 
-"""Fill `M` in place with `-(fjac2 + λI)`; `M` and `fjac2` share one sparsity pattern.
+"""Fill `M` in place with `fjac2 + λI`; `M` and `fjac2` share one sparsity pattern.
 
 Loops over `M`'s stored pattern (not sparse broadcast) so structural zeros are not pruned."""
 function _fill_singular_J_fallback!(M::SparseMatrixCSC{Float64, J_INDEX_TYPE},
@@ -765,16 +766,16 @@ function _fill_singular_J_fallback!(M::SparseMatrixCSC{Float64, J_INDEX_TYPE},
     @inbounds for col in 1:size(M, 2)
         for p in M.colptr[col]:(M.colptr[col + 1] - 1)
             if M.rowval[p] == col
-                Mnz[p] = -(Fnz[p] + lambda)
+                Mnz[p] = Fnz[p] + lambda
             else
-                Mnz[p] = -Fnz[p]
+                Mnz[p] = Fnz[p]
             end
         end
     end
     return
 end
 
-"""Returns a freshly-allocated stand-in matrix `-(JᵀJ + λI)` for a singular `J`, on `JᵀJ`'s own
+"""Returns a freshly-allocated stand-in matrix `JᵀJ + λI` for a singular `J`, on `JᵀJ`'s own
 (full) pattern. The result defines the sparsity pattern that
 [`_refresh_singular_J_fallback!`](@ref) reuses in place."""
 function _build_singular_J_fallback(Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
@@ -785,7 +786,7 @@ function _build_singular_J_fallback(Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
     return M
 end
 
-"""Refresh `M = -(JᵀJ + λI)` in place (λ as in [`_build_singular_J_fallback`](@ref)). Returns
+"""Refresh `M = JᵀJ + λI` in place (λ as in [`_build_singular_J_fallback`](@ref)). Returns
 `false` without touching `M` when the `JᵀJ` pattern no longer matches `M`'s (i.e. `Jv`'s own
 structural pattern changed), so the caller rebuilds."""
 function _refresh_singular_J_fallback!(M::SparseMatrixCSC{Float64, J_INDEX_TYPE},

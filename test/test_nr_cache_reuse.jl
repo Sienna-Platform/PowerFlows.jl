@@ -210,6 +210,37 @@ end
     @test PowerFlows._refresh_singular_J_fallback!(copy(M), Jv2, x)
 end
 
+@testset "The step at a singular Jacobian lowers the residual" begin
+    # Zero voltage at the PQ buses gives rows of zeros in the Jacobian.
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
+    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(; dc_warm_start = false)
+    data = PowerFlowData(pf, sys)
+    x0 = PowerFlows.calculate_x0(data, 1)
+    x0[PowerFlows._pq_validate_indices(PowerFlows.get_bus_type(data)[:, 1])] .= 0.0
+    residual = PowerFlows.ACPowerFlowResidual(data, 1)
+    jac = PowerFlows.ACPowerFlowJacobian(data, residual, 1)
+    residual(data, x0, 1)
+    jac(data, 1)
+
+    J, r = jac.Jv, copy(residual.Rv)
+    state = PowerFlows.StateVectorCache(x0, r)
+    cache = PowerFlows.make_linear_solver_cache(PNM.KLUSolver(), J)
+    PowerFlows.symbolic_factor!(cache, J)
+    is_regular =
+        @test_logs (:warn, r"Jacobian is singular") match_mode = :any PowerFlows._set_Δx_nr!(
+            state, jac, data, cache, NewtonRaphsonACPowerFlow(),
+            PowerFlows.DEFAULT_REFINEMENT_THRESHOLD, PowerFlows.DEFAULT_REFINEMENT_EPS,
+        )
+    @test !is_regular
+    # The best step of the linear model leaves a residual without a part in the range of `J`.
+    best = LinearAlgebra.norm(r - J * (LinearAlgebra.pinv(Matrix(J)) * r))
+    @test LinearAlgebra.norm(r + J * state.Δx_nr) ≈ best rtol = 1e-3
+    @test LinearAlgebra.norm(state.Δx_nr) < 1e3
+
+    # Newton takes this step without a check, so a wrong one ends in `NaN`.
+    @test solve_power_flow!(data; x0)
+end
+
 @testset "Discrete-control symbolic factorization count is honest" begin
     # Each real symbolic factorization in the continuation is counted exactly once.
     sys = _make_solvable_tap_shunt_system()
