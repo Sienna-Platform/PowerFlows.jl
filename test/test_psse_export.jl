@@ -1664,6 +1664,51 @@ _rating_round_trips(actual, expected::Float64) =
     end
 end
 
+@testset "PSSE Exporter: discrete branch of type OTHER exports ($version)" for version in
+                                                                               PF.PSSE_EXPORT_SUPPORTED_VERSIONS
+    sys = _single_switch_system(DiscreteControlledBranchType.OTHER, 12.06, 13.0, 14.5)
+    export_location = joinpath(test_psse_export_dir, string(version), "discrete_other")
+    exporter = PSSEExporter(sys, version, export_location; overwrite = true)
+    write_export(exporter, "discrete_other"; overwrite = true)
+    sys2 = read_system_with_metadata(joinpath(export_location, "discrete_other"))
+    if version == :v35
+        branch = only(PSY.get_components(PSY.DiscreteControlledACBranch, sys2))
+        @test PSY.get_discrete_branch_type(branch) == DiscreteControlledBranchType.OTHER
+    else
+        # v33 has no generic connector, so the branch comes back as a line.
+        @test isempty(PSY.get_components(PSY.DiscreteControlledACBranch, sys2))
+        branch = only(PSY.get_components(PSY.Line, sys2))
+        @test PSY.get_r(branch, u"SU") ≈ 0.001
+    end
+    @test PSY.get_x(branch, u"SU") ≈ 0.01
+    @test PSY.get_rating(branch, u"NU") ≈ 1206.0
+end
+
+@testset "PSSE Exporter: loads without a conformity field export ($version, $T)" for version in
+                                                                                     PF.PSSE_EXPORT_SUPPORTED_VERSIONS,
+    T in (PSY.MotorLoad, PSY.ShiftablePowerLoad)
+
+    sys = _single_switch_system(DiscreteControlledBranchType.SWITCH, 12.06, 13.0, 14.5)
+    load = T(nothing)
+    PSY.set_name!(load, "extra")
+    PSY.set_bus!(load, PSY.get_component(PSY.ACBus, sys, "bus_2"))
+    PSY.set_available!(load, true)
+    PSY.add_component!(sys, load)
+    PSY.set_active_power!(load, 0.2u"SU")
+    PSY.set_reactive_power!(load, 0.1u"SU")
+    export_location = joinpath(test_psse_export_dir, string(version), "load_$(nameof(T))")
+    exporter = PSSEExporter(sys, version, export_location; overwrite = true)
+    write_export(exporter, "load"; overwrite = true)
+    sys2 = read_system_with_metadata(joinpath(export_location, "load"))
+    loads = PSY.get_components(PSY.StaticLoad, sys2)
+    @test length(loads) == 2
+    match = only(
+        l for l in loads if PSY.get_constant_active_power(l, u"NU") ≈ 20.0
+    )
+    @test PSY.get_constant_reactive_power(match, u"NU") ≈ 10.0
+    @test PSY.get_conformity(match) == PSY.LoadConformity.NON_CONFORMING
+end
+
 @testset "PSSE Exporter: area schedules and off-area loads round-trip" begin
     # The re-import matches AREA INTERCHANGE records by area number, so the areas need
     # numeric names.

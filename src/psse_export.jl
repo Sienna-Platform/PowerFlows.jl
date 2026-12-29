@@ -1330,7 +1330,10 @@ function _psse_load_scale(load::PSY.StaticLoad)
     end
     return 0
 end
+# These types have no conformity field.
 _psse_load_scale(::PSY.HydroPumpTurbine) = 0
+_psse_load_scale(::PSY.MotorLoad) = 0
+_psse_load_scale(::PSY.ShiftablePowerLoad) = 0
 
 # The pump of a pump turbine is a constant power load. The turbine side is a generator record.
 _psse_get_load_data(exporter::PSSEExporter, pt::PSY.HydroPumpTurbine) = (
@@ -2128,8 +2131,9 @@ function write_to_buffers!(
                     char * unquoted_base
                 end
             else
-                @warn "Unknown discrete branch type $branch_type for branch $branch"
-                unquoted_base
+                # v33 has no generic connector record; `@` and `*` mean breaker and switch.
+                @warn "PSS/E v33 has no record for discrete branch type $branch_type; writing $(PSY.get_name(branch)) as an ordinary branch"
+                BASE_CKT
             end
             _write_discrete_branch_record!(
                 io,
