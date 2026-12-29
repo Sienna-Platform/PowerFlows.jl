@@ -174,7 +174,7 @@ setpoints (0.0 exercises the i_dc = 0 tap-pinning branch).
 Every branch carries x = 1e-4 pu against a much larger r, so bus 101 is electrically bolted to
 the REF bus and the network is resistance-dominated — a reactive move there shifts angle far
 more than magnitude. Device ratings and setpoints are therefore sized past anything realistic,
-so the devices clear `CONTROL_GAIN_FLOOR` and enroll instead of being frozen as insensitive,
+so the devices keep authority over the regulated bus,
 and their setpoints sit above the reachable voltage so the continuation keeps driving them."""
 function build_lcc_control_system(; p_set_mw::Union{Nothing, Float64} = nothing)
     raw = joinpath(TEST_DATA_DIR, "case5_2_lcc.raw")
@@ -750,4 +750,19 @@ function _write_case(case::AbstractString)
         base_power = _file_base_power(case),
     )
     return (dir, sys)
+end
+
+function _engine_fixture(; facts_bus = 14, shunt_bus = 9)
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_facts_shunt!(sys, facts_bus)
+    sa = _add_switched_shunt!(sys, shunt_bus; voltage_setpoint = 1.03, deadband = 0.0)
+    PSY.set_control_mode!(sa, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+    return sys
+end
+
+function _engine_pf(; solver = PF.NewtonRaphsonACPowerFlow, kwargs...)
+    return PF.ACPolarPowerFlow{solver}(;
+        device_control = PF.ContinuousControl(),
+        solution_parameters = PF.SolutionParameters(; kwargs...),
+    )
 end
