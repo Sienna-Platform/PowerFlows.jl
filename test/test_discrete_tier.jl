@@ -425,6 +425,10 @@ end
             PF._discrete_tier!(pf, data, 1)
         end
         @test any(isapprox(set.u[k, 1], lv; atol = 1e-12) for lv in grid)
+        name = PF._row_device(data.controlled_devices, set.offsets, k).name
+        set.hold[k, 1] = PF.ROW_NO_AUTHORITY
+        @test_logs (:error, Regex("$name=")) match_mode = :any PF._log_tier_failure(
+            data, Int[], Float64[], "test", 1)
     end
 
     @testset "the tier factor does not need the last Newton factor" begin

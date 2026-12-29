@@ -340,9 +340,8 @@ modeled and are out of scope.
 The component has no field for the delivered `Q`; [`get_controlled_device_results`](@ref) reports it.
 
 **Voltage-dependent limit.** The effective susceptance bound `b ∈ [−b_lim, b_lim]`
-depends on the terminal voltage `V` of the device. With `ContinuousControl()`, the Newton
-iteration evaluates it at each
-residual and carries its derivative in the Jacobian,
+depends on the terminal voltage `V` of the device. With `ContinuousControl()` or
+`DiscreteControl()`, the Newton iteration evaluates it at each residual and carries its derivative in the Jacobian,
 with `rating = SHMX/S_base` and `q_cap = max_reactive_power/S_base`:
 
   - **SVC** (susceptance-limited): `b_lim = min(rating, q_cap/V²)`

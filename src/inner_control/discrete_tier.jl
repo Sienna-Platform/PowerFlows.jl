@@ -287,6 +287,11 @@ end
 function _log_tier_failure(data, rows::Vector{Int}, p::Vector{Float64}, reason::String, ts)
     set = data.inner_control
     cd = data.controlled_devices
+    # With no free row, the tier only snaps the held rows: name these.
+    if isempty(rows)
+        rows = _discrete_held(set, data, ts)
+        p = Float64[set.u[k, ts] for k in rows]
+    end
     names = join(
         sort!(
             String[
@@ -537,7 +542,9 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
     _correct_pins!(pf, set, rows, gains, visited, data, ts; kwargs...) ||
         @debug "discrete tier: a correction pass failed; kept the last converged pins" ts
     _settle_tier!(pf, set, rows, visited, data, ts; kwargs...)
-    _warn_unreached_bands(data, rows, ts)
+    # A row that the PV rule held at the start can be free after a later solve.
+    freed = filter(k -> !_is_held(set, k, ts), held)
+    _warn_unreached_bands(data, vcat(rows, freed), ts)
     return true
 end
 
