@@ -237,8 +237,7 @@ end
     end
 end
 
-@testset "Singular Jacobian falls through the KLU re-pivot" begin
-    # `_repivots` is false on the default AppleAccelerate backend, so force KLU.
+@testset "Singular Jacobian falls through to the regularized step" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys5")
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
         dc_warm_start = false,
@@ -252,7 +251,6 @@ end
     logs, _ = Test.collect_test_logs(; min_level = Logging.Debug) do
         solve_power_flow!(data; x0 = x0)
     end
-    @test any(l -> occursin("stale KLU pivot order", string(l.message)), logs)
     @test any(
         l -> l.level == Logging.Warn && occursin("Jacobian is singular", string(l.message)),
         logs,
@@ -479,8 +477,7 @@ function _step_state(pf, sys)
     x0 = PF.calculate_x0(data, 1)
     x0[2:2:end] .+= 0.6 .* sin.(1:(length(x0) ÷ 2))
     PF._update_residual_and_jacobian!(residual, J, x0, data, 1)
-    cache = PF.make_linear_solver_cache(PF.PNM.KLUSolver(), J.Jv)
-    PF.symbolic_factor!(cache, J.Jv)
+    cache = PNM.LinearSolverCache(PF.PNM.KLUSolver(), J.Jv)
     return data, residual, J, cache, PF.StateVectorCache(x0, residual.Rv)
 end
 
@@ -617,9 +614,8 @@ end
         data = PowerFlowData(pf, sys)
         residual, J, x0 = PF._nr_initialize_with_jacobian_deferred(pf, data, 1)
         J(data, 1)
-        cache = PF.make_linear_solver_cache(PF.PNM.KLUSolver(), J.Jv)
-        PF.symbolic_factor!(cache, J.Jv)
-        PF.numeric_refactor!(cache, J.Jv)
+        cache = PNM.LinearSolverCache(PF.PNM.KLUSolver(), J.Jv)
+        PNM.factor!(cache, J.Jv)
         sv = PF.StateVectorCache(copy(x0), copy(residual.Rv))
         # Move x with a residual-only evaluation, as an accepted chord step does: J is stale.
         sv.x .*= 1.01

@@ -355,15 +355,15 @@ end
         PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
     @test solve_power_flow!(data)
     entry = data.polar_nr_cache[]
-    slot = data.ac_jacobian_structure_cache[].lean
-    dup = PF._copy_for_task(entry, slot, data, 1)
+    order = data.ac_jacobian_structure_cache[].order
+    dup = PF._copy_for_task(entry, order, data, 1)
     for f in (:od_ptr, :od_to, :od_ybus_nz, :od_jnz, :diag_jnz, :diag_ybus_nz)
         @test getfield(dup.J, f) === getfield(entry.J, f)
     end
     @test dup.arc_flows.arcs === entry.arc_flows.arcs
     @test dup.arc_flows.fb_ix === entry.arc_flows.fb_ix
     @test dup.arc_flows.tb_ix === entry.arc_flows.tb_ix
-    @test dup.lean === entry.lean
+    @test dup.order === entry.order
     @test dup.linSolveCache !== entry.linSolveCache
     @test dup.J.Jv !== entry.J.Jv
     @test dup.J.Jv == entry.J.Jv
@@ -373,6 +373,7 @@ end
     @test dup.stateVector.x !== entry.stateVector.x
     @test isnothing(dup.stateVector.fallback_cache[])
     @test isnothing(dup.stateVector.fallback_matrix[])
+    @test dup.stateVector.factors[] !== entry.stateVector.factors[]
     @test dup.arc_flows.V !== entry.arc_flows.V
     @test dup.x0 !== entry.x0
     @test dup.partition !== entry.partition
@@ -380,10 +381,9 @@ end
           dup.residual.bus_slack_participation_factors
     @test dup.J.bus_slack_participation_factors !==
           entry.J.bus_slack_participation_factors
-    @test PNM.KLUWrapper.has_lean_plan(dup.linSolveCache)
 end
 
-@testset "a copy never takes a swapped plan" begin
+@testset "a copy exchanges the columns of its own time step only" begin
     pf = ACPolarPowerFlow(;
         solution_parameters = SolutionParameters(; linear_solver = "KLU"))
     data = PowerFlowData(pf,
@@ -394,19 +394,15 @@ end
     data.bus_active_power_withdrawals .*= 1.01
     @test solve_power_flow!(data)
     entry = data.polar_nr_cache[]
-    slot = entry.lean
-    q0 = copy(slot.plan.q)
-    @test entry.linSolveCache.lean_plan.q != slot.plan.q
-    dup = PF._copy_for_task(entry, slot, data, 1)
-    lin, seed = dup.linSolveCache, entry.linSolveCache
-    @test lin.lean_plan.p === slot.plan.p
-    @test lin.lean_plan.q !== seed.lean_plan.q
-    @test slot.plan.q == q0
-    @test entry.linSolveCache.lean_plan.q != slot.plan.q
-
+    order = entry.order
+    # With the bus at REF, the copy exchanges its two columns and reuses the order.
+    dup = PF._copy_for_task(entry, order, data, 1)
+    @test PNM.factor!(dup.linSolveCache, dup.J.Jv) == PNM.Pivoting.REUSED
+    # The same matrix without the exchange puts an exact zero on a pivot of the order.
     data.bus_type[k, 1] = PSY.ACBusTypes.PV
-    dup2 = PF._copy_for_task(entry, slot, data, 1)
-    @test dup2.linSolveCache.lean_plan === slot.plan
+    plain = PF._new_solve_cache(order, entry.backend, entry.J.Jv)
+    PF._start_sequence!(plain, order, data.bus_type[:, 1])
+    @test PNM.factor!(plain, entry.J.Jv) == PNM.Pivoting.REPLACED
 end
 
 @testset "threaded area relax keeps the shared plan and serial parity" begin
@@ -434,7 +430,7 @@ end
     for _ in 1:2
         @test quiet_solve!(ref)
         @test quiet_solve!(thr)
-        @test thr.ac_jacobian_structure_cache[].lean.tried
+        @test PF._tried(thr.ac_jacobian_structure_cache[].order)
         _test_threaded_parity(ref, thr)
         @test thr.bus_magnitude == ref.bus_magnitude
         @test thr.bus_angles == ref.bus_angles
@@ -478,15 +474,15 @@ end
           serial.area_interchange.pristine_delta_p
 end
 
-@testset "a seed with a different lean plan does not seed a worker" begin
+@testset "a seed with a different order does not seed a worker" begin
     d = _slot_data(8, 1)
     @test solve_power_flow!(d)
     seed = d.polar_nr_cache[]
     memo = d.ac_jacobian_structure_cache[]
-    @test memo.lean.tried
+    @test PF._tried(memo.order)
     other = PF.PolarNRCache(
         seed.residual, seed.J, seed.linSolveCache, seed.stateVector, seed.backend,
-        seed.bus_type_snapshot, seed.arc_flows, PF.LeanPlanSlot(), seed.x0,
+        seed.bus_type_snapshot, seed.arc_flows, PF.OrderSource(), seed.x0,
         seed.partition,
     )
     d.polar_nr_cache[] = nothing
@@ -496,7 +492,7 @@ end
     @test !isnothing(d.polar_nr_cache[])
 end
 
-@testset "a memo rebuilt after the slot is tried does not empty the plan types (threaded)" begin
+@testset "a memo rebuilt after the order is tried does not empty its bus types (threaded)" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     spf = Dict{Tuple{DataType, String}, Float64}(
         (PSY.ThermalStandard, PSY.get_name(g)) => 1.0 for
@@ -525,7 +521,7 @@ end
         @test solve_power_flow!(data)
         data.bus_active_power_withdrawals .*= 1.01
         @test solve_power_flow!(data)
-        @test length(data.ac_jacobian_structure_cache[].lean.bus_types) ==
+        @test length(data.ac_jacobian_structure_cache[].order.bus_types) ==
               size(data.bus_type, 1)
         return data
     end
@@ -535,14 +531,14 @@ end
     # The second call's tasks rebuilt the memo for the new slack slots but could not plan it.
     # The third call's head step planned it, and every worker now uses that plan.
     memo = thr.ac_jacobian_structure_cache[]
-    @test memo.lean.tried && memo.lean.valid
+    @test PF._tried(memo.order) && !isnothing(memo.order.cache)
     caches = [s.polar_nr_cache[] for s in thr.worker_slots]
-    @test all(c -> c.lean === memo.lean, caches)
-    attempts = sum(c -> PF._lean_counts(c).attempts, caches)
+    @test all(c -> c.order === memo.order, caches)
+    reused = sum(c -> PF._factor_counts(c).reused, caches)
     thr.bus_active_power_withdrawals .*= 1.01
     @test solve_power_flow!(thr)
-    @test sum(s -> PF._lean_counts(s.polar_nr_cache[]).attempts, thr.worker_slots) >
-          attempts
+    @test sum(s -> PF._factor_counts(s.polar_nr_cache[]).reused, thr.worker_slots) >
+          reused
 end
 
 # The head step solves the first step only. When it fails, the tasks solve the other steps on
@@ -592,23 +588,23 @@ end
         @test seq.converged == thr.converged == [false; trues(T - 1)]
         _test_threaded_parity(seq, thr)
         # The serial driver plans on the first converged step; the threaded tasks never plan.
-        @test seq.ac_jacobian_structure_cache[].lean.tried
-        @test !thr.ac_jacobian_structure_cache[].lean.tried
+        @test PF._tried(seq.ac_jacobian_structure_cache[].order)
+        @test !PF._tried(thr.ac_jacobian_structure_cache[].order)
 
         for f in fields
             getfield(thr, f)[:, 1] .= start[f]
         end
         @test quiet_solve!(thr)
         memo = thr.ac_jacobian_structure_cache[]
-        @test memo.lean.tried && memo.lean.valid
+        @test PF._tried(memo.order) && !isnothing(memo.order.cache)
         # Every worker cache uses the plan the head step built, including the caches built
         # on the failed call.
         caches = [s.polar_nr_cache[] for s in thr.worker_slots]
-        @test all(c -> c.lean === memo.lean, caches)
-        attempts = sum(c -> PF._lean_counts(c).attempts, caches)
+        @test all(c -> c.order === memo.order, caches)
+        reused = sum(c -> PF._factor_counts(c).reused, caches)
         thr.bus_active_power_withdrawals .*= 1.01
         @test quiet_solve!(thr)
         @test all(s -> s.polar_nr_cache[] in caches, thr.worker_slots)
-        @test sum(c -> PF._lean_counts(c).attempts, caches) > attempts
+        @test sum(c -> PF._factor_counts(c).reused, caches) > reused
     end
 end

@@ -67,6 +67,9 @@ end
 @testset "System <-> PowerFlowData round trip" begin
     # TODO currently only tested with ACPowerFlow
     # TODO test that update_system! errors if the PowerFlowData doesn't correspond to the system
+    # A KLU factor holds pointers, which differ between two equal builds.
+    same_data(x, y) = IS.compare_values(
+        power_flow_match_fn, x, y; exclude = Set([:dc_start_factor]))
     for ACSolver in AC_SOLVERS_TO_TEST
         @testset "AC Solver: $(ACSolver)" begin
             # The rooftop PV units (`RenewableNonDispatch`) have no Q setpoint, so they
@@ -100,19 +103,18 @@ end
                     ACPowerFlow{ACSolver}(; correct_bustypes = true),
                     sys_null_updated,
                 )
-            @test IS.compare_values(power_flow_match_fn, data_null_updated, data_original)
+            @test same_data(data_null_updated, data_original)
 
             # Modified versions should not be the same as unmodified versions
             @test !@test_logs((:error, r"values do not match"),
                 match_mode = :any, min_level = Logging.Error,
-                IS.compare_values(power_flow_match_fn, data_original, data_modified))
+                same_data(data_original, data_modified))
             @test !@test_logs((:error, r"values do not match"),
                 match_mode = :any, min_level = Logging.Error,
                 IS.compare_values(power_flow_match_fn, sys_original, sys_modified))
 
             # Constructing PowerFlowData from modified system should result in data_modified
-            @test IS.compare_values(
-                power_flow_match_fn,
+            @test same_data(
                 PowerFlowData(
                     ACPowerFlow{ACSolver}(; correct_bustypes = true),
                     sys_modified,

@@ -3,7 +3,7 @@ Fast-decoupled `:fixed_jacobian` re-solve time with and without `FDFixedJacobian
 
 The cache reuses the symbolic factorization across repeated solves on the same
 `PowerFlowData`; the numeric refactor runs every solve either way. `no-cache` overrides
-`_get_or_build_fdj_cache!` to call `full_factor!` on every solve. Loads are scaled by
+`_get_or_build_fdj_cache!` to build a new cache on every solve. Loads are scaled by
 ±0.1% before each solve, since an unperturbed re-solve converges in 0 iterations. Each
 (system, backend, mode) case runs in its own process so the override cannot leak.
 

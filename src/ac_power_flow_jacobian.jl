@@ -175,7 +175,7 @@ end
 # and restores the memo itself, and a copy takes a memo only through
 # [`_inherit_jacobian_structure!`](@ref), which checks the pattern. So the only key is the slack
 # slots: the cached slots must cover `_extra_slack_slots`, so an outage that drops a slot still
-# reuses the structure and its lean plan. Returns a full `copy` so each `ACPowerFlowJacobian` owns its buffer, or `nothing` to
+# reuses the structure and its order. Returns a full `copy` so each `ACPowerFlowJacobian` owns its buffer, or `nothing` to
 # signal a rebuild. Lives in its own `data.ac_jacobian_structure_cache` field
 # ([`ACJacobianStructureCache`](@ref)) so it never collides with the FastDecoupled/DC caches in
 # `data.solver_cache[]`.
@@ -200,7 +200,7 @@ function _get_or_build_jacobian_structure(
     data.ac_jacobian_structure_cache[] =
         ACJacobianStructureCache(
             data.power_network_matrix, slots, copy(Jv0), data.area_interchange,
-            LeanPlanSlot())
+            OrderSource())
     return Jv0
 end
 
@@ -1107,10 +1107,10 @@ function _calculate_loss_factors(
     pvpq_coord_mask = repeat(pvpq_mask; inner = 2)
     J_t = sparse(transpose(Jv[pvpq_coord_mask, pvpq_coord_mask]))
     dSbus_dV_ref = collect(Jv[2 .* ref .- 1, pvpq_coord_mask])[:]
-    lf_cache = make_linear_solver_cache(PNM.KLUSolver(), J_t)
-    full_factor!(lf_cache, J_t)
+    lf_cache = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), J_t)
+    PNM.factor!(lf_cache, J_t)
     lf = copy(dSbus_dV_ref)
-    solve!(lf_cache, lf)
+    PNM.solve!(lf_cache, lf)
     # only take the dPref_dP loss factors, ignore dPref_dQ
     data.loss_factors[pvpq_mask, time_step] .= lf[1:2:end]
     data.loss_factors[new_ref_mask, time_step] .= -1.0
@@ -1206,8 +1206,8 @@ function _singular_value_decomposition(
     # Voltage-stability factors solve `Aᵀ x = b` reusing the existing factorization of
     # `A` (rather than factoring `Aᵀ` separately). Only the KLU backend exposes that
     # transposed-solve-from-an-A-factorization, so this routine is KLU-only by construction.
-    factorized_block_J = make_linear_solver_cache(PNM.KLUSolver(), Jv)
-    full_factor!(factorized_block_J, Jv)
+    factorized_block_J = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), Jv)
+    PNM.factor!(factorized_block_J, Jv)
     n = size(Jv, 1)
     voltage_angle_indices = 1:npvpq
 
@@ -1225,7 +1225,7 @@ function _singular_value_decomposition(
 
     while k <= max_iter
         copyto!(left, right)
-        tsolve!(factorized_block_J, left)
+        PNM.tsolve!(factorized_block_J, left)
         fill!(left_angle_section, 0.0)
         norm_left = norm(left, 2)
 
@@ -1240,7 +1240,7 @@ function _singular_value_decomposition(
         end
 
         copyto!(right, left)
-        solve!(factorized_block_J, right)
+        PNM.solve!(factorized_block_J, right)
         fill!(right_angle_section, 0.0)
         norm_right = norm(right, 2)
 

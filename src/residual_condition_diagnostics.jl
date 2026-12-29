@@ -22,14 +22,15 @@ struct SchurInverseOperator{C}
     buffer::Vector{Float64}   # padded RHS, length = full state
 end
 
-"""Condition estimate κ̂(J) for KLU caches; `NaN` for backends without one."""
-function _diag_condest(cache::PNM.KLULinSolveCache, A::SparseMatrixCSC{Float64})
-    # A lean factorization has no KLU factors to estimate from. Replacing the stale KLU numeric
-    # it leaves is invisible to the solve: the next `numeric_refactor!` goes lean again.
-    PNM.KLUWrapper.lean_active(cache) && PNM.KLUWrapper.pivoted_factor!(cache, A)
-    return condest!(cache, A)
+"""Condition estimate κ̂(J) of the factored `cache`; `NaN` for backends without one."""
+function _diag_condest(cache::PNM.LinearSolverCache, A::SparseMatrixCSC{Float64})
+    try
+        return PNM.condest!(cache, A)
+    catch e
+        e isa ArgumentError || rethrow()
+        return NaN
+    end
 end
-_diag_condest(::PNM.LinearSolverCache, ::SparseMatrixCSC{Float64}) = NaN
 
 function (op::SchurInverseOperator)(v::AbstractVector{Float64})
     b = op.buffer
@@ -37,7 +38,7 @@ function (op::SchurInverseOperator)(v::AbstractVector{Float64})
         copyto!(view(b, 1:(op.n_bus)), v)
         fill!(view(b, (op.n_bus + 1):length(b)), 0.0)
     end
-    solve!(op.cache, b)
+    PNM.solve!(op.cache, b)
     # KrylovKit stores each returned vector, so hand back a fresh copy of the
     # bus block rather than the reused buffer.
     return b[1:(op.n_bus)]
@@ -281,7 +282,7 @@ function _fold_monitor_value!(
     k::Int = 1,
 )
     copyto!(mon.y, mon.b[k])
-    solve!(cache, mon.y)
+    PNM.solve!(cache, mon.y)
     return inv(FOLD_BORDER_D - dot(mon.c[k], mon.y))
 end
 
@@ -419,9 +420,9 @@ function run_solver_diagnostics!(
     # silently returns garbage but still factors), so only KLU reaches the catch.
     singular = false
     try
-        numeric_refactor!(cache, J.Jv)
+        PNM.factor!(cache, J.Jv)
     catch e
-        e isa LinearAlgebra.SingularException || rethrow()
+        _is_failed_factor(e, J.Jv) || rethrow()
         singular = true
     end
 

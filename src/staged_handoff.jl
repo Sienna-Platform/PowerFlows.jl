@@ -33,18 +33,26 @@ _finalize_jv(::Nothing) = nothing
 _finalize_jv(J) = J.Jv
 
 """A handoff's linear-solver cache, kept by a stage cache across solves of the same data. Valid
-while the Jacobian comes from the `structure` memo it was analyzed for, so repeated solves skip
+while the Jacobian comes from the `structure` memo it was made for, so repeated solves skip
 the symbolic analysis."""
 struct HandoffLinearCache{C <: PNM.LinearSolverCache}
     structure::ACJacobianStructureCache
     cache::C
+    tally::FactorTally
 end
 
-_lean_counts(h::HandoffLinearCache) = _lean_counts(h.cache)
+_factor_counts(h::HandoffLinearCache) = _factor_counts(h.tally)
 
-# The handoff runs on the stage's own `J` with the polar NR solve's linear-solver setup: a KLU cache
-# seeded with the structure memo's lean-LU plan once that plan exists, so it pivots like
-# the plain NR solve and skips the symbolic analysis.
+# A handoff counts on the tally of the kept cache.
+_share_tally!(::Any, ::StateVectorCache) = nothing
+function _share_tally!(h::HandoffLinearCache, sv::StateVectorCache)
+    sv.factors[] = h.tally
+    return
+end
+
+# The handoff runs on the stage's own `J` with the polar NR solve's linear-solver setup: a cache
+# on the structure memo's order once that order exists, so it pivots like the plain NR solve and
+# skips the symbolic analysis.
 function _new_handoff_cache(
     pf::AbstractACPowerFlow,
     linear_solver::Union{Nothing, AbstractString},
@@ -52,30 +60,11 @@ function _new_handoff_cache(
     data::ACPowerFlowData,
     time_step::Int64,
 )
-    backend = resolve_linear_solver_backend(linear_solver)
-    hcache = _polar_jacobian_cache(backend, J.Jv)
-    _seed_handoff_cache!(data.ac_jacobian_structure_cache[], pf, hcache, J, data, time_step)
-    return hcache
+    return _solve_cache(
+        pf, data.ac_jacobian_structure_cache[],
+        resolve_linear_solver_backend(linear_solver), J.Jv,
+        view(data.bus_type, :, time_step))
 end
-
-# An area-interchange relax cleared the memo mid-solve: no lean slot to seed from.
-_seed_handoff_cache!(
-    ::Nothing,
-    ::AbstractACPowerFlow,
-    hcache,
-    J,
-    ::ACPowerFlowData,
-    ::Int64,
-) =
-    symbolic_factor!(hcache, J.Jv)
-_seed_handoff_cache!(
-    ::ACJacobianStructureCache,
-    pf::AbstractACPowerFlow,
-    hcache,
-    J,
-    data::ACPowerFlowData,
-    time_step::Int64,
-) = _symbolic_step!(pf, hcache, J, data, time_step)
 
 # A stage cache without a handoff slot (GA, fixed-Jacobian FD) builds the cache per solve.
 _handoff_linear_cache!(
@@ -87,9 +76,8 @@ _handoff_linear_cache!(
     linear_solver,
 ) = _new_handoff_cache(pf, linear_solver, J, data, time_step)
 
-# Reuse `slot`'s cache when its structure memo is the one `J` was built from. The kept Numeric
-# is dropped (the last solve's pivot order can hit a zero pivot after a bus-type change) and the
-# lean path re-armed for this solve's bus types, as the polar NR cache's reuse does.
+# Reuse `slot`'s cache when its structure memo is the one `J` was built from, and start a new
+# sequence on it, as the polar NR cache's reuse does.
 function _reuse_handoff_cache!(
     slot::Base.RefValue{<:Union{Nothing, HandoffLinearCache}},
     kept::HandoffLinearCache,
@@ -100,16 +88,19 @@ function _reuse_handoff_cache!(
     time_step::Int64,
     linear_solver::Union{Nothing, AbstractString},
 )
-    if kept.structure === structure
-        hcache = kept.cache
-        _drop_numeric!(hcache)
-        _resume_lean!(hcache)
-        _align_lean_plan!(hcache, structure.lean, view(data.bus_type, :, time_step))
-        return hcache
+    if kept.structure !== structure
+        return _reuse_handoff_cache!(
+            slot, nothing, structure, pf, data, J, time_step, linear_solver)
     end
-    return _reuse_handoff_cache!(
-        slot, nothing, structure, pf, data, J, time_step, linear_solver)
+    bus_type = view(data.bus_type, :, time_step)
+    _start_handoff_sequence!(pf, kept.cache, structure.order, bus_type)
+    return kept.cache
 end
+
+_start_handoff_sequence!(::AbstractACPowerFlow, cache, ::OrderSource, bus_type) =
+    PNM.start_sequence!(cache)
+_start_handoff_sequence!(::ACPolarPowerFlow, cache, order::OrderSource, bus_type) =
+    _start_sequence!(cache, order, bus_type)
 
 function _reuse_handoff_cache!(
     slot::Base.RefValue{<:Union{Nothing, HandoffLinearCache}},
@@ -122,7 +113,7 @@ function _reuse_handoff_cache!(
     linear_solver::Union{Nothing, AbstractString},
 )
     hcache = _new_handoff_cache(pf, linear_solver, J, data, time_step)
-    slot[] = HandoffLinearCache(structure, hcache)
+    slot[] = HandoffLinearCache(structure, hcache, FactorTally())
     return hcache
 end
 
@@ -137,38 +128,6 @@ _reuse_handoff_cache!(
     time_step::Int64,
     linear_solver::Union{Nothing, AbstractString},
 ) = _new_handoff_cache(pf, linear_solver, J, data, time_step)
-
-# As `_newton_power_flow`: a handoff that fails on a reused pivot order (a lean plan or a kept
-# KLU numeric) is rerun once from the stage state on a fresh factorization, so the reuse never
-# changes a solve's status.
-function _run_handoff_newton!(
-    handoff_solver::Type{<:ACPowerFlowSolverType},
-    hcache::PNM.LinearSolverCache,
-    sv::StateVectorCache,
-    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
-    J::Union{ACPowerFlowJacobian, ACRectangularCIJacobian, ACMixedCPBJacobian},
-    data::ACPowerFlowData,
-    time_step::Int64,
-    tol::Float64,
-)
-    run_method() = _run_power_flow_method(
-        time_step, sv, hcache, residual, J, data, handoff_solver;
-        tol, maxIterations = DEFAULT_NR_MAX_ITER,
-    )
-    _reuses_pivot_order(hcache) || return run_method()
-    x_start = copy(sv.x)
-    _save_solve_start!(residual)
-    counts = _retry_start(hcache)
-    converged, i = run_method()
-    if converged || _pivoted_fresh_at_start(hcache, counts)
-        return converged, i
-    end
-    @debug "handoff failed on a reused pivot order; retrying on a fresh factorization" time_step
-    PNM.KLUWrapper.cold_restart!(hcache)
-    _restart_from!(sv, residual, J, data, x_start, time_step)
-    converged, i_cold = run_method()
-    return converged, i + i_cold
-end
 
 """
     _maybe_handoff!(handoff_solver, pf, sv, residual, J, data, time_step, tol, linear_solver,
@@ -222,8 +181,11 @@ function _maybe_handoff!(
     else
         hcache = _handoff_linear_cache!(
             data.solver_cache[], pf, data, J, time_step, linear_solver)
-        converged, i2 = _run_handoff_newton!(
-            handoff_solver, hcache, sv, residual, J, data, time_step, tol)
+        _share_tally!(data.solver_cache[], sv)
+        converged, i2 = _run_power_flow_method(
+            time_step, sv, hcache, residual, J, data, handoff_solver;
+            tol, maxIterations = DEFAULT_NR_MAX_ITER,
+        )
     end
     status = if converged
         "converged"

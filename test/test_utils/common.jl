@@ -1959,3 +1959,38 @@ function _without_lean(f)
         PF._USE_LEAN_LU[] = true
     end
 end
+
+# A cache that records the pivots that each factorization used.
+struct PivotRecorder{C <: PNM.LinearSolverCache} <: PNM.LinearSolverCache
+    inner::C
+    used::Vector{PNM.Pivoting.Value}
+end
+PivotRecorder(inner::PNM.LinearSolverCache) = PivotRecorder(inner, PNM.Pivoting.Value[])
+
+Base.size(c::PivotRecorder) = size(c.inner)
+Base.eltype(c::PivotRecorder) = eltype(c.inner)
+PNM.is_factored(c::PivotRecorder) = PNM.is_factored(c.inner)
+PNM.solve!(c::PivotRecorder, b::StridedVecOrMat) = PNM.solve!(c.inner, b)
+
+function PNM.factor!(c::PivotRecorder, A::SparseMatrixCSC)
+    used = PNM.factor!(c.inner, A)
+    push!(c.used, used)
+    return used
+end
+
+function PNM.start_sequence!(c::PivotRecorder; fresh::Bool = false)
+    PNM.start_sequence!(c.inner; fresh)
+    return c
+end
+
+# The arrays that a solve reads and writes, to repeat a solve from the same inputs.
+const _SOLVE_STATE = (
+    :bus_magnitude, :bus_angles, :bus_active_power_injections,
+    :bus_reactive_power_injections, :bus_active_power_withdrawals,
+    :bus_reactive_power_withdrawals,
+)
+solve_state(data) = map(f -> copy(getproperty(data, f)), _SOLVE_STATE)
+function set_solve_state!(data, state)
+    foreach((f, v) -> copyto!(getproperty(data, f), v), _SOLVE_STATE, state)
+    return
+end

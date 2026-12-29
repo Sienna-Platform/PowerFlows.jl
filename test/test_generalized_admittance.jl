@@ -443,9 +443,9 @@ end
                 lookup = Dict(10 => 1, 20 => 2, 30 => 3, 40 => 4)
                 A = SparseArrays.sparse(
                     [1, 2], [1, 2], ComplexF64[1.0, 1.0], 3, 3)
-                F = PF.make_linear_solver_cache(PNM.AppleAccelerateLUSolver(), A)
+                F = PNM.LinearSolverCache(PNM.AppleAccelerateLUSolver(), A)
                 @test_throws r"singular" PF._ga_factor_block!(
-                    F, A, false, PF.GABlockYll(), part, lookup)
+                    F, A, PF.GABlockYll(), part, lookup)
             end
         end
 
@@ -458,7 +458,7 @@ end
                 try
                     throw(ArgumentError("backend failure"))
                 catch e
-                    PF._ga_on_factor_error(e, :other, A, PF.GABlockYll(), part, lookup)
+                    PF._ga_on_factor_error(e, A, PF.GABlockYll(), part, lookup)
                 end
             end
         end
@@ -830,7 +830,7 @@ end
             PF.GAPartition(data_ga, 1, Dict{Int, Float64}()),
             PF.resolve_linear_solver_backend(nothing),
         ) === cache
-        @test cache.factored
+        @test PNM.is_factored(cache.Fl) && PNM.is_factored(cache.Fq)
         part = PF.GAPartition(data_ga, 1, Dict{Int, Float64}())
         conv = PF.GAConverterTerms(size(PF.get_bus_type(data_ga), 1))
         y1 = PF._ga_initial_shunts(cache.blocks, PF.GANodalPower(data_ga, part, conv, 1),
@@ -841,6 +841,28 @@ end
         blocks = cache.blocks
         @test solve_power_flow!(data_ga)
         @test data_ga.solver_cache[].blocks === blocks
+    end
+
+    @testset "result does not depend on earlier solves" begin
+        pf = ACPowerFlow{GA}()
+        fresh = PowerFlowData(pf, GA_SYS14)
+        @test solve_power_flow!(fresh)
+
+        data = PowerFlowData(pf, GA_SYS14)
+        start = solve_state(data)
+        data.bus_active_power_withdrawals .*= 1.2
+        @test solve_power_flow!(data)
+        c = data.solver_cache[]
+        Fl, Fq = PivotRecorder(c.Fl), PivotRecorder(c.Fq)
+        data.solver_cache[] =
+            PF.GeneralizedAdmittanceCache(c.key, c.blocks, Fl, Fq, c.ws, c.aa)
+        set_solve_state!(data, start)
+        @test solve_power_flow!(data)
+        @test data.solver_cache[].Fl === Fl
+        @test first(Fl.used) == PNM.Pivoting.FRESH
+        @test first(Fq.used) == PNM.Pivoting.FRESH
+        @test data.bus_magnitude == fresh.bus_magnitude
+        @test data.bus_angles == fresh.bus_angles
     end
 
     @testset "VSC DC substep" begin
@@ -1034,16 +1056,8 @@ end
             push!(names, "MKLPardiso")
         end
         for name in names
-            F = PF.make_linear_solver_cache(PF.resolve_linear_solver_backend(name), L)
-            ok = try
-                PF.full_factor!(F, L)
-                PF.PNM.factorization_ok(F, L)
-            catch e
-                @test typeof(e) == LinearAlgebra.SingularException ||
-                      occursin("Pardiso", string(typeof(e)))
-                false
-            end
-            @test !ok
+            F = PNM.LinearSolverCache(PF.resolve_linear_solver_backend(name), L)
+            @test_throws LinearAlgebra.SingularException PNM.factor!(F, L)
         end
     end
 end

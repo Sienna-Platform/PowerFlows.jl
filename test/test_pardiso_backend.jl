@@ -72,36 +72,22 @@ import Pardiso
             residual = PF.ACPowerFlowResidual(data, 1)
             J = PF.ACPowerFlowJacobian(data, residual, 1)
             J(data, 1)
-            cache = PF.make_linear_solver_cache(PF.PNM.MKLPardisoSolver(), J.Jv)
-            PF.full_factor!(cache, J.Jv)
+            cache = PNM.LinearSolverCache(PF.PNM.MKLPardisoSolver(), J.Jv)
+            PNM.factor!(cache, J.Jv)
             b = randn(size(J.Jv, 1))
             x = copy(b)
-            PF.solve!(cache, x)              # in place: x overwritten with J.Jv \ b
+            PNM.solve!(cache, x)              # in place: x overwritten with J.Jv \ b
             @test isapprox(J.Jv * x, b; atol = 1e-7)
 
             # numeric_refactor! reuses the symbolic analysis on refreshed values.
-            PF.symbolic_factor!(cache, J.Jv)
-            PF.numeric_refactor!(cache, J.Jv)
+            PNM.factor!(cache, J.Jv)
             x2 = copy(b)
-            PF.solve!(cache, x2)
+            PNM.solve!(cache, x2)
             @test isapprox(J.Jv * x2, b; atol = 1e-7)
         end
     else
         @info "MKL Pardiso not functional on this platform; asserting graceful errors only."
-        sys = build_system(PSITestSystems, "c_sys14")
-        pf = ACPowerFlow{NewtonRaphsonACPowerFlow}()
-        data = PF.PowerFlowData(pf, sys)
-        residual = PF.ACPowerFlowResidual(data, 1)
-        J = PF.ACPowerFlowJacobian(data, residual, 1)
-        J(data, 1)
-        # Constructing the cache must fail with a clear error (never a crash/segfault)
-        # when MKL is unusable — the functional guard runs before any MKL ccall.
-        @test_throws ErrorException PF.make_linear_solver_cache(
-            PF.PNM.MKLPardisoSolver(), J.Jv)
-        if Sys.ARCH !== :x86_64
-            # On Apple Silicon / other non-x86_64, the resolver rejects MKLPardiso
-            # outright with a definitive message (does not suggest `import Pardiso`).
-            @test_throws ErrorException PF.resolve_linear_solver_backend("MKLPardiso")
-        end
+        # The resolver rejects a backend that does not work on this computer, with a message.
+        @test_throws ErrorException PF.resolve_linear_solver_backend("MKLPardiso")
     end
 end

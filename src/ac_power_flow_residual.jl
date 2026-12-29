@@ -34,7 +34,6 @@ A struct to keep track of the residuals in the Newton-Raphson AC power flow calc
 - `subnetworks::Dict{Int64, Vector{Int64}}`: The dictionary that identifies subnetworks (connected components), with the key defining the REF bus, values defining the corresponding (sorted) buses in the subnetwork.
 - `validate_indices::Vector{Int}`: precomputed `x`-indices of PQ-bus |V| entries for the per-iteration voltage-magnitude diagnostic.
 - `bus_state::PolarBusState`: per-bus |V|, θ and `cis(θ)` of the last evaluated iterate, shared with the `ACPowerFlowJacobian`.
-- `solve_start::Matrix{Float64}`: `P_net`, `Q_net`, |V| and θ at a solve's start, one quantity per column. The cold retry restores them because the ZIP load update changes `P_net` and `Q_net` incrementally from the previous |V|, so a failed attempt leaves them at its iterate.
 """
 struct ACPowerFlowResidual
     Rv::Vector{Float64}
@@ -49,7 +48,6 @@ struct ACPowerFlowResidual
     bus_reactive_constant_Z::Vector{Float64}
     validate_indices::Vector{Int}
     bus_state::PolarBusState
-    solve_start::Matrix{Float64}
 end
 
 """
@@ -91,7 +89,6 @@ function ACPowerFlowResidual(data::ACPowerFlowData, time_step::Int64)
         Vector{Float64}(undef, n_buses),
         validate_indices,
         PolarBusState(n_buses),
-        Matrix{Float64}(undef, n_buses, 4),
     )
     _refresh_residual_setpoints!(residual, data, time_step)
     return residual
@@ -540,6 +537,23 @@ function _finish_residual!(
     return
 end
 
+# Union-find with path compression. `parent[ix] == ix` marks the root of a group.
+function _find_root!(parent::Vector{Int}, ix::Int)
+    while parent[ix] != ix
+        parent[ix] = parent[parent[ix]]
+        ix = parent[ix]
+    end
+    return ix
+end
+
+# The root of the group of `x` stays the root of the joined group.
+function _join_groups!(parent::Vector{Int}, x::Int, y::Int)
+    root_x = _find_root!(parent, x)
+    root_y = _find_root!(parent, y)
+    parent[root_y] = root_x
+    return
+end
+
 """Union-find and bucket buffers for [`_find_subnetworks_for_reference_buses!`](@ref). `roots`
 holds each island's union-find root, then its REF bus; `pool` keeps the bus vectors of earlier
 partitions for reuse."""
@@ -569,20 +583,20 @@ function _find_subnetworks_for_reference_buses!(
     vals = SparseArrays.nonzeros(Ybus)
     uf = s.uf
     for ix in eachindex(bus_type)
-        if PNM._live_entry_count(vals, SparseArrays.nzrange(Ybus, ix)) <= 1
+        if count(j -> !iszero(vals[j]), SparseArrays.nzrange(Ybus, ix)) <= 1
             @warn "Bus $ix is islanded"
         end
         uf[ix] = ix
     end
-    # Same union order as `PNM.find_subnetworks`, so the roots (named in the error) match.
+    # The union order sets the roots, which the error below names.
     for ix in eachindex(bus_type), j in SparseArrays.nzrange(Ybus, ix)
-        iszero(vals[j]) || PNM.union_sets!(uf, ix, rows[j])
+        iszero(vals[j]) || _join_groups!(uf, ix, rows[j])
     end
     empty!(s.buses)
     empty!(s.roots)
     fill!(s.group, 0)
     for ix in eachindex(bus_type)
-        root = PNM.get_representative(uf, ix)
+        root = _find_root!(uf, ix)
         g = s.group[root]
         if iszero(g)
             if isempty(s.pool)

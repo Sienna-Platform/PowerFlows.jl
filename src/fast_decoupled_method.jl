@@ -304,7 +304,7 @@ mutable struct FDFixedJacobianCache{C <: PNM.LinearSolverCache} <: SolverCache
     factor_count::Int
 end
 
-# Same (key, pattern) ⇒ reuse: refresh the frozen values in place and return the existing cache.
+# Same (key, pattern) ⇒ reuse the existing cache. The caller factors it.
 # Anything else (no cache yet, a different network/backend, or a pattern change) rebuilds.
 function _get_or_build_fdj_cache!(
     ::Nothing,
@@ -324,7 +324,6 @@ function _get_or_build_fdj_cache!(
     Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
 )
     if cache.key == key && _same_sparsity(cache, Jv)
-        numeric_refactor!(cache.linear_cache, Jv)
         return cache
     else
         return _build_fdj_cache!(data, key, backend, Jv)
@@ -337,13 +336,28 @@ function _build_fdj_cache!(
     backend,
     Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
 )
-    lcache = make_linear_solver_cache(backend, Jv)
-    full_factor!(lcache, Jv)
+    lcache = PNM.LinearSolverCache(backend, Jv)
     cache = FDFixedJacobianCache(
         key, copy(Jv.colptr), copy(Jv.rowval), size(Jv, 1), size(Jv, 2), lcache, 1,
     )
     data.solver_cache[] = cache
     return cache
+end
+
+# Factor the frozen Jacobian. A singular or non-finite one fails the stage.
+function _fd_factor!(
+    cache::PNM.LinearSolverCache,
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    solver_name::String,
+)
+    try
+        PNM.factor!(cache, Jv)
+    catch e
+        _is_failed_factor(e, Jv) || rethrow()
+        @warn "$solver_name: the Jacobian is singular or not finite: this stage fails."
+        return false
+    end
+    return true
 end
 
 """
@@ -409,6 +423,9 @@ function _fd_fixed_jacobian_power_flow(
         fdj_cache =
             _get_or_build_fdj_cache!(data.solver_cache[], data, fdj_key, backend, J.Jv)
         cache = fdj_cache.linear_cache
+        # The result must not depend on the pivots of an earlier solve.
+        PNM.start_sequence!(cache)
+        factored = _fd_factor!(cache, J.Jv, solver_name)
 
         sv = StateVectorCache(x0_init, residual.Rv)
         v_state_idx = _fd_v_state_indices(residual)
@@ -421,7 +438,7 @@ function _fd_fixed_jacobian_power_flow(
         refrozen = false
         fresh = true   # J holds values at the current cycle-start state
 
-        while i < maxIterations && !converged
+        while factored && i < maxIterations && !converged
             _fd_begin_cycle!(sg, sv.x, ss)
 
             # --- frozen Newton step on the exact residual ---
@@ -459,8 +476,8 @@ function _fd_fixed_jacobian_power_flow(
                 @debug "$solver_name: stale Jacobian refreeze" time_step vm_abort
                 copyto!(sv.x, sg.cycle_x)
                 _residual_at_step!(residual, J, data, sv.x, time_step) || J(data, time_step)
-                numeric_refactor!(cache, J.Jv)
                 ss = sg.prev_ss
+                _fd_factor!(cache, J.Jv, solver_name) || break
                 fresh = true
                 i += 1
                 continue
@@ -526,7 +543,7 @@ function _fd_fixed_jacobian_power_flow(
                    ss >= fd_ndvfct * sg.prev_ss
                     refrozen = true
                     J(data, time_step)
-                    numeric_refactor!(cache, J.Jv)
+                    _fd_factor!(cache, J.Jv, solver_name) || break
                     _fd_reset_safeguard!(sg, sv.x, ss)
                 end
             end
@@ -745,7 +762,10 @@ mutable struct FastDecoupledCache{S <: FDScheme, C <: PNM.LinearSolverCache} <: 
     handoff::Base.RefValue{Union{Nothing, HandoffLinearCache{C}}}
 end
 
-_lean_counts(stage::FastDecoupledCache) = _lean_counts(stage.handoff[])
+_factor_counts(stage::FastDecoupledCache) = _factor_counts(stage.handoff[])
+
+_share_tally!(stage::FastDecoupledCache, sv::StateVectorCache) =
+    _share_tally!(stage.handoff[], sv)
 
 function _handoff_linear_cache!(
     stage::FastDecoupledCache{S, C},
@@ -765,7 +785,7 @@ end
     _fd_backend_id(linear_solver) -> DataType
 
 The backend identity used as a [`FastDecoupledCache`](@ref) invalidation key: the concrete type
-of the resolved linear-solver backend (e.g. `PNM.KLUSolver`). Matches the DC path's
+of the resolved linear-solver backend. Matches the DC path's
 `typeof(cached_backend) === typeof(backend)` reuse test."""
 _fd_backend_id(linear_solver::Union{Nothing, AbstractString}) =
     typeof(resolve_linear_solver_backend(linear_solver))
@@ -1013,7 +1033,7 @@ end
 #   [ Dᵀ   0 ] [ΔP_a] = [ra ]
 #
 # (`fd.pvpq`/Δθ ordering throughout) via the Schur complement on the tiny, structurally-zero
-# (2,2) block, reusing the FIXED `fd.bp_cache` factorization (no `full_factor!`/refactor of
+# (2,2) block, reusing the FIXED `fd.bp_cache` factorization (no `factor!` of
 # B′ — only extra back-solves through the already-factored matrix):
 #
 #   u = B′⁻¹·rp                    (1 back-solve)
@@ -1082,7 +1102,7 @@ function _fd_area_substep!(
     @inbounds for k in eachindex(fd.pvpq)
         u[k] = residual.Rv[p_row_idx[k]] / Vm[fd.pvpq[k]]
     end
-    solve!(fd.bp_cache, u)
+    PNM.solve!(fd.bp_cache, u)
 
     # W columns: w_a = B′⁻¹·C[:,a]. The exact-Jacobian border coupling ∂P_slack/∂ΔP_a = −1
     # (`_set_entries_for_area`) lives in the slack bus's P-row; entering the row-scaled B′ space
@@ -1093,7 +1113,7 @@ function _fd_area_substep!(
         wcol = @view W[:, area.tail_ix]
         fill!(wcol, 0.0)
         wcol[pos[area.slack_bus_ix]] = -1.0 / Vm[area.slack_bus_ix]
-        solve!(fd.bp_cache, wcol)
+        PNM.solve!(fd.bp_cache, wcol)
     end
 
     # g = Dᵀ·u − ra ; S = Dᵀ·W, accumulated tie-by-tie (only 2 nonzero Dᵀ columns per tie side)
@@ -1312,7 +1332,7 @@ function _fd_decoupled_power_flow(
             @inbounds for k in eachindex(fd.pvpq)
                 rp[k] = residual.Rv[p_row_idx[k]] / Vm[fd.pvpq[k]]
             end
-            solve!(fd.bp_cache, rp)
+            PNM.solve!(fd.bp_cache, rp)
             if !fd_non_divergent && _fd_blowup(rp, fd_blowup)
                 @warn(
                     "$solver_name: BLOWUP — proposed Δθ $(norm(rp, Inf)) exceeds $(fd_blowup); " *
@@ -1337,7 +1357,7 @@ function _fd_decoupled_power_flow(
             @inbounds for k in eachindex(bpp.pq)
                 rq[k] = residual.Rv[q_row_idx[k]] / Vm[bpp.pq[k]]
             end
-            solve!(bpp.bpp_cache, rq)
+            PNM.solve!(bpp.bpp_cache, rq)
             # Negate so `rq` is the ΔV actually applied (`x .+= rq`): this is the sign convention
             # `_fd_dvlim_clamp!`'s positivity guard assumes, and the half-step's solve-then-negate.
             @inbounds @. rq = -rq

@@ -24,9 +24,9 @@ function _sensitivity_context(
     lin_cache =
         _nr_linear_solver_cache!(data, J, backend, residual.bus_slack_participation_factors)
     try
-        numeric_refactor!(lin_cache, J.Jv)
+        PNM.factor!(lin_cache, J.Jv)
     catch e
-        e isa LinearAlgebra.SingularException || rethrow()
+        _is_failed_factor(e, J.Jv) || rethrow()
         return FiniteDifferenceProbes()
     end
     n = length(residual.Rv)
@@ -40,15 +40,13 @@ function _sensitivity_context(
     )
 end
 
-# KLU throws on a singular matrix (caught above); AppleAccelerate/MKLPardiso silently return
-# finite garbage instead. Reuse `_set_Δx_nr!`/`_do_refinement!`'s backend-agnostic
-# relative-residual guard here on a synthetic probe solve rather than trusting only
-# `SingularException`.
+# `factor!` can accept a matrix that is singular within rounding. The relative residual of a
+# synthetic probe solve finds it, as in `_do_refinement!`.
 # `probe` is reused across calls: `r` holds the all-ones right-hand side, `Δx_nr` its solve.
 function _singular_base_solve!(probe, lin_cache::PNM.LinearSolverCache, J)
     fill!(probe.r, 1.0)
     fill!(probe.Δx_nr, 1.0)
-    solve!(lin_cache, probe.Δx_nr)
+    PNM.solve!(lin_cache, probe.Δx_nr)
     residual = _do_refinement!(
         probe, J.Jv, lin_cache, DEFAULT_REFINEMENT_THRESHOLD, DEFAULT_REFINEMENT_EPS)
     return !isfinite(residual) || residual > DEFAULT_REFINEMENT_THRESHOLD
@@ -82,9 +80,9 @@ function _refresh_sensitivity_context!(ctx::_SensitivityContext, data, ts::Int):
     ctx.residual(data, x, ts)
     ctx.J(data, ts)
     try
-        numeric_refactor!(ctx.lin_cache, ctx.J.Jv)
+        PNM.factor!(ctx.lin_cache, ctx.J.Jv)
     catch e
-        e isa LinearAlgebra.SingularException || rethrow()
+        _is_failed_factor(e, ctx.J.Jv) || rethrow()
         return false
     end
     return !_singular_base_solve!(ctx.probe, ctx.lin_cache, ctx.J)
@@ -186,7 +184,7 @@ function _quantity_sensitivity(::BusVoltage, d, ctx::_SensitivityContext, data, 
         return 0.0, true
     end
     copyto!(ctx.sol, ctx.rhs)
-    solve!(ctx.lin_cache, ctx.sol)        # sol = J⁻¹·(∂F/∂p)
+    PNM.solve!(ctx.lin_cache, ctx.sol)        # sol = J⁻¹·(∂F/∂p)
     return _dVm_from_sol(ctx.residual, ctx.sol, cbus, data, ts), true
 end
 
@@ -198,7 +196,7 @@ function _quantity_sensitivity(
     ts::Int,
 )
     copyto!(ctx.sol, ctx.rhs)
-    solve!(ctx.lin_cache, ctx.sol)        # sol = J⁻¹·(∂F/∂p)
+    PNM.solve!(ctx.lin_cache, ctx.sol)        # sol = J⁻¹·(∂F/∂p)
     return _flow_component(q, _dSf_dp(d, ctx.residual, ctx.sol, data, ts)), true
 end
 

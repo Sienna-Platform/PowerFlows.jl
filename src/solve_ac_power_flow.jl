@@ -352,7 +352,7 @@ end
 Base.IteratorSize(::Type{ClaimedPositions}) = Base.SizeUnknown()
 
 # `build_plan` is true on the serial driver and on the threaded head step: each builds the
-# lean plan after its first converged step. A task never writes the shared lean slot.
+# elimination order after its first converged step. A task never writes the shared order.
 # A solve that raised an error leaves its caches in an unknown state. Drop them so that the
 # next call rebuilds them. A worker holds its slot's refs, so this also clears the slot.
 function _solve_columns!(
@@ -381,7 +381,7 @@ function _solve_columns!(
         data.solver_cache[] = nothing
         rethrow()
     end
-    @debug "lean LU refactors on this cache so far" lean = _lean_counts(data)
+    @debug "factorizations on this cache so far" factors = _factor_counts(data)
     return ts_converged
 end
 
@@ -525,17 +525,17 @@ Newton workspace and KLU factorization are its own. The workers' caches live in
 `data.worker_slots`, so a repeated solve reuses them. The tasks take steps from a shared
 counter (`ClaimedPositions`).
 
-All workers must use the same pivot order. Two things give them that order: the polar lean
-plan, and the first worker's cache, which seeds the caches of the other workers. A rect/mixed
-cache holds its own plan. When either is missing (`_head_needed`), a serial head step
-builds it before the tasks start. The head step solves one step on the first worker with
-`build_plan = true`. When that step does not converge, the slot stays untried, the tasks use
-plain KLU, and the next call runs the head step again.
+All workers must use the same elimination order. Two things give them that order: the polar
+[`OrderSource`](@ref), and the first worker's cache, which seeds the caches of the other
+workers. A rect/mixed cache holds its own order. When either is missing (`_head_needed`), a
+serial head step makes it before the tasks start. The head step solves one step on the first
+worker with `build_plan = true`. When that step does not converge, the order stays untried, the
+tasks pivot on their own, and the next call runs the head step again.
 
-The tasks run with `build_plan = false`, so they never write the slot. A task that rebuilds
-the memo for new slack slots cannot plan it, so the driver gives that memo to `data` after the
-tasks finish. The next call's head step then plans it. Each worker merges the area results of
-the steps it claimed."""
+The tasks run with `build_plan = false`, so they never write the order. A task that rebuilds
+the memo for new slack slots cannot make its order, so the driver gives that memo to `data`
+after the tasks finish. The next call's head step then makes it. Each worker merges the area
+results of the steps it claimed."""
 function _solve_columns_threaded!(
     ts_converged::Vector{Bool},
     data::ACPowerFlowData,
@@ -549,7 +549,7 @@ function _solve_columns_threaded!(
     workers = [_column_worker(data, steps, s) for s in slots]
     next = Threads.Atomic{Int}(1)
     claims = [ClaimedPositions(next, length(steps)) for _ in workers]
-    if _head_needed(pf, backend, data, slots[1])
+    if _head_needed(pf, data, slots[1])
         pos = Threads.atomic_add!(next, 1)
         push!(claims[1].taken, pos)
         _solve_columns!(
@@ -583,11 +583,10 @@ end
 
 function _head_needed(
     pf::AbstractACPowerFlow,
-    backend::PNM.LinearSolverType,
     data::ACPowerFlowData,
     slot::WorkerSlot,
 )
-    if _USE_LEAN_LU[] && _plans_lean(pf, backend) &&
+    if _USE_LEAN_LU[] && _plans_lean(pf) &&
        !_slot_tried(data.ac_jacobian_structure_cache[])
         return true
     end
@@ -602,8 +601,8 @@ function _worker_slots!(data::ACPowerFlowData, n::Int)
     return view(slots, 1:n)
 end
 
-# `seed_step` sets only the initial lean alignment of each worker. Each reuse calls
-# `_align_lean_plan!`, which computes the swaps from the plan, so any step is correct.
+# `seed_step` sets only the initial column exchange of each worker. Each reuse starts a new
+# sequence, so any step is correct.
 function _seed_workers!(
     data::ACPowerFlowData,
     workers::Vector{<:ACPowerFlowData},
@@ -656,7 +655,7 @@ function _column_worker(
     args = map(f -> get(fresh, f, getfield(data, f)), fieldnames(D))
     worker = D(args...)
     # The worker matrix is a value copy of `data`'s, so the pattern is the same. The memo is
-    # shared even when its plan is not built: only the head step writes the slot.
+    # shared even when its order is not made: only the head step writes it.
     worker.ac_jacobian_structure_cache[] = data.ac_jacobian_structure_cache[]
     return worker
 end
@@ -735,8 +734,8 @@ function _check_threadable(merged_kwargs::NamedTuple)
     return backend
 end
 
-_check_concurrent_factorization(::PNM.KLUSolver) = nothing
 function _check_concurrent_factorization(backend::PNM.LinearSolverType)
+    backend === PNM.linear_solver_backend("KLU") && return
     throw(
         ArgumentError(
             "n_threads > 1 requires the KLU linear solver; $(nameof(typeof(backend))) is not " *

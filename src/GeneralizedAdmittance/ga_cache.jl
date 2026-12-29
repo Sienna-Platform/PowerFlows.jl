@@ -115,7 +115,6 @@ mutable struct GeneralizedAdmittanceCache{F <: PNM.LinearSolverCache} <: SolverC
     blocks::GABlocks
     Fl::F
     Fq::F
-    factored::Bool
     ws::GAWorkspace
     aa::GAAnderson
 end
@@ -135,8 +134,8 @@ function _build_ga_cache(
 )
     blocks = GABlocks(data, part)
     return GeneralizedAdmittanceCache(_ga_cache_key(data, part, backend), blocks,
-        make_linear_solver_cache(backend, blocks.Yll),
-        make_linear_solver_cache(backend, blocks.Yqq), false,
+        PNM.LinearSolverCache(backend, blocks.Yll),
+        PNM.LinearSolverCache(backend, blocks.Yqq),
         GAWorkspace(n_v(part), n_q(part), part.n_islands),
         GAAnderson(n_l(part), GA_ANDERSON_DEPTH))
 end
@@ -173,6 +172,8 @@ end
 
 function _ga_factor_error(e::LinearAlgebra.SingularException, part::GAPartition,
     bus_lookup::Dict{Int, Int}, block)
+    # A factorization rejected by its pivot ratio names no column.
+    iszero(e.info) && return nothing
     ix = _ga_block_rows(block, part)[e.info]
     error(
         "GeneralizedAdmittanceACPowerFlow: $(_ga_block_name(block)) is singular at bus " *
@@ -185,15 +186,16 @@ _ga_factor_error(e, ::GAPartition, ::Dict{Int, Int}, block) = throw(e)
 # Runs only after a failure: a KLU factorization of `A` names the bus.
 function _ga_locate_singular(A::SparseMatrixCSC, block, part::GAPartition,
     bus_lookup::Dict{Int, Int})
+    F = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), A)
     try
-        PNM.klu_factorize(A)
+        PNM.factor!(F, A)
     catch k
         _ga_factor_error(k, part, bus_lookup, block)
     end
     return
 end
 
-function _ga_singular_error(A::SparseMatrixCSC{ComplexF64, Int64}, block,
+function _ga_singular_error(A::SparseMatrixCSC, block,
     part::GAPartition, bus_lookup::Dict{Int, Int})
     _ga_locate_singular(A, block, part, bus_lookup)
     return error(
@@ -202,36 +204,25 @@ function _ga_singular_error(A::SparseMatrixCSC{ComplexF64, Int64}, block,
     )
 end
 
-# AppleAccelerate reports a singular block with `info == 0`, so `_ga_factor_error` cannot
-# index the block rows. The KLU diagnosis names the bus instead.
-_ga_on_factor_error(e, ::PNM.KLULinSolveCache, ::SparseMatrixCSC, block,
-    part::GAPartition, bus_lookup::Dict{Int, Int}) =
+# An error with `info == 0` (a probe, or a pivot ratio) names no column, so `_ga_factor_error`
+# returns. The KLU diagnosis names the bus instead.
+function _ga_on_factor_error(e::LinearAlgebra.SingularException, A::SparseMatrixCSC,
+    block, part::GAPartition, bus_lookup::Dict{Int, Int})
     _ga_factor_error(e, part, bus_lookup, block)
-_ga_on_factor_error(e, ::Any, A::SparseMatrixCSC, block,
-    part::GAPartition, bus_lookup::Dict{Int, Int}) =
-    _ga_located_error(e, A, block, part, bus_lookup)
-_ga_located_error(::LinearAlgebra.SingularException, A::SparseMatrixCSC, block,
-    part::GAPartition, bus_lookup::Dict{Int, Int}) =
-    _ga_singular_error(A, block, part, bus_lookup)
-function _ga_located_error(e, A::SparseMatrixCSC, block, part::GAPartition,
+    return _ga_singular_error(A, block, part, bus_lookup)
+end
+function _ga_on_factor_error(e, A::SparseMatrixCSC, block, part::GAPartition,
     bus_lookup::Dict{Int, Int})
     _ga_locate_singular(A, block, part, bus_lookup)
     rethrow(e)
 end
 
-function _ga_factor_block!(F, A::SparseMatrixCSC{ComplexF64, Int64}, factored::Bool,
-    block, part::GAPartition, bus_lookup::Dict{Int, Int})
+function _ga_factor_block!(F, A::SparseMatrixCSC, block,
+    part::GAPartition, bus_lookup::Dict{Int, Int})
     try
-        if factored
-            numeric_refactor!(F, A)
-        else
-            full_factor!(F, A)
-        end
+        PNM.factor!(F, A)
     catch e
-        _ga_on_factor_error(e, F, A, block, part, bus_lookup)
-    end
-    if !PNM.factorization_ok(F, A)
-        _ga_singular_error(A, block, part, bus_lookup)
+        _ga_on_factor_error(e, A, block, part, bus_lookup)
     end
     return
 end
@@ -239,10 +230,7 @@ end
 function _ga_factor!(cache::GeneralizedAdmittanceCache, y::Vector{ComplexF64},
     part::GAPartition, bus_lookup::Dict{Int, Int})
     _ga_set_shunts!(cache.blocks, y, n_v(part))
-    _ga_factor_block!(cache.Fl, cache.blocks.Yll, cache.factored, GABlockYll(), part,
-        bus_lookup)
-    _ga_factor_block!(cache.Fq, cache.blocks.Yqq, cache.factored, GABlockYqq(), part,
-        bus_lookup)
-    cache.factored = true
+    _ga_factor_block!(cache.Fl, cache.blocks.Yll, GABlockYll(), part, bus_lookup)
+    _ga_factor_block!(cache.Fq, cache.blocks.Yqq, GABlockYqq(), part, bus_lookup)
     return
 end

@@ -36,15 +36,12 @@
 #
 # See also `src/fast_decoupled_method.jl`, which consumes these matrices.
 
-# 1/x cap for the resistance-neglecting B′/B″ stamp (sign preserved for series capacitors), locked
-# to PowerNetworkMatrices' reactance floor: PNM substitutes x = ZERO_IMPEDANCE_X_EPSILON for an
-# r=x=0 branch when building the Ybus this code reads, so 1/ZERO_IMPEDANCE_X_EPSILON is the
-# largest series susceptance that Ybus can contain. Deriving it here (rather than hard-coding)
-# keeps the FD near-zero-reactance threshold from drifting away from PNM's definition. The cap is
-# applied ONLY in `_fd_series` (the `1/x` resistance-drop path, where a true x→0 would otherwise
-# blow up to Inf/NaN); the π parameters and the restamp stay at their true values so the restamp
-# invariant holds exactly for every branch (incl. mostly-resistive near-zero-x ones).
-const FD_INV_X_CAP = 1 / PNM.ZERO_IMPEDANCE_X_EPSILON  # = 1e6
+# 1/x cap for the resistance-neglecting B′/B″ stamp (sign preserved for series capacitors). A true
+# x → 0 gives Inf there. The network matrices give an r = x = 0 branch x = 1e-6, so 1e6 is the
+# largest series susceptance of the Ybus that this code reads. The cap is applied ONLY in
+# `_fd_series`; the π parameters and the restamp keep their true values, so the restamp invariant
+# holds exactly for every branch (incl. mostly-resistive near-zero-x ones).
+const FD_INV_X_CAP = 1.0e6
 
 """
     FDArcParams
@@ -440,11 +437,11 @@ function build_fd_matrices(
     bp_full = _assemble_bp_full(arc_params, scheme)
     bp = bp_full[pvpq, pvpq]
     backend = resolve_linear_solver_backend(linear_solver)
-    bp_cache = make_linear_solver_cache(backend, bp)
+    bp_cache = PNM.LinearSolverCache(backend, bp)
     # An empty non-REF set (e.g. a lone-REF-bus island) yields a 0×0 B′; skip factoring it (the
     # decoupled loop skips the P half-step when there are no non-REF buses). Factoring a 0×0
     # system errors in the sparse backends (AppleAccelerate: "columnCount must be > 0").
-    isempty(pvpq) || full_factor!(bp_cache, bp)
+    isempty(pvpq) || PNM.factor!(bp_cache, bp)
 
     bpp_full = _assemble_bpp_full(arc_params, scheme)
     return FDMatrices(scheme, arc_params, pvpq, bp, bp_cache, bpp_full)
@@ -466,9 +463,9 @@ function extract_bpp(
     pq = sort(collect(Int, pq_set))
     bpp = fd.bpp_full[pq, pq]
     backend = resolve_linear_solver_backend(linear_solver)
-    bpp_cache = make_linear_solver_cache(backend, bpp)
+    bpp_cache = PNM.LinearSolverCache(backend, bpp)
     # An all-PV/REF network has no PQ buses ⇒ 0×0 B″; skip factoring it (the decoupled loop skips
     # the Q half-step). Same 0×0-factorization guard as `build_fd_matrices` above.
-    isempty(pq) || full_factor!(bpp_cache, bpp)
+    isempty(pq) || PNM.factor!(bpp_cache, bpp)
     return FDBppCache(pq, bpp, bpp_cache)
 end

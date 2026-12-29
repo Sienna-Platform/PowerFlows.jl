@@ -140,6 +140,11 @@ the respective type of power flow evaluations.
 - `aux_network_matrix::N`:
         matrix used for the evaluation of either the power flows or bus angles,
         depending on the method considered.
+- `ba_matrix::SparseMatrixCSC{Float64, Int}`:
+        the BA matrix (bus × arc) of the virtual PTDF method. It is 0×0 for the other methods.
+- `dc_start_factor`:
+        the factor of the ABA matrix for the DC start of an AC solve. It is `nothing` when
+        `PowerFlowData` does not build it.
 - `neighbors::Vector{Set{Int}}`: Vector with the sets of adjacent buses.
 """
 struct PowerFlowData{
@@ -193,6 +198,11 @@ struct PowerFlowData{
     # Signed arc-bus incidence (rows = arcs; +1 from-bus, -1 to-bus), built once from
     # `PNM.IncidenceMatrix`. Used by DC solves for Δθ = A·θ; `nothing` for AC/vPTDF.
     arc_bus_incidence::Union{SparseMatrixCSC{Int8, Int}, Nothing}
+    # The BA matrix (bus × arc) of the vPTDF method, whose `power_network_matrix` stores no
+    # matrix; 0×0 for the other methods.
+    ba_matrix::SparseMatrixCSC{Float64, Int}
+    # The factor of the ABA matrix for the DC start of an AC solve (`dc_warm_start`).
+    dc_start_factor::Union{Nothing, PNM.LinearSolverCache}
     neighbors::Vector{Set{Int}}
     converged::BitVector
     iterations::Vector{Int}
@@ -238,7 +248,7 @@ const ACPowerFlowData = PowerFlowData{
     <:AbstractACPowerFlow,
     PNM.AC_Ybus_Matrix,
     <:Union{
-        PNM.DC_ABA_Matrix_Factorized,
+        PNM.DC_ABA_Matrix_Unfactorized,
         Nothing,
     },
 }
@@ -442,7 +452,7 @@ get_neighbor(pfd::PowerFlowData) = pfd.neighbors
 supports_multi_period(::PowerFlowData) = true
 get_converged(pfd::PowerFlowData) = pfd.converged
 """Iterations per time step of the latest AC solve, summed over every iterative solve that step
-ran (cold retry, Q-limit and area-interchange passes). 0 for a start already within tolerance and
+ran (Q-limit and area-interchange passes). 0 for a start already within tolerance and
 for DC power flows."""
 get_iterations(pfd::PowerFlowData) = pfd.iterations
 get_loss_factors(pfd::PowerFlowData) = pfd.loss_factors
@@ -571,6 +581,8 @@ function PowerFlowData(
     arc_lossy_admittance_from_to::Union{SparseMatrixCSC{YBUS_ELTYPE, Int}, Nothing} = nothing,
     arc_lossy_admittance_to_from::Union{SparseMatrixCSC{YBUS_ELTYPE, Int}, Nothing} = nothing,
     arc_bus_incidence::Union{SparseMatrixCSC{Int8, Int}, Nothing} = nothing,
+    ba_matrix::SparseMatrixCSC{Float64, Int} = spzeros(Float64, Int, 0, 0),
+    dc_start_factor::Union{Nothing, PNM.LinearSolverCache} = nothing,
     controlled_devices::Union{Nothing, ControlledDeviceSet} = nothing,
 ) where {
     T <: PowerFlowEvaluationModel,
@@ -631,6 +643,8 @@ function PowerFlowData(
         power_network_matrix,
         aux_network_matrix,
         arc_bus_incidence,
+        ba_matrix,
+        dc_start_factor,
         neighbors,
         falses(n_time_steps), # converged
         zeros(Int, n_time_steps), # iterations
@@ -866,6 +880,8 @@ function make_and_initialize_power_flow_data(
     arc_lossy_admittance_from_to::Union{SparseMatrixCSC{YBUS_ELTYPE, Int}, Nothing} = nothing,
     arc_lossy_admittance_to_from::Union{SparseMatrixCSC{YBUS_ELTYPE, Int}, Nothing} = nothing,
     arc_bus_incidence::Union{SparseMatrixCSC{Int8, Int}, Nothing} = nothing,
+    ba_matrix::SparseMatrixCSC{Float64, Int} = spzeros(Float64, Int, 0, 0),
+    dc_start_factor::Union{Nothing, PNM.LinearSolverCache} = nothing,
     controlled_devices::Union{Nothing, ControlledDeviceSet} = nothing,
     subnetworks::Dict{Int, Set{Int}} = PNM.find_subnetworks(sys),
 ) where {M <: PNM.PowerNetworkMatrix, N <: Union{PNM.PowerNetworkMatrix, Nothing}}
@@ -891,6 +907,8 @@ function make_and_initialize_power_flow_data(
         arc_lossy_admittance_from_to = arc_lossy_admittance_from_to,
         arc_lossy_admittance_to_from = arc_lossy_admittance_to_from,
         arc_bus_incidence = arc_bus_incidence,
+        ba_matrix = ba_matrix,
+        dc_start_factor = dc_start_factor,
         controlled_devices = controlled_devices,
     )
     @assert length(data.lcc.setpoint_at_rectifier) == n_lccs
@@ -1011,10 +1029,12 @@ function PowerFlowData(
     # The ABA drops one REF bus per island: a network of one-bus islands has nothing to factor.
     n_ref = length(PNM.get_ref_bus_position(power_network_matrix))
     if get_dc_warm_start(pf) && n_ref < size(power_network_matrix, 1)
-        aux_network_matrix =
-            PNM.ABA_Matrix(power_network_matrix; factorize = true)
+        aux_network_matrix = PNM.ABA_Matrix(power_network_matrix)
+        dc_start_factor =
+            _dc_initial_cache(PNM.linear_solver_backend("KLU"), aux_network_matrix)
     else
         aux_network_matrix = nothing
+        dc_start_factor = nothing
     end
 
     controlled_devices = _build_controlled_devices(pf, sys, power_network_matrix)
@@ -1025,6 +1045,7 @@ function PowerFlowData(
         power_network_matrix,
         aux_network_matrix;
         neighbors = neighbors,
+        dc_start_factor = dc_start_factor,
         controlled_devices = controlled_devices,
         subnetworks = _subnetworks(pf, sys, power_network_matrix),
     )
@@ -1198,6 +1219,7 @@ function PowerFlowData(
         sys,
         power_network_matrix,
         aux_network_matrix;
+        ba_matrix = PNM.BA_Matrix(ybus).data,
         subnetworks = _subnetworks(pf, sys, ybus),
     )
 end
