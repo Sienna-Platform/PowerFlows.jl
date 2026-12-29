@@ -85,7 +85,8 @@ end
         params = SolutionParameters(;
             linear_solver = "KLU", model_dc_network = true, n_threads)
         pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-            time_steps = T, ga_flat_start = true, solution_parameters = params)
+            time_steps = T, flat_start_stage = PF.FlatStartStage.GA,
+            solution_parameters = params)
         return PowerFlowData(pf, _build_vsc_system())
     end
     perturb! = function (data)

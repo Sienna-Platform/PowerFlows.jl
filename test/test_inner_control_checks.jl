@@ -827,7 +827,7 @@ function _flat_start_system()
 end
 
 _ga_control_pf(; time_steps::Int = 1, n_threads::Int = 1) = ACPolarPowerFlow(;
-    device_control = PF.ContinuousControl(), ga_flat_start = true,
+    device_control = PF.ContinuousControl(), flat_start_stage = PF.FlatStartStage.GA,
     check_reactive_power_limits = true, time_steps = time_steps,
     solution_parameters = SolutionParameters(;
         linear_solver = "KLU", n_threads = n_threads))

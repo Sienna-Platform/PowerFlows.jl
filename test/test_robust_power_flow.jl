@@ -132,8 +132,9 @@ end
     @test isapprox(data.bus_magnitude, data_off.bus_magnitude; atol = 1e-8)
     @test isapprox(data.bus_angles, data_off.bus_angles; atol = 1e-8)
 
-    # `ga_flat_start` implies the DC warm start. GA runs once, from the DC angles.
-    pf_ga_only = ACPowerFlow(; dc_warm_start = false, ga_flat_start = true)
+    # A `flat_start_stage` implies the DC warm start. GA runs once, from the DC angles.
+    pf_ga_only =
+        ACPowerFlow(; dc_warm_start = false, flat_start_stage = PF.FlatStartStage.GA)
     @test PF.get_dc_warm_start(pf_ga_only)
     logs, ok = solve_logged!(flat_data(pf_ga_only), pf_ga_only)
     @test ok
@@ -141,7 +142,7 @@ end
     @test count_logs(logs, "DC power flow angles: cold start") == 1
 
     # `converged` is read as of entry, so a first multi-period solve starts every step flat.
-    pf_ga = ACPowerFlow(; ga_flat_start = true, time_steps = 3)
+    pf_ga = ACPowerFlow(; flat_start_stage = PF.FlatStartStage.GA, time_steps = 3)
     data_ts = flat_data(pf_ga)
     data_ts.bus_active_power_withdrawals[:, 2:3] .*= 1.05
     logs, ok = solve_logged!(data_ts, pf_ga)
@@ -179,7 +180,7 @@ end
         (4, 5, 0.0078, 0.2053), (4, 6, 0.0019, 0.0751))
         _add_simple_line!(sys, buses[f], buses[t], r, x, 0.0)
     end
-    data = PowerFlowData(ACPowerFlow(; ga_flat_start = true), sys)
+    data = PowerFlowData(ACPowerFlow(; flat_start_stage = PF.FlatStartStage.GA), sys)
     for (bus, p_gen, p_load, q_load) in ((2, 0.0, 0.11, -0.01), (3, 0.38, 0.19, 0.14),
         (4, 0.35, 0.0, -0.08), (5, 0.0, 0.55, 0.28))
         row = _row(data, bus)
@@ -198,7 +199,7 @@ end
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_source!(sys, b2, 0.0, 0.0)
     _add_simple_line!(sys, b1, b2, 0.0, 0.3, 0.0)
-    data = PowerFlowData(ACPowerFlow(; ga_flat_start = true), sys)
+    data = PowerFlowData(ACPowerFlow(; flat_start_stage = PF.FlatStartStage.GA), sys)
     data.bus_active_power_injections[_row(data, 2), 1] = 2.0
     @test solve_power_flow!(data)
     @test data.bus_angles[_row(data, 2), 1] ≈ asin(0.6) atol = 1e-6
@@ -432,7 +433,7 @@ end
     _add_simple_line!(sys, b1, b2, 0.0, -0.13)
     _add_simple_line!(sys, b2, b3, 0.0, 0.03)
     _add_simple_line!(sys, b3, b4, 0.0, 0.08)
-    pf = ACPowerFlow(; ga_flat_start = true)
+    pf = ACPowerFlow(; flat_start_stage = PF.FlatStartStage.GA)
     data = PowerFlowData(pf, sys)
     rows = [_row(data, i) for i in 2:4]
     data.bus_active_power_injections[rows[2], 1] = 2.0

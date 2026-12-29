@@ -98,7 +98,7 @@ end
 @testset "Rectangular CI Power Flow: unsupported config rejected" begin
     # Removed fields: passing them is a constructor MethodError.
     @test_throws MethodError ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
-        ga_flat_start = true)
+        flat_start_stage = PF.FlatStartStage.GA)
     @test_throws MethodError ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
         calculate_loss_factors = true)
     @test_throws MethodError ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(;
@@ -106,7 +106,7 @@ end
     # Sanity: these kwargs ARE valid on the polar type — the MethodErrors above
     # prove the fields were removed from the rectangular type, not mistyped.
     @test ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
-        ga_flat_start = true) isa ACPolarPowerFlow
+        flat_start_stage = PF.FlatStartStage.GA) isa ACPolarPowerFlow
     @test ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
         calculate_loss_factors = true) isa ACPolarPowerFlow
     @test ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;

@@ -671,7 +671,7 @@ end
             ga_compare(data_nr, data)
 
             pf_nr = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-                correct_bustypes = true, ga_flat_start = true)
+                correct_bustypes = true, flat_start_stage = PF.FlatStartStage.GA)
             data_flat = PowerFlowData(pf_nr, sys)
             ga_true_flat_start!(data_flat)
             @test solve_power_flow!(data_flat; pf = pf_nr)
@@ -727,13 +727,19 @@ end
     end
 
     @testset "NR flat-start option" begin
-        @test PF.get_ga_flat_start(ACPowerFlow(; ga_flat_start = true))
-        @test !PF.get_ga_flat_start(ACPowerFlow())
-        @test !PF.get_ga_flat_start(PF.ACRectangularPowerFlow())
-        @test_throws MethodError PF.ACRectangularPowerFlow(; ga_flat_start = true)
+        @test PF.get_flat_start_stage(
+            ACPowerFlow(; flat_start_stage = PF.FlatStartStage.GA),
+        ) == PF.FlatStartStage.GA
+        @test PF.get_flat_start_stage(ACPowerFlow()) == PF.FlatStartStage.NONE
+        @test PF.get_flat_start_stage(PF.ACRectangularPowerFlow()) ==
+              PF.FlatStartStage.NONE
+        @test_throws MethodError PF.ACRectangularPowerFlow(;
+            flat_start_stage = PF.FlatStartStage.GA,
+        )
 
         pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-            ga_flat_start = true, solution_parameters = VSC_SOLUTION_PARAMETERS)
+            flat_start_stage = PF.FlatStartStage.GA,
+            solution_parameters = VSC_SOLUTION_PARAMETERS)
         data = PowerFlowData(pf, ga_vsc_ac_voltage_system())
         dcn = PF.get_dc_network(data)
         dc_before = (copy(dcn.p_c), copy(dcn.q_c), copy(dcn.node_vdc))
@@ -750,7 +756,7 @@ end
         # The stage builds its cache with the backend it receives.
         @test_throws MethodError PF._ga_flat_start(x0, data, residual, 1, 1e-3, nothing)
         pf_klu = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-            ga_flat_start = true,
+            flat_start_stage = PF.FlatStartStage.GA,
             solution_parameters = SolutionParameters(; linear_solver = "KLU"))
         @test PF.resolve_linear_solver_backend(
             PF.get_solution_parameters(pf_klu).linear_solver) == PNM.KLUSolver()
@@ -765,7 +771,10 @@ end
         ga_compare(data_nr, data)
 
         pf_fd =
-            ACPowerFlow{FastDecoupledACPowerFlow}(; ga_flat_start = true, time_steps = 2)
+            ACPowerFlow{FastDecoupledACPowerFlow}(;
+                flat_start_stage = PF.FlatStartStage.GA,
+                time_steps = 2,
+            )
         data_fd = PowerFlowData(pf_fd, GA_SYS14)
         data_fd.bus_active_power_withdrawals[:, 2] .*= 1.1
         data_fd.bus_angles .= 0.0

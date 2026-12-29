@@ -236,7 +236,8 @@ end
 
 @testset "VSC Q limits: generalized-admittance start" begin
     data = _solved_vsc_data(
-        _vsc_limit_model(ACPowerFlow; ga_flat_start = true), _vsc_vac_system())
+        _vsc_limit_model(ACPowerFlow; flat_start_stage = PF.FlatStartStage.GA),
+        _vsc_vac_system())
     reference = _solved_vsc_data(_vsc_limit_model(ACPowerFlow), _vsc_vac_system())
     _test_same_vsc_solution(data, reference)
     ix = PF.get_dc_network(data).converter_ac_bus_ix[2]

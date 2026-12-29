@@ -494,11 +494,12 @@ with the specified solver type.
     earlier time step) takes the flat-start magnitudes (PV and REF at their setpoints, PQ at the
     mean setpoint of the island) and the DC angles, and a warm start with a large residual tries
     both. Without the stored factor, the stage factors the ABA for that solve. Default is `true`.
-- `ga_flat_start::Bool`: Whether to run a [`GeneralizedAdmittanceACPowerFlow`](@ref) stage
-    to `handoff_tol` after the DC angles of a flat start, when the mismatch exceeds it. It helps
-    large systems whose flat start fails. Implies `dc_warm_start`. With device control, each
-    time step also solves first with only the FACTS devices free (see `device_control`). Default
-    is `false`.
+- `flat_start_stage::FlatStartStage`: The stage that runs to `handoff_tol` after the DC angles of
+    a flat start, when the mismatch exceeds it. [`FlatStartStage`](@ref)`.GA` is a
+    [`GeneralizedAdmittanceACPowerFlow`](@ref) stage, which helps large systems whose flat start
+    fails. A stage other than `NONE` implies `dc_warm_start`. With device control, each time step
+    then also solves first with only the FACTS devices free (see `device_control`). Default is
+    `FlatStartStage.NONE`.
 - `network_reductions::Vector{PNM.NetworkReduction}`: Network reductions to apply.
     Default is an empty vector. A `PNM.ZeroImpedanceBranchReduction` placed here is routed to
     PNM's dedicated zero-impedance step; set its `resistance_tolerance` to also merge
@@ -521,7 +522,7 @@ with the specified solver type.
     [`LockedControl`](@ref), [`ContinuousControl`](@ref) or [`DiscreteControl`](@ref).
     Default is `LockedControl()`. A time step can solve in two stages: first with only the FACTS
     devices free and the taps, phase shifters and switched shunts at their data settings, then
-    with all devices from that result. With `ga_flat_start` the two stages run first. Otherwise
+    with all devices from that result. With a `flat_start_stage` the two stages run first. Otherwise
     they run only when the solve fails, before any area interchange is relaxed. A further attempt
     takes the gain of a shunt or FACTS device as positive.
 - `net_interchange_control::Bool`: Whether to embed PSS/E-style per-area net-interchange
@@ -549,7 +550,7 @@ struct ACPolarPowerFlow{ACSolver <: ACPowerFlowSolverType} <: AbstractACPowerFlo
         Dict{Tuple{DataType, String}, Float64},
         Vector{Dict{Tuple{DataType, String}, Float64}},
     }
-    ga_flat_start::Bool
+    flat_start_stage::FlatStartStage.Value
     distribute_slack_proportional_to_headroom::Bool
     network_reductions::Vector{PNM.NetworkReduction}
     irreducible_components::IS.ComponentSelector
@@ -607,7 +608,7 @@ function ACPolarPowerFlow{ACSolver}(;
         Vector{Dict{Tuple{DataType, String}, Float64}},
     } = nothing,
     dc_warm_start::Union{Nothing, Bool} = nothing,
-    ga_flat_start::Bool = false,
+    flat_start_stage::FlatStartStage.Value = FlatStartStage.NONE,
     distribute_slack_proportional_to_headroom::Bool = false,
     network_reductions::Vector{PNM.NetworkReduction} = PNM.NetworkReduction[],
     irreducible_components::IS.ComponentSelector = PSY.make_selector(),
@@ -664,7 +665,7 @@ function ACPolarPowerFlow{ACSolver}(;
         calculate_voltage_stability_factors,
         log_solver_diagnostics,
         generator_slack_participation_factors,
-        ga_flat_start,
+        flat_start_stage,
         distribute_slack_proportional_to_headroom,
         network_reductions,
         irreducible_components,
@@ -693,7 +694,8 @@ get_check_reactive_power_limits(pf::PowerFlowEvaluationModel) =
 get_q_limit_violation(pf::AbstractACPowerFlow) =
     get_solution_parameters(pf).q_limit_violation
 get_dc_warm_start(pf::AbstractACPowerFlow) =
-    get_solution_parameters(pf).dc_warm_start || get_ga_flat_start(pf)
+    get_solution_parameters(pf).dc_warm_start ||
+    get_flat_start_stage(pf) != FlatStartStage.NONE
 get_distribute_slack_proportional_to_headroom(::PowerFlowEvaluationModel) = false
 get_distribute_slack_proportional_to_headroom(pf::AbstractACPowerFlow) =
     pf.distribute_slack_proportional_to_headroom
@@ -709,9 +711,9 @@ call. Call-site keywords override these; see `solve_power_flow!`."""
 get_solver_kwargs(pf::PowerFlowEvaluationModel) =
     solver_kwargs(get_solution_parameters(pf))
 
-# Polar-only fields: rectangular has no equivalent, so default to false.
-get_ga_flat_start(::AbstractACPowerFlow) = false
-get_ga_flat_start(pf::ACPolarPowerFlow) = pf.ga_flat_start
+# Polar-only fields: the other formulations return the default.
+get_flat_start_stage(::AbstractACPowerFlow) = FlatStartStage.NONE
+get_flat_start_stage(pf::ACPolarPowerFlow) = pf.flat_start_stage
 get_calculate_loss_factors(::AbstractACPowerFlow) = false
 get_calculate_loss_factors(pf::ACPolarPowerFlow) = pf.calculate_loss_factors
 get_calculate_voltage_stability_factors(::AbstractACPowerFlow) = false
@@ -759,7 +761,7 @@ Generalized Admittance operate on the polar formulation only and are rejected at
 construction.
 
 Unlike [`ACPolarPowerFlow`](@ref), this model has no
-`calculate_voltage_stability_factors`, `calculate_loss_factors`, or `ga_flat_start`
+`calculate_voltage_stability_factors`, `calculate_loss_factors`, or `flat_start_stage`
 options — those post-processing/start paths assume the polar state layout and have no
 rectangular equivalent.
 
@@ -912,7 +914,7 @@ Generalized Admittance are rejected at construction — they operate on the pola
 formulation only.
 
 Unlike [`ACPolarPowerFlow`](@ref), this model has no
-`calculate_voltage_stability_factors`, `calculate_loss_factors`, or `ga_flat_start`
+`calculate_voltage_stability_factors`, `calculate_loss_factors`, or `flat_start_stage`
 options — those post-processing/start paths assume the polar state layout and have no
 mixed current-power equivalent.
 

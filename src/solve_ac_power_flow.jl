@@ -1278,7 +1278,7 @@ end
 """`_ac_power_flow` with later attempts that use the FACTS stage (see `_solve_facts_stage!`).
 Each attempt starts from the start state of the time step, and only a failure starts the next one.
 
-  - With `ga_flat_start`: the stage with the signed gain, then the stage with the absolute gain,
+  - With a `flat_start_stage`: the stage with the signed gain, then the stage with the absolute gain,
     then the solve without the stage.
   - Otherwise: the solve without the stage, then the stage with the absolute gain. When both fail,
     the state is that of the first solve.
@@ -1298,7 +1298,7 @@ function _ac_power_flow_with_facts_stage!(
     start = _snapshot_state(data, time_step)
     q_limit_start = data.q_limit_start[:, time_step]
     retry = !get(kwargs, :stop_at_fold, false)
-    if get_ga_flat_start(pf)
+    if get_flat_start_stage(pf) != FlatStartStage.NONE
         _solve_facts_stage!(data, pf, time_step; kwargs...) && return true
         _restore_stage_start!(data, time_step, start, q_limit_start)
         # Only a shunt or FACTS row reads the absolute gain.

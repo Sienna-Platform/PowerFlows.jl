@@ -241,6 +241,20 @@ IS.@scoped_enum(
  " FlowReporting
 
 IS.@scoped_enum(
+    FlatStartStage,
+    NONE = 0,
+    GA = 1,
+)
+@doc "
+  FlatStartStage
+
+Enumeration of the middle stage of a flat start: the stage between the DC angles and the solve.
+
+  - NONE = 0: No stage.
+  - GA = 1: A [`GeneralizedAdmittanceACPowerFlow`](@ref) stage.
+" FlatStartStage
+
+IS.@scoped_enum(
     ExitStatus,
     NOT_SOLVED = 0,
     CONVERGED = 1,

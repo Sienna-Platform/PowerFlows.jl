@@ -72,7 +72,7 @@ function _dc_warm_start!(
         copyto!(x0, newx0)
         residual(data, x0, time_step)
         @info "DC power flow angles: cold start"
-        _ga_start!(x0, pf, data, residual, time_step)
+        _start_stage!(x0, pf, data, residual, time_step)
         return
     end
     # The DC solve overwrote `data`'s angles: re-establish `_pick_better_x0`'s precondition.
@@ -102,7 +102,22 @@ function _check_start_magnitudes(data::ACPowerFlowData, time_step::Int64)
     return
 end
 
-_ga_start!(x0, ::AbstractACPowerFlow, data, residual, time_step) = nothing
+_start_stage!(x0, ::AbstractACPowerFlow, data, residual, time_step) = nothing
+
+# The middle stage of a flat start.
+function _start_stage!(
+    x0::Vector{Float64},
+    pf::ACPolarPowerFlow,
+    data::ACPowerFlowData,
+    residual::ACPowerFlowResidual,
+    time_step::Int64,
+)
+    stage = get_flat_start_stage(pf)
+    if stage == FlatStartStage.GA
+        _ga_start!(x0, pf, data, residual, time_step)
+    end
+    return
+end
 
 # GA finds the voltages for the DC angles. It can leave a block of buses, or the REF bus alone, on
 # the wrong side of a branch (an angle of 180° minus the right one). Turn these blocks back to the
@@ -114,7 +129,6 @@ function _ga_start!(
     residual::ACPowerFlowResidual,
     time_step::Int64,
 )
-    get_ga_flat_start(pf) || return
     # Without a PQ bus, GA cannot run: the DC start stays.
     _, _, pq = bus_type_idx(data, time_step)
     isempty(_ga_q_buses(pq, _ga_vsc_ac_voltage_targets(data, time_step))) && return

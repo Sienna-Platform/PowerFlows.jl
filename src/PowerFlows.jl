@@ -53,6 +53,7 @@ export write_export
 export get_psse_export_paths
 export FlowReporting
 export ExitStatus
+export FlatStartStage
 export get_exit_status
 export ControlledDeviceSet
 export get_controlled_device_results
