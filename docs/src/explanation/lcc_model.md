@@ -42,6 +42,24 @@ where $N$ is the number of bridges in series, $V_{base}$ the base voltage of the
 
 After [`load_outputs!`](@ref) of a solution without converter states, such as a parsed PSS/E case, each converter starts at its tap setting. The angles that transfer the scheduled power at the loaded voltages, inside their limits, take the place of the minimum angles as the target of the solve.
 
+### Converter limits
+
+After [`load_outputs!`](@ref), two rules apply at the converter limits, at the loaded voltages:
+
+  - **Angle above its maximum.** An angle is at its maximum and the tap is at its largest setting
+    (`TMX`): the tap stays there, and the angle goes above its maximum.
+  - **DC voltage.** The inverter cannot give the scheduled voltage at its minimum angle and smallest
+    tap setting (`TMN`): the DC voltage falls to the value that it gives there. If the inverter angle
+    is fixed (``\gamma_{max} = \gamma_{min}``) and the tap is at `TMX`, the DC voltage can also rise
+    above the schedule. The order does not change, so the DC current changes.
+
+A load of a solution with converter states takes the DC voltage from the loaded inverter state. The
+DC voltage rule applies only when the rectifier can supply the new voltage. The reduced voltage
+mode of PSS/E (the rectifier at its minimum angle limits the voltage) is not in the model. The DC
+voltage and the angle targets hold the values of the loaded voltages: the solve does not update
+them. A solve directly from a `System` does not apply these limits: it holds the minimum angles and
+the scheduled voltage, and the tap has no limit.
+
 The angle that gives the active power is
 
 ```math

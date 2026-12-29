@@ -1103,6 +1103,8 @@ function _start_from_loaded_voltages!(data::ACPowerFlowData, set_lcc_angles::Boo
         _set_dead_end_voltages!(data, ts)
         if set_lcc_angles
             _set_lcc_angles_from_taps!(data, ts)
+        else
+            _set_lcc_operating_point_from_states!(data, ts)
         end
         _start_facts_from_balance!(data, ts)
     end

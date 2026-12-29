@@ -801,20 +801,16 @@ function _lcc_scheduled_flows(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
 end
 
 """
-    _lcc_schedule(lcc, base_power) -> (at_rectifier, p_set, i_dc, r_total)
+    _lcc_order(lcc, base_power) -> LCCOrder
 
-Map the setpoint of `lcc` to the solver values, per unit on `scheduled_dc_voltage` and
-`base_power`. The inverter holds the compounded voltage at its schedule, `Vdi = 1 − rcomp·I`, so
-`Vdr = 1 + (rdc − rcomp)·I`. `r_total` is the DC line resistance plus the commutation resistances
-of the two converters.
+The order of `lcc` and its DC resistances, per unit on `scheduled_dc_voltage` and `base_power`.
 
   - POWER mode (PSS/E MDC=1): `|SETVL|` is the DC power at the rectifier when SETVL ≥ 0, else at
-    the inverter. `p_set` is the AC-side power of that converter, so it includes the loss in its
-    commutation resistance.
-  - CURRENT mode (MDC=2): the setpoint gives `i_dc`, and `p_set` is the rectifier power.
+    the inverter.
+  - CURRENT mode (MDC=2): the setpoint is the DC current.
   - A BLOCKED line transfers no power.
 """
-function _lcc_schedule(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
+function _lcc_order(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
     vdc = PSY.get_scheduled_dc_voltage(lcc)
     rcomp = _lcc_ohm_to_pu(PSY.get_compounding_resistance(lcc), vdc, base_power)
     rdc = _lcc_ohm_to_pu(PSY.get_r(lcc), vdc, base_power)
@@ -825,27 +821,62 @@ function _lcc_schedule(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
     rc_i =
         2 * PSY.get_inverter_bridges(lcc) *
         _lcc_ohm_to_pu(PSY.get_inverter_rc(lcc), vdc, base_power)
-    r_total = rdc + rc_r + rc_i
+    name = PSY.get_name(lcc)
     mode = PSY.get_control_mode(lcc)
+    current_control = true
+    at_rectifier = true
+    value = 0.0
     if mode == PSY.LCCControlMode.POWER
         setpoint = _required_setpoint(
             PSY.get_power_transfer_setpoint(lcc, u"SU"), lcc, :power_transfer_setpoint,
         )
-        p_dc = abs(setpoint)
-        if setpoint >= 0.0
-            i_dc = _lcc_i_dc_from_p_set(rdc - rcomp, p_dc, PSY.get_name(lcc))
-            return (true, p_dc + rc_r * i_dc^2, i_dc, r_total)
-        end
-        i_dc = _lcc_i_dc_from_p_set(-rcomp, p_dc, PSY.get_name(lcc))
-        return (false, p_dc - rc_i * i_dc^2, i_dc, r_total)
+        current_control = false
+        at_rectifier = setpoint >= 0.0
+        value = abs(setpoint)
     elseif mode == PSY.LCCControlMode.CURRENT
         current = _required_setpoint(
             PSY.get_current_transfer_setpoint(lcc), lcc, :current_transfer_setpoint,
         )
-        i_dc = abs(current) * vdc / base_power
-        return (true, i_dc + (rdc - rcomp + rc_r) * i_dc^2, i_dc, r_total)
+        value = abs(current) * vdc / base_power
     end
-    return (true, 0.0, 0.0, r_total)
+    return LCCOrder(name, current_control, at_rectifier, value, rdc, rcomp, rc_r, rc_i)
+end
+
+"""
+    _lcc_operating_point(order, v0, rcomp) -> (p_set, i_dc)
+
+The solver values of `order` when the DC voltage at the inverter terminal is `v0 − rcomp·I`. The
+schedule is `v0 = 1` with the compounding resistance. `p_set` is the AC-side power of the converter
+that has the set point, so it includes the loss in its commutation resistance.
+"""
+function _lcc_operating_point(o::LCCOrder, v0::Float64, rcomp::Float64)
+    # `r·I` is the rise of the voltage at the set-point side with the current.
+    if o.at_rectifier
+        r = o.line_resistance - rcomp
+        rc = o.rectifier_resistance
+    else
+        r = -rcomp
+        rc = -o.inverter_resistance
+    end
+    if o.current_control
+        return (v0 * o.value + (r + rc) * o.value^2, o.value)
+    end
+    i_dc = _lcc_i_dc_from_p_set(r / v0, o.value / v0, o.name)
+    return (o.value + rc * i_dc^2, i_dc)
+end
+
+"""
+    _lcc_schedule(lcc, base_power) -> (at_rectifier, p_set, i_dc, r_total)
+
+Map the setpoint of `lcc` to the solver values. The inverter holds the compounded voltage at its
+schedule, `Vdi = 1 − rcomp·I`, so `Vdr = 1 + (rdc − rcomp)·I`. `r_total` is the DC line resistance
+plus the commutation resistances of the two converters.
+"""
+function _lcc_schedule(lcc::PSY.TwoTerminalLCCLine, base_power::Float64)
+    o = _lcc_order(lcc, base_power)
+    (p_set, i_dc) = _lcc_operating_point(o, 1.0, o.compounding_resistance)
+    r_total = o.line_resistance + o.rectifier_resistance + o.inverter_resistance
+    return (o.at_rectifier, p_set, i_dc, r_total)
 end
 
 """
@@ -877,12 +908,102 @@ _lcc_commutation_reactance(
     xc_ohm::Float64, bridges::Int, vdc_kv::Float64, base_mva::Float64,
 ) = sqrt(3) * bridges * _lcc_ohm_to_pu(xc_ohm, vdc_kv, base_mva)
 
+# DC voltage of a converter at the angle `α`, without its commutation resistance.
+_lcc_dc_voltage(vm::Float64, tap::Float64, α::Float64, x_t::Float64, i_dc::Float64) =
+    SQRT6_DIV_PI * (vm * tap * cos(α) - x_t * i_dc / sqrt(2))
+
+"""
+    _set_lcc_operating_point!(data, ts)
+
+DC voltage limits of the inverter. The order stays.
+
+  - The scheduled voltage is above the voltage at the minimum angle and the smallest tap setting:
+    the DC voltage falls to that value.
+  - The inverter angle is fixed (`γ_max = γ_min`) and the scheduled voltage is below the voltage at
+    the largest tap setting: the DC voltage rises to that value. An angle with a range holds the
+    schedule, also above its maximum.
+
+A new voltage applies only when the rectifier can supply it. Else the schedule stays. The value holds the start voltages of time step `ts`: the solve does not update it.
+"""
+function _set_lcc_operating_point!(data::ACPowerFlowData, ts::Int)
+    rec = data.lcc.rectifier
+    inv = data.lcc.inverter
+    for (i, o) in enumerate(data.lcc.order)
+        (p_set, i_dc) = _lcc_operating_point(o, 1.0, o.compounding_resistance)
+        x_i = inv.transformer_reactance[i]
+        vm_i = _lcc_start_magnitude(data, inv.bus[i], ts)
+        # The inverter voltage at a limit is `v0 − k·I`, the schedule `1 − (rcomp + R_c)·I`.
+        k = SQRT6_DIV_PI * x_i / sqrt(2)
+        drop = (o.compounding_resistance + o.inverter_resistance) * i_dc
+        schedule = 1.0 - drop + k * i_dc
+        v0 = min(
+            schedule,
+            _lcc_dc_voltage(
+                vm_i, inv.max_tap[i], inv.min_thyristor_angle[i], x_i, 0.0),
+        )
+        if inv.max_thyristor_angle[i] <= inv.min_thyristor_angle[i]
+            v0 = max(
+                v0,
+                _lcc_dc_voltage(
+                    vm_i, inv.min_tap[i], inv.max_thyristor_angle[i], x_i, 0.0),
+            )
+        end
+        if v0 != schedule
+            (p_new, i_new) = _lcc_operating_point(o, v0, k - o.inverter_resistance)
+            r_total = data.lcc.dc_line_resistance[i]
+            p_r = first(_lcc_terminal_powers(o.at_rectifier, p_new, r_total, i_new))
+            v_max = _lcc_dc_voltage(
+                _lcc_start_magnitude(data, rec.bus[i], ts), rec.max_tap[i],
+                rec.min_thyristor_angle[i], rec.transformer_reactance[i], i_new,
+            )
+            if p_r <= v_max * i_new
+                (p_set, i_dc) = (p_new, i_new)
+            end
+        end
+        data.lcc.p_set[i, ts] = p_set
+        data.lcc.i_dc[i, ts] = i_dc
+    end
+    return
+end
+
+# A load with converter states: the DC voltage is the one that the loaded inverter state gives. It is
+# the schedule, or the limit that the writer of the states applied.
+function _set_lcc_operating_point_from_states!(data::ACPowerFlowData, ts::Int)
+    inv = data.lcc.inverter
+    for (i, o) in enumerate(data.lcc.order)
+        if iszero(data.lcc.i_dc[i, ts])
+            continue
+        end
+        x_i = inv.transformer_reactance[i]
+        v0 = _lcc_dc_voltage(
+            _lcc_start_magnitude(data, inv.bus[i], ts), inv.tap[i, ts],
+            inv.thyristor_angle[i, ts], x_i, 0.0,
+        )
+        rcomp = SQRT6_DIV_PI * x_i / sqrt(2) - o.inverter_resistance
+        (p_set, i_dc) = _lcc_operating_point(o, v0, rcomp)
+        data.lcc.p_set[i, ts] = p_set
+        data.lcc.i_dc[i, ts] = i_dc
+    end
+    return
+end
+
+# The solve starts at the loaded Q-limit magnitudes only when it checks the Q limits.
+function _lcc_start_magnitude(data::ACPowerFlowData, bus::Int, ts::Int)
+    if get_check_reactive_power_limits(get_pf(data))
+        return _start_magnitude(data, bus, ts)
+    end
+    return data.bus_magnitude[bus, ts]
+end
+
 """Hold each LCC at its tap setting in time step `ts`: compute the thyristor angles that transfer the
 scheduled power at the present terminal voltages, inside the angle limits. The solve holds these
-angles, so it starts at the taps of the System."""
+angles, so it starts at the taps of the System.
+
+Maximum angle: when the angle is at its maximum, the tap moves. The tap stops at its largest
+setting, and then the angle goes above its maximum. The DC voltage follows
+[`_set_lcc_operating_point!`](@ref)."""
 function _set_lcc_angles_from_taps!(data::ACPowerFlowData, ts::Int)
-    # The solve starts at the loaded Q-limit magnitudes only when it checks the Q limits.
-    check_q = get_check_reactive_power_limits(get_pf(data))
+    _set_lcc_operating_point!(data, ts)
     for i in axes(data.lcc.i_dc, 1)
         i_dc = data.lcc.i_dc[i, ts]
         if iszero(i_dc)
@@ -891,21 +1012,23 @@ function _set_lcc_angles_from_taps!(data::ACPowerFlowData, ts::Int)
         P_r, P_i = _lcc_terminal_powers(data.lcc, i, ts)
         for (converter, p) in ((data.lcc.rectifier, P_r), (data.lcc.inverter, -P_i))
             bus = converter.bus[i]
-            vm = data.bus_magnitude[bus, ts]
-            if check_q
-                vm = _start_magnitude(data, bus, ts)
-            end
-            vt = vm * converter.tap_setpoint[i]
+            vt = _lcc_start_magnitude(data, bus, ts) * converter.tap_setpoint[i]
             x = converter.transformer_reactance[i]
             cos_α = (p / (SQRT6_DIV_PI * i_dc) + x * i_dc / sqrt(2)) / vt
+            α_free = acos(clamp(cos_α, -1.0, 1.0))
             α = clamp(
-                acos(clamp(cos_α, -1.0, 1.0)),
+                α_free,
                 converter.min_thyristor_angle[i], converter.max_thyristor_angle[i],
             )
+            # At an angle limit the tap transfers the scheduled power.
+            tap = converter.tap_setpoint[i] * max(cos_α, 0.0) / cos(α)
+            if α_free > converter.max_thyristor_angle[i] && tap < converter.min_tap[i]
+                tap = converter.min_tap[i]
+                α = acos(clamp(cos_α * converter.tap_setpoint[i] / tap, -1.0, 1.0))
+            end
             converter.thyristor_angle_setpoint[i, ts] = α
             converter.thyristor_angle[i, ts] = α
-            # At an angle limit the tap transfers the scheduled power.
-            converter.tap[i, ts] = converter.tap_setpoint[i] * max(cos_α, 0.0) / cos(α)
+            converter.tap[i, ts] = tap
         end
     end
     return
@@ -977,6 +1100,7 @@ function initialize_LCCParameters!(
     lcc_arcs = PSY.get_arc.(lccs)
 
     base_power = PSY.get_base_power(sys, u"NU")
+    data.lcc.order .= _lcc_order.(lccs, base_power)
     schedules = _lcc_schedule.(lccs, base_power)
     lcc_setpoint_at_rectifier .= getindex.(schedules, 1)
     lcc_p_set .= getindex.(schedules, 2) # only one direction is supported, no reverse flow possible
@@ -993,6 +1117,14 @@ function initialize_LCCParameters!(
             PSY.get_inverter_bridges.(lccs), PSY.get_inverter_base_voltage.(lccs),
             PSY.get_inverter_transformer_ratio.(lccs), vdc,
         )
+    data.lcc.rectifier.min_tap .=
+        data.lcc.rectifier.tap_base ./ [x.max for x in PSY.get_rectifier_tap_limits.(lccs)]
+    data.lcc.inverter.min_tap .=
+        data.lcc.inverter.tap_base ./ [x.max for x in PSY.get_inverter_tap_limits.(lccs)]
+    data.lcc.rectifier.max_tap .=
+        data.lcc.rectifier.tap_base ./ [x.min for x in PSY.get_rectifier_tap_limits.(lccs)]
+    data.lcc.inverter.max_tap .=
+        data.lcc.inverter.tap_base ./ [x.min for x in PSY.get_inverter_tap_limits.(lccs)]
     # Fixed tap targets used to pin the tap state for 0-current (0-MW) converters.
     data.lcc.rectifier.tap_setpoint .=
         data.lcc.rectifier.tap_base ./ PSY.get_rectifier_tap_setting.(lccs)

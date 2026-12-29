@@ -27,9 +27,9 @@ end
 
 # P (MW) and Q (Mvar) at the AC side of a converter from the ohm and kV equations. `V_ideal` is the
 # DC voltage before the loss in the commutation resistance, kV, and `I` the DC current, kA.
-function _psse_converter_power(V_ideal, I, V_ac)
+function _psse_converter_power(V_ideal, I, V_ac; TAP = 1.0125)
     N, Xc = 2, 20.0
-    E = V_ac * 230.0 * 0.8 / 1.0125
+    E = V_ac * 230.0 * 0.8 / TAP
     cos_a = (V_ideal + N * 3 * Xc * I / π) / (N * 3 * sqrt(2) / π * E)
     a = acos(cos_a)
     u = acos(cos_a - sqrt(2) * Xc * I / E) - a
@@ -80,6 +80,139 @@ end
     dc = PowerFlowData(DCPowerFlow(), sys)
     @test 100 * dc.lcc.arc_active_power_flow_from_to[1, 1] ≈ rectifier.P
     @test 100 * dc.lcc.arc_active_power_flow_to_from[1, 1] ≈ -inverter.P
+end
+
+@testset "LCC tap at its largest setting, angle above its maximum, $F, $S, TMX = $tmx" for F in
+                                                                                           (
+        ACPolarPowerFlow, ACRectangularPowerFlow),
+    S in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow),
+    tmx in (1.0125, 1.02)
+
+    sys, lcc = _psse_lcc_system()
+    for set! in (PSY.set_rectifier_delay_angle_limits!,
+        PSY.set_inverter_extinction_angle_limits!)
+        set!(lcc, (min = deg2rad(5), max = deg2rad(10)))
+    end
+    PSY.set_rectifier_tap_limits!(lcc, (min = 0.9, max = tmx))
+    PSY.set_inverter_tap_limits!(lcc, (min = 0.9, max = tmx))
+    I = 500.0 / 400.0
+    for _ in 1:100
+        I = 500.0 / (400.0 + 10.0 * I)
+    end
+    Rc = 2 * 2 * 0.3
+    rectifier = _psse_converter_power(400.0 + (10.0 + Rc) * I, I, 1.05; TAP = tmx)
+    inverter = _psse_converter_power(400.0 - Rc * I, I, 1.03; TAP = tmx)
+    @test rectifier.a > deg2rad(10) && inverter.a > deg2rad(10)
+
+    data = PowerFlowData(F{S}(), sys)
+    PF._set_lcc_angles_from_taps!(data, 1)
+    @test solve_power_flow!(data)
+    for (converter, expected) in
+        ((data.lcc.rectifier, rectifier), (data.lcc.inverter, inverter))
+        @test converter.thyristor_angle[1, 1] ≈ expected.a
+        @test converter.tap_base[1] / converter.tap[1, 1] ≈ tmx
+    end
+    @test 100 * data.lcc.arc_reactive_power_flow_from_to[1, 1] ≈ rectifier.Q atol = 1e-5
+    @test 100 * data.lcc.arc_reactive_power_flow_to_from[1, 1] ≈ inverter.Q atol = 1e-5
+end
+
+# Inverter power order, rectifier power order (MW) and current order (kA).
+@testset "LCC DC voltage that the inverter cannot reach, $F, $S, $order" for F in (
+        ACPolarPowerFlow, ACRectangularPowerFlow),
+    S in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow),
+    order in (500.0, -500.0, 1.2)
+
+    sys, lcc = _psse_lcc_system()
+    PSY.set_rectifier_delay_angle_limits!(lcc, (min = deg2rad(5), max = deg2rad(70)))
+    PSY.set_inverter_extinction_angle_limits!(lcc, (min = deg2rad(35), max = deg2rad(40)))
+    PSY.set_inverter_tap_setting!(lcc, 1.1)
+    PSY.set_inverter_tap_limits!(lcc, (min = 1.1, max = 1.5))
+    current = order == 1.2
+    if current
+        PSY.set_control_mode!(lcc, PSY.LCCControlMode.CURRENT)
+        PSY.set_current_transfer_setpoint!(lcc, order)
+    else
+        PSY.set_power_transfer_setpoint!(lcc, order / 100 * u"SU")
+    end
+    # Independent values in kV and kA. The inverter is at γ = 35° and tap setting 1.1.
+    Rc = 2 * 2 * 0.3
+    E_i = 1.03 * 230.0 * 0.8 / 1.1
+    inverter_voltage(I) =
+        2 * (3 * sqrt(2) / π * E_i * cos(deg2rad(35)) - 3 * 20.0 * I / π) + Rc * I
+    I, Vdi = 1.2, 400.0
+    for _ in 1:100
+        Vdi = inverter_voltage(I)
+        if !current && order > 0
+            I = order / (Vdi + 10.0 * I)
+        elseif !current
+            I = -order / Vdi
+        end
+    end
+    @test Vdi < 400.0
+    rectifier = _psse_converter_power(Vdi + (10.0 + Rc) * I, I, 1.05)
+    inverter = _psse_converter_power(Vdi - Rc * I, I, 1.03; TAP = 1.1)
+    @test inverter.a ≈ deg2rad(35)
+
+    data = PowerFlowData(F{S}(), sys)
+    PF._set_lcc_angles_from_taps!(data, 1)
+    @test solve_power_flow!(data)
+    @test data.lcc.i_dc[1, 1] * 100 / 400.0 ≈ I
+    @test data.lcc.rectifier.thyristor_angle[1, 1] ≈ rectifier.a
+    @test data.lcc.inverter.thyristor_angle[1, 1] ≈ inverter.a
+    @test data.lcc.inverter.tap_base[1] / data.lcc.inverter.tap[1, 1] ≈ 1.1
+    @test 100 * data.lcc.arc_active_power_flow_from_to[1, 1] ≈ rectifier.P atol = 1e-5
+    @test 100 * data.lcc.arc_active_power_flow_to_from[1, 1] ≈ -inverter.P atol = 1e-5
+    @test 100 * data.lcc.arc_reactive_power_flow_from_to[1, 1] ≈ rectifier.Q atol = 1e-5
+    @test 100 * data.lcc.arc_reactive_power_flow_to_from[1, 1] ≈ inverter.Q atol = 1e-5
+
+    loaded = PowerFlowData(F{S}(), sys)
+    load_outputs!(loaded, write_outputs(mktempdir(), data, sys), sys)
+    @test loaded.lcc.i_dc ≈ data.lcc.i_dc
+    @test loaded.lcc.p_set ≈ data.lcc.p_set
+end
+
+# The inverter angle is fixed, so only the tap holds the voltage, and it is at its largest setting.
+@testset "LCC DC voltage rises above the schedule, $F, $S" for F in (
+        ACPolarPowerFlow, ACRectangularPowerFlow),
+    S in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow)
+
+    sys, lcc = _psse_lcc_system()
+    PSY.set_rectifier_delay_angle_limits!(lcc, (min = deg2rad(5), max = deg2rad(70)))
+    PSY.set_inverter_extinction_angle_limits!(lcc, (min = deg2rad(10), max = deg2rad(10)))
+    PSY.set_inverter_tap_limits!(lcc, (min = 0.9, max = 1.0125))
+    # Independent values in kV and kA. The inverter is at γ = 10° and tap setting 1.0125.
+    Rc = 2 * 2 * 0.3
+    E_i = 1.03 * 230.0 * 0.8 / 1.0125
+    I, Vdi = 1.2, 400.0
+    for _ in 1:100
+        Vdi = 2 * (3 * sqrt(2) / π * E_i * cos(deg2rad(10)) - 3 * 20.0 * I / π) + Rc * I
+        I = 500.0 / (Vdi + 10.0 * I)
+    end
+    @test Vdi > 400.0
+    rectifier = _psse_converter_power(Vdi + (10.0 + Rc) * I, I, 1.05)
+    inverter = _psse_converter_power(Vdi - Rc * I, I, 1.03)
+    @test inverter.a ≈ deg2rad(10)
+
+    data = PowerFlowData(F{S}(), sys)
+    PF._set_lcc_angles_from_taps!(data, 1)
+    @test solve_power_flow!(data)
+    @test data.lcc.i_dc[1, 1] * 100 / 400.0 ≈ I
+    @test data.lcc.rectifier.thyristor_angle[1, 1] ≈ rectifier.a
+    @test data.lcc.inverter.thyristor_angle[1, 1] ≈ inverter.a
+    @test data.lcc.inverter.tap_base[1] / data.lcc.inverter.tap[1, 1] ≈ 1.0125
+    @test 100 * data.lcc.arc_reactive_power_flow_from_to[1, 1] ≈ rectifier.Q atol = 1e-5
+    @test 100 * data.lcc.arc_reactive_power_flow_to_from[1, 1] ≈ inverter.Q atol = 1e-5
+end
+
+# Both converters are below the scheduled voltage, and the rectifier is the limit: the reduced
+# voltage mode of PSS/E, which the model does not have. The schedule stays.
+@testset "LCC schedule stays when the rectifier is the limit" begin
+    sys, lcc = _psse_lcc_system()
+    PSY.set_scheduled_dc_voltage!(lcc, 800.0)
+    data = PowerFlowData(ACPowerFlow(), sys)
+    i_dc = data.lcc.i_dc[1, 1]
+    PF._set_lcc_operating_point!(data, 1)
+    @test data.lcc.i_dc[1, 1] == i_dc
 end
 
 @testset "LCC current control holds the current with a compounding resistance" begin
@@ -149,6 +282,17 @@ end
     @test PF._calculate_Q_lcc(-t, I_dc, x_t, V, α) ==
           -PF._calculate_Q_lcc(t, I_dc, x_t, V, α)
     @test PF._calculate_dQ_lcc(-t, I_dc, x_t, V, α)[2] == dQ[2]
+end
+
+@testset "LCC reactive power is finite without current or overlap, α = $α" for α in
+                                                                               (0.0, 0.3)
+    (V, t) = (0.95, 1.2)
+    for (I_dc, x_t) in ((0.0, 0.05), (0.0, 0.0), (1e-12, 0.05), (1.5, 0.0))
+        @test PF._calculate_Q_lcc(t, I_dc, x_t, V, α) ≈
+              PF.SQRT6_DIV_PI * I_dc * V * t * sin(α) atol = 1e-12
+        @test all(isfinite, PF._calculate_dQ_lcc(t, I_dc, x_t, V, α))
+        @test all(isfinite, PF._d2Q_lcc(V, t, α, x_t, I_dc))
+    end
 end
 
 @testset "LCC residual and Jacobian allocate 0 bytes, $F" for F in (
