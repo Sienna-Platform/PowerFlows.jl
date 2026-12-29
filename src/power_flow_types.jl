@@ -261,6 +261,8 @@ struct LevenbergMarquardtACPowerFlow <: ACPowerFlowSolverType end
 
 _validate_device_control(::ContinuousControl, ::Type{LevenbergMarquardtACPowerFlow}) =
     nothing
+_validate_device_control(::DiscreteControl, ::Type{LevenbergMarquardtACPowerFlow}) =
+    nothing
 
 """
     RobustHomotopyPowerFlow <: ACPowerFlowSolverType
