@@ -1051,14 +1051,7 @@ function _hold_without_authority!(
         set.y[k, ts] y_lo y_hi maxlog =
         PF_MAX_LOG
     IS.@assert_op set.release_pending[ts] == true
-    g = set.row_group[k]
-    if iszero(g)
-        set.hold[k, ts] = ROW_NO_AUTHORITY
-        return
-    end
-    for m in set.groups[g].members
-        set.hold[m, ts] = ROW_NO_AUTHORITY
-    end
+    set.hold[_unit_rows(set, k), ts] .= ROW_NO_AUTHORITY
     return
 end
 

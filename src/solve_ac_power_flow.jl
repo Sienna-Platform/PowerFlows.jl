@@ -1301,7 +1301,8 @@ function _ac_power_flow_with_facts_stage!(
     if get_ga_flat_start(pf)
         _solve_facts_stage!(data, pf, time_step; kwargs...) && return true
         _restore_stage_start!(data, time_step, start, q_limit_start)
-        if retry
+        # Only a shunt or FACTS row reads the absolute gain.
+        if retry && length(set.rows) > set.offsets.shunts
             _solve_absolute_gain_stage!(data, pf, time_step; kwargs...) && return true
             _restore_stage_start!(data, time_step, start, q_limit_start)
         end
