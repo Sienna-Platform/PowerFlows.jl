@@ -991,9 +991,26 @@ function _lcc_point_from_state(
     return _lcc_operating_point(o, v0, SQRT6_DIV_PI * x_t / sqrt(2) - o.inverter_resistance)
 end
 
-# A load with converter states. The order or a voltage can differ from those of the writer, so the
-# schedule stays unless an inverter limit applies at the loaded voltages. Then the DC voltage is the
-# one that the loaded inverter state gives.
+# The converter states give the DC voltages of the writer. Tells if the inverter voltage was the
+# scheduled one, for the order of the writer: the schedule is `v_inv = 1 − slope·I` and the DC line
+# is `v_rec − v_inv = r_loop·I`.
+function _was_at_schedule(
+    data::ACPowerFlowData, i::Int, ts::Int, v_inv::Float64, slope::Float64,
+)
+    rec = data.lcc.rectifier
+    v_rec = _lcc_dc_voltage(
+        _lcc_start_magnitude(data, rec.bus[i], ts), rec.tap[i, ts],
+        rec.thyristor_angle[i, ts], rec.transformer_reactance[i], 0.0)
+    k_r = SQRT6_DIV_PI * rec.transformer_reactance[i] / sqrt(2)
+    k_i = SQRT6_DIV_PI * data.lcc.inverter.transformer_reactance[i] / sqrt(2)
+    r_loop = data.lcc.dc_line_resistance[i] + k_r - k_i
+    return isapprox(
+        (1.0 - v_inv) * r_loop, (v_rec - v_inv) * slope; atol = BOUNDS_TOLERANCE)
+end
+
+# A load with converter states keeps the DC voltage of the writer. The exception is a writer at its
+# schedule when the order changed after the write: the new order has its own voltage. A voltage that
+# a limit gave does not depend on the order.
 function _set_lcc_operating_point_from_states!(data::ACPowerFlowData, ts::Int)
     inv = data.lcc.inverter
     p_before = data.lcc.p_set[:, ts]
@@ -1005,15 +1022,24 @@ function _set_lcc_operating_point_from_states!(data::ACPowerFlowData, ts::Int)
             data.lcc.i_dc[i, ts] = i_before[i]
             continue
         end
+        vm = _lcc_start_magnitude(data, inv.bus[i], ts)
+        x_i = inv.transformer_reactance[i]
+        v_inv = _lcc_dc_voltage(vm, inv.tap[i, ts], inv.thyristor_angle[i, ts], x_i, 0.0)
         schedule = _lcc_operating_point(o, 1.0, o.compounding_resistance)
-        if (data.lcc.p_set[i, ts], data.lcc.i_dc[i, ts]) != schedule
+        slope =
+            o.compounding_resistance + o.inverter_resistance -
+            SQRT6_DIV_PI * x_i / sqrt(2)
+        if isapprox(v_inv, 1.0 - slope * last(schedule); atol = BOUNDS_TOLERANCE)
+            # `v_inv` alone can have two currents for one power.
+            (p_set, i_dc) = schedule
+        elseif _was_at_schedule(data, i, ts, v_inv, slope)
+            continue
+        else
             (p_set, i_dc) = _lcc_point_from_state(
-                o, _lcc_start_magnitude(data, inv.bus[i], ts), inv.tap[i, ts],
-                inv.thyristor_angle[i, ts], inv.transformer_reactance[i],
-            )
-            data.lcc.p_set[i, ts] = p_set
-            data.lcc.i_dc[i, ts] = i_dc
+                o, vm, inv.tap[i, ts], inv.thyristor_angle[i, ts], x_i)
         end
+        data.lcc.p_set[i, ts] = p_set
+        data.lcc.i_dc[i, ts] = i_dc
     end
     return
 end

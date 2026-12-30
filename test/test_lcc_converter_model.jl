@@ -359,6 +359,53 @@ end
     @test loaded.bus_magnitude ≈ fresh.bus_magnitude atol = 1e-6
 end
 
+# At the start voltages of the writer, the inverter is at its largest tap setting, so the DC voltage
+# is not the schedule. At the solved voltages the limit does not apply. The load must still give the
+# operating point of the writer.
+@testset "a load with LCC states keeps a DC voltage that a limit set at the start" begin
+    sys, lcc = _psse_lcc_system()
+    b2 = get_component(ACBus, sys, "bus_2")
+    PSY.set_bustype!(b2, ACBusTypes.PQ)
+    for source in get_components(x -> get_bus(x) == b2, Source, sys)
+        PSY.set_available!(source, false)
+    end
+    PSY.set_rectifier_delay_angle_limits!(lcc, (min = deg2rad(5), max = deg2rad(70)))
+    PSY.set_inverter_extinction_angle_limits!(lcc, (min = deg2rad(10), max = deg2rad(10)))
+    PSY.set_inverter_tap_limits!(lcc, (min = 0.9, max = 1.0125))
+    for order in (1.0, 2.0), v_start in (1.0, 1.06)
+        PSY.set_power_transfer_setpoint!(lcc, order * u"SU")
+        PSY.set_voltage_setpoint!(b2, v_start)
+        pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}()
+        source = PowerFlowData(pf, sys)
+        source.bus_magnitude[PF.get_bus_lookup(source)[2], 1] = v_start
+        scheduled = copy(source.lcc.i_dc)
+        PF._set_lcc_angles_from_taps!(source, 1)
+        @test !isapprox(source.lcc.i_dc, scheduled; rtol = 1e-3)
+        @test solve_power_flow!(source)
+        dir = write_outputs(mktempdir(), source, sys)
+        loaded = PowerFlowData(pf, sys)
+        load_outputs!(loaded, dir, sys)
+        @test loaded.lcc.i_dc ≈ source.lcc.i_dc rtol = 1e-8
+        @test solve_power_flow!(loaded)
+        @test loaded.bus_magnitude ≈ source.bus_magnitude atol = 1e-8
+    end
+end
+
+# With a commutation drop above the DC voltage, one inverter state has two currents for one power.
+@testset "a load with LCC states keeps the current of the schedule when two currents fit" begin
+    sys, lcc = simple_lcc_system()
+    PSY.set_scheduled_dc_voltage!(lcc, 400.0)
+    PSY.set_r!(lcc, 10.0)
+    PSY.set_inverter_xc!(lcc, 600.0)
+    PSY.set_power_transfer_setpoint!(lcc, 5.0 * u"SU")
+    data = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+    k = PF.SQRT6_DIV_PI * data.lcc.inverter.transformer_reactance[1] / sqrt(2)
+    scheduled = copy(data.lcc.i_dc)
+    @test k * scheduled[1] > 1.0
+    PF._set_lcc_operating_point_from_states!(data, 1)
+    @test data.lcc.i_dc == scheduled
+end
+
 @testset "a load with LCC states works after a failed solve" begin
     sys, lcc = _psse_lcc_system()
     data = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
