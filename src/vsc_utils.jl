@@ -560,16 +560,30 @@ function _vsc_q_set_to(line::PSY.TwoTerminalVSCLine)
     )
 end
 
+# Remote regulation has no model: the converter holds its own bus `own` at the setpoint of its
+# regulated bus.
+_vsc_voltage_target(device::PSY.Component, own::PSY.ACBus, ::Nothing) =
+    _regulated_voltage_target(device, own)
+
+function _vsc_voltage_target(device::PSY.Component, own::PSY.ACBus, remote::PSY.ACBus)
+    if PSY.get_number(remote) != PSY.get_number(own)
+        @warn "$(_device_label(device)) regulates the voltage of the remote bus \
+            $(PSY.get_number(remote)). PowerFlows does not model this: the converter holds its own \
+            bus $(PSY.get_number(own)) at the voltage setpoint of the remote bus. Remove the \
+            remote bus to regulate bus $(PSY.get_number(own)) at its own setpoint." maxlog =
+            PF_MAX_LOG
+    end
+    return _regulated_voltage_target(device, remote)
+end
+
 # `ac_set` of `_push_converter!`: the AC voltage target (per unit) when the mode holds |V_ac|. The
 # other modes never read it.
 function _vsc_ac_set_from(line::PSY.TwoTerminalVSCLine)
     mode = _vsc_control_mode(PSY.get_dc_control_from(line), PSY.get_ac_control_from(line))
     if controls_ac_voltage(mode)
-        return _regulated_voltage_target(
+        return _vsc_voltage_target(
             line,
-            _regulated_bus(
-                PSY.get_from(PSY.get_arc(line)), PSY.get_remote_regulated_bus_from(line),
-            ),
+            PSY.get_from(PSY.get_arc(line)), PSY.get_remote_regulated_bus_from(line),
         )
     end
     return 1.0
@@ -578,11 +592,8 @@ end
 function _vsc_ac_set_to(line::PSY.TwoTerminalVSCLine)
     mode = _vsc_control_mode(PSY.get_dc_control_to(line), PSY.get_ac_control_to(line))
     if controls_ac_voltage(mode)
-        return _regulated_voltage_target(
-            line,
-            _regulated_bus(
-                PSY.get_to(PSY.get_arc(line)), PSY.get_remote_regulated_bus_to(line),
-            ),
+        return _vsc_voltage_target(
+            line, PSY.get_to(PSY.get_arc(line)), PSY.get_remote_regulated_bus_to(line),
         )
     end
     return 1.0
@@ -605,8 +616,8 @@ end
 function _converter_ac_set(ic::PSY.InterconnectingConverter)
     mode = _vsc_control_mode(PSY.get_dc_control(ic), PSY.get_ac_control(ic))
     if controls_ac_voltage(mode)
-        return _regulated_voltage_target(
-            ic, _regulated_bus(PSY.get_bus(ic), PSY.get_remote_regulated_bus(ic)),
+        return _vsc_voltage_target(
+            ic, PSY.get_bus(ic), PSY.get_remote_regulated_bus(ic),
         )
     end
     return 1.0

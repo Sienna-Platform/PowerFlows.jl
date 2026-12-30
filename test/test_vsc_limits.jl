@@ -253,10 +253,16 @@ end
     remote = PSY.get_component(PSY.ACBus, sys, "Bus 9")
     PSY.set_voltage_setpoint!(remote, 1.05)
     PSY.set_remote_regulated_bus_to!(vsc, remote)
-    data = _solved_vsc_data(_vsc_limit_model(ACPowerFlow), sys)
+    data =
+        @test_logs (:warn, r"regulates the voltage of the remote bus 9") match_mode = :any _solved_vsc_data(
+            _vsc_limit_model(ACPowerFlow), sys)
     @test PF.get_dc_network(data).vac_set[2, 1] == 1.05
     reference = _solved_vsc_data(_vsc_limit_model(ACPowerFlow), _vsc_vac_system())
     _test_same_vsc_solution(data, reference)
+    # The own bus as regulated bus is local control.
+    own = PSY.get_to(PSY.get_arc(vsc))
+    @test_logs min_level = Logging.Warn PF._vsc_voltage_target(vsc, own, own)
+    @test_logs min_level = Logging.Warn PF._vsc_voltage_target(vsc, own, nothing)
 end
 
 @testset "VSC Q limits: an explicit (0, 0) range of an interconnecting converter is a limit" begin
