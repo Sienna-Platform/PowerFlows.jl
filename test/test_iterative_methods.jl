@@ -385,7 +385,7 @@ end
     @test sum(p_bus) > 0.0
     spread = min(sum(p_bus), PF.DC_START_LOSS_SHARE * sum(load))
     p_inj = (p_bus - spread * load / sum(load))[valid_ix]
-    @test data.aux_network_matrix.data * ABA_angles ≈ p_inj
+    @test PNM.ABA_Matrix(data.power_network_matrix).data * ABA_angles ≈ p_inj
 
     # check behavior of improved_x0 via creating bogus awful starting point.
     sys3 = deepcopy(sys)
