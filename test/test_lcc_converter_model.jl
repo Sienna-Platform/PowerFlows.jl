@@ -361,11 +361,11 @@ end
 
 # The states of the writer belong to its bus voltages. After a change of a setpoint, the DC voltage
 # must be the schedule and not the voltage that the old tap gives at the new setpoint.
-@testset "a load with LCC states keeps the schedule when a setpoint changed, $bus_type" for bus_type in
-                                                                                            (
-    ACBusTypes.PV, ACBusTypes.REF)
-    for bus in ("bus_1", "bus_2"),
-        (v_write, v_load) in ((1.05, 1.04), (1.05, 0.98), (0.98, 1.05))
+@testset "a load with LCC states keeps the schedule when a setpoint changed" begin
+    voltages = ((1.05, 1.04), (1.05, 0.98), (0.98, 1.05))
+    for bus_type in (ACBusTypes.PV, ACBusTypes.REF), bus in ("bus_1", "bus_2"),
+        (v_write, v_load) in voltages
+
         sys, lcc = _psse_lcc_system()
         PSY.set_bustype!(get_component(ACBus, sys, "bus_2"), bus_type)
         b = get_component(ACBus, sys, bus)
