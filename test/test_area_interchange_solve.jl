@@ -912,6 +912,15 @@ end
     @test area3_row.ni_solved < 0.5 * area3_row.pdes
 end
 
+@testset "area interchange relax retry does not use x0" begin
+    sys = _weak_tie_three_area_fixture()
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; net_interchange_control = true)
+    data = PowerFlowData(pf, sys)
+    x0 = PF.initialize_power_flow_variables(pf, data, 1)[3]
+    @test with_logger(() -> solve_power_flow!(data; x0 = x0), NullLogger())
+    @test only(data.area_interchange.relaxed[1]).name == "Area3"
+end
+
 @testset "area interchange relax retry restarts the Q-limit round count" begin
     sys = _weak_tie_three_area_fixture()
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;

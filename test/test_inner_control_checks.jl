@@ -253,6 +253,83 @@ end
     end
 end
 
+# Two shunts with 0.5 p.u. in service and `headroom` left on bus `bus_number`.
+function _add_shunts_near_rail!(sys, bus_number::Int, headroom::Float64)
+    for name in ("a", "b")
+        add_component!(
+            sys,
+            SwitchedAdmittance(;
+                name = name,
+                available = true,
+                bus = get_bus(sys, bus_number),
+                number_engaged = [1, 0],
+                number_of_steps = [1, 1],
+                Y_increase = [0.5im, headroom * im],
+                voltage_limits = (min = 0.98, max = 1.02),
+                control_mode = PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE,
+            ),
+        )
+    end
+    return
+end
+
+@testset "a shunt group near its upper rail moves down, $(nameof(F)), headroom $headroom" for F in
+                                                                                              _CHECK_FORMULATIONS,
+    headroom in (1e-4, 1e-3, 5e-3)
+
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1)
+    _add_simple_line!(sys, b1, b2, 0.0, 0.18, 0.0)
+    _add_shunts_near_rail!(sys, 2, headroom)
+    data = PowerFlowData(_continuous_pf(F), sys)
+    @test solve_power_flow!(data)
+    @test data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] ≈ 1.02 atol = 1e-6
+
+    # Round 1 holds bus 2 at 0.9, so the group goes to its upper rail. Then the generator reaches
+    # its lower limit, the voltage rises, and the group must move down from that rail.
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 0.9)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1)
+    _add_simple_thermal_standard!(
+        sys, b2, 0.0, 0.0; reactive_power_limits = (min = -0.1, max = 2.0))
+    _add_simple_line!(sys, b1, b2, 0.0, 0.1, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.0, 0.05, 0.0)
+    _add_shunts_near_rail!(sys, 3, headroom)
+    data = PowerFlowData(_continuous_pf(F; check_reactive_power_limits = true), sys)
+    @test solve_power_flow!(data)
+    @test data.q_limit_rounds[1] > 1
+    @test data.bus_magnitude[PF.get_bus_lookup(data)[3], 1] ≈ 1.02 atol = 1e-6
+end
+
+# 3 * 0.1 > 0.3, so two full banks have a headroom of 5.6e-17. The group must stay at that rail.
+@testset "a shunt group with a headroom of rounding size stays at its rail, $(nameof(F))" for F in
+                                                                                              _CHECK_FORMULATIONS
+    sys = _shared_bus_system(1.0)
+    for name in ("a", "b")
+        sa = SwitchedAdmittance(;
+            name = name,
+            available = true,
+            bus = get_bus(sys, 2),
+            number_engaged = [3],
+            number_of_steps = [3],
+            Y_increase = [0.1im],
+            voltage_limits = (min = 0.98, max = 1.02),
+            control_mode = PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE,
+        )
+        PSY.set_admittance_setting!(sa, 0.3)
+        add_component!(sys, sa)
+    end
+    data = PowerFlowData(_continuous_pf(F), sys)
+    shunts = data.controlled_devices.shunts
+    @test all(d -> 0.0 < d.b_max - d.initial < 1e-15, shunts)
+    @test solve_power_flow!(data)
+    @test all(d -> isapprox(d.current, 0.3; atol = 1e-6), shunts)
+end
+
 # The FACTS limit is a current, so its susceptance limit moves with the voltage. The shunt starts to
 # help after the FACTS device is at that limit, and both stay inside their limits.
 @testset "shared bus: no setting ends outside its limits" begin

@@ -279,6 +279,50 @@ end
     end
 end
 
+# In polar form, the state of a PV bus is Q and the state of a PQ bus is |V|. So `x0` is a start for
+# the first round only.
+@testset "x0 gives the same solution when a bus reaches its Q limit, $(nameof(F))" for F in
+                                                                                       (
+    ACPolarPowerFlow, ACRectangularPowerFlow, ACMixedPowerFlow,
+)
+    function limited_data(pf)
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 0.9)
+        b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_source!(sys, b1)
+        _add_simple_thermal_standard!(
+            sys, b2, 0.0, 0.0; reactive_power_limits = (min = -0.05, max = 2.0))
+        _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+        _add_simple_line!(sys, b2, b3, 0.01, 0.1, 0.0)
+        _add_mp_load!(sys, b3, 0.3, 0.3)
+        return PowerFlowData(pf, sys)
+    end
+    limits_off = F{NewtonRaphsonACPowerFlow}()
+    limits_on = F{NewtonRaphsonACPowerFlow}(; check_reactive_power_limits = true)
+    start = limited_data(limits_off)
+    @test solve_power_flow!(start)
+    x0 = PF.initialize_power_flow_variables(limits_off, start, 1)[3]
+
+    reference = limited_data(limits_on)
+    @test solve_power_flow!(reference)
+    i = PF.get_bus_lookup(reference)[2]
+    @test reference.bus_type[i, 1] == ACBusTypes.PQ
+    data = limited_data(limits_on)
+    @test solve_power_flow!(data; x0 = copy(x0))
+    @test data.bus_magnitude ≈ reference.bus_magnitude atol = 1e-6
+
+    # A loaded solution starts bus 2 at its limit, but `x0` has the state of a PV bus.
+    loaded = limited_data(limits_on)
+    copyto!(loaded.bus_magnitude, reference.bus_magnitude)
+    copyto!(loaded.bus_angles, reference.bus_angles)
+    copyto!(
+        loaded.bus_reactive_power_injections, reference.bus_reactive_power_injections)
+    loaded.q_limit_start[i, 1] = reference.bus_magnitude[i, 1]
+    @test solve_power_flow!(loaded; x0 = copy(x0))
+    @test loaded.bus_magnitude ≈ reference.bus_magnitude atol = 1e-6
+end
+
 @testset "Q-limit check returns a flipped bus to PV" begin
     data =
         PowerFlowData(ACPolarPowerFlow(), PSB.build_system(PSB.PSITestSystems, "c_sys14"))

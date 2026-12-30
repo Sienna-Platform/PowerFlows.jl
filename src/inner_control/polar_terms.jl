@@ -143,15 +143,21 @@ function _refresh_member_rails!(set::InnerControlSet, cd::ControlledDeviceSet, V
     return
 end
 
-# `true` when a free member of `g` can move above (`up`) or below its setting `u0`.
-function _group_can_move(g::ControlGroup, set::InnerControlSet, ts::Int, up::Bool)::Bool
+# Total range of the free members of `g` above (`up`) or below their settings `u0`.
+function _group_range(g::ControlGroup, set::InnerControlSet, ts::Int, up::Bool)::Float64
+    total = 0.0
     for m in g.members
-        if !_is_held(set, m, ts) && _member_range(set, m, ts, up) > 0.0
-            return true
+        if !_is_held(set, m, ts)
+            total += _member_range(set, m, ts, up)
         end
     end
-    return false
+    return total
 end
+
+# `true` when the free members of `g` can move above (`up`) or below their settings `u0`. A range of
+# rounding size (3 blocks of 0.1 against a setting of 0.3) gives the Jacobian a zero column.
+_group_can_move(g::ControlGroup, set::InnerControlSet, ts::Int, up::Bool)::Bool =
+    _group_range(g, set, ts, up) > BOUNDS_TOLERANCE
 
 # Rails of `ξ`. A direction in which no member can move ends at 0.5: past it `ξ` moves nothing, so
 # a regulating row there gives the Jacobian a zero column.
@@ -171,10 +177,11 @@ function _group_rails(
     return ξ_lo, ξ_hi
 end
 
-# `ξ` above 0.5 raises the members; at exactly 0.5 the curve starts up when any member can rise.
+# `ξ` above 0.5 raises the members. At exactly 0.5 the curve takes the side with the larger range:
+# a gain from a very small range lets the group stay at its near rail.
 function _group_moves_up(g::ControlGroup, ξ::Float64, set::InnerControlSet, ts::Int)::Bool
     if ξ == 0.5
-        return _group_can_move(g, set, ts, true)
+        return _group_range(g, set, ts, true) >= _group_range(g, set, ts, false)
     end
     return ξ > 0.5
 end
@@ -195,6 +202,10 @@ function _group_member_actuator(
     up = _group_moves_up(g, ξ, set, ts)
     slope = 2 * _member_range(set, m, ts, up)
     Δu = abs(ξ - 0.5) * slope
+    if set.release_pending[ts]
+        # The group row is held, so the slope sets only the gain.
+        slope = 2 * _member_range(set, m, ts, _group_moves_up(g, 0.5, set, ts))
+    end
     if up
         return _member_u0(set, m, ts) + Δu, slope
     end
@@ -1289,7 +1300,7 @@ function _newton_with_release!(pf, data, ts::Int; kwargs...)::Bool
         _update_latches!(set, ts)
         @debug "engine: rows not released; rerun with released rows" ts
         _count!(data, INNER_SOLVES, ts)
-        ok = _newton_power_flow(pf, data, ts; kwargs...)
+        ok = _newton_power_flow(pf, data, ts; _without_x0(kwargs)...)
     end
     return ok
 end

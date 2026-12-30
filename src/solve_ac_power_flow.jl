@@ -886,7 +886,12 @@ function _run_q_limit_rounds!(
     returns = zeros(Int, size(data.bus_type, 1))
 
     for round in 1:MAX_REACTIVE_POWER_ITERATIONS
-        converged = _inner_solve!(pf, data, time_step; kwargs...)
+        # `x0` has the layout of the first bus types. A later round starts from the last solution.
+        if isone(round)
+            converged = _inner_solve!(pf, data, time_step; kwargs...)
+        else
+            converged = _inner_solve!(pf, data, time_step; _without_x0(kwargs)...)
+        end
         check_reactive_power_limits && _count_q_limit_round!(data, time_step)
         # A moved shunt keeps its bus PV; the next round re-solves with the new value.
         converged && check_reactive_power_limits && round < MAX_REACTIVE_POWER_ITERATIONS &&
@@ -911,7 +916,7 @@ function _run_q_limit_rounds!(
         iterations; pinning the final PV/PQ assignment and solving once more"
     )
     _count_q_limit_round!(data, time_step)
-    converged = _inner_solve!(pf, data, time_step; kwargs...)
+    converged = _inner_solve!(pf, data, time_step; _without_x0(kwargs)...)
     _log_q_limit_flips(data, time_step)
     return converged
 end
@@ -1046,7 +1051,12 @@ function _ac_power_flow(
     _reset_q_limit_state!(data, time_step)
     _sync_fixed_magnitudes!(pf, data, time_step)
     if get(kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
-        _start_at_q_limits!(data, time_step)
+        if isnothing(get(kwargs, :x0, nothing))
+            _start_at_q_limits!(data, time_step)
+        else
+            # `x0` has the layout of the bus types in `data`, so no bus starts at a loaded limit.
+            data.q_limit_start[:, time_step] .= 0.0
+        end
     end
     return _ac_power_flow(data.controlled_devices, data, pf, time_step; kwargs...)
 end
@@ -1115,7 +1125,12 @@ function _ac_power_flow_with_area_relax!(
         start = _solve_start(data, time_step)
         converged = false
         while true
-            converged = _ac_power_flow(data, pf, time_step; kwargs...)
+            # `x0` has one more state than the system without the relaxed area.
+            if isempty(relaxed_this_step)
+                converged = _ac_power_flow(data, pf, time_step; kwargs...)
+            else
+                converged = _ac_power_flow(data, pf, time_step; _without_x0(kwargs)...)
+            end
             converged && break
             iszero(n_controlled_areas(data)) && break
             gaps = _area_residual_gaps(data, time_step)
