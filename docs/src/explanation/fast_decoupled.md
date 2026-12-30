@@ -26,15 +26,16 @@ to choose explicitly.
 ## The start stage for Newton-type solvers
 
 With `flat_start_stage = FlatStartStage.FDNR`, a polar Newton-type solve runs the XB iterations
-between the DC angles of a flat start and the solve. The stage runs at each flat start of an
-attempt (see [Flat start with device control](@ref)). It uses the fast decoupled settings,
-`maxIterations` and `handoff_tol` of the model. The taps, phase shifters and shunts stay held. A free
-FACTS device holds the voltage of its bus (see [Flat start with device control](@ref)). The stage
-solves the DC converters, but the solve takes only ``|V|``, ``\theta`` and the start output of the
-FACTS devices. The stage does not enforce area interchange. It always uses the non-divergent
-backtracking. It stops when a cycle does not halve the largest mismatch. The solve takes the stage
-voltages when they lower the residual, also without convergence. It keeps the DC start when B′ or
-B″ is singular.
+between the DC angles of a flat start and the solve. The stage runs at each flat start of an attempt
+(see [Flat start with device control](@ref)). It uses the fast decoupled settings, `maxIterations`
+and `handoff_tol` of the model. The taps, phase shifters and shunts stay held. A free FACTS device
+holds the voltage of its bus (see [Flat start with device control](@ref)). The stage solves the DC
+converters, but the solve takes only ``|V|``, ``\theta`` and the start output of the FACTS devices.
+The stage does not enforce area interchange. It always uses the non-divergent backtracking. It stops
+when a cycle does not halve the largest mismatch. Near the voltage limit of the network, this start
+can be too far from the solution for Newton-Raphson: use `FlatStartStage.GA` there. The solve takes
+the stage voltages when they lower the residual, also without convergence. It keeps the DC start
+when B′ or B″ is singular.
 
 ## The exactness-of-fixed-point argument
 
