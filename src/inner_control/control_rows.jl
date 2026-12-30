@@ -75,7 +75,8 @@ Fixed rows, `[row, ts]`:
 - `waiting`: a row that waits for another unit of its bus, at `u0` or at a rail.
 - `pinned`: a pin of the discrete tier. It persists across solves.
 - `u_fix`: the value of a fixed row: `u0`, the value of the last Q-limit round in a
-  later round, or the pin level. The κ refresh rewrites it for the free, unpinned rows.
+  later round, the start output of a FACTS device after a flat start stage, or the pin level. The κ
+  refresh rewrites it for the free, unpinned rows.
 - `latched`: a row that `BandMidpoint` moved to the band midpoint.
 - `band_pinned`, `band_pin`: a row whose regulated bus the Q-limit loop flipped. Its band is the
   point `band_pin`, the generator setpoint.

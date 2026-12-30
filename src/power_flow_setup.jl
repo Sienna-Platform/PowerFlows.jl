@@ -164,9 +164,10 @@ function _ga_step!(
 )
     params = get_solution_parameters(pf)
     norm(residual.Rv, Inf) > params.handoff_tol || return
-    _eval_stage_start!(x0, data, residual, time_step)
     backend = resolve_linear_solver_backend(params.linear_solver)
-    newx0 = _ga_flat_start(x0, data, residual, time_step, params.handoff_tol, backend)
+    newx0 = _run_start_stage(x0, data, residual, time_step) do x
+        _ga_flat_start(x, data, residual, time_step, params.handoff_tol, backend)
+    end
     _pick_stage_start!(x0, newx0, data, residual, time_step,
         "generalized-admittance flat start")
     return
@@ -184,20 +185,85 @@ function _fdnr_start!(
 )
     params = get_solution_parameters(pf)
     norm(residual.Rv, Inf) > params.handoff_tol || return
-    _eval_stage_start!(x0, data, residual, time_step)
-    ok, vm, θ = _fdnr_voltages(data, params, time_step)
-    ok || return
-    newx0 = copy(x0)
-    for (ix, bus_type) in enumerate(view(data.bus_type, :, time_step))
-        bus_type == PSY.ACBusTypes.REF && continue
-        newx0[2 * ix] = θ[ix]
-        if bus_type == PSY.ACBusTypes.PQ
-            newx0[2 * ix - 1] = vm[ix]
-        end
+    newx0 = _run_start_stage(x0, data, residual, time_step) do x
+        _fdnr_flat_start(x, data, residual, params, time_step)
     end
-    newx0 = _close_explicit_state(newx0, data, residual, time_step)
     _pick_stage_start!(x0, newx0, data, residual, time_step, "fast decoupled flat start")
     return
+end
+
+# `x` with the voltages of the stage, or `x` when B′ or B″ does not factor.
+function _fdnr_flat_start(
+    x::Vector{Float64},
+    data::ACPowerFlowData,
+    residual::ACPowerFlowResidual,
+    params::SolutionParameters,
+    time_step::Int64,
+)
+    newx = copy(x)
+    ok, vm, θ = _fdnr_voltages(data, params, time_step)
+    ok || return newx
+    for (ix, bus_type) in enumerate(view(data.bus_type, :, time_step))
+        bus_type == PSY.ACBusTypes.REF && continue
+        newx[2 * ix] = θ[ix]
+        if bus_type == PSY.ACBusTypes.PQ
+            newx[2 * ix - 1] = vm[ix]
+        end
+    end
+    return _close_explicit_state(newx, data, residual, time_step)
+end
+
+# Run `stage`, a function of the start `x`, and return its result. A FACTS device that ends at a limit
+# does not hold its bus, as a generator at its reactive limit: the stage runs again with that device
+# held at the limit.
+function _run_start_stage(
+    stage::F,
+    x0::Vector{Float64},
+    data::ACPowerFlowData,
+    residual::ACPowerFlowResidual,
+    ts::Int,
+)::Vector{Float64} where {F}
+    set = data.inner_control
+    x = copy(x0)
+    at_limit = Int[]
+    try
+        while true
+            _eval_stage_start!(x, data, residual, ts)
+            # The evaluation held the devices of the last pass at their limits. Keep them there.
+            for k in at_limit
+                set.hold[k, ts] = ROW_HELD
+            end
+            newx = stage(x)
+            _eval_stage_start!(newx, data, residual, ts)
+            new = _facts_rows_at_limit(newx, data, ts)
+            isempty(new) && return newx
+            for k in new
+                slot = set.tail_offset + set.tail_slot[k]
+                x[slot] = newx[slot]
+            end
+            append!(at_limit, new)
+        end
+    finally
+        for k in at_limit
+            set.hold[k, ts] = ROW_FREE
+        end
+    end
+end
+
+# The free FACTS rows whose value in `x` is a limit at the voltages in `data`.
+function _facts_rows_at_limit(
+    x::Vector{Float64},
+    data::ACPowerFlowData,
+    ts::Int,
+)::Vector{Int}
+    set = data.inner_control
+    return filter(_free_facts_rows(data, ts)) do k
+        row = set.rows[k]
+        d = data.controlled_devices.facts[k - set.offsets.facts]
+        u_lo, u_hi, _, _ = _effective_rails(d, row, data.bus_magnitude[row.terminal_ix, ts])
+        u = x[set.tail_offset + set.tail_slot[k]]
+        return !(u_lo < u < u_hi)
+    end
 end
 
 # `x0` takes `newx0` when the residual is lower there. Each point has its own device start, which
@@ -230,8 +296,7 @@ function _free_facts_rows(data::ACPowerFlowData, ts::Int)::Vector{Int}
     end
     return Int[
         k for k in (set.offsets.facts + 1):length(set.rows) if
-        !_is_held(set, k, ts) && !set.pinned[k, ts] && iszero(set.row_group[k]) &&
-        set.rows[k].terminal_ix == set.rows[k].regulated_ix &&
+        _is_lone_local_facts(set, k) && !_is_held(set, k, ts) && !set.pinned[k, ts] &&
         data.bus_type[set.rows[k].terminal_ix, ts] == PSY.ACBusTypes.PQ
     ]
 end

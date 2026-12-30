@@ -1053,21 +1053,28 @@ function _group_all_held(set::InnerControlSet, g::Int, ts::Int)::Bool
     return true
 end
 
+# `true` for a FACTS device that regulates its own bus and shares its control with no other device.
+function _is_lone_local_facts(set::InnerControlSet, k::Int)::Bool
+    return k > set.offsets.facts && iszero(set.row_group[k]) &&
+           set.rows[k].terminal_ix == set.rows[k].regulated_ix
+end
+
 """Hold row `k`, and the group it belongs to, at its hold value for the rest of the solve: the
 regulated value does not respond to the actuator, or responds against the direction of a tap, so no
-gain `κ` is usable. The refresh checks the row again."""
+gain `κ` is usable. The refresh checks the row again. A FACTS device that a start stage can move goes
+to its data setting."""
 function _hold_without_authority!(
     data::ACPowerFlowData, set::InnerControlSet, k::Int, dydu::Float64, ts::Int,
 )
     y_lo, y_hi = _row_band(set, k, ts)
     @warn "engine: $(_control_device_name(data.controlled_devices, set, k)) \
-        $(_no_authority_reason(data, set, k, dydu)); it stays at its hold value" ts dydu y =
+        $(_no_authority_reason(data, set, k, dydu)); it does not regulate" ts dydu y =
         set.y[k, ts] y_lo y_hi maxlog =
         PF_MAX_LOG
     IS.@assert_op set.release_pending[ts] == true
     set.hold[_unit_rows(set, k), ts] .= ROW_NO_AUTHORITY
-    # The flat start stage can give a FACTS device another hold value.
-    if k > set.offsets.facts && iszero(set.row_group[k])
+    # The flat start stage gives these rows another hold value than the data setting.
+    if _is_lone_local_facts(set, k)
         set.u_fix[k, ts] = set.u0[k, ts]
     end
     return

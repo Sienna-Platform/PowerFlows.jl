@@ -989,6 +989,101 @@ end
     @test rad2deg(data.bus_angles[ix[4], 1]) ≈ -28.99 atol = 0.01
 end
 
+# The generator at bus 2 reaches its limit, so the FACTS device gets authority over bus 4, and bus 2
+# returns to PV. The device then keeps its output. At zero, the generator would pass its limit again.
+@testset "a remote FACTS device keeps its output when it loses authority" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
+    b3, b4 = (_add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0) for i in 3:4)
+    _add_simple_source!(sys, b1)
+    _add_simple_thermal_standard!(
+        sys, b2, 0.3, 0.0; reactive_power_limits = (min = -0.2, max = 0.2))
+    _add_simple_line!(sys, b1, b2, 0.005, 0.1, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.0, 0.05, 0.0)
+    _add_simple_line!(sys, b2, b4, 0.005, 0.05, 0.0)
+    _add_simple_load!(sys, b2, 50.0, 40.0)
+    _add_simple_load!(sys, b4, 50.0, 20.0)
+    facts = _add_facts_shunt!(sys, 3; voltage_setpoint = 1.0, max_shunt_current = 500.0)
+    PSY.set_remote_regulated_bus!(facts, b4)
+    pf = _continuous_pf(ACPolarPowerFlow; check_reactive_power_limits = true)
+    data = PowerFlowData(pf, sys)
+    @test with_logger(() -> solve_power_flow!(data), NullLogger())
+    @test isempty(PF._q_limit_violations(data, 1))
+    ix = PF.get_bus_lookup(data)[2]
+    @test data.bus_type[ix, 1] == ACBusTypes.PV
+    @test data.bus_magnitude[ix, 1] ≈ 1.0 atol = 1e-8
+end
+
+# The GA stage and the residual must describe the same network: the loads that a low voltage reduces
+# and the output of the held devices, at each voltage.
+@testset "the GA stage has the bus powers of the residual, $(nameof(typeof(model)))" for model in
+                                                                                         (
+    PF.StrictConstantPower(), PF.EllipticalLoadModel(), PF.ConstantImpedanceLoadModel(),
+)
+    sys = _shared_bus_system(0.6)
+    b2 = get_bus(sys, 2)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_line!(sys, b2, b3, 0.01, 0.2, 0.0)
+    _add_simple_zip_load!(sys, b3;
+        constant_power_active_power = 3.0, constant_power_reactive_power = 1.0,
+        constant_current_active_power = 2.0, constant_current_reactive_power = 1.5,
+        constant_impedance_active_power = 1.0, constant_impedance_reactive_power = 0.5)
+    _add_band_shunt!(sys, 2, "a", (0.98, 1.02))
+    _add_facts_shunt!(sys, 3; voltage_setpoint = 1.0, max_shunt_current = 50.0)
+    data = PowerFlowData(
+        _continuous_pf(ACPolarPowerFlow;
+            solution_parameters = SolutionParameters(; low_voltage_load_model = model),
+        ), sys)
+    set = data.inner_control
+    set.release_pending[1] = true
+    set.u[:, 1] .= set.u0[:, 1] .+ (0.2, 0.3)
+    set.u_fix[:, 1] .= set.u[:, 1]
+    part = PF.GAPartition(data, 1, Dict{Int, Float64}())
+    np = PF.GANodalPower(data, part, PF.GAConverterTerms(3), 1)
+    residual = PF.ACPowerFlowResidual(data, 1)
+    Y = data.power_network_matrix.data
+    for vm in (1.0, 0.65, 0.4, 0.2)
+        x = PF.calculate_x0(data, 1)
+        x[2 .* part.q_ix .- 1] .= vm
+        residual(data, x, 1)
+        V = data.bus_magnitude[:, 1] .* cis.(data.bus_angles[:, 1])
+        S_network = V .* conj.(Y * V)
+        for (j, ix) in enumerate(part.l_ix)
+            S = complex(residual.Rv[2 * ix - 1], residual.Rv[2 * ix]) - S_network[ix]
+            @test PF._ga_s(np, j, vm) ≈ S atol = 1e-10
+        end
+    end
+end
+
+# The devices of 7 and 37 MVA cannot hold their setpoints. The solution has them at their limits.
+@testset "the stage continues with a FACTS device at its limit, $stage" for stage in (
+    PF.FlatStartStage.GA, PF.FlatStartStage.FDNR,
+)
+    sys = _radial_system(
+        (0.36226308795587636, 0.18714617628662833),
+        (
+            (0.8373671929949342, 0.6807537748723654),
+            (1.1134284932096847, 0.2732452693641036),
+        ),
+        ((3, 1.0369, 7.008), (2, 1.0384, 37.28)), ())
+    pf = _continuous_pf(ACPolarPowerFlow; flat_start_stage = stage,
+        solution_parameters = SolutionParameters(;
+            low_voltage_load_model = PF.ConstantImpedanceLoadModel()))
+    data = PowerFlowData(pf, sys)
+    set = data.inner_control
+    PF._hold_rows_at_start!(
+        PF.ContinuousControl(), set, data, data.controlled_devices, 1, false)
+    set.release_pending[1] = true
+    x = PF.calculate_x0(data, 1)
+    residual = PF.ACPowerFlowResidual(data, 1)
+    residual(data, x, 1)
+    hold = copy(set.hold)
+    PF._start_stage!(x, pf, data, residual, 1)
+    @test sort(set.u_fix[:, 1]) ≈ [0.07008, 0.3728] atol = 1e-6
+    @test set.hold == hold
+end
+
 # sin(δ) = 0.9 at V = 1. The FACTS device holds the only PQ bus.
 @testset "GA solves a network without a free voltage" begin
     sys = System(100.0)
