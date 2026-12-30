@@ -133,8 +133,11 @@ function homotopy_x0(data::ACPowerFlowData, time_step::Int)
             margin = 0.05
             # Interiority of u_r = cos α_r − β_r/(V·t) ∈ (−1, 1): the −1 side is an UPPER
             # bound α_r < acos(β_r/(V·t) − 1) when β_r ≥ V·t (cos is decreasing); the +1
-            # side only requires α_r ≥ margin. For the inverter u_i = −cos α_i − β_i/(V·t),
-            # the −1 side is the LOWER bound α_i > acos(1 − β_i/(V·t)).
+            # side only requires α_r ≥ margin. For the inverter
+            # u_i = −cos α_i + β_i/(V·t), the −1 side is automatic
+            # (−cos α_i ≥ −1 and β_i/(V·t) > 0) and the +1 side is the same
+            # UPPER bound α_i < acos(β_i/(V·t) − 1) when β_i ≥ V·t, so α_i
+            # normally starts at α_i_min uncapped.
             α_r_lo = max(α_r_min, margin)
             x[offset_lcc + 3] = if β_r ≥ V_fb * t_r
                 max_α_r_interior =
@@ -145,9 +148,13 @@ function homotopy_x0(data::ACPowerFlowData, time_step::Int)
             else
                 α_r_lo
             end
-            min_α_i_interior =
-                acos(clamp(1.0 - β_i / (V_tb * t_i), -1.0, 1.0)) + margin
-            x[offset_lcc + 4] = max(α_i_min, min_α_i_interior)
+            x[offset_lcc + 4] = if β_i ≥ V_tb * t_i
+                max_α_i_interior =
+                    acos(clamp(β_i / (V_tb * t_i) - 1.0, -1.0, 1.0)) - margin
+                clamp(α_i_min, 0.0, max(max_α_i_interior, 0.0))
+            else
+                α_i_min
+            end
         end
     end
     return x

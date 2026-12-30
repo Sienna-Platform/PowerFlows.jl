@@ -36,12 +36,13 @@ with `I_dc > 0` the (constant during the solve) DC-line current magnitude and
 ```math
 u_r(V_r, t_r, \alpha_r) = \cos\alpha_r - \frac{\beta_r}{V_r\, t_r},
 \qquad
-u_i(V_i, t_i, \alpha_i) = -\cos\alpha_i - \frac{\beta_i}{V_i\, t_i}.
+u_i(V_i, t_i, \alpha_i) = -\cos\alpha_i + \frac{\beta_i}{V_i\, t_i}.
 ```
 
-(`u_i` differs from `u_r` only by the sign convention — the helper
+(`u_i` is the negation of the rectifier bracket — the helper
 `_calculate_ϕ_lcc` is called with `-I_dc` on the inverter, which flips the
-overall sign of the bracket.) Then `cos\phi_s = u_s` and
+overall sign of the bracket, commutation term included:
+`u_i = -(\cos\alpha_i - \beta_i/(V_i t_i))`.) Then `cos\phi_s = u_s` and
 `\sin\phi_s = \sqrt{1 - u_s^2} \ge 0` strictly in the interior.
 
 All formulas below are the **interior** formulas (`\sin\phi_s` bounded away
@@ -49,16 +50,16 @@ from 0). The clamp regime is handled in [a separate section](#clamp-regime).
 
 ## First derivatives of `u_s`
 
-Useful intermediate quantities (rectifier shown; inverter differs only in
-sign of `α` terms):
+Useful intermediate quantities (every inverter entry is the negation of the
+corresponding rectifier entry):
 
 ```math
 \begin{aligned}
 \frac{\partial u_r}{\partial V_r} &= \frac{\beta_r}{V_r^2 t_r}, &
 \frac{\partial u_r}{\partial t_r} &= \frac{\beta_r}{V_r\, t_r^2}, &
 \frac{\partial u_r}{\partial \alpha_r} &= -\sin\alpha_r, \\
-\frac{\partial u_i}{\partial V_i} &= \frac{\beta_i}{V_i^2 t_i}, &
-\frac{\partial u_i}{\partial t_i} &= \frac{\beta_i}{V_i\, t_i^2}, &
+\frac{\partial u_i}{\partial V_i} &= -\frac{\beta_i}{V_i^2 t_i}, &
+\frac{\partial u_i}{\partial t_i} &= -\frac{\beta_i}{V_i\, t_i^2}, &
 \frac{\partial u_i}{\partial \alpha_i} &= +\sin\alpha_i.
 \end{aligned}
 ```
@@ -67,16 +68,23 @@ Second derivatives of `u_s`:
 
 ```math
 \begin{aligned}
-\frac{\partial^2 u_s}{\partial V_s^2} &= -\frac{2\beta_s}{V_s^3 t_s}, &
-\frac{\partial^2 u_s}{\partial t_s^2} &= -\frac{2\beta_s}{V_s\, t_s^3}, &
-\frac{\partial^2 u_s}{\partial V_s\,\partial t_s} &= -\frac{\beta_s}{V_s^2 t_s^2}, \\
+\frac{\partial^2 u_r}{\partial V_r^2} &= -\frac{2\beta_r}{V_r^3 t_r}, &
+\frac{\partial^2 u_r}{\partial t_r^2} &= -\frac{2\beta_r}{V_r\, t_r^3}, &
+\frac{\partial^2 u_r}{\partial V_r\,\partial t_r} &= -\frac{\beta_r}{V_r^2 t_r^2}, \\
+\frac{\partial^2 u_i}{\partial V_i^2} &= +\frac{2\beta_i}{V_i^3 t_i}, &
+\frac{\partial^2 u_i}{\partial t_i^2} &= +\frac{2\beta_i}{V_i\, t_i^3}, &
+\frac{\partial^2 u_i}{\partial V_i\,\partial t_i} &= +\frac{\beta_i}{V_i^2 t_i^2}, \\
 \frac{\partial^2 u_r}{\partial \alpha_r^2} &= -\cos\alpha_r, &
 \frac{\partial^2 u_i}{\partial \alpha_i^2} &= +\cos\alpha_i, &
 \frac{\partial^2 u_s}{\partial V_s\,\partial \alpha_s} = \frac{\partial^2 u_s}{\partial t_s\,\partial \alpha_s} &= 0.
 \end{aligned}
 ```
 
-(Sign of `\partial^2 u/\partial V \partial t`: `\partial u/\partial V = \beta/(V^2 t)`, so `\partial^2 u/\partial V \partial t = \beta/V^2 \cdot \partial(1/t)/\partial t = -\beta/(V^2 t^2)`. Easy to miss.)
+(Sign of `\partial^2 u/\partial V \partial t` on the rectifier:
+`\partial u_r/\partial V_r = \beta_r/(V_r^2 t_r)`, so
+`\partial^2 u_r/\partial V_r \partial t_r = \beta_r/V_r^2 \cdot \partial(1/t_r)/\partial t_r = -\beta_r/(V_r^2 t_r^2)`.
+Easy to miss. The inverter `V`/`t` entries are the negations, since
+`\partial u_i/\partial V_i` already carries the opposite sign.)
 
 ## Active power: closed form and Hessian
 
@@ -86,7 +94,7 @@ against the leading factor, and `P_s` reduces to a particularly clean form:
 ```math
 P_r = V_r t_r\, K I_{dc} \cos\phi_r = K I_{dc}\,(V_r t_r \cos\alpha_r - \beta_r),
 \qquad
-P_i = K I_{dc}\,(-V_i t_i \cos\alpha_i - \beta_i).
+P_i = K I_{dc}\,(-V_i t_i \cos\alpha_i + \beta_i).
 ```
 
 That is, `P_s` is **linear in the bilinear coordinate `V_s t_s`** with an
@@ -107,7 +115,8 @@ terms):
 ```
 
 **Inverter (`P_i`):** same shape, opposite sign on every entry (since
-`P_i = -K I_{dc} (V_i t_i \cos\alpha_i + \beta_i)`):
+`P_i = -K I_{dc} (V_i t_i \cos\alpha_i - \beta_i)`; the constant drops out
+of the Hessian either way):
 
 ```math
 \begin{aligned}
@@ -148,9 +157,13 @@ with
 collecting yields the closed-form entries below. Let `\sigma_s = +1` for
 the rectifier, `\sigma_s = -1` for the inverter — this encodes
 `\partial u_s/\partial \alpha_s = -\sigma_s \sin\alpha_s` and
-`\partial^2 u_s/\partial \alpha_s^2 = -\sigma_s \cos\alpha_s`. (The `V`/`t`
-derivatives of `u_s` are sign-invariant in `\sigma_s`, so all entries
-without an `\alpha`-derivative come out side-symmetric.)
+`\partial^2 u_s/\partial \alpha_s^2 = -\sigma_s \cos\alpha_s`. The `V`/`t`
+derivatives of `u_s` also carry `\sigma_s`
+(`\partial u_s/\partial V_s = \sigma_s \beta_s/(V_s^2 t_s)`), so write
+`\tilde\beta_s := \sigma_s \beta_s` for the signed commutation coefficient
+(the `\beta` inside `_d2Q_lcc`). Entries below are in terms of
+`\tilde\beta_s`; the `\tilde\beta_s^2` terms are side-symmetric, the
+`\tilde\beta_s`-linear terms flip sign on the inverter.
 
 **Pure `V_s`, `t_s` block (no `\alpha`).** Two of the three entries
 collapse to single-term expressions because the `(\partial A/\partial x) \cdot (\partial S/\partial x)` term cancels the leading piece of `A \cdot (\partial^2 S/\partial x^2)`:
@@ -158,18 +171,18 @@ collapse to single-term expressions because the `(\partial A/\partial x) \cdot (
 ```math
 \begin{aligned}
 \frac{\partial^2 Q_s}{\partial V_s^2}
-&= -\frac{K I_{dc}\, \beta_s^2}{V_s^3 t_s\, S^3}, \\[4pt]
+&= -\frac{K I_{dc}\, \tilde\beta_s^2}{V_s^3 t_s\, S^3}, \\[4pt]
 \frac{\partial^2 Q_s}{\partial t_s^2}
-&= -\frac{K I_{dc}\, \beta_s^2}{V_s t_s^3\, S^3}, \\[4pt]
+&= -\frac{K I_{dc}\, \tilde\beta_s^2}{V_s t_s^3\, S^3}, \\[4pt]
 \frac{\partial^2 Q_s}{\partial V_s\,\partial t_s}
 &= K I_{dc}\, S
-  - \frac{K I_{dc}\, \cos\phi_s\, \beta_s}{V_s\, t_s\, S}
-  - \frac{K I_{dc}\, \beta_s^2}{V_s^2 t_s^2\, S^3}.
+  - \frac{K I_{dc}\, \cos\phi_s\, \tilde\beta_s}{V_s\, t_s\, S}
+  - \frac{K I_{dc}\, \tilde\beta_s^2}{V_s^2 t_s^2\, S^3}.
 \end{aligned}
 ```
 
 (The `\partial^2 Q/\partial V^2` and `\partial^2 Q/\partial t^2`
-single-term forms come from `2(\partial A/\partial V)(\partial S/\partial V) + A \cdot \partial^2 S/\partial V^2 = -2u\beta/(V^2 S) + (-\beta^2/(V^3 t S^3) + 2u\beta/(V^2 S)) = -\beta^2/(V^3 t S^3)`. The
+single-term forms come from `2(\partial A/\partial V)(\partial S/\partial V) + A \cdot \partial^2 S/\partial V^2 = -2u\tilde\beta/(V^2 S) + (-\tilde\beta^2/(V^3 t S^3) + 2u\tilde\beta/(V^2 S)) = -\tilde\beta^2/(V^3 t S^3)`. The
 collapse is unconditional in `\sigma_s`.)
 
 **Mixed with `\alpha_s`:**
@@ -179,12 +192,12 @@ collapse is unconditional in `\sigma_s`.)
 \frac{\partial^2 Q_s}{\partial V_s\,\partial \alpha_s}
 &= \sigma_s\, K I_{dc}\, \sin\alpha_s \left[
    \frac{t_s\, \cos\phi_s}{S}
-   + \frac{\beta_s}{V_s\, S^3}
+   + \frac{\tilde\beta_s}{V_s\, S^3}
 \right], \\[4pt]
 \frac{\partial^2 Q_s}{\partial t_s\,\partial \alpha_s}
 &= \sigma_s\, K I_{dc}\, \sin\alpha_s \left[
    \frac{V_s\, \cos\phi_s}{S}
-   + \frac{\beta_s}{t_s\, S^3}
+   + \frac{\tilde\beta_s}{t_s\, S^3}
 \right].
 \end{aligned}
 ```
@@ -208,28 +221,28 @@ The existing Jacobian entry from `_calculate_dQ_dV_lcc` is
 
 ```math
 \frac{\partial Q_s}{\partial V_s}
-= t_s K I_{dc}\, S - \frac{K I_{dc}\, \beta_s\, \cos\phi_s}{V_s\, S}.
+= t_s K I_{dc}\, S - \frac{K I_{dc}\, \tilde\beta_s\, \cos\phi_s}{V_s\, S}.
 ```
 
 Differentiating once more w.r.t. `V_s` (treating `u_s = \cos\phi_s` and
 `S = \sin\phi_s` as functions of `V_s`) reproduces the
-`\partial^2 Q_s/\partial V_s^2 = -K I_{dc} \beta_s^2 / (V_s^3 t_s S^3)`
+`\partial^2 Q_s/\partial V_s^2 = -K I_{dc} \tilde\beta_s^2 / (V_s^3 t_s S^3)`
 formula above. Specifically:
 
 ```math
 \begin{aligned}
-\frac{\partial}{\partial V_s}\Bigl(\frac{\beta_s \cos\phi_s}{V_s S}\Bigr)
-&= \frac{\beta_s}{V_s} \cdot \frac{\partial(u_s/S)}{\partial V_s}
-  - \frac{\beta_s u_s}{V_s^2 S} \\
-&= \frac{\beta_s}{V_s} \cdot \frac{\beta_s}{V_s^2 t_s S^3}
-  - \frac{\beta_s u_s}{V_s^2 S}
+\frac{\partial}{\partial V_s}\Bigl(\frac{\tilde\beta_s \cos\phi_s}{V_s S}\Bigr)
+&= \frac{\tilde\beta_s}{V_s} \cdot \frac{\partial(u_s/S)}{\partial V_s}
+  - \frac{\tilde\beta_s u_s}{V_s^2 S} \\
+&= \frac{\tilde\beta_s}{V_s} \cdot \frac{\tilde\beta_s}{V_s^2 t_s S^3}
+  - \frac{\tilde\beta_s u_s}{V_s^2 S}
 \end{aligned}
 ```
 
-(using `\partial(u/S)/\partial V = \beta/(V^2 t S^3)` from `u^2 + S^2 =1`),
-and `\partial(t_s S)/\partial V_s = -t_s u_s \beta/(V_s^2 t_s S) =-u_s \beta/(V_s^2 S)`.
+(using `\partial(u/S)/\partial V = \tilde\beta/(V^2 t S^3)` from `u^2 + S^2 =1`),
+and `\partial(t_s S)/\partial V_s = -t_s u_s \tilde\beta_s/(V_s^2 t_s S) =-u_s \tilde\beta_s/(V_s^2 S)`.
 Combining and simplifying gives the
-single-term result. The recommended numerical check is finite differences;
+single-term result (with `\tilde\beta_s^2 = \beta_s^2`). The recommended numerical check is finite differences;
 this hand check is shown to demonstrate the cancellation that produces
 the clean `-K I_{dc} \beta^2/(V^3 t S^3)` form.
 
@@ -345,12 +358,13 @@ A compact side-by-side reference for the most error-prone entries:
 | `\partial^2 P_s/\partial V_s \partial \alpha_s`                                | `-K I_{dc} t_r \sin\alpha_r`                      | `+K I_{dc} t_i \sin\alpha_i`                      |
 | `\partial^2 P_s/\partial t_s \partial \alpha_s`                                | `-K I_{dc} V_r \sin\alpha_r`                      | `+K I_{dc} V_i \sin\alpha_i`                      |
 | `\partial^2 P_s/\partial \alpha_s^2`                                           | `-K I_{dc} V_r t_r \cos\alpha_r`                  | `+K I_{dc} V_i t_i \cos\alpha_i`                  |
-| `\partial^2 Q_s/\partial V_s^2`, `\partial t_s^2`, `\partial V_s \partial t_s` | same formula both sides                           | same formula both sides                           |
+| `\partial^2 Q_s/\partial V_s^2`, `\partial t_s^2`                        | same formula both sides (`\tilde\beta_s^2`)         | same formula both sides (`\tilde\beta_s^2`)         |
+| `\partial^2 Q_s/\partial V_s \partial t_s`                              | linear term `-\cos\phi_r \beta_r/(V_r t_r S)`      | linear term `+\cos\phi_i \beta_i/(V_i t_i S)`      |
 | `\partial^2 Q_s/\partial V_s \partial \alpha_s`                                | sign of `+\sin\alpha_r` (overall `\sigma_r = +1`) | sign of `-\sin\alpha_i` (overall `\sigma_i = -1`) |
 | `\partial^2 Q_s/\partial \alpha_s^2`                                           | use `\sigma_r = +1`                               | use `\sigma_i = -1`                               |
 
-The `V_s, t_s`-only second partials of `Q_s` are identical on both sides
-because they depend only on `(V_s, t_s, \cos\phi_s, \sin\phi_s, \beta_s)`
-— quantities whose **dependence** on side enters only through the value
-of `\cos\phi_s = u_s` (whose sign already lives in `\cos\phi_s` itself
-and does not need an extra `\sigma_s`).
+The pure `V_s^2` / `t_s^2` second partials of `Q_s` are identical on both
+sides because they depend on `\beta_s` only through `\tilde\beta_s^2`.
+The mixed `V_s t_s` partial and the `\alpha`-mixed partials contain
+`\tilde\beta_s`-linear terms, which flip sign on the inverter — this is
+the signed `\beta = \sigma x_t I_{dc}/\sqrt{2}` inside `_d2Q_lcc`.
