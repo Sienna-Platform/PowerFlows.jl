@@ -232,6 +232,36 @@ end
     end
 end
 
+@testset "homotopy_x0 inverter start is at its minimum angle" begin
+    # u_i = -cos α_i + β_i/(V·t): the -1 side is automatic, so with
+    # β_i/(V·t) ≈ 0.07 there is no interiority lower bound on α_i and the
+    # start must be α_i_min itself, not bumped above it.
+    time_step = 1
+    sys, _ = simple_lcc_system()
+    pf = ACPowerFlow{NewtonRaphsonACPowerFlow}()
+    data = PowerFlowData(pf, sys)
+    for i in 1:length(data.lcc.i_dc[:, time_step])
+        data.lcc.i_dc[i, time_step] = 1.0
+        data.lcc.inverter.transformer_reactance[i] = 0.1
+    end
+    x = PF.homotopy_x0(data, time_step)
+
+    n_lcc = size(data.lcc.p_set, 1)
+    num_buses = first(size(PF.get_bus_type(data)))
+    for i in 1:n_lcc
+        offset_lcc = num_buses * 2 + (i - 1) * 4
+        t_i = x[offset_lcc + 2]
+        α_i = x[offset_lcc + 4]
+        @test α_i == data.lcc.inverter.min_thyristor_angle[i]
+        V_tb = PF._bus_V(data, last(data.lcc.bus_indices[i]), time_step)
+        β_i =
+            data.lcc.inverter.transformer_reactance[i] * data.lcc.i_dc[i, time_step] /
+            sqrt(2)
+        u_i = -cos(α_i) + β_i / (V_tb * t_i)
+        @test -1.0 < u_i < 1.0
+    end
+end
+
 @testset "homotopy_x0 rectifier start is non-negative under deep commutation" begin
     # β_r/(V·t) ≈ 3: the interior window for α_r is empty (max_α_r_interior < 0).
     # The fallback must clamp to a non-negative angle, never a negative one.
