@@ -940,9 +940,9 @@ end
 
 # The magnitudes go into the PQ rows, as start values, and into both the magnitude and the
 # voltage setpoint of the rows of `targets` (the buses without a voltage setpoint), as the
-# voltage targets of the solve. Those of the other PV rows go into `q_limit_start`, from which
-# `_keep_starts_at_q_limits!` takes the ones that count. Return false when the model has no
-# magnitude dataset.
+# voltage targets of the solve. All go into `q_limit_start`: the converter states belong to them,
+# and `_keep_starts_at_q_limits!` takes the ones that count for the solve. Return false when the
+# model has no magnitude dataset.
 function _push_bus_magnitude!(
     voltages,
     bus_axes::BusAxisCache,
@@ -973,9 +973,8 @@ function _push_bus_magnitude!(
     end
     entry = VOLTAGE_MAGNITUDE_ENTRIES[i]
     writes = seeds .| target_rows
-    regulated = get_bus_type(data) .== PSY.ACBusTypes.PV
     (buffer, first_label) = _read_bus_voltage(
-        bus_axes, writes .| regulated, entry, reader, model_name, data, sys, execution,
+        bus_axes, trues(size(seeds)), entry, reader, model_name, data, sys, execution,
     )
     _check_voltage_targets(targets, first_label, "row in its $entry dataset", model_name,
         data, sys)
@@ -983,7 +982,6 @@ function _push_bus_magnitude!(
         sys)
     push!(voltages, (get_bus_magnitude(data), buffer, writes))
     push!(voltages, (data.q_limit_start, buffer, trues(size(buffer))))
-    buffer[.!writes .& .!regulated] .= 0.0
     if !isempty(targets)
         push!(voltages, (get_bus_voltage_setpoint(data), buffer, target_rows))
     end
@@ -1159,6 +1157,11 @@ function _after_load(loaded, array::Matrix{Float64}, start::Matrix{Float64} = ar
     return values
 end
 
+# The bus magnitudes of the writer. A bus without a loaded magnitude has the value of `start`.
+function _written_magnitudes(magnitudes::AbstractArray, start::AbstractArray)
+    return ifelse.(iszero.(magnitudes), start, magnitudes)
+end
+
 # The load computes the DC state from the converter states after it writes them. Do the
 # calculation before, so that an error leaves `data` unchanged.
 function _check_loaded_lcc_states(data::ACPowerFlowData, loaded)
@@ -1166,7 +1169,10 @@ function _check_loaded_lcc_states(data::ACPowerFlowData, loaded)
     # The load resets the NaN of a failed solve before it writes.
     start = copy(data.bus_magnitude)
     _reset_nan_magnitudes!(start, data.bus_voltage_setpoint)
-    vm = _after_load(loaded, data.bus_magnitude, start)
+    vm = _written_magnitudes(
+        _after_load(loaded, data.q_limit_start),
+        _after_load(loaded, data.bus_magnitude, start),
+    )
     tap = _after_load(loaded, inv.tap)
     α = _after_load(loaded, inv.thyristor_angle)
     i_dc = _after_load(loaded, data.lcc.i_dc)
@@ -1183,12 +1189,14 @@ end
 # What a stored voltage solution implies for the states that it does not hold.
 function _start_from_loaded_voltages!(data::ACPowerFlowData, set_lcc_angles::Bool)
     for ts in axes(data.bus_magnitude, 2)
+        written = _written_magnitudes(
+            view(data.q_limit_start, :, ts), view(data.bus_magnitude, :, ts))
         _keep_starts_at_q_limits!(data, ts)
         _set_dead_end_voltages!(data, ts)
         if set_lcc_angles
             _set_lcc_angles_from_taps!(data, ts)
         else
-            _set_lcc_operating_point_from_states!(data, ts)
+            _set_lcc_operating_point_from_states!(data, ts, written)
         end
         _start_facts_from_balance!(data, ts)
     end

@@ -995,11 +995,11 @@ end
 # scheduled one, for the order of the writer: the schedule is `v_inv = 1 − slope·I` and the DC line
 # is `v_rec − v_inv = r_loop·I`.
 function _was_at_schedule(
-    data::ACPowerFlowData, i::Int, ts::Int, v_inv::Float64, slope::Float64,
+    data::ACPowerFlowData, i::Int, ts::Int, vm_rec::Float64, v_inv::Float64, slope::Float64,
 )
     rec = data.lcc.rectifier
     v_rec = _lcc_dc_voltage(
-        _lcc_start_magnitude(data, rec.bus[i], ts), rec.tap[i, ts],
+        vm_rec, rec.tap[i, ts],
         rec.thyristor_angle[i, ts], rec.transformer_reactance[i], 0.0)
     k_r = SQRT6_DIV_PI * rec.transformer_reactance[i] / sqrt(2)
     k_i = SQRT6_DIV_PI * data.lcc.inverter.transformer_reactance[i] / sqrt(2)
@@ -1010,8 +1010,11 @@ end
 
 # A load with converter states keeps the DC voltage of the writer. The exception is a writer at its
 # schedule when the order changed after the write: the new order has its own voltage. A voltage that
-# a limit gave does not depend on the order.
-function _set_lcc_operating_point_from_states!(data::ACPowerFlowData, ts::Int)
+# a limit gave does not depend on the order. `written` holds the bus magnitudes of the writer: the
+# states belong to them, and a setpoint can differ from them.
+function _set_lcc_operating_point_from_states!(
+    data::ACPowerFlowData, ts::Int, written::AbstractVector{Float64},
+)
     inv = data.lcc.inverter
     p_before = data.lcc.p_set[:, ts]
     i_before = data.lcc.i_dc[:, ts]
@@ -1022,7 +1025,7 @@ function _set_lcc_operating_point_from_states!(data::ACPowerFlowData, ts::Int)
             data.lcc.i_dc[i, ts] = i_before[i]
             continue
         end
-        vm = _lcc_start_magnitude(data, inv.bus[i], ts)
+        vm = written[inv.bus[i]]
         x_i = inv.transformer_reactance[i]
         v_inv = _lcc_dc_voltage(vm, inv.tap[i, ts], inv.thyristor_angle[i, ts], x_i, 0.0)
         schedule = _lcc_operating_point(o, 1.0, o.compounding_resistance)
@@ -1032,7 +1035,8 @@ function _set_lcc_operating_point_from_states!(data::ACPowerFlowData, ts::Int)
         if isapprox(v_inv, 1.0 - slope * last(schedule); atol = BOUNDS_TOLERANCE)
             # `v_inv` alone can have two currents for one power.
             (p_set, i_dc) = schedule
-        elseif _was_at_schedule(data, i, ts, v_inv, slope)
+        elseif _was_at_schedule(
+            data, i, ts, written[data.lcc.rectifier.bus[i]], v_inv, slope)
             continue
         else
             (p_set, i_dc) = _lcc_point_from_state(

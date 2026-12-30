@@ -359,6 +359,32 @@ end
     @test loaded.bus_magnitude ≈ fresh.bus_magnitude atol = 1e-6
 end
 
+# The states of the writer belong to its bus voltages. After a change of a setpoint, the DC voltage
+# must be the schedule and not the voltage that the old tap gives at the new setpoint.
+@testset "a load with LCC states keeps the schedule when a setpoint changed, $bus_type" for bus_type in
+                                                                                            (
+    ACBusTypes.PV, ACBusTypes.REF)
+    for bus in ("bus_1", "bus_2"),
+        (v_write, v_load) in ((1.05, 1.04), (1.05, 0.98), (0.98, 1.05))
+        sys, lcc = _psse_lcc_system()
+        PSY.set_bustype!(get_component(ACBus, sys, "bus_2"), bus_type)
+        b = get_component(ACBus, sys, bus)
+        PSY.set_voltage_setpoint!(b, v_write)
+        pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}()
+        source = PowerFlowData(pf, sys)
+        @test solve_power_flow!(source)
+        dir = write_outputs(mktempdir(), source, sys)
+        PSY.set_voltage_setpoint!(b, v_load)
+        fresh = PowerFlowData(pf, sys)
+        @test solve_power_flow!(fresh)
+        loaded = PowerFlowData(pf, sys)
+        load_outputs!(loaded, dir, sys)
+        @test loaded.lcc.i_dc ≈ fresh.lcc.i_dc rtol = 1e-8
+        @test solve_power_flow!(loaded)
+        @test loaded.bus_magnitude ≈ fresh.bus_magnitude atol = 1e-6
+    end
+end
+
 # At the start voltages of the writer, the inverter is at its largest tap setting, so the DC voltage
 # is not the schedule. At the solved voltages the limit does not apply. The load must still give the
 # operating point of the writer.
@@ -402,7 +428,7 @@ end
     k = PF.SQRT6_DIV_PI * data.lcc.inverter.transformer_reactance[1] / sqrt(2)
     scheduled = copy(data.lcc.i_dc)
     @test k * scheduled[1] > 1.0
-    PF._set_lcc_operating_point_from_states!(data, 1)
+    PF._set_lcc_operating_point_from_states!(data, 1, data.bus_magnitude[:, 1])
     @test data.lcc.i_dc == scheduled
 end
 
