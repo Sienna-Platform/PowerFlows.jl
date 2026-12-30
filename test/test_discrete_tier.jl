@@ -74,6 +74,53 @@ end
         @test _tier_on_grid(only(data.controlled_devices.shunts))
     end
 
+    # The generator at bus 2 reaches its limit, so the shunt gets a first level. That level lets the
+    # generator hold bus 2 again, and more shunt steps cannot change the voltage there.
+    @testset "a shunt stays when its regulated bus returns to PV" begin
+        function solve_case(band; x0 = nothing)
+            sys = System(100.0)
+            b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+            b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
+            b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+            _add_simple_source!(sys, b1)
+            _add_simple_thermal_standard!(
+                sys, b2, 0.0, 0.0; reactive_power_limits = (min = -1.0, max = 0.5))
+            _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+            _add_simple_line!(sys, b2, b3, 0.01, 0.05, 0.0)
+            _add_mp_load!(sys, b2, 0.3, 0.7)
+            sa = _add_switched_shunt!(sys, 3; mvar_per_step = 2.0)
+            PSY.set_voltage_limits!(sa, band)
+            PSY.set_remote_regulated_bus!(sa, b2)
+            pf = _tier_pf(; check_reactive_power_limits = true)
+            data = PF.PowerFlowData(pf, sys)
+            if x0 === :data
+                x0 = PF.initialize_power_flow_variables(pf, data, 1)[3]
+                data = PF.PowerFlowData(pf, sys)
+            end
+            logger = Test.TestLogger(; min_level = Logging.Warn)
+            @test with_logger(logger) do
+                if isnothing(x0)
+                    solve_power_flow!(data)
+                else
+                    solve_power_flow!(data; x0 = x0)
+                end
+            end
+            warned = any(l -> occursin("cannot reach band", string(l.message)), logger.logs)
+            return data, only(data.controlled_devices.shunts).current, warned
+        end
+        for band in ((min = 1.01, max = 1.03), (min = 0.95, max = 0.98))
+            data, u, warned = solve_case(band)
+            i = PF.get_bus_lookup(data)[2]
+            @test data.bus_type[i, 1] == ACBusTypes.PV
+            @test data.bus_magnitude[i, 1] ≈ 1.0 atol = 1e-8
+            @test u ≈ 0.24 atol = 0.021
+            @test !warned
+            with_x0, u_x0, _ = solve_case(band; x0 = :data)
+            @test u_x0 ≈ u atol = 1e-9
+            @test with_x0.bus_magnitude ≈ data.bus_magnitude atol = 1e-6
+        end
+    end
+
     @testset "Q-limited shunt: on grid, in band, generator inside its limits" begin
         data = PF.PowerFlowData(
             _tier_pf(; check_reactive_power_limits = true),
@@ -883,6 +930,26 @@ end
         @test data.bus_magnitude[:, 1] == vm0
         @test set.u[:, 1] == u0
         @test only(data.controlled_devices.shunts).current == level0
+    end
+
+    # A row that waits for another device of its bus is held too. That device can be at its limit, so
+    # the row must still move toward its band.
+    @testset "_correct_pins! moves a row that waits for another device" begin
+        pf = _tier_pf()
+        data = PF.PowerFlowData(pf, _q_limited_shunt_system())
+        @test solve_power_flow!(data)
+        set = data.inner_control
+        rows = PF._discrete_rows(set, data, 1)
+        k = only(rows)
+        low = first(PF._grid(only(data.controlled_devices.shunts)))
+        PF._pin_row!(set, k, low, 1)
+        @test PF._tier_solve!(pf, data, 1)
+        @test PF._pin_violation(data, set, k, 1) > PF.DISCRETE_TIER_BAND_TOL
+        set.waiting[k, 1] = true
+        set.hold[k, 1] = PF.ROW_HELD
+        visited = [Dict{Float64, Float64}() for _ in rows]
+        @test PF._correct_pins!(pf, set, rows, [0.1], visited, data, 1)
+        @test set.u_fix[k, 1] > low
     end
 
     @testset "_settle_brackets! pins the visited level with the smallest violation" begin

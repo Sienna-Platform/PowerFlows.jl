@@ -109,11 +109,14 @@ engine solve. The steps are:
     that barely moved from its data setting keeps that setting, also when it is off the grid. Then
     one engine solve runs.
  4. **Correct.** A device that is out of band moves up to three grid steps toward the band, for up
-    to ten passes. A device does not move to a level that it already visited.
+    to ten passes. A device does not move to a level that it already visited. A device whose bus
+    returned to PV stays at its level. A device that becomes free during the tier is not corrected.
+    The correction uses the band of the device, also at a bus whose generator is at a reactive
+    limit. There, the generator setpoint selects only the first pin.
  5. **Settle.** A device that visited two levels is pinned at the visited level with the smaller
     violation.
  6. **Check.** The tier warns once ("cannot reach band") with the names of the devices that stay
-    out of band at the final state.
+    out of band at the final state. It does not name a device that the PV-bus rule holds.
 
 If the first pinned solve fails, the failure rule applies. The devices are sorted by the gap to
 their level, largest first. Trial `j` moves the first `j` devices to their other bracket level,

@@ -127,7 +127,7 @@ end
 # the settings of the last solve.
 function _tier_solve!(pf, data, ts::Int; kwargs...)::Bool
     data.inner_control.resume[ts] = true
-    return _solve_with_q_limits!(pf, data, ts; kwargs...)
+    return _solve_with_q_limits!(pf, data, ts; _without_x0(kwargs)...)
 end
 
 # The tail slot of a grouped row holds `ξ`, not the level of the row. So its column of `G` solves
@@ -418,7 +418,9 @@ function _correct_pins!(
         _record_visits!(set, rows, visited, data, ts)
         moved = false
         for (i, k) in enumerate(rows)
-            if frozen[i]
+            # When the bus returned to PV, a step has no effect. A row that waits for another device
+            # of its bus still takes steps: that device can be at its limit.
+            if frozen[i] || _pv_bus_rule_holds(data, set.rows[k], ts)
                 continue
             end
             level = _corrected_level(
@@ -546,9 +548,10 @@ function _discrete_tier!(pf, data, ts::Int; kwargs...)::Bool
     _correct_pins!(pf, set, rows, gains, visited, data, ts; kwargs...) ||
         @debug "discrete tier: a correction pass failed; kept the last converged pins" ts
     _settle_tier!(pf, set, rows, visited, data, ts; kwargs...)
-    # A row that the PV rule held at the start can be free after a later solve.
+    # A later solve can free a row that the PV rule held. The rule can also hold a row of `rows`.
     freed = filter(k -> !_is_held(set, k, ts), held)
-    _warn_unreached_bands(data, vcat(rows, freed), ts)
+    unheld = filter(k -> !_pv_bus_rule_holds(data, set.rows[k], ts), rows)
+    _warn_unreached_bands(data, vcat(unheld, freed), ts)
     return true
 end
 
