@@ -740,8 +740,11 @@ function _psse_bus_numbers(buses::Vector{Int64})
     return mapping
 end
 
+# The most characters in a bus or DC line name.
+const PSSE_NAME_LENGTH = 12
+
 function _is_valid_psse_name(name::String)
-    (length(name) <= 12) || (return false)
+    (length(name) <= PSSE_NAME_LENGTH) || (return false)
     (length(name) >= 1) && (first(name) == '-') && (return false)
     return true  # Does the allowance for special characters cover *any* special characters?
 end
@@ -904,15 +907,22 @@ function _marked_component_id(
     )
 end
 
+# The containers that share one set of IDs. PSS/E identifies a circuit by its bus pair in either
+# direction.
+_id_scope(container_id) = container_id
+_id_scope(bus_pair::Tuple{Int, Int}) = minmax(bus_pair...)
+
 """
 Given a vector of component names and a corresponding vector of container IDs (e.g., bus
 numbers), create unique-per-container PSS/E-compatible IDs, output a dictionary from
 (container ID, component name) to PSS/E-compatible component ID. The "singles_to_1" flag
-detects components that are the only one on their bus and gives them the name "1".
+detects components that are the only one on their bus and gives them the name "1". Bus pairs
+`(a, b)` and `(b, a)` count as one container.
 
 `reserve_marker[i]` gives component `i` an ID of `_` and one character. The branch writers
 replace the `_` with the breaker or switch marker, and the re-import does the reverse, so the ID
-stays within two characters and is unique with its marker.
+stays within two characters and is unique with its marker. No other ID starts with `@` or `*`,
+which PSS/E reads as a breaker or a switch.
 """
 function create_component_ids(
     component_names::Vector{<:String},
@@ -925,10 +935,13 @@ function create_component_ids(
     ids_by_container = Dict{T, Vector{String}}()
 
     for (name, container_id, marked) in zip(component_names, container_ids, reserve_marker)
-        haskey(ids_by_container, container_id) ||
-            (ids_by_container[container_id] = Vector{String}())
-        my_blocked = ids_by_container[container_id]
-        id = _first_choice_gen_id(name)
+        my_blocked = get!(ids_by_container, _id_scope(container_id)) do
+            String[]
+        end
+        id = String(lstrip(_first_choice_gen_id(name), ['@', '*']))
+        if isempty(id)
+            id = "1"
+        end
         if marked
             id = _marked_component_id(id, my_blocked, name)
         end
@@ -940,7 +953,7 @@ function create_component_ids(
     end
     if singles_to_1
         for (name, container_id) in zip(component_names, container_ids)
-            (length(ids_by_container[container_id]) == 1) &&
+            (length(ids_by_container[_id_scope(container_id)]) == 1) &&
                 (id_mapping[(container_id, name)] = "1")
         end
     end
@@ -2569,16 +2582,20 @@ function _psse_lcc_setvl(dcline::PSY.TwoTerminalLCCLine)
     return 0.0
 end
 
-# Using last() since some DC lines share rectifier bus numbers
-_short_dc_name(dcline::PSY.TwoTerminalLCCLine) = last(PSY.get_name(dcline), 12)
-# The re-import prefixes the PSS/E name with "<from>-<to>-i_", so keep only what follows it.
-_short_dc_name(vscline::PSY.TwoTerminalVSCLine) =
-    String(last(last(split(PSY.get_name(vscline), "_")), 12))
+# The last characters of the name tell DC lines apart better than the first. The parser names a
+# DC line "<from>-<to>-i_<NAME>", so that prefix goes first: it would grow at each re-import.
+function _short_dc_name(dcline::PSY.TwoTerminalHVDC)
+    arc = PSY.get_arc(dcline)
+    from_name = PSY.get_name(PSY.get_from(arc))
+    to_name = PSY.get_name(PSY.get_to(arc))
+    name = chopprefix(PSY.get_name(dcline), "$from_name-$to_name-i_")
+    # A PSS/E name does not start with a minus sign.
+    return String(lstrip(last(name, PSSE_NAME_LENGTH), '-'))
+end
 
 """
 Map `(bus numbers, name)` of each DC line to its PSS/E NAME. PSS/E identifies a DC line by its
-NAME, so each one is unique: the short name, then the full name if it is valid, then the short
-name with a number.
+NAME, so each one is unique: the short name, or the short name with a number.
 """
 function _psse_dc_names(lines_with_numbers)
     mapping = Dict{Tuple{Tuple{Int, Int}, String}, String}()
@@ -2587,13 +2604,10 @@ function _psse_dc_names(lines_with_numbers)
         name = PSY.get_name(line)
         short_name = _short_dc_name(line)
         psse_name = short_name
-        if psse_name in used_names && _is_valid_psse_name(name)
-            psse_name = name
-        end
         n = 2
         while psse_name in used_names
             suffix = "-$n"
-            psse_name = first(short_name, 12 - length(suffix)) * suffix
+            psse_name = first(short_name, PSSE_NAME_LENGTH - length(suffix)) * suffix
             n += 1
         end
         push!(used_names, psse_name)

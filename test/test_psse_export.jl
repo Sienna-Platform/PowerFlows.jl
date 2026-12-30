@@ -1502,6 +1502,107 @@ end
     @test_throws "No PSS/E circuit ID is left" marked(37)
 end
 
+# The IDs that the branch writers put in the file, for names on given bus pairs.
+function _written_ids(names, bus_pairs, marked)
+    ids = PF.create_component_ids(names, bus_pairs; reserve_marker = marked)
+    return map(names, bus_pairs, marked) do name, bus_pair, has_marker
+        id = ids[(bus_pair, name)]
+        has_marker ? replace(id, "_" => "@") : id
+    end
+end
+
+@testset "PSSE Exporter: an ordinary branch ID never carries a breaker marker" begin
+    # `line_@3` alone would make the line a breaker in v33.
+    @test _written_ids(["line_@3"], [(1, 2)], [false]) == ["3"]
+    @test _written_ids(["line_*"], [(1, 2)], [false]) == ["1"]
+    @test _written_ids(["line_@3", "sw23"], [(1, 2), (1, 2)], [false, true]) == ["3", "@3"]
+    @test _written_ids(["sw23", "line_@3"], [(1, 2), (1, 2)], [true, false]) == ["@3", "3"]
+end
+
+@testset "PSSE Exporter: IDs are unique on a bus pair in either direction" begin
+    for marked in (true, false)
+        ids = _written_ids(["sw_23", "tie_23"], [(1, 2), (2, 1)], [marked, marked])
+        @test allunique(ids)
+    end
+    # A pair in both directions holds two components, so neither is a single.
+    ids = PF.create_component_ids(["a", "b"], [(1, 2), (2, 1)]; singles_to_1 = true)
+    @test allunique(values(ids))
+end
+
+@testset "PSSE Exporter: reversed breakers keep their names ($version)" for version in
+                                                                            PF.PSSE_EXPORT_SUPPORTED_VERSIONS
+    sys = _single_switch_system(DiscreteControlledBranchType.BREAKER, 1.0, 1.0, 1.0)
+    PSY.set_name!(sys, only(PSY.get_components(DiscreteControlledACBranch, sys)), "sw23")
+    arc = Arc(;
+        from = PSY.get_component(ACBus, sys, "bus_2"),
+        to = PSY.get_component(ACBus, sys, "bus_1"),
+    )
+    add_component!(sys, arc)
+    add_component!(
+        sys,
+        DiscreteControlledACBranch(;
+            name = "sw33", available = true, arc = arc, r = 0.0, x = 0.01,
+            rating = 1.0, discrete_branch_type = DiscreteControlledBranchType.BREAKER,
+            branch_status = DiscreteControlledBranchStatus.CLOSED, input_basis = u"CU",
+        ),
+    )
+    export_location = joinpath(test_psse_export_dir, string(version), "reversed_breakers")
+    exporter = PSSEExporter(sys, version, export_location; overwrite = true)
+    write_export(exporter, "reversed"; overwrite = true)
+    sys2 = read_system_with_metadata(joinpath(export_location, "reversed"))
+    names = PSY.get_name.(PSY.get_components(DiscreteControlledACBranch, sys2))
+    @test sort(names) == ["sw23", "sw33"]
+end
+
+@testset "PSSE Exporter: LCC lines that share a rectifier bus or both buses ($version, $label)" for version in
+                                                                                                    PF.PSSE_EXPORT_SUPPORTED_VERSIONS,
+    (label, inverters) in (("parallel", (2, 2)), ("shared_rectifier", (2, 3)))
+
+    sys = System(100.0)
+    buses = [
+        _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0),
+        _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0),
+        _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230.0),
+    ]
+    _add_simple_source!(sys, buses[1], 0.0, 0.0)
+    _add_simple_line!(sys, buses[1], buses[2], 0.01, 0.1, 0.0)
+    _add_simple_line!(sys, buses[2], buses[3], 0.01, 0.1, 0.0)
+    for (pole, inverter) in enumerate(inverters)
+        lcc = _add_simple_lcc!(sys, buses[1], buses[inverter], 0.01 * pole, 0.01, 0.01)
+        PSY.set_name!(sys, lcc, "pole_$(pole)_converter_1")
+        PSY.set_power_transfer_setpoint!(lcc, 0.1 * pole * u"SU")
+    end
+    export_location = joinpath(test_psse_export_dir, string(version), "lcc_$label")
+    exporter = PSSEExporter(sys, version, export_location; overwrite = true)
+    write_export(exporter, label; overwrite = true)
+    sys2 = read_system_with_metadata(joinpath(export_location, label))
+    # The re-import does not restore DC line names, so match the lines by their data.
+    line_data(s) = sort!([
+        (
+            PF.branch_to_bus_numbers(lcc),
+            round(PSY.get_power_transfer_setpoint(lcc, u"SU"); digits = 8),
+            round(PSY.get_r(lcc); digits = 6),
+        ) for lcc in PSY.get_components(PSY.TwoTerminalLCCLine, s)
+    ])
+    @test line_data(sys2) == line_data(sys)
+end
+
+@testset "PSSE Exporter: DC names keep what fits and drop the parser prefix" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    vsc = _add_simple_vsc!(sys, b1, b2)
+    for (name, expected) in (
+        ("vsc_no_ext", "vsc_no_ext"),
+        ("bus_1-bus_2-i_VDC_LINE1", "VDC_LINE1"),
+        ("a_very_long_name", "ry_long_name"),
+        ("long-prefix-12345678901", "12345678901"),
+    )
+        PSY.set_name!(sys, vsc, name)
+        @test PF._short_dc_name(vsc) == expected
+    end
+end
+
 @testset "PSSE Exporter: DC lines with one short name stay distinct ($version)" for version in
                                                                                     PF.PSSE_EXPORT_SUPPORTED_VERSIONS
     sys = System(100.0)
