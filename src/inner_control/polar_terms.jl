@@ -1354,7 +1354,10 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
         end
         set.ξ[g, ts] = set.ξ_fix[g, ts]
     end
-    set.latched[:, ts] .= false
+    # A later round keeps the latch, or its devices would go from the midpoint to the band edge.
+    if !carry
+        set.latched[:, ts] .= false
+    end
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
     set.f_min[ts] = Inf

@@ -518,3 +518,32 @@ end
     @test any(l -> occursin("against the tap direction", string(l.message)), logs) ==
           !regulates
 end
+
+# The generator at bus 3 reaches its limit after the first round, so a second round runs.
+@testset "a reactive limit round keeps the band midpoint, $(nameof(F))" for F in
+                                                                            _CHECK_FORMULATIONS
+    function solve_case(q_max)
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+        b3 = _add_simple_bus!(sys, 3, ACBusTypes.PV, 230, 1.0)
+        _add_simple_source!(sys, b1)
+        _add_simple_thermal_standard!(
+            sys, b3, 0.2, 0.0; reactive_power_limits = (min = -1.0, max = q_max))
+        _add_simple_line!(sys, b1, b2, 0.01, 0.2, 0.0)
+        _add_simple_line!(sys, b2, b3, 0.01, 0.2, 0.0)
+        _add_mp_load!(sys, b2, 0.5, 0.3)
+        _add_band_shunt!(sys, 2, "a", (0.97, 1.01))
+        data = PowerFlowData(
+            _continuous_pf(F; check_reactive_power_limits = true,
+                solution_parameters = SolutionParameters(; band_target = PF.BandMidpoint())), sys)
+        @test solve_power_flow!(data)
+        ix = PF.get_bus_lookup(data)
+        return data, data.bus_magnitude[ix[2], 1],
+        data.bus_reactive_power_injections[ix[3], 1]
+    end
+    _, _, q = solve_case(1.0)
+    data, v, _ = solve_case(q - 0.02)
+    @test data.q_limit_rounds[1] == 2
+    @test v ≈ 0.99 atol = 1e-6
+end
