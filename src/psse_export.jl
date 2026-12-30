@@ -883,26 +883,55 @@ function _first_choice_gen_id(name::String)
     return uppercase(last(last(my_split), 2))
 end
 
+# `_` and the first free character, from the last character of `first_choice` on.
+function _marked_component_id(
+    first_choice::String,
+    blocked::Vector{String},
+    name::String,
+)
+    char = isempty(first_choice) ? '1' : last(first_choice)
+    if !(char in 'A':'Z' || char in '0':'9')
+        char = '1'
+    end
+    for _ in 1:36
+        id = "_$char"
+        id in blocked || return id
+        char = _increment_component_char(char)
+    end
+    error(
+        "No PSS/E circuit ID is left for \"$name\": a breaker or switch ID has one character " *
+        "after its marker, so at most 36 fit between two buses.",
+    )
+end
+
 """
 Given a vector of component names and a corresponding vector of container IDs (e.g., bus
 numbers), create unique-per-container PSS/E-compatible IDs, output a dictionary from
 (container ID, component name) to PSS/E-compatible component ID. The "singles_to_1" flag
 detects components that are the only one on their bus and gives them the name "1".
+
+`reserve_marker[i]` gives component `i` an ID of `_` and one character. The branch writers
+replace the `_` with the breaker or switch marker, and the re-import does the reverse, so the ID
+stays within two characters and is unique with its marker.
 """
 function create_component_ids(
     component_names::Vector{<:String},
     container_ids::Vector{T};
     singles_to_1 = false,
+    reserve_marker::Vector{Bool} = fill(false, length(component_names)),
 ) where {T}
     id_mapping = Dict{Tuple{T, String}, String}()
     sizehint!(id_mapping, length(component_names))
     ids_by_container = Dict{T, Vector{String}}()
 
-    for (name, container_id) in zip(component_names, container_ids)
+    for (name, container_id, marked) in zip(component_names, container_ids, reserve_marker)
         haskey(ids_by_container, container_id) ||
             (ids_by_container[container_id] = Vector{String}())
         my_blocked = ids_by_container[container_id]
         id = _first_choice_gen_id(name)
+        if marked
+            id = _marked_component_id(id, my_blocked, name)
+        end
         while id in my_blocked
             id = _increment_component_id(id)
         end
@@ -1152,23 +1181,44 @@ function _write_2w_transformer_record4_winding2!(
     @fastprintdelim_unroll(io, true, WINDV2, NOMV2)
 end
 
+# (R, X, SBASE) of one winding pair, impedances on the system base. A transformer built from
+# star-leg circuits has no measured pairwise values, and PSS/E has no default for X, so take
+# them from the legs: Z_ij = Z_i + Z_j. The parser gives leg i the base power of pair ij.
+function _pairwise_impedance(
+    r::Union{Nothing, Float64},
+    x::Union{Nothing, Float64},
+    base_power::Union{Nothing, Float64},
+    leg_i::PSY.TransformerCircuit,
+    leg_j::PSY.TransformerCircuit,
+)
+    return (
+        something(r, PSY.get_r(leg_i, u"SU") + PSY.get_r(leg_j, u"SU")),
+        something(x, PSY.get_x(leg_i, u"SU") + PSY.get_x(leg_j, u"SU")),
+        something(base_power, PSY.get_base_power(leg_i)),
+    )
+end
+
 """Write the second record line (impedance data) for a 3-winding transformer."""
 function _write_3w_transformer_record2!(
     io::IO,
     exporter::PSSEExporter,
     transformer::PSY.ThreeWindingTransformer,
 )
-    # The pairwise fields are `nothing` for a transformer built from star-leg circuits; a
-    # blank field lets PSS/E apply its own default instead of printing `nothing`.
-    R1_2 = _value_or_default(PSY.get_r_12(transformer, u"SU"), PSSE_DEFAULT)
-    X1_2 = _value_or_default(PSY.get_x_12(transformer, u"SU"), PSSE_DEFAULT)
-    SBASE1_2 = _value_or_default(PSY.get_base_power_12(transformer), PSSE_DEFAULT)
-    R2_3 = _value_or_default(PSY.get_r_23(transformer, u"SU"), PSSE_DEFAULT)
-    X2_3 = _value_or_default(PSY.get_x_23(transformer, u"SU"), PSSE_DEFAULT)
-    SBAS2_3 = _value_or_default(PSY.get_base_power_23(transformer), PSSE_DEFAULT)
-    R3_1 = _value_or_default(PSY.get_r_31(transformer, u"SU"), PSSE_DEFAULT)
-    X3_1 = _value_or_default(PSY.get_x_31(transformer, u"SU"), PSSE_DEFAULT)
-    SBAS3_1 = _value_or_default(PSY.get_base_power_31(transformer), PSSE_DEFAULT)
+    primary = PSY.get_primary_circuit(transformer)
+    secondary = PSY.get_secondary_circuit(transformer)
+    tertiary = PSY.get_tertiary_circuit(transformer)
+    R1_2, X1_2, SBASE1_2 = _pairwise_impedance(
+        PSY.get_r_12(transformer, u"SU"), PSY.get_x_12(transformer, u"SU"),
+        PSY.get_base_power_12(transformer), primary, secondary,
+    )
+    R2_3, X2_3, SBAS2_3 = _pairwise_impedance(
+        PSY.get_r_23(transformer, u"SU"), PSY.get_x_23(transformer, u"SU"),
+        PSY.get_base_power_23(transformer), secondary, tertiary,
+    )
+    R3_1, X3_1, SBAS3_1 = _pairwise_impedance(
+        PSY.get_r_31(transformer, u"SU"), PSY.get_x_31(transformer, u"SU"),
+        PSY.get_base_power_31(transformer), tertiary, primary,
+    )
     (VMSTAR, ANSTAR) = _bus_record_voltage(exporter, PSY.get_star_bus(transformer))
 
     @fastprintdelim_unroll(io, true, R1_2, X1_2, SBASE1_2, R2_3,
@@ -1282,8 +1332,12 @@ _psse_get_load_data(
     PSY.get_current_active_power(load, u"NU"),
     PSY.get_current_reactive_power(load, u"NU"),
     PSY.get_impedance_active_power(load, u"NU"),
-    PSY.get_impedance_reactive_power(load, u"NU"),
+    _psse_yq(PSY.get_impedance_reactive_power(load, u"NU")),
 )
+
+# YQ is an admittance in PSS/E: negative for an inductive load, the opposite of PSY's sign. The
+# subtraction writes a zero as 0.0, not -0.0.
+_psse_yq(q::Float64) = 0.0 - q
 
 # Fallback if not all the data is available
 # This mapping corresponds to `function make_power_load` in the parser
@@ -1316,7 +1370,7 @@ function _psse_get_load_data(exporter::PSSEExporter, load::PSY.ExponentialLoad)
         _psse_zip_field(p_slot, 2, p),
         _psse_zip_field(q_slot, 2, q),
         _psse_zip_field(p_slot, 3, p),
-        _psse_zip_field(q_slot, 3, q),
+        _psse_zip_field(q_slot, 3, _psse_yq(q)),
     )
 end
 
@@ -1330,7 +1384,10 @@ function _psse_load_scale(load::PSY.StaticLoad)
     end
     return 0
 end
+# These types have no conformity field.
 _psse_load_scale(::PSY.HydroPumpTurbine) = 0
+_psse_load_scale(::PSY.MotorLoad) = 0
+_psse_load_scale(::PSY.ShiftablePowerLoad) = 0
 
 # The pump of a pump turbine is a constant power load. The turbine side is a generator record.
 _psse_get_load_data(exporter::PSSEExporter, pt::PSY.HydroPumpTurbine) = (
@@ -2082,6 +2139,18 @@ end
 _is_discrete_controlled(::PSY.DiscreteControlledACBranch) = true
 _is_discrete_controlled(::PSY.ACBranch) = false
 
+_has_ckt_marker(::PSY.ACBranch) = false
+_has_ckt_marker(branch::PSY.DiscreteControlledACBranch) =
+    haskey(DISCRETE_BRANCH_MAP, PSY.get_discrete_branch_type(branch))
+
+function _create_branch_ids(branches_with_numbers)
+    return create_component_ids(
+        convert_empty_stringvec(PSY.get_name.(first.(branches_with_numbers))),
+        last.(branches_with_numbers);
+        reserve_marker = Bool[_has_ckt_marker(b) for (b, _) in branches_with_numbers],
+    )
+end
+
 # WRITTEN TO SPEC: PSS/E 33.3/35.4 POM 5.2.1 Non-Transformer Branch Data
 function write_to_buffers!(
     exporter::PSSEExporter,
@@ -2100,11 +2169,7 @@ function write_to_buffers!(
     end
 
     branch_name_mapping = get!(exporter.components_cache, "branch_name_mapping") do
-        create_component_ids(
-            convert_empty_stringvec(PSY.get_name.(first.(branches_with_numbers))),
-            last.(branches_with_numbers);
-            singles_to_1 = false,
-        )
+        _create_branch_ids(branches_with_numbers)
     end
 
     for (branch, (from_n, to_n)) in branches_with_numbers
@@ -2119,17 +2184,12 @@ function write_to_buffers!(
 
         if _is_discrete_controlled(branch)
             branch_type = PSY.get_discrete_branch_type(branch)
-            unquoted_base = strip(BASE_CKT, ['\''])
             CKT = if haskey(DISCRETE_BRANCH_MAP, branch_type)
-                char = DISCRETE_BRANCH_MAP[branch_type]
-                if occursin("_", unquoted_base)
-                    replace(unquoted_base, "_" => char)
-                else
-                    char * unquoted_base
-                end
+                replace(BASE_CKT, "_" => DISCRETE_BRANCH_MAP[branch_type])
             else
-                @warn "Unknown discrete branch type $branch_type for branch $branch"
-                unquoted_base
+                # v33 has no generic connector record; `@` and `*` mean breaker and switch.
+                @warn "PSS/E v33 has no record for discrete branch type $branch_type; writing $(PSY.get_name(branch)) as an ordinary branch"
+                BASE_CKT
             end
             _write_discrete_branch_record!(
                 io,
@@ -2176,11 +2236,7 @@ function write_to_buffers!(
     end
 
     branch_name_mapping = get!(exporter.components_cache, "branch_name_mapping") do
-        create_component_ids(
-            convert_empty_stringvec(PSY.get_name.(first.(discrete_branches))),
-            last.(discrete_branches);
-            singles_to_1 = false,
-        )
+        _create_branch_ids(discrete_branches)
     end
 
     for (branch, (from_n, to_n)) in discrete_branches
@@ -2191,12 +2247,7 @@ function write_to_buffers!(
         branch_type = PSY.get_discrete_branch_type(branch)
 
         if haskey(DISCRETE_BRANCH_MAP, branch_type)
-            char = DISCRETE_BRANCH_MAP[branch_type]
-            CKT = if occursin("_", BASE_CKT)
-                replace(BASE_CKT, "_" => char)
-            else
-                char * BASE_CKT
-            end
+            CKT = replace(BASE_CKT, "_" => DISCRETE_BRANCH_MAP[branch_type])
         else
             @warn "Unknown discrete branch type $branch_type for branch $(PSY.get_name(branch))"
             CKT = BASE_CKT
@@ -2518,17 +2569,46 @@ function _psse_lcc_setvl(dcline::PSY.TwoTerminalLCCLine)
     return 0.0
 end
 
+# Using last() since some DC lines share rectifier bus numbers
+_short_dc_name(dcline::PSY.TwoTerminalLCCLine) = last(PSY.get_name(dcline), 12)
+# The re-import prefixes the PSS/E name with "<from>-<to>-i_", so keep only what follows it.
+_short_dc_name(vscline::PSY.TwoTerminalVSCLine) =
+    String(last(last(split(PSY.get_name(vscline), "_")), 12))
+
+"""
+Map `(bus numbers, name)` of each DC line to its PSS/E NAME. PSS/E identifies a DC line by its
+NAME, so each one is unique: the short name, then the full name if it is valid, then the short
+name with a number.
+"""
+function _psse_dc_names(lines_with_numbers)
+    mapping = Dict{Tuple{Tuple{Int, Int}, String}, String}()
+    used_names = Set{String}()
+    for (line, bus_numbers) in lines_with_numbers
+        name = PSY.get_name(line)
+        short_name = _short_dc_name(line)
+        psse_name = short_name
+        if psse_name in used_names && _is_valid_psse_name(name)
+            psse_name = name
+        end
+        n = 2
+        while psse_name in used_names
+            suffix = "-$n"
+            psse_name = first(short_name, 12 - length(suffix)) * suffix
+            n += 1
+        end
+        push!(used_names, psse_name)
+        mapping[(bus_numbers, name)] = psse_name
+    end
+    return mapping
+end
+
 """Compute common DC line fields (record 1) for Two-Terminal DC export."""
 function _compute_dcline_common_fields(
     exporter::PSSEExporter,
     dcline::PSY.TwoTerminalLCCLine,
-    I::Int,
-    J::Int,
+    psse_name::String,
 )
-    dcline_name = PSY.get_name(dcline)
-    # Using last() since some DC lines share rectifier bus numbers
-    NAME = _is_valid_psse_name(dcline_name) ? dcline_name : last(dcline_name, 12)
-    NAME = _psse_quote_string(NAME)
+    NAME = _psse_quote_string(psse_name)
     MDC = Int(PSY.get_control_mode(dcline))
     SETVL = _psse_lcc_setvl(dcline)
     VSCHD = PSY.get_scheduled_dc_voltage(dcline)
@@ -2630,18 +2710,15 @@ function write_to_buffers!(
         [(dcline, branch_to_bus_numbers(dcline)) for dcline in dclines]
     end
     dcline_name_mapping = get!(exporter.components_cache, "dcline_name_mapping") do
-        create_component_ids(
-            convert_empty_stringvec(PSY.get_name.(first.(dclines_with_numbers))),
-            last.(dclines_with_numbers);
-            singles_to_1 = false,
-        )
+        _psse_dc_names(dclines_with_numbers)
     end
 
     for (dcline, (from_n, to_n)) in dclines_with_numbers
         I = md["bus_number_mapping"][from_n]
         J = md["bus_number_mapping"][to_n]
 
-        c = _compute_dcline_common_fields(exporter, dcline, I, J)
+        psse_name = dcline_name_mapping[((from_n, to_n), PSY.get_name(dcline))]
+        c = _compute_dcline_common_fields(exporter, dcline, psse_name)
         r = _compute_dcline_rectifier_fields(exporter, dcline, I)
         inv = _compute_dcline_inverter_fields(exporter, dcline, J)
 
@@ -2884,18 +2961,15 @@ function write_to_buffers!(
         [(vscline, branch_to_bus_numbers(vscline)) for vscline in vsc_lines]
     end
     vsc_line_name_mapping = get!(exporter.components_cache, "vsc_line_name_mapping") do
-        create_component_ids(
-            convert_empty_stringvec(PSY.get_name.(first.(vsc_lines_with_numbers))),
-            last.(vsc_lines_with_numbers);
-            singles_to_1 = false,
-        )
+        _psse_dc_names(vsc_lines_with_numbers)
     end
 
     for (vscline, (from_n, to_n)) in vsc_lines_with_numbers
         I = md["bus_number_mapping"][from_n]
         J = md["bus_number_mapping"][to_n]
-        vsc_line_name = string(split(PSY.get_name(vscline), "_")[end])
-        NAME = _psse_quote_string(vsc_line_name)
+        NAME = _psse_quote_string(
+            vsc_line_name_mapping[((from_n, to_n), PSY.get_name(vscline))],
+        )
         MDC = PSY.get_available(vscline) ? 1 : 0
         from_dc_control = PSY.get_dc_control_from(vscline)
         to_dc_control = PSY.get_dc_control_to(vscline)

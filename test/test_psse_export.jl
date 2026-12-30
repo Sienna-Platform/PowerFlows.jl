@@ -1370,7 +1370,32 @@ end
     @test all(parse(Float64, strip(f[9])) == 0.0 for f in values(bus_fields))
 end
 
-@testset "PSSE Exporter: 3W transformer built from star circuits writes no `nothing` field" begin
+function _single_switch_system(branch_type, rating, rating_b, rating_c)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 0.1, 0.05)
+    arc = Arc(; from = b1, to = b2)
+    add_component!(sys, arc)
+    sw = DiscreteControlledACBranch(;
+        name = "sw_1_2",
+        available = true,
+        arc = arc,
+        r = 0.001,
+        x = 0.01,
+        rating = rating,
+        rating_b = rating_b,
+        rating_c = rating_c,
+        discrete_branch_type = branch_type,
+        branch_status = DiscreteControlledBranchStatus.CLOSED, input_basis = u"CU",
+    )
+    add_component!(sys, sw)
+    return sys
+end
+
+@testset "PSSE Exporter: 3W transformer built from star circuits re-reads ($version)" for version in
+                                                                                          PF.PSSE_EXPORT_SUPPORTED_VERSIONS
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
     b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
@@ -1378,15 +1403,135 @@ end
     _add_simple_source!(sys, b1, 0.0, 0.0)
     _add_simple_load!(sys, b2, 0.1, 0.05)
     _add_simple_load!(sys, b3, 0.05, 0.02)
-    xfmr = _add_simple_transformer_3w!(sys, b1, b2, b3, 90)
+    # Leg bases that differ from the system base and from each other.
+    xfmr = _add_simple_transformer_3w!(
+        sys, b1, b2, b3, 90;
+        available_tertiary = true, leg_base_powers = (50.0, 80.0, 200.0),
+    )
+    legs = (PSY.get_primary_circuit, PSY.get_secondary_circuit, PSY.get_tertiary_circuit)
     # The pairwise fields are `nothing` when a 3W is built directly from star-leg circuits.
     @test isnothing(PSY.get_r_12(xfmr, u"SU"))
 
-    export_location = joinpath(test_psse_export_dir, "v35", "xfmr3w_no_pairwise")
-    exporter = PSSEExporter(sys, :v35, export_location; overwrite = true)
+    export_location = joinpath(test_psse_export_dir, string(version), "xfmr3w_no_pairwise")
+    exporter = PSSEExporter(sys, version, export_location; overwrite = true)
     write_export(exporter, "xfmr3w"; overwrite = true)
     raw_path, _ = get_psse_export_paths(joinpath(export_location, "xfmr3w"))
     @test !occursin("nothing", read(raw_path, String))
+    sys2 = read_system_with_metadata(joinpath(export_location, "xfmr3w"))
+    xfmr2 = only(PSY.get_components(PSY.ThreeWindingTransformer, sys2))
+    for get_leg in legs
+        leg, leg2 = get_leg(xfmr), get_leg(xfmr2)
+        @test PSY.get_r(leg2, u"SU") ≈ PSY.get_r(leg, u"SU") atol = 1e-6
+        @test PSY.get_x(leg2, u"SU") ≈ PSY.get_x(leg, u"SU") atol = 1e-6
+        @test PSY.get_base_power(leg2) ≈ PSY.get_base_power(leg)
+    end
+end
+
+@testset "PSSE Exporter: constant-impedance reactive load keeps its sign ($version)" for version in
+                                                                                         PF.PSSE_EXPORT_SUPPORTED_VERSIONS
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+    _add_simple_zip_load!(sys, b1; constant_impedance_reactive_power = 0.5)  # 5 Mvar
+    PSY.add_component!(
+        sys,
+        PSY.ExponentialLoad(;
+            name = "exponential", available = true, bus = b2,
+            active_power = 0.2, reactive_power = 0.1, alpha = 2.0, beta = 2.0,
+            base_power = 100.0, max_active_power = 0.2, max_reactive_power = 0.1,
+            input_basis = u"CU",
+        ),
+    )
+    export_location = joinpath(test_psse_export_dir, string(version), "load_yq")
+    exporter = PSSEExporter(sys, version, export_location; overwrite = true)
+    write_export(exporter, "load_yq"; overwrite = true)
+    sys2 = read_system_with_metadata(joinpath(export_location, "load_yq"))
+    yq = Dict(
+        PSY.get_number(PSY.get_bus(l)) => PSY.get_impedance_reactive_power(l, u"NU")
+        for
+        l in PSY.get_components(PSY.StandardLoad, sys2)
+    )
+    @test yq[1] ≈ 5.0
+    @test yq[2] ≈ 10.0
+end
+
+@testset "PSSE Exporter: breaker and switch circuit IDs fit two characters ($version)" for version in
+                                                                                           PF.PSSE_EXPORT_SUPPORTED_VERSIONS
+    sys = _single_switch_system(DiscreteControlledBranchType.BREAKER, 12.06, 13.0, 14.5)
+    arc = only(PSY.get_components(PSY.Arc, sys))
+    expected = Dict("sw_1_2" => DiscreteControlledBranchType.BREAKER)
+    # All end in 3, so the one character after the marker collides.
+    for (name, type) in (
+        "sw23" => DiscreteControlledBranchType.BREAKER,
+        "sw33" => DiscreteControlledBranchType.BREAKER,
+        "sw43" => DiscreteControlledBranchType.SWITCH,
+    )
+        PSY.add_component!(
+            sys,
+            DiscreteControlledACBranch(;
+                name = name, available = true, arc = arc, r = 0.0, x = 0.01,
+                rating = 1.0, discrete_branch_type = type,
+                branch_status = DiscreteControlledBranchStatus.CLOSED, input_basis = u"CU",
+            ),
+        )
+        expected[name] = type
+    end
+    export_location = joinpath(test_psse_export_dir, string(version), "marked_ids")
+    exporter = PSSEExporter(sys, version, export_location; overwrite = true)
+    write_export(exporter, "marked_ids"; overwrite = true)
+    raw_path, _ = get_psse_export_paths(joinpath(export_location, "marked_ids"))
+    ids = [m[1] for m in eachmatch(r"1, 2, '([@*][^']*)'", read(raw_path, String))]
+    @test length(ids) == 4
+    @test allunique(ids)
+    @test all(==(2), length.(ids))
+    sys2 = read_system_with_metadata(joinpath(export_location, "marked_ids"))
+    actual = Dict(
+        PSY.get_name(b) => PSY.get_discrete_branch_type(b) for
+        b in PSY.get_components(PSY.DiscreteControlledACBranch, sys2)
+    )
+    @test actual == expected
+end
+
+@testset "PSSE Exporter: breaker IDs run out after 36 on one bus pair" begin
+    names = ["breaker_$i" for i in 1:37]
+    marked(n) = PF.create_component_ids(
+        names[1:n], fill((1, 2), n); reserve_marker = fill(true, n))
+    @test allunique(values(marked(36)))
+    @test_throws "No PSS/E circuit ID is left" marked(37)
+end
+
+@testset "PSSE Exporter: DC lines with one short name stay distinct ($version)" for version in
+                                                                                    PF.PSSE_EXPORT_SUPPORTED_VERSIONS
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
+    for name in ("north_1", "south_1", "a_very_long_name_1")
+        vsc = _add_simple_vsc!(sys, b1, b2)
+        PSY.set_name!(sys, vsc, name)
+        PSY.set_dc_control_from!(vsc, PSY.VSCDCControlModes.DC_VOLTAGE)
+        PSY.set_dc_voltage_setpoint_from!(vsc, 1.0)
+    end
+    for name in ("north_converter_1", "south_converter_1")
+        lcc = _add_simple_lcc!(sys, b1, b2, 0.01, 0.01, 0.01)
+        PSY.set_name!(sys, lcc, name)
+    end
+    export_location = joinpath(test_psse_export_dir, string(version), "dc_names")
+    exporter = PSSEExporter(sys, version, export_location; overwrite = true)
+    write_export(exporter, "dc_names"; overwrite = true)
+    _, md_path = get_psse_export_paths(joinpath(export_location, "dc_names"))
+    md = JSON.parsefile(md_path; dicttype = Dict{String, Any})
+    for key in ("vsc_line_name_mapping", "dcline_name_mapping")
+        psse_names = collect(values(md[key]))
+        @test allunique(psse_names)
+        @test all(PF._is_valid_psse_name, psse_names)
+    end
+    sys2 = read_system_with_metadata(joinpath(export_location, "dc_names"))
+    @test length(PSY.get_components(PSY.TwoTerminalVSCLine, sys2)) == 3
+    @test length(PSY.get_components(PSY.TwoTerminalLCCLine, sys2)) == 2
 end
 
 @testset "PSSE Exporter: generic HVDC synthetic generators follow PF's own injection sign" begin
@@ -1602,30 +1747,6 @@ end
     @test PSY.get_dc_power_setpoint_to(vsc2, u"NU") > 0.0
 end
 
-function _single_switch_system(branch_type, rating, rating_b, rating_c)
-    sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
-    _add_simple_source!(sys, b1, 0.0, 0.0)
-    _add_simple_load!(sys, b2, 0.1, 0.05)
-    arc = Arc(; from = b1, to = b2)
-    add_component!(sys, arc)
-    sw = DiscreteControlledACBranch(;
-        name = "sw_1_2",
-        available = true,
-        arc = arc,
-        r = 0.001,
-        x = 0.01,
-        rating = rating,
-        rating_b = rating_b,
-        rating_c = rating_c,
-        discrete_branch_type = branch_type,
-        branch_status = DiscreteControlledBranchStatus.CLOSED, input_basis = u"CU",
-    )
-    add_component!(sys, sw)
-    return sys
-end
-
 _rating_round_trips(actual, expected::Nothing) = isnothing(actual)
 _rating_round_trips(actual, expected::Float64) =
     !isnothing(actual) && isapprox(actual, expected)
@@ -1662,6 +1783,51 @@ _rating_round_trips(actual, expected::Float64) =
         @test _rating_round_trips(PSY.get_rating_b(sw2, u"NU"), case.expected[2])
         @test _rating_round_trips(PSY.get_rating_c(sw2, u"NU"), case.expected[3])
     end
+end
+
+@testset "PSSE Exporter: discrete branch of type OTHER exports ($version)" for version in
+                                                                               PF.PSSE_EXPORT_SUPPORTED_VERSIONS
+    sys = _single_switch_system(DiscreteControlledBranchType.OTHER, 12.06, 13.0, 14.5)
+    export_location = joinpath(test_psse_export_dir, string(version), "discrete_other")
+    exporter = PSSEExporter(sys, version, export_location; overwrite = true)
+    write_export(exporter, "discrete_other"; overwrite = true)
+    sys2 = read_system_with_metadata(joinpath(export_location, "discrete_other"))
+    if version == :v35
+        branch = only(PSY.get_components(PSY.DiscreteControlledACBranch, sys2))
+        @test PSY.get_discrete_branch_type(branch) == DiscreteControlledBranchType.OTHER
+    else
+        # v33 has no generic connector, so the branch comes back as a line.
+        @test isempty(PSY.get_components(PSY.DiscreteControlledACBranch, sys2))
+        branch = only(PSY.get_components(PSY.Line, sys2))
+        @test PSY.get_r(branch, u"SU") ≈ 0.001
+    end
+    @test PSY.get_x(branch, u"SU") ≈ 0.01
+    @test PSY.get_rating(branch, u"NU") ≈ 1206.0
+end
+
+@testset "PSSE Exporter: loads without a conformity field export ($version, $T)" for version in
+                                                                                     PF.PSSE_EXPORT_SUPPORTED_VERSIONS,
+    T in (PSY.MotorLoad, PSY.ShiftablePowerLoad)
+
+    sys = _single_switch_system(DiscreteControlledBranchType.SWITCH, 12.06, 13.0, 14.5)
+    load = T(nothing)
+    PSY.set_name!(load, "extra")
+    PSY.set_bus!(load, PSY.get_component(PSY.ACBus, sys, "bus_2"))
+    PSY.set_available!(load, true)
+    PSY.add_component!(sys, load)
+    PSY.set_active_power!(load, 0.2u"SU")
+    PSY.set_reactive_power!(load, 0.1u"SU")
+    export_location = joinpath(test_psse_export_dir, string(version), "load_$(nameof(T))")
+    exporter = PSSEExporter(sys, version, export_location; overwrite = true)
+    write_export(exporter, "load"; overwrite = true)
+    sys2 = read_system_with_metadata(joinpath(export_location, "load"))
+    loads = PSY.get_components(PSY.StaticLoad, sys2)
+    @test length(loads) == 2
+    match = only(
+        l for l in loads if PSY.get_constant_active_power(l, u"NU") ≈ 20.0
+    )
+    @test PSY.get_constant_reactive_power(match, u"NU") ≈ 10.0
+    @test PSY.get_conformity(match) == PSY.LoadConformity.NON_CONFORMING
 end
 
 @testset "PSSE Exporter: area schedules and off-area loads round-trip" begin
