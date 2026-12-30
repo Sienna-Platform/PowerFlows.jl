@@ -97,6 +97,8 @@ Progress of the solve, `[ts]`:
 - `resume`: the next engine solve starts at the settings of the last one.
 - `facts_only`: the first stage of the FACTS stage solve, which holds all rows but the FACTS rows.
 - `absolute_gain`: a later attempt, which takes the gain of a shunt or FACTS row as positive.
+- `loaded_u`: `[row, ts]`, the settings of a loaded solution, from which the next solve starts. NaN
+  for a row without one.
 - `epsilon_continuations`: the number of ε-continuation fallbacks of the solve.
 
 The inner constructor leaves every field undefined. `_size_inner_control_set!` assigns each
@@ -144,6 +146,7 @@ mutable struct InnerControlSet
     resume::Vector{Bool}
     facts_only::Vector{Bool}
     absolute_gain::Vector{Bool}
+    loaded_u::Matrix{Float64}
     epsilon_continuations::Vector{Int}
 
     # An empty set: the engine is off.
@@ -201,6 +204,10 @@ function _refresh_u0!(set::InnerControlSet, cd::ControlledDeviceSet, ts::Int)
     end
     return
 end
+
+# An empty set has no column.
+_has_loaded_settings(set::InnerControlSet, ts::Int)::Bool =
+    !isempty(set.rows) && any(!isnan, view(set.loaded_u, :, ts))
 
 """Band `(y_lo, y_hi)` that row `k` regulates to at time step `ts`: the midpoint for a latched row."""
 function _row_band(set::InnerControlSet, k::Int, ts::Int)::Tuple{Float64, Float64}
@@ -425,6 +432,7 @@ function _size_inner_control_set!(
     set.resume = zeros(Bool, n_ts)
     set.facts_only = zeros(Bool, n_ts)
     set.absolute_gain = zeros(Bool, n_ts)
+    set.loaded_u = fill(NaN, size(set.u))
     set.epsilon_continuations = zeros(Int, n_ts)
     return
 end

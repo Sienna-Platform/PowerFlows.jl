@@ -211,7 +211,8 @@ FACTS devices regulate. PSS/E also solves FACTS devices whatever its tap and shu
 The second stage releases all devices and solves from the result of the first stage.
 
 The attempts of a time step run in this order. Each one starts from the start of the time step,
-and only a failure starts the next one.
+and only a failure starts the next one. The first solve after a load of device settings
+starts with an attempt from these settings.
 
   - With a `flat_start_stage`: the two stages; the two stages with the absolute gain; the solve
     without the stages.
@@ -222,6 +223,7 @@ With the absolute gain, the gain of a shunt or FACTS device is positive, because
 raises the voltage of a stable network. Both attempts with the two stages also fail when the
 determinant of the network Jacobian is not positive at their solution. Such a solution is on the
 low voltage side of the voltage curve of a bus. The solve without the stages has no such check.
+Each converged solve gives a warning when a voltage magnitude is below 0.7 pu.
 The iteration and solve counts include all attempts.
 
 ## Supported scope

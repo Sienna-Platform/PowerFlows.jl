@@ -144,10 +144,11 @@ A power that [`add_active_power!`](@ref) supplied for a null `active_power_setpo
 | QG of a machine               | start Q of a machine without a `reactive_power_setpoint` at a PV or REF bus          |
 | PG of a machine               | start P of a machine without an `active_power_setpoint` at a REF bus                 |
 | LCC taps and thyristor angles | start state of each LCC                                                              |
+| device settings               | start setting of each controlled tap, phase shifter, shunt and FACTS device          |
 
 An artifact of a case file does not hold every state. The loader derives these start values from the loaded voltages:
 
-  - A PV bus whose machines have their reactive power at a limit starts PQ at that limit, when the solve enforces reactive limits. The Q-limit check returns it to PV when its voltage passes the setpoint.
+  - A PV bus whose machines have their reactive power at a limit starts PQ at that limit, when the solve enforces reactive limits. The Q-limit check returns it to PV when its voltage passes the setpoint. With device settings in the artifact, a bus at its voltage setpoint stays PV.
   - An LCC starts at its tap settings, with the thyristor angles that transfer the scheduled power (see [Line-Commutated Converter (LCC) Implementations](@ref)). This applies when the artifact holds no LCC state.
   - A FACTS device that the device control moves starts at the reactive power that balances its bus, inside its rating.
   - A bus with one neighbor and no device starts at the voltage that makes its current zero. The star point of a transformer with one winding in service is such a bus.
@@ -187,6 +188,8 @@ So data whose AC solve failed solves again after a load.
 The loader does not change bus types, the withdrawals, or the `System`.
 
 After the load of an artifact that PowerFlows wrote for the same case, a polar AC solve starts at its solution when the REF angles of `data` are 0.0 and no machine that takes a share of a solved power has a setpoint for that power.
+With device control, the next solve starts at the device settings of the artifact and does not search for them again. `DiscreteControl()` still moves a device that leaves its band, so the settings are only a start when the case changed after the write. When this start fails, the solve starts again from the data settings.
+A case file and an artifact without device settings start each controlled device at its data setting, except a FACTS device.
 A machine that keeps its setpoint in the split, such as a unit without reactive power control or a `Source` beside other devices, writes that setpoint as its row, so it does not move the start.
 A machine that takes a share and has a setpoint starts from its setpoint, so the solve takes at least one iteration to move it.
 Under distributed slack or an enforced area, the machines that share the P of a bus other than REF always have setpoints, so the solve moves them unless the share is zero.

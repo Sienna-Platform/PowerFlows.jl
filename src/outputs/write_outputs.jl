@@ -2,6 +2,7 @@ const OUTPUTS_MODEL_NAME = "model"
 const POWER_FLOW_MODEL_TYPE = "power_flow"
 const POWER_FLOW_PRODUCER = "PowerFlows"
 const WINDING_AXIS_NAME = "winding"
+const CONTROLLED_DEVICE_AXIS_NAME = "controlled_device"
 const WINDING_LABELS = ["primary", "secondary", "tertiary"]
 const SOLVER_STATS_TABLE = "solver_stats"
 
@@ -463,6 +464,17 @@ function _write_outputs(
                 output_array(T, data),
             )
         end
+    end
+
+    if has_output(PowerFlowControlSetting, data)
+        setting_axis = IS.LabelAxis(CONTROLLED_DEVICE_AXIS_NAME, _setting_labels(data))
+        push!(model_axes, setting_axis)
+        add_dataset!(
+            PowerFlowControlSetting,
+            _dataset_name(PowerFlowControlSetting),
+            IS.OutputAxis[time_ax, setting_axis],
+            output_array(PowerFlowControlSetting, data),
+        )
     end
 
     start = initial_bus_types(data)

@@ -1274,6 +1274,81 @@ end
     @test isapprox(PF.get_bus_angles(target), PF.get_bus_angles(source); atol = 1e-8)
 end
 
+function _with_scaled_second_step!(data)
+    data.bus_active_power_withdrawals[:, 2] .*= 0.95
+    data.bus_reactive_power_withdrawals[:, 2] .*= 0.9
+    return data
+end
+
+# A restart does not search for the device settings again, and it ends at the same solution.
+@testset "a load of a solution with controls starts at its device settings, $mode, $(nameof(S))" for mode in
+                                                                                                     (
+        PF.DiscreteControl(), PF.ContinuousControl()),
+    S in (PF.NewtonRaphsonACPowerFlow, PF.TrustRegionACPowerFlow)
+
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_facts_shunt!(sys, 14)
+    _add_switched_shunt!(
+        sys, 9; voltage_setpoint = 1.03, deadband = 0.02, n_steps = 10, mvar_per_step = 5.0,
+    )
+    _add_switched_shunt!(
+        sys, 13; voltage_setpoint = 1.02, deadband = 0.02, n_steps = 10, mvar_per_step = 2.0,
+    )
+    pf = ACPolarPowerFlow{S}(;
+        device_control = mode, check_reactive_power_limits = true, time_steps = 2)
+    build() = _with_scaled_second_step!(PowerFlowData(pf, sys))
+    source = build()
+    @test solve_power_flow!(source)
+    set = source.inner_control
+    @test maximum(abs, set.u .- set.u0) > 0.01
+    dir = write_outputs(mktempdir(), source, sys)
+
+    restart = build()
+    load_outputs!(restart, dir, sys)
+    @test restart.inner_control.loaded_u == set.u
+    @test solve_power_flow!(restart)
+    @test all(isnan, restart.inner_control.loaded_u)
+    @test all(<=(3), PF.get_inner_solve_count(restart, t) for t in 1:2)
+    @test all(PF.get_inner_solve_count(restart, t) >= 1 for t in 1:2)
+    @test isapprox(restart.inner_control.u, set.u; atol = 1e-6)
+    @test isapprox(restart.bus_magnitude, source.bus_magnitude; atol = 1e-6)
+
+    # With another load, the settings are only a start: the devices still regulate.
+    changed = build()
+    load_outputs!(changed, dir, sys)
+    changed.bus_reactive_power_withdrawals .*= 0.6
+    fresh = build()
+    fresh.bus_reactive_power_withdrawals .*= 0.6
+    @test solve_power_flow!(changed)
+    @test solve_power_flow!(fresh)
+    # A discrete device can stay on another step that is also in its band.
+    for (k, row) in enumerate(set.rows), t in 1:2
+        y = changed.bus_magnitude[row.regulated_ix, t]
+        in_band = row.y_lo - 1e-6 <= y <= row.y_hi + 1e-6
+        @test in_band ||
+              isapprox(
+            changed.inner_control.u[k, t],
+            fresh.inner_control.u[k, t];
+            atol = 1e-6,
+        )
+    end
+
+    # A load without settings removes those of an earlier load.
+    load_outputs!(restart, dir, sys)
+    load_outputs!(restart, _reader_without(dir, ==("PowerFlowControlSetting")), sys)
+    @test all(isnan, restart.inner_control.loaded_u)
+    @test solve_power_flow!(restart)
+
+    # A device without a listed setting starts at its data setting.
+    _add_switched_shunt!(
+        sys, 10; voltage_setpoint = 1.03, deadband = 0.06, n_steps = 5, mvar_per_step = 2.0,
+    )
+    more = build()
+    load_outputs!(more, dir, sys)
+    @test count(isnan, view(more.inner_control.loaded_u, :, 1)) == 1
+    @test solve_power_flow!(more)
+end
+
 @testset "a FACTS device starts at the output that balances its bus" begin
     pf = ACPowerFlow(; device_control = PF.ContinuousControl())
     sys = _make_remote_statcom_system(; max_shunt_current = 100.0)

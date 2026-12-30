@@ -1112,3 +1112,32 @@ end
         data)
     @test data.converged == [true, false, true, true]
 end
+
+# The two voltages of this network meet the tolerance: about 0.94 pu and about 0.14 pu.
+@testset "a converged low voltage solution gives a warning, $(nameof(S))" for S in (
+    NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.0, 0.2, 0.0)
+    _add_simple_load!(sys, b2, 60.0, 25.0)
+    data = PowerFlowData(ACPolarPowerFlow{S}(), sys)
+    @test_logs min_level = Logging.Warn @test solve_power_flow!(data)
+    ix = PF.get_bus_lookup(data)[2]
+    @test data.bus_magnitude[ix, 1] > 0.9
+
+    low = PowerFlowData(ACPolarPowerFlow{S}(), sys)
+    # The other root of the voltage equation of a lossless line.
+    p, q, x = 0.6, 0.25, 0.2
+    v = sqrt((1 - 2 * q * x - sqrt((1 - 2 * q * x)^2 - 4 * x^2 * (p^2 + q^2))) / 2)
+    low.bus_magnitude[ix, 1] = v
+    low.bus_angles[ix, 1] = -asin(p * x / v)
+    # With the REF injection also at the solution, the start needs no DC angles.
+    ref = PF.get_bus_lookup(low)[1]
+    low.bus_active_power_injections[ref, 1] = p
+    low.bus_reactive_power_injections[ref, 1] = (1 - v * cos(low.bus_angles[ix, 1])) / x
+    @test_logs (:warn, r"converged with a voltage magnitude below 0.7 pu at 1 bus.*\[2\]"s) match_mode =
+        :any @test solve_power_flow!(low)
+    @test low.bus_magnitude[ix, 1] ≈ v atol = 1e-6
+end

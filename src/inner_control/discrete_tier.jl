@@ -631,6 +631,21 @@ function _discrete_tier!(
     return true
 end
 
+"""Solve with the settings in `set.u` as the start. The tier pins the discrete devices there. It
+runs no solve when no discrete device can move, so that case needs one solve first."""
+function _solve_at_settings!(
+    ::DiscreteControl, pf::AbstractACPowerFlow, data::ACPowerFlowData, ts::Int; kwargs...,
+)::Bool
+    if isempty(_discrete_rows(data.inner_control, data, ts)) &&
+       !_tier_solve!(pf, data, ts; kwargs...)
+        return false
+    end
+    return _discrete_tier!(pf, data, ts; kwargs...)
+end
+_solve_at_settings!(
+    ::DeviceControlMode, pf::AbstractACPowerFlow, data::ACPowerFlowData, ts::Int; kwargs...,
+) = _tier_solve!(pf, data, ts; kwargs...)
+
 # `DiscreteControl` runs the tier after the engine solve; the other modes return the solve.
 function _discrete_stage!(
     ::DeviceControlMode,

@@ -568,6 +568,20 @@ function _is_above_voltage_floor(data::ACPowerFlowData, time_step::Int)::Bool
     return !any(<(MIN_VOLTAGE_MAGNITUDE), view(data.bus_magnitude, :, time_step))
 end
 
+# A low voltage solution of the network meets the tolerance too, so the user must see it.
+function _warn_low_voltages(data::ACPowerFlowData, time_step::Int)
+    Vm = view(data.bus_magnitude, :, time_step)
+    any(<(LOW_VOLTAGE_WARNING), Vm) || return
+    low = findall(<(LOW_VOLTAGE_WARNING), Vm)
+    sort!(low; by = i -> Vm[i])
+    buses = get_bus_axis(data)[first(low, PF_MAX_LOG)]
+    @warn "Time step $time_step converged with a voltage magnitude below $LOW_VOLTAGE_WARNING pu \
+        at $(length(low)) bus(es). It can be the low voltage solution of the network, which is \
+        not an operating point. The lowest magnitude is $(minimum(Vm)) pu. Buses with the lowest \
+        magnitudes: $buses."
+    return
+end
+
 """Whether every |V| of the step is at least `MIN_VOLTAGE_MAGNITUDE`. No setting turns
 this check off."""
 function _voltages_above_floor(data::ACPowerFlowData, time_step::Int)::Bool
@@ -730,6 +744,7 @@ function _solve_column!(
             violations, time_step)
     end
     save_device_state!(cd, data, time_step)
+    converged && _warn_low_voltages(data, time_step)
     if converged && _warn_vsc_limit_violations(data, time_step)
         status = ExitStatus.CONVERGED_OUT_OF_BOUNDS
     end
@@ -1275,8 +1290,52 @@ function _ac_power_flow(
     return converged
 end
 
+"""Solve from the device settings of a loaded solution. The solve does not search for the settings
+again: a new search calculates the gains with all devices held, and at a solution these can have the
+wrong sign. With `DiscreteControl` the discrete tier starts with the loaded settings, so it still
+corrects a device that leaves its band. Return `false` when the network has no solution near them."""
+function _solve_from_loaded_settings!(
+    data::ACPowerFlowData,
+    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
+    time_step::Int64;
+    kwargs...,
+)::Bool
+    set = data.inner_control
+    cd = data.controlled_devices
+    _clear_pins!(data, time_step)
+    _reset_q_limit_state!(data, time_step)
+    _sync_fixed_magnitudes!(pf, data, time_step)
+    if get(kwargs, :check_reactive_power_limits, get_check_reactive_power_limits(pf))
+        _start_at_q_limits!(data, time_step)
+    end
+    _reset_waiting!(set, time_step)
+    set.latched[:, time_step] .= false
+    set.has_gain[:, time_step] .= false
+    set.ξ[:, time_step] .= 0.5
+    _refresh_u0!(set, cd, time_step)
+    for k in eachindex(set.rows)
+        set.hold[k, time_step] = _structural_hold(data, set, k, time_step)
+        # The artifact does not list a device that has control only now.
+        if isnan(set.loaded_u[k, time_step])
+            set.u[k, time_step] = set.u0[k, time_step]
+        else
+            set.u[k, time_step] = set.loaded_u[k, time_step]
+        end
+    end
+    set.u_fix[:, time_step] .= view(set.u, :, time_step)
+    _write_device_actuators!(cd, get_device_control(pf), data, time_step)
+    # The gain of a FACTS device with all other devices held can have the wrong sign at a solution.
+    set.absolute_gain[time_step] = true
+    try
+        return _solve_at_settings!(get_device_control(pf), pf, data, time_step; kwargs...)
+    finally
+        set.absolute_gain[time_step] = false
+    end
+end
+
 """`_ac_power_flow` with later attempts that use the FACTS stage (see `_solve_facts_stage!`).
 Each attempt starts from the start state of the time step, and only a failure starts the next one.
+The first solve after a load of settings starts with `_solve_from_loaded_settings!`.
 
   - With a `flat_start_stage`: the stage with the signed gain, then the stage with the absolute gain,
     then the solve without the stage.
@@ -1297,6 +1356,27 @@ function _ac_power_flow_with_facts_stage!(
     end
     start = _snapshot_state(data, time_step)
     q_limit_start = data.q_limit_start[:, time_step]
+    if _has_loaded_settings(set, time_step)
+        u = set.u[:, time_step]
+        ξ = set.ξ[:, time_step]
+        resume = set.resume[time_step]
+        # `x0` holds its own settings.
+        solved =
+            isnothing(get(kwargs, :x0, nothing)) &&
+            _solve_from_loaded_settings!(data, pf, time_step; kwargs...) &&
+            _is_above_voltage_floor(data, time_step) &&
+            _has_normal_voltages(data, time_step)
+        set.loaded_u[:, time_step] .= NaN
+        if solved
+            _classify_facts_saturation!(
+                data.controlled_devices, data, true, time_step)
+            return true
+        end
+        _restore_stage_start!(data, time_step, start, q_limit_start)
+        set.u[:, time_step] .= u
+        set.ξ[:, time_step] .= ξ
+        set.resume[time_step] = resume
+    end
     retry = !get(kwargs, :stop_at_fold, false)
     if get_flat_start_stage(pf) != FlatStartStage.NONE
         _solve_facts_stage!(data, pf, time_step; kwargs...) && return true

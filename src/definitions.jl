@@ -185,6 +185,8 @@ const GA_CONSISTENCY_FACTOR = 10.0 # no-handoff case: gap ≤ tol but residual >
 const DEFAULT_VALIDATE_VOLTAGES = true
 const MinMax = NamedTuple{(:min, :max), Tuple{Float64, Float64}}
 const DEFAULT_LOAD_BREAK_VOLTAGE = 0.7 # pu; PSS/E default of PQBRAK
+# A converged solve with a lower voltage magnitude than this (pu) gives a warning.
+const LOW_VOLTAGE_WARNING = 0.7
 const DEFAULT_VALIDATION_RANGE = (min = 0.5, max = 1.5)
 # The DVLIM guard can leave |V| at 0.01·|V|. The floor is the validation minimum, above that.
 const DEFAULT_FD_VM_ABORT = DEFAULT_VALIDATION_RANGE.min

@@ -937,6 +937,7 @@ function _reset_all_q_limit_states!(pfd::ACPowerFlowData)
         _reset_q_limit_state!(pfd, ts)
     end
     fill!(pfd.q_limit_start, 0.0)
+    fill!(pfd.inner_control.loaded_u, NaN)
     return
 end
 

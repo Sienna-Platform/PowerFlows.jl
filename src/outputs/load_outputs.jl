@@ -267,6 +267,52 @@ function _read_lcc_states(
     return states
 end
 
+# The start settings of the controlled devices of `data`, with every entry to write. Empty when
+# `data` has no controlled device. NaN gives the start at the data setting: for a device that the
+# model does not list, and for each device when the model has no settings or no voltages of their
+# solution. So the settings of an earlier load do not stay.
+function _read_control_settings(
+    model::IS.OutputsModel,
+    reader::IS.OutputsReader,
+    model_name::String,
+    data::PowerFlowData,
+    execution::Int,
+    has_magnitudes::Bool,
+)
+    settings = Tuple{Matrix{Float64}, Matrix{Float64}, BitMatrix}[]
+    if !has_output(PowerFlowControlSetting, data)
+        return settings
+    end
+    buffer = fill(NaN, size(output_array(PowerFlowControlSetting, data)))
+    push!(settings, (data.inner_control.loaded_u, buffer, trues(size(buffer))))
+    entry = entry_name(PowerFlowControlSetting)
+    found = filter(d -> IS.get_entry_type(d) == entry, IS.get_datasets(model))
+    if !has_magnitudes || isempty(found)
+        return settings
+    elseif length(found) > 1
+        error("Model $model_name has $(length(found)) $entry datasets. Expected one.")
+    end
+    (values, axis_names) =
+        IS.read_dataset(Float64, reader, model_name, IS.get_name(only(found)))
+    n_steps = length(get_time_step_map(data))
+    axis = IS.get_axis(reader, model_name, CONTROLLED_DEVICE_AXIS_NAME)
+    if execution != 1 || size(values) != (length(axis.labels), n_steps) ||
+       first(axis_names) != CONTROLLED_DEVICE_AXIS_NAME
+        error(
+            "Dataset $entry of model $model_name has the axes $axis_names and the size " *
+            "$(size(values)) for execution $execution. Expected execution 1 with " *
+            "$(length(axis.labels)) devices and $n_steps time steps.",
+        )
+    end
+    row_of = Dict(label => i for (i, label) in enumerate(axis.labels))
+    for (k, label) in enumerate(_setting_labels(data))
+        if haskey(row_of, label)
+            buffer[k, :] .= view(values, row_of[label], :)
+        end
+    end
+    return settings
+end
+
 const GENERATOR_ENTRIES = map(entry_name, GENERATOR_OUTPUT_TYPES)
 
 # The machines that the datasets of one generator entry list, by device type, each in the order
@@ -945,14 +991,20 @@ function _push_bus_magnitude!(
 end
 
 # Keep the loaded magnitude of a PV bus only when its generators are at a Q limit. The side of the
-# setpoint does not count: a generator that regulates a remote bus can be on each side.
+# setpoint does not count: a generator that regulates a remote bus can be on each side. With the
+# settings of a solution of this package, a bus at its setpoint was a PV bus.
 function _keep_starts_at_q_limits!(data::ACPowerFlowData, ts::Int)
+    own_solution = _has_loaded_settings(data.inner_control, ts)
     for ix in axes(data.q_limit_start, 1)
         q = data.bus_reactive_power_injections[ix, ts]
         q_min, q_max = data.bus_reactive_power_bounds[ix, ts]
         at_limit =
             q >= q_max - STORED_POWER_TOLERANCE || q <= q_min + STORED_POWER_TOLERANCE
-        if data.bus_type[ix, ts] != PSY.ACBusTypes.PV || !at_limit
+        was_pv =
+            own_solution && isapprox(
+                data.q_limit_start[ix, ts], data.bus_voltage_setpoint[ix, ts];
+                atol = BOUNDS_TOLERANCE)
+        if data.bus_type[ix, ts] != PSY.ACBusTypes.PV || !at_limit || was_pv
             data.q_limit_start[ix, ts] = 0.0
         end
     end
@@ -1296,6 +1348,9 @@ function load_outputs!(
     append!(loaded, lcc_states)
     append!(loaded,
         _read_generator_injections(listed, reader, model_name, data, sys, execution))
+    append!(loaded,
+        _read_control_settings(
+            outputs_model, reader, model_name, data, execution, has_magnitudes))
 
     if has_magnitudes && !isempty(lcc_states)
         _check_loaded_lcc_states(data, loaded)
