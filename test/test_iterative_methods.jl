@@ -637,14 +637,19 @@ end
     end
 end
 
-@testset "NewtonRaphsonACPowerFlow stops on divergence" begin
+@testset "Newton-Raphson stops on divergence with $n control rows" for n in (0, 1)
     # From a start with |V| close to zero at the PQ buses, the first Newton step is so large that
     # the residual passes NR_DIVERGENCE_FACTOR times its initial norm before maxIterations.
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14")
+    sys = deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    if n > 0
+        _add_switched_shunt!(sys, 14)
+    end
     max_iter = 50
     pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
+        device_control = PF.ContinuousControl(),
         solution_parameters = SolutionParameters(; maxIterations = max_iter))
     data = PowerFlowData(pf, sys)
+    @test length(data.inner_control.rows) == n
     x0 = PF.calculate_x0(data, 1)
     x0[PF._pq_validate_indices(PF.get_bus_type(data)[:, 1])] .= 1e-6
     logger = Test.TestLogger(; min_level = Logging.Debug)
@@ -658,6 +663,6 @@ end
             for r in logger.logs
         ) if !isnothing(m)
     ]
-    @test length(iters) == 1
-    @test only(iters) < max_iter
+    # Only a solve with control rows has a next attempt, so only that one stops early.
+    @test (first(iters) < max_iter) == (n > 0)
 end

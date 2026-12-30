@@ -1295,7 +1295,9 @@ function _simple_step(time_step::Int,
     return J_filled, factored
 end
 
-const NR_DIVERGENCE_FACTOR = 1e6 # stop NR when the residual norm exceeds this multiple of its start
+# With control rows, stop NR when the residual norm exceeds this multiple of its start: the
+# continuation starts then. Without them nothing follows, and some solves recover from more.
+const NR_DIVERGENCE_FACTOR = 1e6
 
 # Chord steps: once ‖F‖∞ < CHORD_TRIGGER, NR reuses its last LU while each step cuts ‖F‖∞ to at
 # most CHORD_CONTRACTION times its value (see `_chord_step!`).
@@ -1512,7 +1514,10 @@ function _run_power_flow_method(time_step::Int,
     chord = _USE_CHORD[] && !iwamoto && isnothing(diag_state)
     factored = false
     residual_norm = norm(residual.Rv, Inf)
-    diverge_norm = NR_DIVERGENCE_FACTOR * max(residual_norm, 1.0)
+    diverge_norm = Inf
+    if _has_control_rows(data)
+        diverge_norm = NR_DIVERGENCE_FACTOR * max(residual_norm, 1.0)
+    end
     while i < maxIterations && !converged
         i += 1
         if factored && residual_norm < CHORD_TRIGGER
@@ -1579,7 +1584,6 @@ function _run_power_flow_method(time_step::Int,
         converged = residual_norm < tol
         # A NaN or Inf iterate stays non-finite: every further step is wasted work.
         isfinite(residual_norm) || break
-        # A run that grows by orders of magnitude does not recover.
         residual_norm > diverge_norm && break
         # A reverted Iwamoto step leaves J at the restored x.
         if made_progress && !J_filled && (!converged || keep_converged_J)
