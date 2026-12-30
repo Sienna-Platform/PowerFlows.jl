@@ -30,7 +30,8 @@ PSS/E has two rules for a low voltage:
   - It reduces a constant-power load below `PQBRAK`. At a voltage of 0.0, the load draws no current.
   - It reduces a constant-current load below 0.5 pu. At a voltage of 0.0, the load draws no current.
 
-The PSS/E manual text does not give the shape of these curves between the threshold and zero.
+The shape of these curves between the threshold and zero is the choice of PowerFlows. It was not
+compared with a PSS/E solution.
 
 The PSS/E file always holds the nominal load. A PSS/E reader reduces that load again, so a reduced
 load in the file would be reduced two times. After an AC solve with the default model, the export

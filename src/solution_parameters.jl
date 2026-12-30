@@ -59,7 +59,7 @@ The low-voltage load of PSS/E; `v_break` is the `PQBRAK` of a case file. Below `
 current of a constant-power load follows an ellipse that is zero at `V = 0`:
 `P = P0·u·√(4u − 3u²)` with `u = V/v_break`, and the same factor on `Q`. Below 0.5 pu, a
 constant-current load does the same: `I = I0·√(2u − u²)` with `u = V/0.5`. The power and its slope
-are continuous at both thresholds. The PSS/E manual gives the shape and not the equations.
+are continuous at both thresholds. The equations were not compared with a PSS/E solution.
 """
 struct EllipticalLoadModel <: ThresholdLoadModel
     v_break::Float64
