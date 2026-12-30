@@ -22,7 +22,7 @@ function _ga_ac_voltage_targets(data::ACPowerFlowData, time_step::Int)
             targets[dcn.converter_ac_bus_ix[c]] = dcn.vac_set[c, time_step]
         end
     end
-    for k in _free_facts_rows(data, time_step)
+    for k in _stage_holders(data, time_step)
         row = data.inner_control.rows[k]
         targets[row.regulated_ix] = row.y_lo
     end

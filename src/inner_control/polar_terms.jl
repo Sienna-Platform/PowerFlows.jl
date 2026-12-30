@@ -1053,11 +1053,8 @@ function _group_all_held(set::InnerControlSet, g::Int, ts::Int)::Bool
     return true
 end
 
-# `true` for a FACTS device that regulates its own bus and shares its control with no other device.
-function _is_lone_local_facts(set::InnerControlSet, k::Int)::Bool
-    return k > set.offsets.facts && iszero(set.row_group[k]) &&
-           set.rows[k].terminal_ix == set.rows[k].regulated_ix
-end
+_regulates_own_bus(set::InnerControlSet, k::Int)::Bool =
+    set.rows[k].terminal_ix == set.rows[k].regulated_ix
 
 """Hold row `k`, and the group it belongs to, at its hold value for the rest of the solve: the
 regulated value does not respond to the actuator, or responds against the direction of a tap, so no
@@ -1073,8 +1070,8 @@ function _hold_without_authority!(
         PF_MAX_LOG
     IS.@assert_op set.release_pending[ts] == true
     set.hold[_unit_rows(set, k), ts] .= ROW_NO_AUTHORITY
-    # The flat start stage gives these rows another hold value than the data setting.
-    if _is_lone_local_facts(set, k)
+    # The flat start stage gives a FACTS device alone at its bus another hold value.
+    if k > set.offsets.facts && iszero(set.row_group[k]) && _regulates_own_bus(set, k)
         set.u_fix[k, ts] = set.u0[k, ts]
     end
     return

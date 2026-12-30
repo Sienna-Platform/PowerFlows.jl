@@ -958,6 +958,13 @@ function reset_nan_voltages!(data::PowerFlowData)
         if any(isnan, view(angles, :, t))
             angles[:, t] .= 0.0
         end
+    end
+    _reset_nan_magnitudes!(magnitudes, setpoints)
+    return
+end
+
+function _reset_nan_magnitudes!(magnitudes::Matrix{Float64}, setpoints::Matrix{Float64})
+    for t in axes(magnitudes, 2)
         if any(isnan, view(magnitudes, :, t))
             for row in axes(magnitudes, 1)
                 # NaN marks a bus without a voltage target.

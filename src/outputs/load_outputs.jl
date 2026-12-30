@@ -1096,9 +1096,9 @@ function _hold_loaded_lcc_angles!(data::PowerFlowData)
     return
 end
 
-# The values that `array` of `data` has after the load.
-function _after_load(loaded, array::Matrix{Float64})
-    values = copy(array)
+# The values that `array` of `data` has after the load, from `start`.
+function _after_load(loaded, array::Matrix{Float64}, start::Matrix{Float64} = array)
+    values = copy(start)
     for (dest, buffer, writes) in loaded
         if dest === array
             values .= ifelse.(writes, buffer, values)
@@ -1111,12 +1111,10 @@ end
 # calculation before, so that an error leaves `data` unchanged.
 function _check_loaded_lcc_states(data::ACPowerFlowData, loaded)
     inv = data.lcc.inverter
-    vm = _after_load(loaded, data.bus_magnitude)
-    # The load resets the NaN of a failed solve to the setpoints (`reset_nan_voltages!`).
-    for ix in findall(isnan, vm)
-        setpoint = data.bus_voltage_setpoint[ix]
-        vm[ix] = ifelse(isnan(setpoint), 1.0, setpoint)
-    end
+    # The load resets the NaN of a failed solve before it writes.
+    start = copy(data.bus_magnitude)
+    _reset_nan_magnitudes!(start, data.bus_voltage_setpoint)
+    vm = _after_load(loaded, data.bus_magnitude, start)
     tap = _after_load(loaded, inv.tap)
     α = _after_load(loaded, inv.thyristor_angle)
     i_dc = _after_load(loaded, data.lcc.i_dc)

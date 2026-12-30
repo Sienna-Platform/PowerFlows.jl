@@ -143,13 +143,8 @@ function _ga_start!(
         residual(data, x0, time_step)
         _ga_step!(x0, pf, data, residual, time_step)
         # The turned blocks and the second stage can end above the first GA result.
-        _eval_stage_start!(x_first, data, residual, time_step)
-        first_size = sum(abs, residual.Rv)
-        _eval_stage_start!(x0, data, residual, time_step)
-        if first_size < sum(abs, residual.Rv)
-            copyto!(x0, x_first)
-            _eval_stage_start!(x0, data, residual, time_step)
-        end
+        _pick_stage_start!(x0, x_first, data, residual, time_step,
+            "first generalized-admittance flat start")
     end
     return
 end
@@ -213,9 +208,8 @@ function _fdnr_flat_start(
     return _close_explicit_state(newx, data, residual, time_step)
 end
 
-# Run `stage`, a function of the start `x`, and return its result. A FACTS device that ends at a limit
-# does not hold its bus, as a generator at its reactive limit: the stage runs again with that device
-# held at the limit.
+# Run `stage`, a function of the start `x`, and return its result. Devices that end at a limit do not
+# hold their bus, as a generator at its reactive limit: the stage runs again with them held there.
 function _run_start_stage(
     stage::F,
     x0::Vector{Float64},
@@ -225,44 +219,30 @@ function _run_start_stage(
 )::Vector{Float64} where {F}
     set = data.inner_control
     x = copy(x0)
-    at_limit = Int[]
+    free = Int[m for k in _stage_holders(data, ts) for m in _free_unit_rows(set, k, ts)]
+    u_fix = Float64[set.u_fix[m, ts] for m in free]
     try
         while true
             _eval_stage_start!(x, data, residual, ts)
-            # The evaluation held the devices of the last pass at their limits. Keep them there.
-            for k in at_limit
-                set.hold[k, ts] = ROW_HELD
-            end
             newx = stage(x)
             _eval_stage_start!(newx, data, residual, ts)
-            new = _facts_rows_at_limit(newx, data, ts)
-            isempty(new) && return newx
-            for k in new
+            at_limit =
+                filter(k -> _is_at_stage_limit(newx, data, k, ts), _stage_holders(data, ts))
+            isempty(at_limit) && return newx
+            for k in at_limit
                 slot = set.tail_offset + set.tail_slot[k]
                 x[slot] = newx[slot]
+                for m in _free_unit_rows(set, k, ts)
+                    set.u_fix[m, ts] = set.u[m, ts]
+                    set.hold[m, ts] = ROW_HELD
+                end
             end
-            append!(at_limit, new)
         end
     finally
-        for k in at_limit
-            set.hold[k, ts] = ROW_FREE
+        for (m, u) in zip(free, u_fix)
+            set.hold[m, ts] = ROW_FREE
+            set.u_fix[m, ts] = u
         end
-    end
-end
-
-# The free FACTS rows whose value in `x` is a limit at the voltages in `data`.
-function _facts_rows_at_limit(
-    x::Vector{Float64},
-    data::ACPowerFlowData,
-    ts::Int,
-)::Vector{Int}
-    set = data.inner_control
-    return filter(_free_facts_rows(data, ts)) do k
-        row = set.rows[k]
-        d = data.controlled_devices.facts[k - set.offsets.facts]
-        u_lo, u_hi, _, _ = _effective_rails(d, row, data.bus_magnitude[row.terminal_ix, ts])
-        u = x[set.tail_offset + set.tail_slot[k]]
-        return !(u_lo < u < u_hi)
     end
 end
 
@@ -287,43 +267,115 @@ function _pick_stage_start!(
     return
 end
 
-# Rows of the FACTS devices that a start stage lets regulate: free, alone in their control, and at
-# their own PQ bus.
-function _free_facts_rows(data::ACPowerFlowData, ts::Int)::Vector{Int}
+# The free rows of the unit of row `k`: the members of its group, or the row alone.
+_free_unit_rows(set::InnerControlSet, k::Int, ts::Int) =
+    filter(m -> !_is_held(set, m, ts), _unit_rows(set, k))
+
+# The control units that hold their bus in a start stage, each as the row of its first free FACTS
+# device. All free devices of the unit are at the PQ bus that they regulate.
+function _stage_holders(data::ACPowerFlowData, ts::Int)::Vector{Int}
     set = data.inner_control
     if isempty(set.rows)
         return Int[]
     end
+    is_facts(k) = k > set.offsets.facts
     return Int[
         k for k in (set.offsets.facts + 1):length(set.rows) if
-        _is_lone_local_facts(set, k) && !_is_held(set, k, ts) && !set.pinned[k, ts] &&
-        data.bus_type[set.rows[k].terminal_ix, ts] == PSY.ACBusTypes.PQ
+        !_is_held(set, k, ts) && !set.pinned[k, ts] &&
+        data.bus_type[set.rows[k].terminal_ix, ts] == PSY.ACBusTypes.PQ &&
+        all(m -> _regulates_own_bus(set, m), _free_unit_rows(set, k, ts)) &&
+        k == first(filter(is_facts, _free_unit_rows(set, k, ts)))
     ]
 end
 
-# Each free FACTS device takes the reactive power mismatch of its bus, inside its limits.
-function _close_facts_rows!(
+# Each unit takes the reactive power mismatch of its bus, inside its limits.
+function _close_stage_holders!(
     x::Vector{Float64}, residual::ACPowerFlowResidual, data::ACPowerFlowData, ts::Int,
 )
     set = data.inner_control
-    for k in _free_facts_rows(data, ts)
-        row = set.rows[k]
-        d = data.controlled_devices.facts[k - set.offsets.facts]
-        vm = data.bus_magnitude[row.terminal_ix, ts]
-        u_lo, u_hi, _, _ = _effective_rails(d, row, vm)
+    for k in _stage_holders(data, ts)
+        ix = set.rows[k].terminal_ix
+        vm = data.bus_magnitude[ix, ts]
         slot = set.tail_offset + set.tail_slot[k]
-        u = x[slot] + residual.Rv[2 * row.terminal_ix] / _injection_scale(d, vm)
-        x[slot] = clamp(u, u_lo, u_hi)
+        lo, hi = _stage_limits(data, k, ts)
+        g = set.row_group[k]
+        if iszero(g)
+            d = data.controlled_devices.facts[k - set.offsets.facts]
+            value = x[slot] + residual.Rv[2 * ix] / _injection_scale(d, vm)
+        else
+            value = _group_coordinator(data, g, residual.Rv[2 * ix], vm, ts)
+        end
+        x[slot] = clamp(value, lo, hi)
     end
     return
 end
 
-# Newton starts with the rows held: hold the free FACTS devices at their values in `x`.
-function _hold_facts_at_start!(x::Vector{Float64}, data::ACPowerFlowData, ts::Int)
+# The coordinator `ξ` of group `g` that adds the reactive power `dq` to its present output.
+function _group_coordinator(
+    data::ACPowerFlowData,
+    g::Int,
+    dq::Float64,
+    vm::Float64,
+    ts::Int,
+)
     set = data.inner_control
-    for k in _free_facts_rows(data, ts)
-        set.u_fix[k, ts] = x[set.tail_offset + set.tail_slot[k]]
-        set.u[k, ts] = set.u_fix[k, ts]
+    group = set.groups[g]
+    up, down = 0.0, 0.0
+    for m in group.members
+        _is_held(set, m, ts) && continue
+        scale = _with_row_device(
+            d -> _injection_scale(d, vm), data.controlled_devices, set.offsets, m)
+        dq += scale * (set.u[m, ts] - _member_u0(set, m, ts))
+        up += scale * _member_range(set, m, ts, true)
+        down += scale * _member_range(set, m, ts, false)
+    end
+    if dq > 0.0
+        return 0.5 + 0.5 * dq / max(up, eps())
+    end
+    return 0.5 + 0.5 * dq / max(down, eps())
+end
+
+# Limits of the control variable of the unit of row `k`: the actuator, or the coordinator of a group.
+function _stage_limits(data::ACPowerFlowData, k::Int, ts::Int)::Tuple{Float64, Float64}
+    set = data.inner_control
+    g = set.row_group[k]
+    if !iszero(g)
+        return _group_rails(set.groups[g], set, ts)
+    end
+    d = data.controlled_devices.facts[k - set.offsets.facts]
+    vm = data.bus_magnitude[set.rows[k].terminal_ix, ts]
+    lo, hi, _, _ = _effective_rails(d, set.rows[k], vm)
+    return lo, hi
+end
+
+function _is_at_stage_limit(
+    x::Vector{Float64},
+    data::ACPowerFlowData,
+    k::Int,
+    ts::Int,
+)::Bool
+    lo, hi = _stage_limits(data, k, ts)
+    set = data.inner_control
+    return !(lo < x[set.tail_offset + set.tail_slot[k]] < hi)
+end
+
+# Newton starts with the rows held: hold the units of the stage at their values in `x`.
+function _hold_units_at_start!(x::Vector{Float64}, data::ACPowerFlowData, ts::Int)
+    set = data.inner_control
+    for k in _stage_holders(data, ts)
+        value = x[set.tail_offset + set.tail_slot[k]]
+        g = set.row_group[k]
+        if iszero(g)
+            set.u_fix[k, ts] = value
+            set.u[k, ts] = value
+        else
+            set.ξ_fix[g, ts] = value
+            set.ξ[g, ts] = value
+            for m in _free_unit_rows(set, k, ts)
+                set.u[m, ts] =
+                    first(_group_member_actuator(set.groups[g], m, value, set, ts))
+            end
+        end
     end
     return
 end
@@ -342,7 +394,7 @@ function _fdnr_voltages(
         area_interchange = _override(data.area_interchange;
             areas = ControlledArea[], ties = AreaTie[], dc_ties = DCTie[],
             off_area_loads = OffAreaLoad[]))
-    for k in _free_facts_rows(data, time_step)
+    for k in _stage_holders(data, time_step)
         row = data.inner_control.rows[k]
         data.bus_type[row.regulated_ix, time_step] = PSY.ACBusTypes.PV
         data.bus_magnitude[row.regulated_ix, time_step] = row.y_lo
@@ -385,7 +437,7 @@ function _close_explicit_state(
     residual(data, x, time_step)
     sv = StateVectorCache(x, residual.Rv)
     _sync_explicit_state!(sv, residual, data, time_step)
-    _close_facts_rows!(sv.x, residual, data, time_step)
+    _close_stage_holders!(sv.x, residual, data, time_step)
     return sv.x
 end
 
@@ -397,7 +449,7 @@ function _eval_stage_start!(
     residual::ACPowerFlowResidual,
     time_step::Int64,
 )
-    _hold_facts_at_start!(x, data, time_step)
+    _hold_units_at_start!(x, data, time_step)
     residual(data, x, time_step)
     if !isempty(data.lcc.bus_indices)
         _start_lcc_taps!(data, time_step)

@@ -7,14 +7,14 @@ end
 
 GAConverterTerms(n::Int) = GAConverterTerms(zeros(n), zeros(n), zeros(n), zeros(n))
 
-struct GANodalPower
+struct GANodalPower{D <: ACPowerFlowData}
     sP::Vector{ComplexF64}
     sI::Vector{ComplexF64}
     sZ::Vector{ComplexF64}
-    # The loads in `sP` and `sI`, which `cut` reduces at a low voltage as in the residual.
-    load_P::Vector{ComplexF64}
-    load_I::Vector{ComplexF64}
-    cut::LoadCut
+    # The loads of the buses `l_ix` in `data` fall at a low voltage, as in the residual.
+    data::D
+    l_ix::Vector{Int}
+    time_step::Int
 end
 
 # Only the real part of s is read at v-buses; their reactive power is extracted (eq. 24).
@@ -43,15 +43,8 @@ function GANodalPower(data::ACPowerFlowData, part::GAPartition, conv::GAConverte
             get_bus_reactive_power_constant_impedance_withdrawals(data)[ix, t],
         ) for ix in part.l_ix
     ]
-    load_P = ComplexF64[
-        complex(
-            get_bus_active_power_withdrawals(data)[ix, t],
-            get_bus_reactive_power_withdrawals(data)[ix, t],
-        ) for ix in part.l_ix
-    ]
-    load_I = copy(sI)
     _ga_add_held_devices!(sI, sZ, data, part, t)
-    return GANodalPower(sP, sI, sZ, load_P, load_I, data.load_cut)
+    return GANodalPower(sP, sI, sZ, data, part.l_ix, t)
 end
 
 # The loads in `data` hold the shunts and FACTS devices at `u0`. Add the output `u - u0` of the held
@@ -83,9 +76,8 @@ _is_constant_current(d::ControlledFACTS) = !d.svc
 
 function _ga_s(np::GANodalPower, k::Int, vm::Float64)::ComplexF64
     s = np.sP[k] + np.sI[k] * vm + np.sZ[k] * vm^2
-    if vm < _threshold(np.cut)
-        a, _, b, _ = _load_cut_factors(np.cut, vm)
-        s -= np.load_P[k] * a + np.load_I[k] * b
+    if vm < _threshold(np.data.load_cut)
+        s -= complex(_bus_load_cut(np.data, vm, np.l_ix[k], np.time_step)...)
     end
     return s
 end

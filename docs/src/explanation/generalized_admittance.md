@@ -196,11 +196,14 @@ of a flat start and a Newton-type solve. The values of [`FlatStartStage`](@ref) 
 default), `GA`, which is this stage, and `FDNR`, which is a fast decoupled stage (see
 [Fast/Fixed Decoupled Power Flow](@ref)). The rest of this section applies to `GA` and `FDNR`.
 
-The stage holds the taps, phase shifters and switched shunts at their settings. A free FACTS device
-that controls its own bus holds that bus at its setpoint, as a converter with AC-voltage control
-does. After the stage, the device starts at the output that closes the reactive power balance of the
-bus, inside its limits. With the device at zero instead, the network of the stage can have no
-solution. A FACTS device that shares its control or regulates another bus stays at its setting.
+The stage holds the taps, phase shifters and switched shunts at their settings. The free FACTS
+devices that control their own bus hold it at its setpoint, alone or together with the other devices
+there, as a converter with AC-voltage control does. After the stage, they start at the output that
+closes the reactive power balance of the bus, inside their limits. With the devices at zero instead,
+the network of the stage can have no solution. When the devices of a bus reach a limit, the stage
+runs again with them held there. The other devices stay at their settings: see
+[Remote voltage control](@ref discrete-control-remote) for the effect. The stage reads the same loads
+as the solve, also below the threshold voltage of a [`LowVoltageLoadModel`](@ref).
 
 With a stage and device control, each time step can solve in two stages. The first
 stage holds the taps, phase shifters and switched shunts at their data settings, and only the

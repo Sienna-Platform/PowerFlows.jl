@@ -1084,6 +1084,46 @@ end
     @test set.hold == hold
 end
 
+# The same network with the device at bus 4 split in two, and with a small shunt at its side. The
+# devices of a bus share one coordinator, and together they hold the bus in the stage.
+@testset "a start stage lets the devices of one bus regulate, $label, $stage" for (
+        label,
+        add!,
+    ) in (
+        (
+            "two FACTS",
+            sys -> _add_facts_shunt!(
+                sys, 4; voltage_setpoint = 1.02086, max_shunt_current = 250.0,
+                name = "second"),
+        ),
+        (
+            "FACTS and shunt",
+            sys -> _add_band_shunt!(
+                sys, 4, "small", (1.02086, 1.02086); b_max = 0.01),
+        )),
+    stage in (PF.FlatStartStage.GA, PF.FlatStartStage.FDNR)
+
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.01635)
+    b2, b3, b4 = (_add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0) for i in 2:4)
+    _add_simple_source!(sys, b1)
+    _add_simple_line!(sys, b1, b2, 0.005, 0.22093, 0.0)
+    _add_simple_line!(sys, b1, b3, 0.005, 0.31189, 0.0)
+    _add_simple_line!(sys, b3, b4, 0.005, 0.3497, 0.0)
+    _add_simple_load!(sys, b2, 19.6, 26.6)
+    _add_simple_load!(sys, b3, 47.3, 33.6)
+    _add_simple_load!(sys, b4, 48.2, 35.8)
+    _add_facts_shunt!(sys, 2; voltage_setpoint = 0.98443, max_shunt_current = 30.0)
+    _add_facts_shunt!(sys, 4; voltage_setpoint = 1.02086, max_shunt_current = 250.0)
+    add!(sys)
+    data =
+        PowerFlowData(_continuous_pf(ACPolarPowerFlow; flat_start_stage = stage), sys)
+    @test length(data.inner_control.groups) == 1
+    @test with_logger(() -> solve_power_flow!(data), NullLogger())
+    @test PF.get_inner_solve_count(data, 1) == 2
+    @test data.bus_magnitude[PF.get_bus_lookup(data)[3], 1] ≈ 0.9209 atol = 1e-3
+end
+
 # sin(δ) = 0.9 at V = 1. The FACTS device holds the only PQ bus.
 @testset "GA solves a network without a free voltage" begin
     sys = System(100.0)
