@@ -959,6 +959,52 @@ end
     end
 end
 
+# Without the support of the FACTS devices, this network has no solution. So the start stage must
+# hold their buses at the setpoints and give the devices the output that this needs.
+@testset "a start stage lets the FACTS devices regulate, $stage, $(nameof(S))" for stage in
+                                                                                   (
+        PF.FlatStartStage.GA, PF.FlatStartStage.FDNR),
+    S in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow)
+
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.01635)
+    b2, b3, b4 = (_add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0) for i in 2:4)
+    _add_simple_source!(sys, b1)
+    _add_simple_line!(sys, b1, b2, 0.005, 0.22093, 0.0)
+    _add_simple_line!(sys, b1, b3, 0.005, 0.31189, 0.0)
+    _add_simple_line!(sys, b3, b4, 0.005, 0.3497, 0.0)
+    _add_simple_load!(sys, b2, 19.6, 26.6)
+    _add_simple_load!(sys, b3, 47.3, 33.6)
+    _add_simple_load!(sys, b4, 48.2, 35.8)
+    _add_facts_shunt!(sys, 2; voltage_setpoint = 0.98443, max_shunt_current = 30.0)
+    _add_facts_shunt!(sys, 4; voltage_setpoint = 1.02086, max_shunt_current = 500.0)
+    pf = ACPolarPowerFlow{S}(;
+        device_control = PF.ContinuousControl(), flat_start_stage = stage)
+    data = PowerFlowData(pf, sys)
+    @test_logs min_level = Logging.Warn @test solve_power_flow!(data)
+    # The first solve of the two-stage attempt and the solve with all devices free.
+    @test PF.get_inner_solve_count(data, 1) == 2
+    ix = PF.get_bus_lookup(data)
+    @test data.bus_magnitude[ix[3], 1] ≈ 0.9209 atol = 1e-3
+    @test rad2deg(data.bus_angles[ix[4], 1]) ≈ -28.99 atol = 0.01
+end
+
+# sin(δ) = 0.9 at V = 1. The FACTS device holds the only PQ bus.
+@testset "GA solves a network without a free voltage" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1)
+    _add_simple_line!(sys, b1, b2, 0.0, 0.5, 0.0)
+    _add_simple_load!(sys, b2, 180.0, 0.0)
+    _add_facts_shunt!(sys, 2; max_shunt_current = 400.0)
+    data = PowerFlowData(_ga_control_pf(), sys)
+    @test with_logger(() -> solve_power_flow!(data), NullLogger())
+    ix = PF.get_bus_lookup(data)[2]
+    @test data.bus_magnitude[ix, 1] ≈ 1.0 atol = 1e-6
+    @test data.bus_angles[ix, 1] ≈ -asin(0.9) atol = 1e-4
+end
+
 # The first solve of each stage ends with a negative magnitude. That attempt fails, and the next
 # solve does not start from it.
 @testset "a stage that ends below the voltage floor goes to the next attempt" begin

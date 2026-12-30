@@ -12,7 +12,9 @@ n_v(p::GAPartition) = length(p.v_ix)
 n_q(p::GAPartition) = length(p.q_ix)
 n_l(p::GAPartition) = length(p.l_ix)
 
-function _ga_vsc_ac_voltage_targets(data::ACPowerFlowData, time_step::Int)
+# The buses that a device holds at a voltage: the converters with AC-voltage control and the free
+# FACTS devices. Without the FACTS support, the network of the stage can have no solution.
+function _ga_ac_voltage_targets(data::ACPowerFlowData, time_step::Int)
     dcn = get_dc_network(data)
     targets = Dict{Int, Float64}()
     for c in 1:n_vsc_converters(dcn)
@@ -20,27 +22,27 @@ function _ga_vsc_ac_voltage_targets(data::ACPowerFlowData, time_step::Int)
             targets[dcn.converter_ac_bus_ix[c]] = dcn.vac_set[c, time_step]
         end
     end
+    for k in _free_facts_rows(data, time_step)
+        row = data.inner_control.rows[k]
+        targets[row.regulated_ix] = row.y_lo
+    end
     return targets
 end
 
-# The PQ buses that no converter holds at a voltage. The GA stage needs at least one.
-_ga_q_buses(pq::Vector{<:Integer}, ac_vset::Dict{Int, Float64}) =
-    filter(ix -> !haskey(ac_vset, ix), pq)
-
 function GAPartition(data::ACPowerFlowData, time_step::Int, ac_vset::Dict{Int, Float64})
     ref, pv, pq = bus_type_idx(data, time_step)
-    vsc_ac = filter(ix -> haskey(ac_vset, ix), pq)
-    q = _ga_q_buses(pq, ac_vset)
+    held = filter(ix -> haskey(ac_vset, ix), pq)
+    q = filter(ix -> !haskey(ac_vset, ix), pq)
     if isempty(ref)
         error("GeneralizedAdmittanceACPowerFlow: no REF bus at time step $time_step.")
     end
-    if isempty(q)
+    if isempty(pq)
         error(
             "GeneralizedAdmittanceACPowerFlow needs at least one PQ bus (time step $time_step).",
         )
     end
-    v = vcat(pv, vsc_ac)
-    Vset = vcat(get_bus_magnitude(data)[pv, time_step], [ac_vset[ix] for ix in vsc_ac])
+    v = vcat(pv, held)
+    Vset = vcat(get_bus_magnitude(data)[pv, time_step], [ac_vset[ix] for ix in held])
     l = vcat(v, q)
     island_of_l, n_islands = _ga_islands(data, l, time_step)
     return GAPartition(ref, v, q, l, Vset, island_of_l, n_islands)

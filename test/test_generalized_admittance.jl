@@ -294,7 +294,7 @@ end
         data = PowerFlowData(
             ACPowerFlow{GA}(; solution_parameters = VSC_SOLUTION_PARAMETERS),
             ga_vsc_ac_voltage_system())
-        targets = PF._ga_vsc_ac_voltage_targets(data, 1)
+        targets = PF._ga_ac_voltage_targets(data, 1)
         @test length(targets) == 2
         part = PF.GAPartition(data, 1, targets)
         npv = length(PF.bus_type_idx(data, 1)[2])

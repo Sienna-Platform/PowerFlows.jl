@@ -133,7 +133,7 @@ function _ga_start!(
 )
     # Without a PQ bus, GA cannot run: the DC start stays.
     _, _, pq = bus_type_idx(data, time_step)
-    isempty(_ga_q_buses(pq, _ga_vsc_ac_voltage_targets(data, time_step))) && return
+    isempty(pq) && return
     θ_dc = copy(residual.bus_state.θ)
     _ga_step!(x0, pf, data, residual, time_step)
     x_first = copy(x0)
@@ -143,12 +143,12 @@ function _ga_start!(
         residual(data, x0, time_step)
         _ga_step!(x0, pf, data, residual, time_step)
         # The turned blocks and the second stage can end above the first GA result.
-        _eval_with_start_lcc_taps!(x_first, data, residual, time_step)
+        _eval_stage_start!(x_first, data, residual, time_step)
         first_size = sum(abs, residual.Rv)
-        _eval_with_start_lcc_taps!(x0, data, residual, time_step)
+        _eval_stage_start!(x0, data, residual, time_step)
         if first_size < sum(abs, residual.Rv)
             copyto!(x0, x_first)
-            _eval_with_start_lcc_taps!(x0, data, residual, time_step)
+            _eval_stage_start!(x0, data, residual, time_step)
         end
     end
     return
@@ -164,20 +164,17 @@ function _ga_step!(
 )
     params = get_solution_parameters(pf)
     norm(residual.Rv, Inf) > params.handoff_tol || return
-    _eval_with_start_lcc_taps!(x0, data, residual, time_step)
+    _eval_stage_start!(x0, data, residual, time_step)
     backend = resolve_linear_solver_backend(params.linear_solver)
     newx0 = _ga_flat_start(x0, data, residual, time_step, params.handoff_tol, backend)
-    # The GA stage leaves `data` and `residual` at its own iterate, not at `x0`.
-    _eval_with_start_lcc_taps!(newx0, data, residual, time_step)
-    residual(data, x0, time_step)
-    _pick_better_x0(x0, newx0, time_step, residual, data,
+    _pick_stage_start!(x0, newx0, data, residual, time_step,
         "generalized-admittance flat start")
     return
 end
 
 # One fast decoupled stage from the voltages of `data`. `x0` takes the result if it lowers the
-# residual. The taps, phase shifters, shunts and FACTS devices stay held. The stage solves the DC
-# converters, but `x0` takes only |V| and θ.
+# residual. The taps, phase shifters and shunts stay held. A free FACTS device holds the voltage of
+# its bus. The stage solves the DC converters, but `x0` takes only |V|, θ and the FACTS outputs.
 function _fdnr_start!(
     x0::Vector{Float64},
     pf::ACPolarPowerFlow,
@@ -187,7 +184,7 @@ function _fdnr_start!(
 )
     params = get_solution_parameters(pf)
     norm(residual.Rv, Inf) > params.handoff_tol || return
-    _eval_with_start_lcc_taps!(x0, data, residual, time_step)
+    _eval_stage_start!(x0, data, residual, time_step)
     ok, vm, θ = _fdnr_voltages(data, params, time_step)
     ok || return
     newx0 = copy(x0)
@@ -199,9 +196,70 @@ function _fdnr_start!(
         end
     end
     newx0 = _close_explicit_state(newx0, data, residual, time_step)
-    _eval_with_start_lcc_taps!(newx0, data, residual, time_step)
-    residual(data, x0, time_step)
-    _pick_better_x0(x0, newx0, time_step, residual, data, "fast decoupled flat start")
+    _pick_stage_start!(x0, newx0, data, residual, time_step, "fast decoupled flat start")
+    return
+end
+
+# `x0` takes `newx0` when the residual is lower there. Each point has its own device start, which
+# `_eval_stage_start!` also writes into `data`.
+function _pick_stage_start!(
+    x0::Vector{Float64},
+    newx0::Vector{Float64},
+    data::ACPowerFlowData,
+    residual::ACPowerFlowResidual,
+    time_step::Int64,
+    stage::String,
+)
+    _eval_stage_start!(newx0, data, residual, time_step)
+    new_size = sum(abs, residual.Rv)
+    _eval_stage_start!(x0, data, residual, time_step)
+    if new_size < sum(abs, residual.Rv)
+        @info "success: $stage yields smaller residual"
+        copyto!(x0, newx0)
+        _eval_stage_start!(x0, data, residual, time_step)
+    end
+    return
+end
+
+# Rows of the FACTS devices that a start stage lets regulate: free, alone in their control, and at
+# their own PQ bus.
+function _free_facts_rows(data::ACPowerFlowData, ts::Int)::Vector{Int}
+    set = data.inner_control
+    if isempty(set.rows)
+        return Int[]
+    end
+    return Int[
+        k for k in (set.offsets.facts + 1):length(set.rows) if
+        !_is_held(set, k, ts) && !set.pinned[k, ts] && iszero(set.row_group[k]) &&
+        set.rows[k].terminal_ix == set.rows[k].regulated_ix &&
+        data.bus_type[set.rows[k].terminal_ix, ts] == PSY.ACBusTypes.PQ
+    ]
+end
+
+# Each free FACTS device takes the reactive power mismatch of its bus, inside its limits.
+function _close_facts_rows!(
+    x::Vector{Float64}, residual::ACPowerFlowResidual, data::ACPowerFlowData, ts::Int,
+)
+    set = data.inner_control
+    for k in _free_facts_rows(data, ts)
+        row = set.rows[k]
+        d = data.controlled_devices.facts[k - set.offsets.facts]
+        vm = data.bus_magnitude[row.terminal_ix, ts]
+        u_lo, u_hi, _, _ = _effective_rails(d, row, vm)
+        slot = set.tail_offset + set.tail_slot[k]
+        u = x[slot] + residual.Rv[2 * row.terminal_ix] / _injection_scale(d, vm)
+        x[slot] = clamp(u, u_lo, u_hi)
+    end
+    return
+end
+
+# Newton starts with the rows held: hold the free FACTS devices at their values in `x`.
+function _hold_facts_at_start!(x::Vector{Float64}, data::ACPowerFlowData, ts::Int)
+    set = data.inner_control
+    for k in _free_facts_rows(data, ts)
+        set.u_fix[k, ts] = x[set.tail_offset + set.tail_slot[k]]
+        set.u[k, ts] = set.u_fix[k, ts]
+    end
     return
 end
 
@@ -219,6 +277,11 @@ function _fdnr_voltages(
         area_interchange = _override(data.area_interchange;
             areas = ControlledArea[], ties = AreaTie[], dc_ties = DCTie[],
             off_area_loads = OffAreaLoad[]))
+    for k in _free_facts_rows(data, time_step)
+        row = data.inner_control.rows[k]
+        data.bus_type[row.regulated_ix, time_step] = PSY.ACBusTypes.PV
+        data.bus_magnitude[row.regulated_ix, time_step] = row.y_lo
+    end
     try
         residual, x = _eval_polar_residual(data, time_step)
         sv = StateVectorCache(x, residual.Rv)
@@ -247,7 +310,7 @@ function _fdnr_voltages(
     end
 end
 
-# Close the REF and PV rows of `x`.
+# Close the REF and PV rows of `x`, and the Q row of each bus with a free FACTS device.
 function _close_explicit_state(
     x::Vector{Float64},
     data::ACPowerFlowData,
@@ -257,17 +320,19 @@ function _close_explicit_state(
     residual(data, x, time_step)
     sv = StateVectorCache(x, residual.Rv)
     _sync_explicit_state!(sv, residual, data, time_step)
+    _close_facts_rows!(sv.x, residual, data, time_step)
     return sv.x
 end
 
-# Evaluate the residual at `x`, after the start taps of the LCC converters for these
-# voltages go into `x`.
-function _eval_with_start_lcc_taps!(
+# Evaluate the residual at `x` with the FACTS devices held at their values in `x`, after the start
+# taps of the LCC converters for these voltages go into `x`.
+function _eval_stage_start!(
     x::Vector{Float64},
     data::ACPowerFlowData,
     residual::ACPowerFlowResidual,
     time_step::Int64,
 )
+    _hold_facts_at_start!(x, data, time_step)
     residual(data, x, time_step)
     if !isempty(data.lcc.bus_indices)
         _start_lcc_taps!(data, time_step)

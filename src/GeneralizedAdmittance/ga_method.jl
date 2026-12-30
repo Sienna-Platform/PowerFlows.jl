@@ -187,7 +187,7 @@ _ga_check_consistency(
 ) = nothing
 
 _ga_partition(data::ACPowerFlowData, time_step::Int) =
-    GAPartition(data, time_step, _ga_vsc_ac_voltage_targets(data, time_step))
+    GAPartition(data, time_step, _ga_ac_voltage_targets(data, time_step))
 
 # The first iterate is the voltages in `data`, as for every other solver. From the
 # zero-current u0 (|u| ≈ 0.3, rotated by the PV stiffening on resistive ties), Anderson can

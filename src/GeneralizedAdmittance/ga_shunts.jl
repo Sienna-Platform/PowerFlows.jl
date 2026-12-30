@@ -66,7 +66,7 @@ function _ga_flat_start_q0(b::GABlocks, part::GAPartition, y::Vector{ComplexF64}
     u_q = -imag.(view(ys, (nv + 1):length(ys)) .+ b.Yqv * part.Vset)
     F = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), Bqq)
     _ga_factor_block!(F, Bqq, GABlockYqq(), part, bus_lookup)
-    PNM.solve!(F, u_q)
+    isempty(u_q) || PNM.solve!(F, u_q)
     return part.Vset .* imag.(view(ys, 1:nv) .+ b.Yvv * part.Vset .+ b.Yvq * u_q)
 end
 

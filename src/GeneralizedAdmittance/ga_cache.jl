@@ -219,6 +219,8 @@ end
 
 function _ga_factor_block!(F, A::SparseMatrixCSC, block,
     part::GAPartition, bus_lookup::Dict{Int, Int})
+    # Devices can hold all PQ buses. Then the q block is empty.
+    isempty(A) && return
     try
         PNM.factor!(F, A)
     catch e

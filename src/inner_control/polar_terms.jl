@@ -1066,6 +1066,10 @@ function _hold_without_authority!(
         PF_MAX_LOG
     IS.@assert_op set.release_pending[ts] == true
     set.hold[_unit_rows(set, k), ts] .= ROW_NO_AUTHORITY
+    # The flat start stage can give a FACTS device another hold value.
+    if k > set.offsets.facts && iszero(set.row_group[k])
+        set.u_fix[k, ts] = set.u0[k, ts]
+    end
     return
 end
 
