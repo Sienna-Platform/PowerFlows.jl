@@ -37,8 +37,8 @@ _large_residual(residual) = sum(abs, residual.Rv) > LARGE_RESIDUAL * length(resi
 # setpoints, PQ at the mean setpoint of the island) and then the DC angles. A warm start (after a
 # converged step, a contingency off a solved base, a loaded solution) with a large residual tries
 # both and keeps each only if it lowers the residual. A start that already meets the tolerance
-# stays: an island with one non-REF bus always looks flat. `dc_warm_start = false` only means the ABA is not stored:
-# the stage then factors it for this solve.
+# stays: an island with one non-REF bus always looks flat. `dc_warm_start = false` only means that the
+# factor of the ABA is not stored: the stage then factors it for this solve.
 function _dc_warm_start!(
     x0::Vector{Float64},
     pf::AbstractACPowerFlow,

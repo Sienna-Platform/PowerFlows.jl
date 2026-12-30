@@ -264,7 +264,8 @@ the respective type of power flow evaluations.
         depending on the method considered.
 - `aux_network_matrix::N`:
         matrix used for the evaluation of either the power flows or bus angles,
-        depending on the method considered.
+        depending on the method considered. It is `nothing` for AC data: a type that changes
+        with the settings or the network makes Julia compile the solver two times.
 - `ba_matrix::SparseMatrixCSC{Float64, Int}`:
         the BA matrix (bus × arc) of the virtual PTDF method. It is 0×0 for the other methods.
 - `dc_start_factor`:
@@ -389,10 +390,7 @@ configured for an AC power flow method (`ACPolarPowerFlow` or
 const ACPowerFlowData = PowerFlowData{
     <:AbstractACPowerFlow,
     PNM.AC_Ybus_Matrix,
-    <:Union{
-        PNM.DC_ABA_Matrix_Unfactorized,
-        Nothing,
-    },
+    Nothing,
 }
 get_metadata_matrix(pfd::ACPowerFlowData) = pfd.power_network_matrix
 
@@ -1226,11 +1224,9 @@ function PowerFlowData(
     # The ABA drops one REF bus per island: a network of one-bus islands has nothing to factor.
     n_ref = length(PNM.get_ref_bus_position(power_network_matrix))
     if get_dc_warm_start(pf) && n_ref < size(power_network_matrix, 1)
-        aux_network_matrix = PNM.ABA_Matrix(power_network_matrix)
-        dc_start_factor =
-            _dc_initial_cache(PNM.linear_solver_backend("KLU"), aux_network_matrix)
+        dc_start_factor = _dc_initial_cache(
+            PNM.linear_solver_backend("KLU"), PNM.ABA_Matrix(power_network_matrix))
     else
-        aux_network_matrix = nothing
         dc_start_factor = nothing
     end
 
@@ -1240,7 +1236,7 @@ function PowerFlowData(
         pf,
         sys,
         power_network_matrix,
-        aux_network_matrix;
+        nothing;
         neighbors = neighbors,
         dc_start_factor = dc_start_factor,
         controlled_devices = controlled_devices,

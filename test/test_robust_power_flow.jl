@@ -125,7 +125,7 @@ end
     # that solve.
     pf_off = ACPowerFlow(; dc_warm_start = false)
     data_off = flat_data(pf_off)
-    @test isnothing(PF.get_aux_network_matrix(data_off))
+    @test isnothing(data_off.dc_start_factor)
     logs, ok = solve_logged!(data_off, pf_off)
     @test ok
     @test count_logs(logs, dc_taken) == 1
