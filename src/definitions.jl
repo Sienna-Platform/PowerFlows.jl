@@ -283,8 +283,8 @@ const CONTROL_KAPPA_FLOOR = 1e-3
 const CONTROL_KAPPA_REFRESH_NORM = 1e-2
 # The rows do not release at a step whose residual grew more than this factor.
 const CONTROL_RELEASE_GROWTH = 1e3
-# Largest `κ·∂y/∂u` of a kept gain. A device between two rails can jump from rail to rail without end
-# only when this product is more than 2.
+# Largest `κ·∂y/∂u` of a kept gain. One device can jump between its two rails without end only when
+# this product is more than 2. Devices that act on the same voltages can do it at a smaller product.
 const CONTROL_KAPPA_MAX_RATIO = 2.0
 # Two control rows on one bus conflict when their bands match within this tolerance.
 const CONTROL_GROUP_BAND_TOL = 1e-9

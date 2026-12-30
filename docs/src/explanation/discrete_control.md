@@ -41,7 +41,8 @@ Five rules complete the picture:
     A later reactive limit round keeps the gains of the last round. A generator bus that became PQ
     makes the gains near it larger, so the first step of the round reads the present gains from its
     factor and corrects each `κ` that is more than two times too large. With such a `κ`, a device can
-    jump from limit to limit.
+    jump from limit to limit. The check reads one device at a time. Several devices that act on the
+    same voltages can still jump together; the solve then uses its second path, the ε-continuation.
   - **PV buses.** A device that regulates a PV or REF bus, or sits on one, has no authority over
     the voltage. The PV-bus rule holds its row at `u0`.
   - **Groups.** Shunts and FACTS devices that regulate one bus to one band share one coordinator

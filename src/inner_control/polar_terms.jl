@@ -1302,8 +1302,9 @@ end
 # A later Q-limit round keeps `κ`, but a bus that went from PV to PQ makes the gains near it larger.
 # Then `u + κ (y_lo - y)` passes a rail that the device does not need, and the row jumps between its
 # rails. The factor of the first step has the new bus types and gives the present gains. That step did
-# not use `κ`, because `y` was still at its solved value. A gain that is smaller than before, or that
-# has the other sign, is no reason for a jump: `κ` stays, and `_settle_gain_signs!` checks the sign.
+# not use `κ`, because `y` was still at its solved value (a correction solve of the discrete tier can
+# move `y` before). A gain that is smaller than before, or that has the other sign, is no reason for a
+# jump: `κ` stays, and `_settle_gain_signs!` checks the sign.
 function _shorten_kept_gains!(
     data::ACPowerFlowData,
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
