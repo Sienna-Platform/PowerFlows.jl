@@ -359,14 +359,17 @@ end
                 gains, c.residual, data, set, rows, c.linSolveCache, c.half_solves, 1)
             return gains
         end
-        gains_forward = zeros(m)
-        PF._forward_gains!(gains_forward, c.residual, data, set, rows, c.linSolveCache, 1)
-        @test half_solves() ≈ gains_forward rtol = 1e-8
+        function forward()
+            gains = zeros(m)
+            PF._forward_gains!(gains, c.residual, data, set, rows, c.linSolveCache, 1)
+            return gains
+        end
+        @test half_solves() ≈ forward() rtol = 1e-8
         workspace = only(c.half_solves.solves)
         # A new order and factor give new factors: the workspace reads them again.
         PNM.remember_order!(c.linSolveCache, c.J.Jv)
         PNM.factor!(c.linSolveCache, c.J.Jv)
-        @test half_solves() ≈ gains_forward rtol = 1e-8
+        @test half_solves() ≈ forward() rtol = 1e-8
         @test only(c.half_solves.solves) === workspace
     end
 end

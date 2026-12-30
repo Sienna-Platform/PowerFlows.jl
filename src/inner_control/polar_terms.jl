@@ -923,7 +923,8 @@ function _row_coefficients(
     return sparse(I, J, V, n, length(rows))
 end
 
-"""Fill the gains `dy/du` of `rows`, one forward solve per row, `KLU_RHS_PER_PASS` rows at a time."""
+"""Fill the gains `dy/du` of `rows`, one forward solve per row, `KLU_RHS_PER_PASS` rows at a time. A
+free row does not hold its actuator at `du = 1`, so its solution is divided by the `du` of the row."""
 function _forward_gains!(
     gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
@@ -944,7 +945,12 @@ function _forward_gains!(
         PNM.solve!(cache, Z)
         for (c, j) in enumerate(block)
             _count!(data, SENSITIVITY_SOLVES, ts)
-            gains[j] = _row_dydu(residual, data, set, rows[j], view(Z, :, c), ts)
+            z = view(Z, :, c)
+            du = z[set.tail_offset + set.tail_slot[rows[j]]]
+            if !isone(du)
+                z ./= du
+            end
+            gains[j] = _row_dydu(residual, data, set, rows[j], z, ts)
         end
     end
     return
@@ -967,8 +973,8 @@ function _reload_half_solves!(
 end
 
 """Fill `gains` as `_forward_gains!` does, from half solves on the LU factors. Each gain is
-`d_i + c_iᵀ J⁻¹ b_i`. One half solve on `L` and one on `U` give it, so no row needs a full
-solve."""
+`d_i + c_iᵀ J⁻¹ b_i / b_iᵀ J⁻¹ b_i`. The divisor is 1 for a fixed row. Half solves on `L` and `U`
+give it, so no row needs a full solve."""
 function _half_solve_gains!(
     gains::Vector{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
@@ -987,14 +993,20 @@ function _half_solve_gains!(
     order = PNM.half_solve_order(h, B)
     B = B[:, order]
     C = C[:, order]
+    all_fixed = all(k -> _row_fixed(set, k, ts), rows)
     for block in PNM.half_solve_blocks(length(rows))
         l = PNM.left_solve!(h, C, block)
         r = PNM.right_solve!(h, B, block)
         for j in block
-            i = order[j]
-            gains[i] = d[i] + dot(l, j, r, j)
+            gains[order[j]] = dot(l, j, r, j)
+        end
+        all_fixed && continue
+        l = PNM.left_solve!(h, B, block)
+        for j in block
+            gains[order[j]] /= dot(l, j, r, j)
         end
     end
+    gains .+= d
     _count!(data, SENSITIVITY_SOLVES, ts)
     return
 end
@@ -1174,7 +1186,7 @@ end
 function _save_factor_state!(data::ACPowerFlowData, stateVector, ts::Int)
     if _has_control_rows(data)
         set = data.inner_control
-        if set.release_pending[ts] || set.kappa_refresh[ts]
+        if set.release_pending[ts] || set.kappa_refresh[ts] || set.gain_check[ts]
             copyto!(stateVector.x_factor, stateVector.x)
             set.f_min[ts] = min(set.f_min[ts], norm(stateVector.r, Inf))
         end
@@ -1266,8 +1278,43 @@ function _try_hold_for_kappa_refresh!(
     return true
 end
 
+# A later Q-limit round keeps `κ`, but a bus that went from PV to PQ makes the gains near it larger.
+# Then `u + κ (y_lo - y)` passes a rail that the device does not need, and the row jumps between its
+# rails. The factor of the first step has the new bus types and gives the present gains. That step did
+# not use `κ`, because `y` was still at its solved value (a correction solve of the discrete tier can
+# move `y` before). A gain that is smaller than before, or that has the other sign, is no reason for a
+# jump: `κ` stays, and `_settle_gain_signs!` checks the sign.
+function _shorten_kept_gains!(
+    data::ACPowerFlowData,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    linSolveCache, stateVector, x::Vector{Float64}, ts::Int,
+)::Bool
+    set = data.inner_control
+    set.gain_check[ts] = false
+    rows = _kappa_rows(set, ts)
+    if isempty(rows) || !_has_usable_factor(stateVector, linSolveCache)
+        return false
+    end
+    gains = zeros(length(rows))
+    _read_control_tail!(set, stateVector.x_factor, ts)
+    residual(data, stateVector.x_factor, ts)
+    _row_gains!(
+        gains, residual, data, set, rows, linSolveCache,
+        _half_solves(data, linSolveCache), ts,
+    )
+    changed = false
+    for (k, dydu) in zip(rows, gains)
+        if isfinite(dydu) && set.κ[k, ts] * dydu > CONTROL_KAPPA_MAX_RATIO
+            set.κ[_unit_rows(set, k), ts] .= 1 / dydu
+            changed = true
+        end
+    end
+    residual(data, x, ts)
+    return changed
+end
+
 """The Newton loops call this after each accepted step. Return `true` when rows were
-released, held for a new `κ`, or latched: the residual at `x` is then stale. `stateVector`
+released, held for a new `κ` or latched, or when a `κ` changed: the residual at `x` is then stale. `stateVector`
 has no type annotation because LM passes its workspace."""
 function _update_control_rows!(
     data::ACPowerFlowData,
@@ -1284,6 +1331,8 @@ function _update_control_rows!(
     changed = false
     if set.release_pending[ts]
         changed = _try_release_rows!(data, residual, linSolveCache, stateVector, x, ts)
+    elseif set.gain_check[ts]
+        changed = _shorten_kept_gains!(data, residual, linSolveCache, stateVector, x, ts)
     elseif set.kappa_refresh[ts]
         changed =
             _try_hold_for_kappa_refresh!(data, residual, linSolveCache, stateVector, x, ts)
@@ -1502,6 +1551,7 @@ function _solve_with_inner_control!(
         set.has_gain[:, ts] .= false
     end
     set.kappa_refresh[ts] = false
+    set.gain_check[ts] = !set.release_pending[ts]
     set.f_min[ts] = Inf
     set.ε[ts] = 0.0
     pre = _snapshot_state(data, ts)
