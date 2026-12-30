@@ -331,3 +331,43 @@ end
     @test data.lcc.p_set[1, 1] ≈ 0.5
     @test data.lcc.i_dc[1, 1] ≈ 1.0 / (1.0 + sqrt(1.02))
 end
+
+# The states of the writer belong to its order. After a change of the order, the DC voltage must be
+# the schedule and not the voltage that the old states give.
+@testset "a load with LCC states keeps the schedule when the order changed" begin
+    sys, lcc = simple_lcc_system()
+    PSY.set_scheduled_dc_voltage!(lcc, 400.0)
+    PSY.set_r!(lcc, 10.0)
+    PSY.set_inverter_xc!(lcc, 40.0)
+    PSY.set_power_transfer_setpoint!(lcc, 5.0 * u"SU")
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}()
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    dir = write_outputs(mktempdir(), source, sys)
+
+    same = PowerFlowData(pf, sys)
+    load_outputs!(same, dir, sys)
+    @test same.lcc.i_dc ≈ source.lcc.i_dc
+
+    PSY.set_power_transfer_setpoint!(lcc, 2.5 * u"SU")
+    fresh = PowerFlowData(pf, sys)
+    @test solve_power_flow!(fresh)
+    loaded = PowerFlowData(pf, sys)
+    load_outputs!(loaded, dir, sys)
+    @test loaded.lcc.i_dc ≈ fresh.lcc.i_dc
+    @test solve_power_flow!(loaded)
+    @test loaded.bus_magnitude ≈ fresh.bus_magnitude atol = 1e-6
+end
+
+@testset "a load with LCC states works after a failed solve" begin
+    sys, lcc = _psse_lcc_system()
+    data = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+    @test solve_power_flow!(data)
+    dir = write_outputs(mktempdir(), data, sys)
+    failed = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+    failed.bus_magnitude .= NaN
+    failed.bus_angles .= NaN
+    load_outputs!(failed, dir, sys)
+    @test solve_power_flow!(failed)
+    @test failed.bus_magnitude ≈ data.bus_magnitude atol = 1e-6
+end

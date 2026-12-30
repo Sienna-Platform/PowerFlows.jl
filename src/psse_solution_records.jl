@@ -547,7 +547,8 @@ The export after an AC solve writes `PQBRAK = 0` for [`StrictConstantPower`](@re
 for the other models. The reader selects [`EllipticalLoadModel`](@ref) for the `v_break` of
 [`ConstantImpedanceLoadModel`](@ref), so that model does not survive a round trip.
 
-A file with `ACTAPS` or `SWSHNT` selects `DiscreteControl`, also when its solver is `FDNS`. A
+A file with `ACTAPS` or `SWSHNT` selects `DiscreteControl`, also when its solver is `FDNS`.
+`DiscreteControl` moves all device families, also the phase shifters: `PHSHFT` has no effect. A
 [`FastDecoupledACPowerFlow`](@ref) model rejects device control: use a Newton solver, or give
 `device_control = LockedControl()`.
 

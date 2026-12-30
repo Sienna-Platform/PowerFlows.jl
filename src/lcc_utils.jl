@@ -991,20 +991,29 @@ function _lcc_point_from_state(
     return _lcc_operating_point(o, v0, SQRT6_DIV_PI * x_t / sqrt(2) - o.inverter_resistance)
 end
 
-# A load with converter states: the DC voltage is the one that the loaded inverter state gives. It is
-# the schedule, or the limit that the writer of the states applied.
+# A load with converter states. The order or a voltage can differ from those of the writer, so the
+# schedule stays unless an inverter limit applies at the loaded voltages. Then the DC voltage is the
+# one that the loaded inverter state gives.
 function _set_lcc_operating_point_from_states!(data::ACPowerFlowData, ts::Int)
     inv = data.lcc.inverter
+    p_before = data.lcc.p_set[:, ts]
+    i_before = data.lcc.i_dc[:, ts]
+    _set_lcc_operating_point!(data, ts)
     for (i, o) in enumerate(data.lcc.order)
-        if iszero(data.lcc.i_dc[i, ts])
+        if iszero(i_before[i])
+            data.lcc.p_set[i, ts] = p_before[i]
+            data.lcc.i_dc[i, ts] = i_before[i]
             continue
         end
-        (p_set, i_dc) = _lcc_point_from_state(
-            o, _lcc_start_magnitude(data, inv.bus[i], ts), inv.tap[i, ts],
-            inv.thyristor_angle[i, ts], inv.transformer_reactance[i],
-        )
-        data.lcc.p_set[i, ts] = p_set
-        data.lcc.i_dc[i, ts] = i_dc
+        schedule = _lcc_operating_point(o, 1.0, o.compounding_resistance)
+        if (data.lcc.p_set[i, ts], data.lcc.i_dc[i, ts]) != schedule
+            (p_set, i_dc) = _lcc_point_from_state(
+                o, _lcc_start_magnitude(data, inv.bus[i], ts), inv.tap[i, ts],
+                inv.thyristor_angle[i, ts], inv.transformer_reactance[i],
+            )
+            data.lcc.p_set[i, ts] = p_set
+            data.lcc.i_dc[i, ts] = i_dc
+        end
     end
     return
 end

@@ -60,11 +60,17 @@ With `check_reactive_power_limits = true`, a converter that controls AC voltage 
 power limits. When $Q_c$ is outside a limit after a solve, the converter holds $Q_c$ at that limit
 and the bus voltage floats: `ControlPVac` acts as `ControlPQ`, and `ControlVdcQ` acts as
 `ControlVdc`. The converter returns to voltage control when the voltage passes the setpoint in the
-direction that the limit cannot hold. Limits of `(0.0, 0.0)` mean that no limit is given. The held
-state belongs to one time step, and each solve starts without it. The `mode` column of the
+direction that the limit cannot hold. For a `TwoTerminalVSCLine`, limits of `(0.0, 0.0)` mean that
+no limit is given. For an `InterconnectingConverter`, `nothing` means that no limit is given, and
+`(0.0, 0.0)` holds $Q_c$ at zero. The held state belongs to one time step, and each solve starts
+without it. The `mode` column of the
 multi-terminal results shows the mode of the solved time step. The solver does not enforce the
 other converter limits ($P_c$, $S$, and $Q_c$ of a converter with a reactive power setpoint); it
 logs a warning when the solution violates them.
+
+A converter that controls the voltage of a PV or REF bus changes to reactive power control when the
+`PowerFlowData` is built. It keeps its reactive power setpoint, also after the generators of that bus
+reach their reactive power limits. Then the converter does not hold the voltage.
 
 ### DC network balance and converter losses
 
