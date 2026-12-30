@@ -87,6 +87,8 @@ Progress of the solve, `[ts]`:
 - `f_min`: the lowest residual norm of the solve, while the rows wait for release.
 - `release_pending`: true until the engine releases the rows.
 - `kappa_refresh`: true from the release until the second `κ` computation.
+- `gain_check`: true from the start of a later Q-limit round that keeps its gains until its first
+  accepted step, which shortens the gains `κ` that the new bus types made too long.
 - `resume`: the next engine solve starts at the settings of the last one.
 - `epsilon_continuations`: the number of ε-continuation fallbacks of the solve.
 
@@ -129,6 +131,7 @@ mutable struct InnerControlSet
     f_min::Vector{Float64}
     release_pending::Vector{Bool}
     kappa_refresh::Vector{Bool}
+    gain_check::Vector{Bool}
     resume::Vector{Bool}
     epsilon_continuations::Vector{Int}
 
@@ -403,6 +406,7 @@ function _size_inner_control_set!(
     set.f_min = fill(Inf, n_ts)
     set.release_pending = zeros(Bool, n_ts)
     set.kappa_refresh = zeros(Bool, n_ts)
+    set.gain_check = zeros(Bool, n_ts)
     set.resume = zeros(Bool, n_ts)
     set.epsilon_continuations = zeros(Int, n_ts)
     return

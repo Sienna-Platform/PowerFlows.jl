@@ -38,6 +38,10 @@ Five rules complete the picture:
   - **Held rows.** A row starts held at its data setting `u0`. The Newton hook releases the rows
     after the first accepted step that gives a usable factor. The factor gives the gain `κ` of
     each row, the inverse of `∂y/∂u` (see [The kernel](@ref discrete-control-kernel)).
+    A later reactive limit round keeps the gains of the last round. A generator bus that became PQ
+    makes the gains near it larger, so the first step of the round reads the present gains from its
+    factor and corrects each `κ` that is more than two times too large. With such a `κ`, a device can
+    jump from limit to limit.
   - **PV buses.** A device that regulates a PV or REF bus, or sits on one, has no authority over
     the voltage. The PV-bus rule holds its row at `u0`.
   - **Groups.** Shunts and FACTS devices that regulate one bus to one band share one coordinator

@@ -949,6 +949,11 @@ function _forward_rows!(
         for (c, j) in enumerate(block)
             _count!(data, SENSITIVITY_SOLVES, ts)
             z = view(Z, :, c)
+            # A free row does not hold its actuator at `du = 1`.
+            du = z[set.tail_offset + set.tail_slot[rows[j]]]
+            if !isone(du)
+                z ./= du
+            end
             columns = j:j
             if full
                 columns = 1:length(rows)
@@ -978,7 +983,8 @@ function _reload_half_solves!(
 end
 
 """Fill `X[j, i] = c_iᵀ A⁻¹ e_{t_j}`, as `_forward_rows!`, from half solves on the LU factors.
-With `full = false` fill only the diagonal."""
+With `full = false` fill only the diagonal, divided by `e_{t_j}ᵀ A⁻¹ e_{t_j}`. This divisor is 1 for a
+fixed row."""
 function _half_solve_rows!(
     X::Matrix{Float64},
     residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
@@ -999,6 +1005,7 @@ function _half_solve_rows!(
     E = E[:, order]
     B = B[:, order]
     blocks = PNM.half_solve_blocks(length(rows))
+    all_fixed = all(k -> _row_fixed(set, k, ts), rows)
     for block in blocks
         r = PNM.right_solve!(h, E, block)
         if full
@@ -1012,6 +1019,11 @@ function _half_solve_rows!(
             l = PNM.left_solve!(h, B, block)
             for j in block
                 X[order[j], order[j]] = dot(l, j, r, j)
+            end
+            all_fixed && continue
+            l = PNM.left_solve!(h, E, block)
+            for j in block
+                X[order[j], order[j]] /= dot(l, j, r, j)
             end
         end
     end
@@ -1196,7 +1208,7 @@ end
 function _save_factor_state!(data::ACPowerFlowData, stateVector, ts::Int)
     if _has_control_rows(data)
         set = data.inner_control
-        if set.release_pending[ts] || set.kappa_refresh[ts]
+        if set.release_pending[ts] || set.kappa_refresh[ts] || set.gain_check[ts]
             copyto!(stateVector.x_factor, stateVector.x)
             set.f_min[ts] = min(set.f_min[ts], norm(stateVector.r, Inf))
         end
@@ -1287,8 +1299,46 @@ function _try_hold_for_kappa_refresh!(
     return true
 end
 
+# A later Q-limit round keeps `κ`, but a bus that went from PV to PQ makes the gains near it larger.
+# Then `u + κ (y_lo - y)` passes a rail that the device does not need, and the row jumps between its
+# rails. The factor of the first step has the new bus types and gives the present gains. That step did
+# not use `κ`, because `y` was still at its solved value. A gain that is smaller than before, or that
+# has the other sign, is no reason for a jump: `κ` stays, and `_settle_gain_signs!` checks the sign.
+function _shorten_kept_gains!(
+    data::ACPowerFlowData,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    linSolveCache, stateVector, x::Vector{Float64}, ts::Int,
+)::Bool
+    set = data.inner_control
+    set.gain_check[ts] = false
+    rows = _kappa_rows(set, ts)
+    if isempty(rows) || !_has_usable_factor(stateVector, linSolveCache)
+        return false
+    end
+    X = Matrix{Float64}(undef, length(rows), length(rows))
+    _read_control_tail!(set, stateVector.x_factor, ts)
+    residual(data, stateVector.x_factor, ts)
+    d = _adjoint_rows!(
+        X, residual, data, set, rows, linSolveCache,
+        _half_solves(data, linSolveCache), ts,
+    )
+    changed = false
+    for (i, k) in enumerate(rows)
+        dydu = X[i, i] + d[i]
+        if isfinite(dydu) && set.κ[k, ts] * dydu > CONTROL_KAPPA_MAX_RATIO
+            set.κ[k, ts] = 1 / dydu
+            changed = true
+        end
+    end
+    for grp in set.groups, m in grp.members
+        set.κ[m, ts] = set.κ[first(grp.members), ts]
+    end
+    residual(data, x, ts)
+    return changed
+end
+
 """The Newton loops call this after each accepted step. Return `true` when rows were
-released, held for a new `κ`, or latched: the residual at `x` is then stale. `stateVector`
+released, held for a new `κ` or latched, or when a `κ` changed: the residual at `x` is then stale. `stateVector`
 has no type annotation because LM passes its workspace."""
 function _update_control_rows!(
     data::ACPowerFlowData,
@@ -1305,6 +1355,8 @@ function _update_control_rows!(
     changed = false
     if set.release_pending[ts]
         changed = _try_release_rows!(data, residual, linSolveCache, stateVector, x, ts)
+    elseif set.gain_check[ts]
+        changed = _shorten_kept_gains!(data, residual, linSolveCache, stateVector, x, ts)
     elseif set.kappa_refresh[ts]
         changed =
             _try_hold_for_kappa_refresh!(data, residual, linSolveCache, stateVector, x, ts)
@@ -1523,6 +1575,7 @@ function _solve_with_inner_control!(
     end
     set.release_pending[ts] = !keep_gains
     set.kappa_refresh[ts] = false
+    set.gain_check[ts] = !set.release_pending[ts]
     set.f_min[ts] = Inf
     set.ε[ts] = 0.0
     pre = _snapshot_state(data, ts)

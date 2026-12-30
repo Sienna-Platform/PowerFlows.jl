@@ -107,6 +107,7 @@ function _reset_control_start!(data::ACPowerFlowData, ts::Int, pre::ControlState
     end
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
+    set.gain_check[ts] = false
     set.f_min[ts] = Inf
     set.ε[ts] = 0.0
     return
