@@ -78,10 +78,14 @@ The REF/PV power slots hold the *net* injection `P_gen - P_load_total`, where
 the bus's current voltage magnitude (see [`get_bus_active_power_total_withdrawals`](@ref)) —
 matching how `ACPowerFlowResidual` forms `P_net`/`Q_net`. The REF active power slot also
 includes the fixed power of the DC lines. Inverse of [`update_data!`](@ref).
+
+The values come from `time_step`. The layout of `x` follows the bus types of `layout_time_step`,
+which is the time step that the solve uses.
 """
 function update_state!(x::Vector{Float64},
     data::ACPowerFlowData,
     time_step::Int64,
+    layout_time_step::Int64 = time_step,
 )
     # I really only need access to 3 classes of fields of data:
     # bus types, bus power contributions [inj/widthdrawal], and bus voltages
@@ -89,7 +93,7 @@ function update_state!(x::Vector{Float64},
     @assert length(x) ==
             2 * size(data.bus_type, 1) + state_tail_length(data, dcn)
     state_variable_count = 1
-    for (ix, b) in enumerate(view(data.bus_type, :, time_step))
+    for (ix, b) in enumerate(view(data.bus_type, :, layout_time_step))
         if b == PSY.ACBusTypes.REF
             x[state_variable_count] =
                 data.bus_active_power_injections[ix, time_step] -

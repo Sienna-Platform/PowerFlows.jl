@@ -215,6 +215,54 @@ end
     @test data.lcc.i_dc[1, 1] == i_dc
 end
 
+@testset "LCC flat start holds the tap settings, $F" for F in (
+    ACPolarPowerFlow, ACRectangularPowerFlow, ACMixedPowerFlow)
+    sys, _ = _psse_lcc_system()
+    data = PowerFlowData(F{NewtonRaphsonACPowerFlow}(), sys)
+    @test solve_power_flow!(data)
+    for converter in (data.lcc.rectifier, data.lcc.inverter)
+        @test converter.tap_base[1] / converter.tap[1, 1] ≈ 1.0125
+        @test converter.thyristor_angle[1, 1] > converter.min_thyristor_angle[1]
+    end
+end
+
+@testset "LCC tap setting outside its range starts at the limit" begin
+    sys, lcc = _psse_lcc_system()
+    PSY.set_rectifier_tap_limits!(lcc, (min = 0.9, max = 0.99))
+    data = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(data)
+    rec = data.lcc.rectifier
+    @test rec.tap_base[1] / rec.tap[1, 1] ≈ 0.99
+end
+
+@testset "LCC without a point inside its ranges warns, and the export has the solved tap" begin
+    sys, lcc = _psse_lcc_system()
+    PSY.set_rectifier_delay_angle_limits!(lcc, (min = deg2rad(5), max = deg2rad(10)))
+    PSY.set_rectifier_tap_limits!(lcc, (min = 0.9, max = 1.05))
+    data = @test_logs (:warn, r"start outside their") match_mode = :any PowerFlowData(
+        ACPowerFlow(), sys)
+    @test_logs (:warn, r"solved outside.*LCC.*rectifier") match_mode = :any @test(
+        solve_power_flow!(data))
+    rec = data.lcc.rectifier
+    solved = rec.tap_base[1] / rec.tap[1, 1]
+    @test solved ≈ 1.05
+    exporter = PSSEExporter(sys, :v35, mktempdir())
+    PF.update_exporter!(exporter, data)
+    exported = only(get_components(PSY.TwoTerminalLCCLine, exporter.system))
+    @test PSY.get_rectifier_tap_setting(exported) ≈ solved
+    @test PSY.get_rectifier_tap_setting(lcc) == 1.0125
+end
+
+@testset "LCC converter without transformer data starts at the minimum angle" begin
+    sys, lcc = _psse_lcc_system()
+    PSY.set_rectifier_bridges!(lcc, 0)
+    data = @test_logs (:warn, r"without transformer data") match_mode = :any PowerFlowData(
+        ACPowerFlow(), sys)
+    rec = data.lcc.rectifier
+    @test isfinite(rec.tap[1, 1])
+    @test rec.thyristor_angle[1, 1] == rec.min_thyristor_angle[1]
+end
+
 @testset "LCC current control holds the current with a compounding resistance" begin
     sys, lcc = _psse_lcc_system()
     PSY.set_control_mode!(lcc, PSY.LCCControlMode.CURRENT)
@@ -308,15 +356,49 @@ end
 
 @testset "LCC range warning and DC voltage check" begin
     sys, _ = _psse_lcc_system()
-    data = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(), sys)
+    data = PowerFlowData(ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; time_steps = 12), sys)
     rec = data.lcc.rectifier
-    α = rec.min_thyristor_angle[1]
-    tap = rec.max_tap[1]
-    @test_logs PF._warn_lcc_outside_range(data.lcc.names[1], rec, 1, tap, α)
-    @test_logs (:warn, Regex(data.lcc.names[1])) PF._warn_lcc_outside_range(
-        data.lcc.names[1], rec, 1, 2 * tap, α)
+    rec.thyristor_angle .= rec.min_thyristor_angle[1]
+    rec.tap .= rec.max_tap[1]
+    @test_logs PF._warn_lcc_outside_range(data, 1:12, "start")
+    # One warning for all time steps.
+    rec.tap[:, 3:12] .*= 2
+    @test_logs (:warn, Regex("start outside.*$(data.lcc.names[1]).*in 10 time steps")) begin
+        PF._warn_lcc_outside_range(data, 1:12, "start")
+    end
     order = PF.LCCOrder("line", false, true, 1.0, 0.01, 0.0, 0.0, 0.0)
     @test_throws r"line.*must be positive" PF._lcc_operating_point(order, 0.0, 0.0)
+end
+
+# The largest tap ratio gives about 80 % of the scheduled DC voltage.
+@testset "LCC start: the rectifier limits the DC voltage" begin
+    sys, _ = _psse_lcc_system()
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}()
+    schedule = PowerFlowData(pf, sys)
+    currents = map((1.0, 0.98, 0.96)) do v_rectifier
+        data = PowerFlowData(pf, sys)
+        rec, inv = data.lcc.rectifier, data.lcc.inverter
+        for (c, start) in ((rec, schedule.lcc.rectifier), (inv, schedule.lcc.inverter))
+            needed = start.tap[1, 1] * cos(start.thyristor_angle[1, 1])
+            c.max_tap .= 0.8 * needed / cos(c.min_thyristor_angle[1])
+            c.min_tap .= 0.5 .* c.max_tap
+            c.tap_setpoint .= c.max_tap
+        end
+        data.bus_magnitude[rec.bus[1], 1] = v_rectifier
+        PF._set_lcc_angles_from_taps!(data, 1)
+        # Each start is inside the ranges, at the limit of the rectifier or of the inverter.
+        p, i_dc = data.lcc.p_set[1, 1], data.lcc.i_dc[1, 1]
+        @test PF._rectifier_supplies(data, 1, p * (1 - 1e-9), i_dc, 1)
+        @test all(
+            c -> PF._lcc_in_range(c, 1, c.tap[1, 1], c.thyristor_angle[1, 1]),
+            (rec, inv),
+        )
+        return i_dc
+    end
+    # The current grows as the voltage falls. It does not jump back to the schedule.
+    @test issorted(currents)
+    @test first(currents) > 1.15 * schedule.lcc.i_dc[1, 1]
+    @test last(currents) < 1.2 * first(currents)
 end
 
 @testset "a candidate DC voltage without a real current keeps the schedule" begin
@@ -387,9 +469,15 @@ end
     @test solve_power_flow!(fresh)
     loaded = PowerFlowData(pf, sys)
     load_outputs!(loaded, dir, sys)
+    # The load holds the angles of the writer, a fresh solve those of the tap settings.
     @test loaded.lcc.i_dc ≈ fresh.lcc.i_dc rtol = 1e-8
+    @test loaded.lcc.p_set ≈ fresh.lcc.p_set rtol = 1e-8
     @test solve_power_flow!(loaded)
-    @test loaded.lcc.rectifier.tap ≈ fresh.lcc.rectifier.tap atol = 1e-6
+    # The angle decides the reactive power and the tap, not the transferred power.
+    @test loaded.lcc.arc_active_power_flow_from_to ≈ fresh.lcc.arc_active_power_flow_from_to rtol =
+        1e-6
+    @test loaded.lcc.arc_active_power_flow_to_from ≈ fresh.lcc.arc_active_power_flow_to_from rtol =
+        1e-6
 end
 
 # The states of the writer belong to its bus voltages. After a change of a setpoint, the DC voltage
@@ -437,9 +525,14 @@ end
         pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}()
         source = PowerFlowData(pf, sys)
         source.bus_magnitude[PF.get_bus_lookup(source)[2], 1] = v_start
-        scheduled = copy(source.lcc.i_dc)
+        order_data = source.lcc.order[1]
+        scheduled =
+            last(
+                PF._lcc_operating_point(
+                    order_data, 1.0, order_data.compounding_resistance),
+            )
         PF._set_lcc_angles_from_taps!(source, 1)
-        @test !isapprox(source.lcc.i_dc, scheduled; rtol = 1e-3)
+        @test !isapprox(source.lcc.i_dc[1, 1], scheduled; rtol = 1e-3)
         @test solve_power_flow!(source)
         dir = write_outputs(mktempdir(), source, sys)
         loaded = PowerFlowData(pf, sys)

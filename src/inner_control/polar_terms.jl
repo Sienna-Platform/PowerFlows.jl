@@ -214,7 +214,7 @@ function _group_member_actuator(
     up = _group_moves_up(g, ξ, set, ts)
     slope = 2 * _member_range(set, m, ts, up)
     Δu = abs(ξ - 0.5) * slope
-    if set.release_pending[ts]
+    if set.release_pending[ts] && !set.holds_voltage[first(g.members), ts]
         # The group row is held, so the slope sets only the gain.
         slope = 2 * _member_range(set, m, ts, _group_moves_up(g, 0.5, set, ts))
     end
@@ -375,7 +375,12 @@ function _add_member_row!(
     end
     y_lo, y_hi = _row_band(set, k, ts)
     # Not `_row_fixed`: a member pin does not fix the coordinator, `group_pinned` does.
-    if set.group_pinned[g, ts] || set.release_pending[ts] || _group_all_held(set, g, ts)
+    if _row_holds_voltage(set, k, ts)
+        F[slot] = y - set.v_hold[k, ts]
+        set.dr[1, k, ts] = 0.0
+        set.dr[2, k, ts] = 1.0
+    elseif set.group_pinned[g, ts] || set.release_pending[ts] ||
+           _group_all_held(set, g, ts)
         F[slot] = ξ - set.ξ_fix[g, ts]
         set.dr[1, k, ts] = 1.0
         set.dr[2, k, ts] = 0.0
@@ -418,7 +423,13 @@ function _add_family_rows!(
         y = _control_y(d, bs, row, u)
         set.y[k, ts] = y
         set.u_eval[k, ts] = u
-        if _row_fixed(set, k, ts)
+        if _row_holds_voltage(set, k, ts)
+            F[slot] = y - set.v_hold[k, ts]
+            set.dr[1, k, ts] = 0.0
+            set.dr[2, k, ts] = 1.0
+            set.dr[3, k, ts] = 0.0
+            set.dr[4, k, ts] = 0.0
+        elseif _row_fixed(set, k, ts)
             F[slot] = u - set.u_fix[k, ts]
             set.dr[1, k, ts] = 1.0
             set.dr[2, k, ts] = 0.0
@@ -1017,10 +1028,141 @@ function _row_gains!(
     data::ACPowerFlowData, set::InnerControlSet, rows::Vector{Int},
     cache::PNM.LinearSolverCache, sel::ControlHalfSolves, ts::Int,
 )::Nothing
-    if length(rows) >= HALF_SOLVE_MIN_ROWS && PNM.supports_half_solves(cache)
-        return _half_solve_gains!(gains, residual, data, set, rows, cache, sel, ts)
+    if _uses_half_solves(rows, cache)
+        _half_solve_gains!(gains, residual, data, set, rows, cache, sel, ts)
+    else
+        _forward_gains!(gains, residual, data, set, rows, cache, ts)
     end
-    return _forward_gains!(gains, residual, data, set, rows, cache, ts)
+    _regulated_facts_gains!(gains, residual, data, set, rows, cache, sel, ts)
+    return
+end
+
+# The FACTS units that need a gain and have a voltage to move, one per regulated bus. Each is the
+# row of the device, or the first row of its group.
+function _regulating_facts_rows(data::ACPowerFlowData, set::InnerControlSet, ts::Int)
+    found = Int[]
+    buses = Set{Int}()
+    for k in _kappa_rows(set, ts)
+        bus = set.rows[k].regulated_ix
+        if k > set.offsets.facts && _has_vm_state(data, bus, ts) && !(bus in buses)
+            push!(found, k)
+            push!(buses, bus)
+        end
+    end
+    return found
+end
+
+# `true` when the FACTS unit of row `k` cannot move in one direction. A group is at a rail at an end
+# of `ξ`.
+function _is_at_facts_rail(data::ACPowerFlowData, set::InnerControlSet, k::Int, ts::Int)
+    g = set.row_group[k]
+    if iszero(g)
+        value = set.u[k, ts]
+        lo, hi = _row_rails(data, k, ts)
+    else
+        value = set.ξ[g, ts]
+        lo, hi = _group_rails(set.groups[g], set, ts)
+    end
+    margin = FACTS_RAIL_MARGIN * (hi - lo)
+    return value <= lo + margin || value >= hi - margin
+end
+
+# The gain of a FACTS device while the other FACTS devices hold their voltages. With the others
+# fixed, a network that needs them is past its stability limit, and the gain has the wrong sign: the
+# solve then leaves a correct solution. A device at a rail holds no voltage, so it counts as
+# fixed for the others.
+# Column `j` of `dy` and `du` is the response of the regulated voltages and of the devices to a
+# change of row `j`. `dy / du` is the gain matrix with all of them fixed, also when the rows are
+# free in the factor. The diagonal of the inverse of its regulating part gives the gains.
+function _regulated_facts_gains!(
+    gains::Vector{Float64},
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData, set::InnerControlSet, rows::Vector{Int},
+    cache::PNM.LinearSolverCache, sel::ControlHalfSolves, ts::Int,
+)::Nothing
+    facts = _regulating_facts_rows(data, set, ts)
+    m = length(facts)
+    if m < 2 || isdisjoint(facts, rows)
+        return
+    end
+    slots = [set.tail_offset + set.tail_slot[k] for k in facts]
+    if _uses_half_solves(rows, cache)
+        dy, du = _half_solve_responses(residual, data, set, facts, slots, cache, sel, ts)
+    else
+        dy, du = _full_solve_responses(residual, data, set, facts, slots, cache, ts)
+    end
+    _count!(data, SENSITIVITY_SOLVES, ts)
+    fixed_gains = LinearAlgebra.lu(transpose(du); check = false)
+    LinearAlgebra.issuccess(fixed_gains) || return
+    G = transpose(fixed_gains \ transpose(dy))
+    holds = findall(k -> !_is_at_facts_rail(data, set, k, ts), facts)
+    isempty(holds) && return
+    F = LinearAlgebra.lu(G[holds, holds]; check = false)
+    LinearAlgebra.issuccess(F) || return
+    inverse = LinearAlgebra.inv(F)
+    for (i, k) in enumerate(facts)
+        at = findfirst(==(k), rows)
+        isnothing(at) && continue
+        p = findfirst(==(i), holds)
+        if isnothing(p)
+            gain = G[i, i] - LinearAlgebra.dot(G[i, holds], F \ G[holds, i])
+        else
+            gain = 1 / inverse[p, p]
+        end
+        if isfinite(gain)
+            gains[at] = gain
+        end
+    end
+    return
+end
+
+_uses_half_solves(rows::Vector{Int}, cache::PNM.LinearSolverCache)::Bool =
+    length(rows) >= HALF_SOLVE_MIN_ROWS && PNM.supports_half_solves(cache)
+
+# Responses `dy` of the regulated quantities and `du` of the slots of the rows `facts` to a unit
+# change of each of these rows.
+function _full_solve_responses(
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData, set::InnerControlSet, facts::Vector{Int}, slots::Vector{Int},
+    cache::PNM.LinearSolverCache, ts::Int,
+)
+    Z = zeros(length(residual.Rv), length(facts))
+    for (j, t) in enumerate(slots)
+        Z[t, j] = 1.0
+    end
+    PNM.solve!(cache, Z)
+    dy = [
+        _row_dydu(residual, data, set, k, view(Z, :, j), ts) for
+        k in facts, j in eachindex(facts)
+    ]
+    return dy, Z[slots, :]
+end
+
+function _half_solve_responses(
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    data::ACPowerFlowData, set::InnerControlSet, facts::Vector{Int}, slots::Vector{Int},
+    cache::PNM.LinearSolverCache, sel::ControlHalfSolves, ts::Int,
+)
+    m = length(facts)
+    d = _row_direct_terms(residual, data, set, facts, ts)
+    h = _reload_half_solves!(sel, cache)
+    B = sparse(slots, 1:m, 1.0, length(residual.Rv), m)
+    order = PNM.half_solve_order(h, B)
+    B = B[:, order]
+    # The left sides of `dy` and of `du`.
+    L = hcat(_row_coefficients(residual, data, set, facts, d, ts)[:, order], B)
+    X = Matrix{Float64}(undef, 2 * m, m)
+    for columns in PNM.half_solve_blocks(m)
+        r = PNM.right_solve!(h, B, columns)
+        for left in PNM.half_solve_blocks(2 * m)
+            l = PNM.left_solve!(h, L, left)
+            for j in columns, i in left
+                X[i, j] = dot(l, i, r, j)
+            end
+        end
+    end
+    place = invperm(order)
+    return X[place, place] .+ d, X[m .+ place, place]
 end
 
 # Rows that need a gain: each free row outside a group, and the first member of each group
@@ -1240,6 +1382,7 @@ function _try_release_rows!(
         set.f_min[ts] = min(set.f_min[ts], f)
     end
     if released
+        set.holds_voltage[:, ts] .= false
         set.release_pending[ts] = false
         set.kappa_refresh[ts] = f >= CONTROL_KAPPA_REFRESH_NORM
     end
@@ -1475,6 +1618,7 @@ function _newton_with_release!(
     # A negative voltage gives wrong gains and is no start point: `_inner_solve!` then starts the
     # whole solve again from the positive form.
     if ok && set.release_pending[ts] && !_has_negative_voltage(data, ts)
+        set.holds_voltage[:, ts] .= false
         _fresh_control_kappa!(pf, data, ts) || return false
         set.release_pending[ts] = false
         _update_latches!(set, ts)
@@ -1524,6 +1668,93 @@ function _hold_x0_controls(set::InnerControlSet, x0::Vector{Float64}, ts::Int, k
     return merge(NamedTuple(kwargs), (; x0 = held))
 end
 
+# `true` when the lines from bus `ix` to buses that hold their own voltage are so strong that no output
+# of a device moves its voltage. The imaginary part of their joint impedance is the gain of the device
+# while these buses stay, and the limit is that of a row without authority.
+function _neighbors_set_voltage(data::ACPowerFlowData, ix::Int, ts::Int)::Bool
+    Y = data.power_network_matrix.data
+    y = 0.0im
+    for p in SparseArrays.nzrange(Y, ix)
+        j = SparseArrays.rowvals(Y)[p]
+        if j != ix && data.bus_type[j, ts] != PSY.ACBusTypes.PQ
+            y -= Y[ix, j]
+        end
+    end
+    return !iszero(y) && imag(inv(y)) < CONTROL_KAPPA_FLOOR
+end
+
+# Without a stored output, a FACTS device starts at the output that holds its bus: at the stored
+# voltage when it is in the band, else at the middle of the band. An output of zero is no
+# neutral start: a network that needs the device collapses in the first steps. A device that cannot
+# move its voltage stays at its data setting, as a row without authority does. A group of FACTS
+# devices starts in the same way, through its `ξ`. Shunt rows come before FACTS rows, so a unit
+# with a FACTS first row holds only FACTS devices.
+function _start_facts_at_band!(
+    set::InnerControlSet, data::ACPowerFlowData, cd::ControlledDeviceSet, ts::Int,
+    may_start::BitVector,
+)
+    starting = Int[
+        k for k in (set.offsets.facts + 1):length(set.rows) if
+        may_start[k] && k == first(_unit_rows(set, k)) && _starts_at_band(set, data, k, ts)
+    ]
+    for k in starting, m in _free_unit_rows(set, k, ts)
+        row = set.rows[m]
+        vm = data.bus_magnitude[row.terminal_ix, ts]
+        if _regulates_own_bus(set, m) && !(row.y_lo <= vm <= row.y_hi) &&
+           !_saturates_at_start(set, data, m, vm, ts)
+            data.bus_magnitude[row.terminal_ix, ts] = (row.y_lo + row.y_hi) / 2
+        end
+    end
+    for k in starting
+        free = _free_unit_rows(set, k, ts)
+        g = set.row_group[k]
+        if iszero(g)
+            d = cd.facts[k - set.offsets.facts]
+            set.u_fix[k, ts] = _balancing_facts_output(data, d, k, ts)
+            set.u[k, ts] = set.u_fix[k, ts]
+        else
+            share = sum(
+                _balancing_facts_share(data, cd.facts[m - set.offsets.facts], m, ts)
+                for m in free
+            )
+            set.ξ_fix[g, ts] = 0.5 + share / (2 * length(free))
+            set.ξ[g, ts] = set.ξ_fix[g, ts]
+        end
+        set.v_hold[k, ts] = data.bus_magnitude[set.rows[k].terminal_ix, ts]
+        set.holds_voltage[k, ts] =
+            k in free && all(m -> _regulates_own_bus(set, m), free) &&
+            !_is_at_facts_rail(data, set, k, ts)
+    end
+    return
+end
+
+# The unit of row `k` has free members, and each of them can move the voltage of its bus.
+# `true` when the present voltage `vm` agrees with FACTS row `k` at the rail on its side of the band,
+# as in a stored solution. The device is too small for the band.
+function _saturates_at_start(
+    set::InnerControlSet, data::ACPowerFlowData, k::Int, vm::Float64, ts::Int,
+)::Bool
+    u = _balancing_facts_output(
+        data, data.controlled_devices.facts[k - set.offsets.facts], k, ts)
+    u_lo, u_hi = _row_rails(data, k, ts)
+    margin = FACTS_RAIL_MARGIN * (u_hi - u_lo)
+    if vm < set.rows[k].y_lo
+        return u >= u_hi - margin
+    end
+    return u <= u_lo + margin
+end
+
+function _starts_at_band(
+    set::InnerControlSet, data::ACPowerFlowData, k::Int, ts::Int,
+)::Bool
+    free = _free_unit_rows(set, k, ts)
+    return !isempty(free) && all(free) do m
+        ix = set.rows[m].terminal_ix
+        return !set.pinned[m, ts] && _has_vm_state(data, ix, ts) &&
+               !_neighbors_set_voltage(data, ix, ts)
+    end
+end
+
 """Solve one time step with the inner control engine. The rows start held at `u0`, or at the
 values of the last round in a later Q-limit round. The Newton hook releases them once a usable
 factor gives `κ`."""
@@ -1538,9 +1769,16 @@ function _solve_with_inner_control!(
     _refresh_u0!(set, cd, ts)
     carry = !iszero(data.q_limit_rounds[ts]) || set.resume[ts]
     set.resume[ts] = false
+    set.holds_voltage[:, ts] .= false
     if !carry
         _reset_waiting!(set, ts)
         set.latched[:, ts] .= false
+    end
+    # A later round keeps the outputs of the last one. But a device that the generator of its bus held
+    # then has no output yet: it starts now, when a reactive limit frees the voltage of the bus.
+    may_start = trues(length(set.rows))
+    if carry
+        may_start .= view(set.hold, :, ts) .== ROW_HELD
     end
     _hold_rows_at_start!(get_device_control(pf), set, data, cd, ts, carry)
     for g in eachindex(set.groups)
@@ -1551,6 +1789,10 @@ function _solve_with_inner_control!(
             set.ξ_fix[g, ts] = ξ
         end
         set.ξ[g, ts] = set.ξ_fix[g, ts]
+    end
+    # After the group loop, which puts each group at its data setting.
+    if isnothing(get(kwargs, :x0, nothing))
+        _start_facts_at_band!(set, data, cd, ts, may_start)
     end
     # A later round keeps the gains. But its bus types changed the gains near some buses, so when one
     # row has no gain, all rows get new ones.

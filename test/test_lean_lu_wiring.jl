@@ -131,13 +131,13 @@ end
 end
 
 # Solve `T` periods in which the first PV bus is the REF in the second one.
-function _ref_exchange_data(; T = 3, exchange = true, n_threads = 1)
+function _ref_swap_data(; T = 3, swap = true, n_threads = 1)
     data = _lean_sys14_data(; T, n_threads)
     @test solve_power_flow!(data)
     k = findfirst(==(PSY.ACBusTypes.PV), data.bus_type[:, 1])
     data.bus_type[k, 2] = PSY.ACBusTypes.REF
-    # Without the exchange: the order says that the bus is a REF bus already.
-    if !exchange
+    # Without the swap: the order says that the bus is a REF bus already.
+    if !swap
         _order(data).bus_types[k] = PSY.ACBusTypes.REF
     end
     data.bus_active_power_withdrawals .*= 1.01
@@ -145,18 +145,18 @@ function _ref_exchange_data(; T = 3, exchange = true, n_threads = 1)
     return data, k
 end
 
-@testset "order: a bus that moves to REF and back exchanges its columns" begin
-    data, k = _ref_exchange_data()
+@testset "order: a bus that moves to REF and back swaps its columns" begin
+    data, k = _ref_swap_data()
     @test iszero(PF._factor_counts(data).replaced)
     @test iszero(PF._factor_counts(data).retries)
 
-    # The same periods without the exchange: PNM selects new pivots, same solution.
-    plain, _ = _ref_exchange_data(; exchange = false)
+    # The same periods without the swap: PNM selects new pivots, same solution.
+    plain, _ = _ref_swap_data(; swap = false)
     @test PF._factor_counts(plain).replaced > 0
     @test isapprox(plain.bus_magnitude, data.bus_magnitude; atol = 1e-8)
     @test isapprox(plain.bus_angles, data.bus_angles; atol = 1e-8)
 
-    # A repeated start of a sequence, with and without an exchange, allocates nothing.
+    # A repeated start of a sequence, with and without a swap, allocates nothing.
     entry = data.polar_nr_cache[]
     start!(c, o, types) = @allocated PF._start_sequence!(c, o, types)
     for bus_type in (PSY.ACBusTypes.PV, PSY.ACBusTypes.REF)
@@ -167,13 +167,13 @@ end
     end
 end
 
-@testset "order: a REF exchange gives equal results on 1 and 8 tasks" begin
-    one, _ = _ref_exchange_data(; T = 8, n_threads = 1)
-    eight, _ = _ref_exchange_data(; T = 8, n_threads = 8)
+@testset "order: a REF swap gives equal results on 1 and 8 tasks" begin
+    one, _ = _ref_swap_data(; T = 8, n_threads = 1)
+    eight, _ = _ref_swap_data(; T = 8, n_threads = 8)
     @test eight.converged == one.converged
     @test isapprox(eight.bus_magnitude, one.bus_magnitude; atol = 1e-10)
     @test isapprox(eight.bus_angles, one.bus_angles; atol = 1e-10)
-    again, _ = _ref_exchange_data(; T = 8, n_threads = 8)
+    again, _ = _ref_swap_data(; T = 8, n_threads = 8)
     @test again.bus_magnitude == eight.bus_magnitude
     @test again.bus_angles == eight.bus_angles
 end
@@ -216,7 +216,8 @@ end
     cache = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), J)
     for _ in 1:2
         warned = (:warn, r"Jacobian of the elimination order is singular")
-        @test_logs warned @test !PF._remember_order!(cache, J, 1)
+        @test_logs warned @test !PF._remember_order!(
+            cache, J, 1, [1, 2], [PSY.ACBusTypes.PQ], PF.CROSSED)
     end
 end
 
@@ -490,23 +491,27 @@ function _block_jacobian(blocks)
     return SparseArrays.sparse(rows, cols, vals, n, n)
 end
 
-@testset "order: the pivot matrix zeroes the diagonal of anti-diagonal blocks" begin
-    ref, pq, pv = PSY.ACBusTypes.REF, PSY.ACBusTypes.PQ, PSY.ACBusTypes.PV
-    # REF, anti-diagonal PQ, diagonal PQ, anti-diagonal PV, and a block that ties.
-    Jv = _block_jacobian([
-        (-1.0, 0.0, 0.0, -1.0), (0.1, 5.0, 4.0, -0.2), (6.0, 0.3, 0.2, -7.0),
-        (0.01, 9.0, 2.0, 0.05), (3.0, 3.0, 3.0, 3.0)])
-    J_order = PF._pivot_order_matrix(Jv, [ref, pq, pq, pv, pq])
-    @test Jv[3, 3] == 0.1                      # Jv does not change
-    @test J_order.colptr == Jv.colptr && J_order.rowval == Jv.rowval
-    block(J, i) = [J[2i - 1, 2i - 1] J[2i - 1, 2i]; J[2i, 2i - 1] J[2i, 2i]]
-    @test block(J_order, 1) == block(Jv, 1)
-    @test block(J_order, 2) == [0.0 5.0; 4.0 0.0]
-    @test block(J_order, 3) == block(Jv, 3)
-    @test block(J_order, 4) == [0.0 9.0; 2.0 0.0]
-    @test block(J_order, 5) == block(Jv, 5)
-    @test SparseArrays.nnz(J_order) == SparseArrays.nnz(Jv)
-    @test J_order[1, 3] == Jv[1, 3] && J_order[4, 2] == Jv[4, 2]
+@testset "order: a bus pivots on the strong pair of its own equations" begin
+    blocks = [
+        [1.0 0.0; 0.0 1.0],     # REF: diagonal
+        [0.1 5.0; -4.0 0.2],    # strong entries off the diagonal
+        [5.0 0.1; 0.2 -4.0],    # strong entries on the diagonal
+        [0.0 3.0; 2.0 0.0],
+    ]
+    # A neighbor row holds a larger entry, and a last column stands for a control slot.
+    A = zeros(9, 9)
+    for (i, b) in enumerate(blocks)
+        A[(2i - 1):(2i), (2i - 1):(2i)] = b
+    end
+    A[6, 3] = 50.0
+    A[9, 9] = 1.0
+    Jv = SparseArrays.SparseMatrixCSC{Float64, PF.J_INDEX_TYPE}(SparseArrays.sparse(A))
+    columns = [5, 6, 3, 4, 9, 1, 2, 7, 8]
+    ref, pv, pq = PSY.ACBusTypes.REF, PSY.ACBusTypes.PV, PSY.ACBusTypes.PQ
+    types = [ref, pq, pq, pv]
+    @test PF._pivot_rows(Jv, columns, types, PF.BY_VALUE) == [5, 6, 4, 3, 9, 1, 2, 8, 7]
+    # The pair of a polar or rotated bus does not depend on the values.
+    @test PF._pivot_rows(Jv, columns, types, PF.CROSSED) == [6, 5, 4, 3, 9, 1, 2, 8, 7]
 end
 
 function _resistive_data(F; ratio = 2.0, T = 12)
@@ -563,8 +568,8 @@ function PNM.factor!(c::_RejectingCache, A::PF.SparseMatrixCSC)
     return used
 end
 
-function PNM.start_sequence!(c::_RejectingCache; fresh::Bool = false)
-    PNM.start_sequence!(c.inner; fresh)
+function PNM.start_sequence!(c::_RejectingCache; swapped_columns = (), fresh::Bool = false)
+    PNM.start_sequence!(c.inner; swapped_columns, fresh)
     return c
 end
 
@@ -801,7 +806,7 @@ end
     z = copy(r)
     PF._unrotate_step!(inactive, z)
     @test z == r
-    @test PF._factor_matrix!(inactive, Jv, x) === Jv
+    @test PF._rotate_values!(inactive, Jv, x) === Jv
 end
 
 @testset "rotation: no allocation when a rotation is warm" begin
@@ -812,7 +817,6 @@ end
     PF._unrotate_step!(rotation, y)
     @test iszero(@allocated PF._rotate_values!(rotation, Jv, x))
     @test iszero(@allocated PF._unrotate_step!(rotation, y))
-    @test iszero(@allocated PF._factor_matrix!(rotation, Jv, x))
 end
 
 @testset "rotation: the rotated solve equals the unrotated solve" begin
@@ -986,4 +990,42 @@ end
             end
         end
     end
+end
+
+# A solar bus holds no voltage at night: it is a PQ bus then, and a PV bus by day.
+@testset "order: solar buses that change type keep the order ($(nameof(F)), $first_hour h)" for F in
+                                                                                                (
+        ACPolarPowerFlow,
+        ACRectangularPowerFlow,
+    ),
+    first_hour in (0, 12)
+
+    function solar_day()
+        data = _lean_rm_data(F; T = 8)
+        pv = findall(==(PSY.ACBusTypes.PV), data.bus_type[:, 1])
+        for t in 1:8, i in pv[1:2:end]
+            sun = max(0.0, sinpi((mod(first_hour + 3 * (t - 1), 24) - 6) / 12))
+            data.bus_active_power_injections[i, t] *= sun
+            if sun < 1e-9
+                data.bus_type[i, t] = PSY.ACBusTypes.PQ
+                data.bus_reactive_power_injections[i, t] = 0.0
+            end
+        end
+        return data
+    end
+    data = solar_day()
+    @test solve_power_flow!(data)
+    @test iszero(PF._factor_counts(data).replaced)
+    plain = solar_day()
+    @test _without_lean(() -> solve_power_flow!(plain))
+    @test isapprox(data.bus_magnitude, plain.bus_magnitude; atol = 1e-10)
+    @test isapprox(data.bus_angles, plain.bus_angles; atol = 1e-10)
+end
+
+@testset "order: a solve with reactive limits makes the order at its start point" begin
+    data = _lean_rm_data(ACPolarPowerFlow; T = 1, check_reactive_power_limits = true)
+    @test solve_power_flow!(data)
+    counts = PF._factor_counts(data)
+    @test counts.reused > 0
+    @test iszero(counts.fresh)
 end

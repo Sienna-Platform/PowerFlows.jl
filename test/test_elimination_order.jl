@@ -127,7 +127,35 @@ end
     _check_order(pattern, blocks, Int[])
 end
 
-@testset "elimination order: fill against AMD and against slots at the end" begin
+_node_graph(edges, n::Int) = SparseArrays.sparse(
+    [e[k] for e in edges for k in (1, 2)], [e[3 - k] for e in edges for k in (1, 2)],
+    true, n, n)
+
+_expand_buses(order) = [2b - k for b in order for k in (1, 0)]
+
+# The greedy minimum fill order from the definition: count the missing edges of each node.
+function _exact_minimum_fill(graph)
+    n = size(graph, 1)
+    adjacent = [Set(SparseArrays.findnz(graph[:, i])[1]) for i in 1:n]
+    left = Set(1:n)
+    order = Int[]
+    while !isempty(left)
+        missing_edges(v) =
+            count(((a, b),) -> a < b && !(b in adjacent[a]),
+                Iterators.product(adjacent[v], adjacent[v]))
+        v = argmin(v -> (missing_edges(v), v), left)
+        for a in adjacent[v]
+            union!(adjacent[a], adjacent[v])
+            delete!(adjacent[a], a)
+            delete!(adjacent[a], v)
+        end
+        delete!(left, v)
+        push!(order, v)
+    end
+    return order
+end
+
+@testset "elimination order: fill against exact minimum fill and slots at the end" begin
     side = 14
     n_bus = side^2
     rng = Random.MersenneTwister(11)
@@ -140,21 +168,42 @@ end
     n = size(pattern, 1)
 
     ours = _fill_count(pattern, PF.elimination_order(pattern, blocks, delayed))
-    amd = _fill_count(pattern, PNM.amd_order(pattern))
-    last_columns = (n - n_slots + 1):n
-    at_end = _fill_count(
-        pattern,
-        vcat([c for c in PNM.amd_order(pattern) if c <= n - n_slots],
-            collect(last_columns)))
+    buses_only = _bus_pattern(_grid_edges(side), n_bus)
+    bus_order = PF.elimination_order(buses_only, _bus_blocks(n_bus, 0))
+    at_end = _fill_count(pattern, vcat(bus_order, (n - n_slots + 1):n))
     @test ours < at_end
 
-    plain_pattern = _bus_pattern(_grid_edges(side), n_bus)
-    plain = _fill_count(plain_pattern,
-        PF.elimination_order(plain_pattern, _bus_blocks(n_bus, 0)))
-    plain_amd = _fill_count(plain_pattern, PNM.amd_order(plain_pattern))
-    @test plain <= 1.1 * plain_amd
-    # AMD alone can leave a slot without a pivot: the delay costs some fill.
-    @test ours <= 1.5 * amd
+    bus_reference =
+        _expand_buses(_exact_minimum_fill(_node_graph(_grid_edges(side), n_bus)))
+    reference = _fill_count(buses_only, bus_reference)
+    @test _fill_count(buses_only, bus_order) <= 1.1 * reference
+end
+
+@testset "minimum fill order: permutations and fill on random graphs" begin
+    ours, reference = 0, 0
+    for seed in 1:40
+        rng = Random.MersenneTwister(seed)
+        n = rand(rng, 1:60)
+        edges = [(a, b) for a in 1:n for b in (a + 1):n if rand(rng) < 3.0 / n]
+        graph = _node_graph(edges, n)
+        order = PF.minimum_fill_order(graph)
+        @test sort(order) == 1:n
+        @test order == PF.minimum_fill_order(graph)
+        pattern = _bus_pattern(edges, n)
+        ours += _fill_count(pattern, _expand_buses(order))
+        reference += _fill_count(pattern, _expand_buses(_exact_minimum_fill(graph)))
+    end
+    @test ours <= 1.03 * reference
+    # A tree and a cycle: no fill, and one new edge for each eliminated node.
+    path = _node_graph([(i, i + 1) for i in 1:29], 30)
+    @test _fill_count(path .| LinearAlgebra.I(30), PF.minimum_fill_order(path)) ==
+          30 + 2 * 29
+    # Equal nodes: a complete graph.
+    full = SparseArrays.sparse(trues(12, 12))
+    @test sort(PF.minimum_fill_order(full)) == 1:12
+    # Several components, one node without neighbors, and no nodes.
+    @test sort(PF.minimum_fill_order(_node_graph([(1, 2), (4, 5)], 5))) == 1:5
+    @test isempty(PF.minimum_fill_order(SparseArrays.spzeros(Bool, 0, 0)))
 end
 
 function _couple(pattern, pairs)

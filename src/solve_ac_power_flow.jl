@@ -348,6 +348,7 @@ function solve_power_flow!(
     data.converged[sorted_time_steps] .= ts_converged
     data.exit_status[sorted_time_steps] .= [r.status for r in results]
     _warn_load_cut(data, sorted_time_steps[ts_converged])
+    _warn_lcc_outside_range(data, sorted_time_steps[ts_converged], "solved")
     if !all(ts_converged)
         failed = sorted_time_steps[.!ts_converged]
         @error "AC power flow did not converge in $(length(failed)) of $(length(ts_converged)) time step(s): $failed"
@@ -416,7 +417,8 @@ function _solve_columns!(
             build_plan && _snapshot_start_types!(start_types, data, t)
             kwargs = _correct_negative_x0(
                 pf, data, t, get(merged_kwargs, :x0, nothing), merged_kwargs)
-            results[pos] = _solve_column!(data, pf, t, flows, cd, kwargs)
+            results[pos] = _solve_column!(
+                data, pf, t, flows, cd, merge(kwargs, (; make_order = build_plan)))
             build_plan && _settle_lean_plan!(
                 pf, backend, data, t, _is_converged(results[pos].status), start_types)
         end
@@ -725,6 +727,8 @@ function _solve_column!(
     data.q_limit_rounds[time_step] = 0
     newton_converged =
         _ac_power_flow_with_area_relax!(data, pf, time_step; merged_kwargs...)
+    # A loaded Q limit is the start of one solve only, also when that solve has no Q limits.
+    data.q_limit_start[:, time_step] .= 0.0
     converged =
         newton_converged && _voltages_above_floor(data, time_step) &&
         _voltages_in_band(pf, data, time_step, merged_kwargs)
@@ -885,7 +889,7 @@ function _worker_slots!(data::ACPowerFlowData, n::Int)
     return view(slots, 1:n)
 end
 
-# `seed_step` sets only the initial column exchange of each worker. Each reuse starts a new
+# `seed_step` sets only the initial column swaps of each worker. Each reuse starts a new
 # sequence, so any step is correct.
 function _seed_workers!(
     data::ACPowerFlowData,
@@ -1311,26 +1315,119 @@ function _solve_from_loaded_settings!(
     _reset_waiting!(set, time_step)
     set.latched[:, time_step] .= false
     set.has_gain[:, time_step] .= false
-    set.ξ[:, time_step] .= 0.5
     _refresh_u0!(set, cd, time_step)
     for k in eachindex(set.rows)
         set.hold[k, time_step] = _structural_hold(data, set, k, time_step)
-        # The artifact does not list a device that has control only now.
-        if isnan(set.loaded_u[k, time_step])
-            set.u[k, time_step] = set.u0[k, time_step]
-        else
-            set.u[k, time_step] = set.loaded_u[k, time_step]
-        end
     end
+    _set_loaded_settings!(data, time_step)
     set.u_fix[:, time_step] .= view(set.u, :, time_step)
     _write_device_actuators!(cd, get_device_control(pf), data, time_step)
     # The gain of a FACTS device with all other devices held can have the wrong sign at a solution.
-    set.absolute_gain[time_step] = true
-    try
-        return _solve_at_settings!(get_device_control(pf), pf, data, time_step; kwargs...)
-    finally
-        set.absolute_gain[time_step] = false
+    return _solve_at_settings!(get_device_control(pf), pf, data, time_step; kwargs...)
+end
+
+# Put the loaded settings in `u`, inside the limits of each device, and the groups at the state of
+# their members. A device without a loaded setting (the artifact does not list a device that has
+# control only now) starts at its data setting, a FACTS device at its balance.
+function _set_loaded_settings!(data::ACPowerFlowData, ts::Int)
+    set = data.inner_control
+    cd = data.controlled_devices
+    at_data = String[]
+    clamped = String[]
+    listed = .!isnan.(view(set.loaded_u, :, ts))
+    for k in eachindex(set.rows)
+        if !listed[k]
+            set.u[k, ts] = set.u0[k, ts]
+            continue
+        end
+        u = set.loaded_u[k, ts]
+        u_lo, u_hi = _row_rails(data, k, ts)
+        if !(u_lo - BOUNDS_TOLERANCE <= u <= u_hi + BOUNDS_TOLERANCE)
+            push!(clamped, _control_device_name(cd, set, k))
+            u = clamp(u, u_lo, u_hi)
+        end
+        set.u[k, ts] = u
     end
+    balanced = _balance_missing_facts!(data, ts)
+    for k in eachindex(set.rows)
+        if !listed[k] && !(k in balanced)
+            push!(at_data, _control_device_name(cd, set, k))
+        end
+    end
+    for g in eachindex(set.groups)
+        set.ξ[g, ts] = _group_state(data, g, k -> listed[k] || k in balanced, ts)
+    end
+    if !isempty(clamped)
+        @warn "Time step $ts: $(length(clamped)) loaded settings are outside the limits of \
+            their devices. Each starts at the limit: $(join(clamped, ", "))" maxlog =
+            PF_MAX_LOG
+    end
+    if !isempty(at_data)
+        @warn "Time step $ts: the loaded settings do not list $(length(at_data)) devices. \
+            Each starts at its data setting: $(join(at_data, ", "))" maxlog = PF_MAX_LOG
+    end
+    return
+end
+
+# Limits of the actuator of row `k` at the start voltages.
+function _row_rails(data::ACPowerFlowData, k::Int, ts::Int)::Tuple{Float64, Float64}
+    set = data.inner_control
+    row = set.rows[k]
+    u_lo, u_hi, _, _ = _with_row_device(
+        d -> _effective_rails(
+            d, row, _terminal_vm(d, row, view(data.bus_magnitude, :, ts))),
+        data.controlled_devices,
+        set.offsets,
+        k,
+    )
+    return u_lo, u_hi
+end
+
+# The state of group `g` at which its members have their start settings: the mean of the shares of
+# their ranges, over the members that `has_start` accepts.
+function _group_state(data::ACPowerFlowData, g::Int, has_start, ts::Int)::Float64
+    set = data.inner_control
+    total = 0.0
+    n = 0
+    for m in set.groups[g].members
+        (has_start(m) && !_is_held(set, m, ts)) || continue
+        u_lo, u_hi = _row_rails(data, m, ts)
+        u0 = clamp(set.u0[m, ts], u_lo, u_hi)
+        u = set.u[m, ts]
+        range = u_hi - u0
+        if u < u0
+            range = u0 - u_lo
+        end
+        iszero(range) && continue
+        total += (u - u0) / range
+        n += 1
+    end
+    if iszero(n)
+        return 0.5
+    end
+    return clamp(0.5 + total / (2 * n), 0.0, 1.0)
+end
+
+# A FACTS device without a loaded setting starts at the output that agrees with the loaded voltages.
+# Return the rows of these devices.
+function _balance_missing_facts!(data::ACPowerFlowData, ts::Int)::Vector{Int}
+    set = data.inner_control
+    balanced = Int[]
+    missing_devices = String[]
+    for (i, d) in enumerate(data.controlled_devices.facts)
+        k = set.offsets.facts + i
+        if isnan(set.loaded_u[k, ts]) && _has_vm_state(data, d.bus_ix, ts)
+            set.u[k, ts] = _balancing_facts_output(data, d, k, ts)
+            push!(balanced, k)
+            push!(missing_devices, _control_device_name(data.controlled_devices, set, k))
+        end
+    end
+    if !isempty(missing_devices)
+        @warn "Time step $ts: the loaded settings do not list $(length(missing_devices)) FACTS \
+            devices. Each starts at the output that agrees with the loaded voltages: \
+            $(join(missing_devices, ", "))" maxlog = PF_MAX_LOG
+    end
+    return balanced
 end
 
 """`_ac_power_flow` with later attempts that use the FACTS stage (see `_solve_facts_stage!`).
@@ -1355,36 +1452,19 @@ function _ac_power_flow_with_facts_stage!(
         return _ac_power_flow(data, pf, time_step; kwargs...)
     end
     start = _snapshot_state(data, time_step)
-    q_limit_start = data.q_limit_start[:, time_step]
     if _has_loaded_settings(set, time_step)
-        u = set.u[:, time_step]
-        ξ = set.ξ[:, time_step]
-        resume = set.resume[time_step]
-        # `x0` holds its own settings.
-        solved =
-            isnothing(get(kwargs, :x0, nothing)) &&
-            _solve_from_loaded_settings!(data, pf, time_step; kwargs...) &&
-            _is_above_voltage_floor(data, time_step) &&
-            _has_normal_voltages(data, time_step)
-        set.loaded_u[:, time_step] .= NaN
-        if solved
-            _classify_facts_saturation!(
-                data.controlled_devices, data, true, time_step)
-            return true
-        end
-        _restore_stage_start!(data, time_step, start, q_limit_start)
-        set.u[:, time_step] .= u
-        set.ξ[:, time_step] .= ξ
-        set.resume[time_step] = resume
+        _try_loaded_settings!(data, pf, time_step, start; kwargs...) && return true
+        # The later attempts of this call start without the loaded settings.
+        start = _snapshot_state(data, time_step)
     end
     retry = !get(kwargs, :stop_at_fold, false)
     if get_flat_start_stage(pf) != FlatStartStage.NONE
         _solve_facts_stage!(data, pf, time_step; kwargs...) && return true
-        _restore_stage_start!(data, time_step, start, q_limit_start)
+        _restore_stage_start!(data, time_step, start)
         # Only a shunt or FACTS row reads the absolute gain.
         if retry && length(set.rows) > set.offsets.shunts
             _solve_absolute_gain_stage!(data, pf, time_step; kwargs...) && return true
-            _restore_stage_start!(data, time_step, start, q_limit_start)
+            _restore_stage_start!(data, time_step, start)
         end
         @info "Time step $time_step: the FACTS stage did not converge. The solve starts \
             again without it." maxlog = PF_MAX_LOG
@@ -1393,14 +1473,37 @@ function _ac_power_flow_with_facts_stage!(
     _ac_power_flow(data, pf, time_step; kwargs...) && return true
     retry || return false
     failed = _snapshot_state(data, time_step)
-    u = set.u[:, time_step]
-    _restore_stage_start!(data, time_step, start, q_limit_start)
+    _restore_stage_start!(data, time_step, start)
     _solve_absolute_gain_stage!(data, pf, time_step; kwargs...) && return true
     _restore_state!(data, time_step, failed)
-    set.u[:, time_step] .= u
+    _restore_settings!(data, time_step, failed)
     _write_device_actuators!(
         data.controlled_devices, get_device_control(pf), data, time_step)
     return false
+end
+
+# Try the settings of a loaded solution one time. On a failure, return to `start`.
+function _try_loaded_settings!(
+    data::ACPowerFlowData,
+    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType},
+    time_step::Int64,
+    start::ControlStateSnapshot;
+    kwargs...,
+)::Bool
+    set = data.inner_control
+    # `x0` holds its own settings.
+    solved =
+        isnothing(get(kwargs, :x0, nothing)) &&
+        _solve_from_loaded_settings!(data, pf, time_step; kwargs...) &&
+        _is_above_voltage_floor(data, time_step) &&
+        _has_normal_voltages(data, time_step)
+    if solved
+        _classify_facts_saturation!(data.controlled_devices, data, true, time_step)
+    else
+        _restore_stage_start!(data, time_step, start)
+    end
+    set.loaded_u[:, time_step] .= NaN
+    return solved
 end
 
 # The FACTS stage with the gain of a shunt or FACTS device taken as positive.
@@ -1453,12 +1556,27 @@ function _restore_stage_start!(
     data::ACPowerFlowData,
     time_step::Int,
     start::ControlStateSnapshot,
-    q_limit_start::Vector{Float64},
 )::Nothing
     _restore_state!(data, time_step, start)
-    data.q_limit_start[:, time_step] .= q_limit_start
+    _restore_settings!(data, time_step, start)
     data.q_limit_rounds[time_step] = 0
     load_device_state!(data.controlled_devices, data, time_step)
+    return
+end
+
+function _restore_settings!(
+    data::ACPowerFlowData,
+    time_step::Int,
+    snap::ControlStateSnapshot,
+)::Nothing
+    data.q_limit_start[:, time_step] .= snap.q_limit_start
+    set = data.inner_control
+    isempty(set.rows) && return
+    set.u[:, time_step] .= snap.u
+    set.u_fix[:, time_step] .= snap.u_fix
+    set.ξ[:, time_step] .= snap.ξ
+    set.loaded_u[:, time_step] .= snap.loaded_u
+    set.resume[time_step] = snap.resume
     return
 end
 
@@ -1480,8 +1598,7 @@ end
 
 Wraps `_ac_power_flow` with greedy-relax handling for embedded area net-interchange
 control: on non-convergence with areas still enrolled, de-enroll the worst-`|r_a|` area
-and re-solve, warm-started with surviving areas' `ΔP_a` re-seeded from the `delta_p`
-mirror; repeat until convergence or exhaustion. Exhaustion while still failing is genuine
+and re-solve from the start of the time step (with the loaded device settings, if any); repeat until convergence or exhaustion. Exhaustion while still failing is genuine
 network non-convergence plus a terminal diagnostic (`_report_area_interchange_failure`).
 Relaxation is never silent: an `@error` at each de-enrollment and a solve-end summary;
 converging after a relax still returns `true`.
@@ -1506,7 +1623,7 @@ function _ac_power_flow_with_area_relax!(
     try
         aid = data.area_interchange
         relaxed_this_step = RelaxedAreaRecord[]
-        start = _solve_start(data, time_step)
+        start = _snapshot_state(data, time_step)
         # The FACTS stage runs before the first area is given up.
         converged = _ac_power_flow_with_facts_stage!(data, pf, time_step; kwargs...)
         while true
@@ -1523,12 +1640,18 @@ function _ac_power_flow_with_area_relax!(
                 full_memo = data.ac_jacobian_structure_cache[]
             end
             push!(relaxed_this_step, RelaxedAreaRecord(area.name, area.pdes[time_step]))
-            _deenroll_area!(data, worst_ix)
-            data.q_limit_rounds[time_step] = 0
             # A failed solve leaves its last iterate, which is no start for the next one.
-            _restore_solve_start!(data, start, time_step)
+            _restore_stage_start!(data, time_step, start)
+            _deenroll_area!(data, worst_ix)
+            # `delta_p` has one row less now.
+            start = _snapshot_state(data, time_step)
             # `x0` has one more state than the system without the relaxed area.
-            converged = _ac_power_flow(data, pf, time_step; _without_x0(kwargs)...)
+            relaxed_kwargs = _without_x0(kwargs)
+            converged =
+                _has_loaded_settings(data.inner_control, time_step) &&
+                _try_loaded_settings!(data, pf, time_step, start; relaxed_kwargs...)
+            converged =
+                converged || _ac_power_flow(data, pf, time_step; relaxed_kwargs...)
         end
         if !converged
             _report_area_interchange_failure(data, time_step)
@@ -1561,26 +1684,6 @@ function _ac_power_flow_with_area_relax!(
     finally
         _restore_pristine_area_set!(data, full_memo)
     end
-end
-
-# The columns that a solve overwrites and the next solve of the step reads as its start.
-_start_columns(data::ACPowerFlowData, time_step::Int) = (
-    view(data.bus_magnitude, :, time_step),
-    view(data.bus_angles, :, time_step),
-    view(data.bus_active_power_injections, :, time_step),
-    view(data.bus_reactive_power_injections, :, time_step),
-)
-
-_solve_start(data::ACPowerFlowData, time_step::Int) =
-    map(collect, _start_columns(data, time_step))
-
-function _restore_solve_start!(
-    data::ACPowerFlowData,
-    start::NTuple{4, Vector{Float64}},
-    time_step::Int,
-)
-    map(copyto!, _start_columns(data, time_step), start)
-    return
 end
 
 """Return each Q-limit-flipped bus of column `ts` to PV at its setpoint, then clear the

@@ -2,6 +2,7 @@ const OUTPUTS_MODEL_NAME = "model"
 const POWER_FLOW_MODEL_TYPE = "power_flow"
 const POWER_FLOW_PRODUCER = "PowerFlows"
 const WINDING_AXIS_NAME = "winding"
+const CONVERTER_AXIS_NAME = "vsc_converter"
 const CONTROLLED_DEVICE_AXIS_NAME = "controlled_device"
 const WINDING_LABELS = ["primary", "secondary", "tertiary"]
 const SOLVER_STATS_TABLE = "solver_stats"
@@ -32,6 +33,12 @@ const LCC_STATE_TYPES = (
     PowerFlowLCCInverterThyristorAngle,
 )
 const LCC_OUTPUT_TYPES = (LCC_STATE_TYPES..., PowerFlowLCCAtSchedule)
+
+const CONVERTER_OUTPUT_TYPES = (
+    PowerFlowConverterActivePower,
+    PowerFlowConverterReactivePower,
+    PowerFlowConverterDCVoltage,
+)
 
 const GENERATOR_OUTPUT_TYPES = (
     PowerFlowGeneratorReactivePower,
@@ -342,7 +349,7 @@ voltages, the load that each bus of AC data draws ([`PowerFlowLoadActivePower`](
 load ([`PowerFlowLoadActivePowerReduction`](@ref), [`PowerFlowLoadReactivePowerReduction`](@ref),
 only when a converged time step has a reduction), the branch flows, the loss and voltage stability factors
 when `data` holds them, the
-LCC state of AC data, the machine rows of [`generator_output_rows`](@ref), the per-step
+LCC state of AC data, the converter states of a DC network, the machine rows of [`generator_output_rows`](@ref), the per-step
 `PowerFlowConverged` flag, and the `solver_stats` table. Values are written as stored: system
 base (SU), component base (CU), and radians. A time step whose AC solve failed writes the NaN
 that the solve left in the voltages, the injections and the flows, and the last LCC state. Data
@@ -462,6 +469,20 @@ function _write_outputs(
                 T,
                 _dataset_name(T, string(nameof(PSY.TwoTerminalLCCLine))),
                 IS.OutputAxis[time_ax, lcc_axis],
+                output_array(T, data),
+            )
+        end
+    end
+
+    if has_output(first(CONVERTER_OUTPUT_TYPES), data)
+        converter_axis =
+            IS.LabelAxis(CONVERTER_AXIS_NAME, get_dc_network(data).converter_name)
+        push!(model_axes, converter_axis)
+        for T in CONVERTER_OUTPUT_TYPES
+            add_dataset!(
+                T,
+                _dataset_name(T),
+                IS.OutputAxis[time_ax, converter_axis],
                 output_array(T, data),
             )
         end

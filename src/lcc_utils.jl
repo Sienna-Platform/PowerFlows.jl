@@ -926,10 +926,26 @@ _lcc_commutation_reactance(
 _lcc_dc_voltage(vm::Float64, tap::Float64, α::Float64, x_t::Float64, i_dc::Float64) =
     SQRT6_DIV_PI * (vm * tap * cos(α) - x_t * i_dc / sqrt(2))
 
+# `true` when the rectifier of LCC `i` gives the voltage for the current `i_dc` and the power `p_set`,
+# at its largest tap ratio and minimum angle.
+function _rectifier_supplies(
+    data::ACPowerFlowData, i::Int, p_set::Float64, i_dc::Float64, ts::Int,
+)::Bool
+    rec = data.lcc.rectifier
+    p_r = first(
+        _lcc_terminal_powers(
+            data.lcc.order[i].at_rectifier, p_set, data.lcc.dc_line_resistance[i], i_dc,
+        ))
+    v_max = _lcc_dc_voltage(
+        _lcc_start_magnitude(data, rec.bus[i], ts), rec.max_tap[i],
+        rec.min_thyristor_angle[i], rec.transformer_reactance[i], i_dc)
+    return p_r <= v_max * i_dc
+end
+
 """
     _set_lcc_operating_point!(data, ts)
 
-Set `p_set` and `i_dc` of each LCC for the DC voltage that the inverter limits allow. The
+Set `p_set` and `i_dc` of each LCC for the DC voltage that the converter limits allow. The
 order does not change.
 
   - The scheduled voltage is above the voltage at the minimum angle and the smallest tap setting:
@@ -938,8 +954,11 @@ order does not change.
     the largest tap setting: the DC voltage rises to that value. An angle with a range holds the
     schedule, also above its maximum.
 
-A new voltage applies only when the rectifier can supply it. Else the schedule stays. The
-function uses the start voltages of time step `ts`. The solve does not update `p_set` and
+  - The rectifier cannot supply the voltage at its minimum angle and smallest tap setting: the DC
+    voltage falls to the value that the rectifier gives. When no current transfers the order then,
+    the schedule stays.
+
+The function uses the start voltages of time step `ts`. The solve does not update `p_set` and
 `i_dc`.
 """
 function _set_lcc_operating_point!(data::ACPowerFlowData, ts::Int)
@@ -967,14 +986,22 @@ function _set_lcc_operating_point!(data::ACPowerFlowData, ts::Int)
         end
         if v0 != schedule && _lcc_has_current(o, v0, k - o.inverter_resistance)
             (p_new, i_new) = _lcc_operating_point(o, v0, k - o.inverter_resistance)
-            r_total = data.lcc.dc_line_resistance[i]
-            p_r = first(_lcc_terminal_powers(o.at_rectifier, p_new, r_total, i_new))
-            v_max = _lcc_dc_voltage(
-                _lcc_start_magnitude(data, rec.bus[i], ts), rec.max_tap[i],
-                rec.min_thyristor_angle[i], rec.transformer_reactance[i], i_new,
-            )
-            if p_r <= v_max * i_new
+            if v0 < schedule || _rectifier_supplies(data, i, p_new, i_new, ts)
                 (p_set, i_dc) = (p_new, i_new)
+            end
+        end
+        if !_rectifier_supplies(data, i, p_set, i_dc, ts)
+            # The rectifier voltage at its limit is `v_r − k_r·I`, and the line takes `R·I` of it.
+            v_r = _lcc_dc_voltage(
+                _lcc_start_magnitude(data, rec.bus[i], ts), rec.max_tap[i],
+                rec.min_thyristor_angle[i], rec.transformer_reactance[i], 0.0)
+            r_drop =
+                SQRT6_DIV_PI * rec.transformer_reactance[i] / sqrt(2) +
+                data.lcc.dc_line_resistance[i] - o.inverter_resistance
+            if _lcc_has_current(o, v_r, r_drop)
+                (p_set, i_dc) = _lcc_operating_point(o, v_r, r_drop)
+            else
+                (p_set, i_dc) = _lcc_operating_point(o, 1.0, o.compounding_resistance)
             end
         end
         data.lcc.p_set[i, ts] = p_set
@@ -1057,12 +1084,13 @@ function _lcc_start_magnitude(data::ACPowerFlowData, bus::Int, ts::Int)
     return data.bus_magnitude[bus, ts]
 end
 
-"""Hold each LCC at its tap setting in time step `ts`: compute the thyristor angles that transfer the
-scheduled power at the present terminal voltages, inside the angle limits. The solve holds these
-angles, so it starts at the taps of the System.
+"""Start each LCC at its tap setting in time step `ts`: compute the thyristor angles that transfer
+the scheduled power at the present terminal voltages, inside the angle limits. A tap setting
+outside its range starts at the nearest limit. The solve holds these angles, so the solved tap
+differs from the tap setting by the factor of the start voltage to the solved voltage.
 
-Maximum angle: when the angle is at its maximum, the tap moves. The tap stops at its largest
-setting, and then the angle goes above its maximum. The DC voltage follows
+Angle limits: when the angle is at a limit, the tap moves. Above the maximum angle, the tap stops
+at its largest setting, and then the angle goes above its maximum. The DC voltage follows
 [`_set_lcc_operating_point!`](@ref)."""
 function _set_lcc_angles_from_taps!(data::ACPowerFlowData, ts::Int)
     _set_lcc_operating_point!(data, ts)
@@ -1073,46 +1101,45 @@ function _set_lcc_angles_from_taps!(data::ACPowerFlowData, ts::Int)
         end
         P_r, P_i = _lcc_terminal_powers(data.lcc, i, ts)
         for (converter, p) in ((data.lcc.rectifier, P_r), (data.lcc.inverter, -P_i))
-            bus = converter.bus[i]
-            vt = _lcc_start_magnitude(data, bus, ts) * converter.tap_setpoint[i]
-            x = converter.transformer_reactance[i]
-            cos_α = (p / (SQRT6_DIV_PI * i_dc) + x * i_dc / sqrt(2)) / vt
-            α_free = acos(clamp(cos_α, -1.0, 1.0))
-            α = clamp(
-                α_free,
-                converter.min_thyristor_angle[i], converter.max_thyristor_angle[i],
-            )
-            # At an angle limit the tap transfers the scheduled power.
-            tap = converter.tap_setpoint[i] * max(cos_α, 0.0) / cos(α)
-            if α_free > converter.max_thyristor_angle[i] && tap < converter.min_tap[i]
-                tap = converter.min_tap[i]
-                α = acos(clamp(cos_α * converter.tap_setpoint[i] / tap, -1.0, 1.0))
-            end
+            (tap, α) = _lcc_start_point(data, converter, i, ts, p, i_dc)
             converter.thyristor_angle_setpoint[i, ts] = α
             converter.thyristor_angle[i, ts] = α
             converter.tap[i, ts] = tap
-            _warn_lcc_outside_range(data.lcc.names[i], converter, i, tap, α)
         end
     end
     return
 end
 
-# The angle and tap rules can end outside a range. `tap` is a DC to AC ratio, so the report
-# gives the tap setting `tap_base / tap` of the transformer.
-function _warn_lcc_outside_range(
-    name::String, converter::LCCConverterParameters, i::Int, tap::Float64, α::Float64,
+# `tap * |V| * cos(angle)` at which `converter` transfers `p` with the DC current `i_dc`.
+function _lcc_required_voltage(
+    converter::LCCConverterParameters, i::Int, p::Float64, i_dc::Float64,
+)::Float64
+    return p / (SQRT6_DIV_PI * i_dc) + converter.transformer_reactance[i] * i_dc / sqrt(2)
+end
+
+# Tap ratio and thyristor angle at which `converter` transfers `p` at the start voltage.
+function _lcc_start_point(
+    data::ACPowerFlowData, converter::LCCConverterParameters, i::Int, ts::Int, p::Float64,
+    i_dc::Float64,
 )
-    α_min, α_max = converter.min_thyristor_angle[i], converter.max_thyristor_angle[i]
-    tap_min, tap_max = converter.min_tap[i], converter.max_tap[i]
-    if α_min - BOUNDS_TOLERANCE <= α <= α_max + BOUNDS_TOLERANCE &&
-       tap_min - BOUNDS_TOLERANCE <= tap <= tap_max + BOUNDS_TOLERANCE
-        return
+    V = _lcc_start_magnitude(data, converter.bus[i], ts)
+    vd = _lcc_required_voltage(converter, i, p, i_dc)
+    α_min = converter.min_thyristor_angle[i]
+    # Without transformer data there is no tap setting: the angle is at its minimum.
+    if iszero(converter.tap_base[i])
+        return (vd / (V * cos(α_min)), α_min)
     end
-    base = converter.tap_base[i]
-    @warn "LCC \"$name\": a converter ends outside its range. Thyristor angle $α rad \
-        (range [$α_min, $α_max]), tap setting $(base / tap) (range \
-        [$(base / tap_max), $(base / tap_min)])."
-    return
+    tap_start = clamp(converter.tap_setpoint[i], converter.min_tap[i], converter.max_tap[i])
+    cos_α = vd / (V * tap_start)
+    α_free = acos(clamp(cos_α, -1.0, 1.0))
+    α = clamp(α_free, α_min, converter.max_thyristor_angle[i])
+    # At an angle limit the tap transfers the scheduled power.
+    tap = tap_start * max(cos_α, 0.0) / cos(α)
+    if α_free > converter.max_thyristor_angle[i] && tap < converter.min_tap[i]
+        tap = converter.min_tap[i]
+        α = acos(clamp(cos_α * tap_start / tap, -1.0, 1.0))
+    end
+    return (tap, α)
 end
 
 # Start each converter with DC current at the tap that transfers the scheduled power at its angle
@@ -1125,11 +1152,8 @@ function _start_lcc_taps!(data::ACPowerFlowData, ts::Int)
         end
         P_r, P_i = _lcc_terminal_powers(data.lcc, i, ts)
         for (converter, p) in ((data.lcc.rectifier, P_r), (data.lcc.inverter, -P_i))
-            vt =
-                p / (SQRT6_DIV_PI * i_dc) +
-                converter.transformer_reactance[i] * i_dc / sqrt(2)
             converter.tap[i, ts] =
-                vt / (
+                _lcc_required_voltage(converter, i, p, i_dc) / (
                     data.bus_magnitude[converter.bus[i], ts] *
                     cos(converter.thyristor_angle_setpoint[i, ts])
                 )
@@ -1137,6 +1161,56 @@ function _start_lcc_taps!(data::ACPowerFlowData, ts::Int)
     end
     return
 end
+
+function _lcc_in_range(
+    converter::LCCConverterParameters, i::Int, tap::Float64, α::Float64,
+)
+    angle_inside =
+        converter.min_thyristor_angle[i] - BOUNDS_TOLERANCE <= α <=
+        converter.max_thyristor_angle[i] + BOUNDS_TOLERANCE
+    # Without transformer data the tap has no range.
+    tap_inside =
+        iszero(converter.tap_base[i]) ||
+        converter.min_tap[i] - BOUNDS_TOLERANCE <= tap <=
+        converter.max_tap[i] + BOUNDS_TOLERANCE
+    return angle_inside && tap_inside
+end
+
+# One warning for all converters with current that `when` ("start", "solved") outside a range in
+# `time_steps`, with the values of the first such time step. `tap` is a DC to AC ratio, so the
+# report gives the tap setting, as the case file does.
+function _warn_lcc_outside_range(
+    data::ACPowerFlowData, time_steps::AbstractVector{Int}, when::String,
+)
+    outside = String[]
+    for (i, name) in enumerate(data.lcc.names)
+        for (side, converter) in
+            (("rectifier", data.lcc.rectifier), ("inverter", data.lcc.inverter))
+            steps = filter(time_steps) do ts
+                return !iszero(data.lcc.i_dc[i, ts]) &&
+                       !_lcc_in_range(
+                    converter, i, converter.tap[i, ts], converter.thyristor_angle[i, ts])
+            end
+            if !isempty(steps)
+                ts = first(steps)
+                setting = converter.tap_base[i] / converter.tap[i, ts]
+                α = rad2deg(converter.thyristor_angle[i, ts])
+                push!(
+                    outside,
+                    "\"$name\" $side in $(length(steps)) time steps (tap setting \
+         $(round(setting; digits = 4)), angle $(round(α; digits = 2)) degrees in \
+         time step $ts)",
+                )
+            end
+        end
+    end
+    if !isempty(outside)
+        @warn "LCC converters $when outside their tap or thyristor angle range: \
+            $(join(outside, ", "))."
+    end
+    return
+end
+_warn_lcc_outside_range(::PowerFlowData, ::AbstractVector{Int}, ::String) = nothing
 
 # PowerSystems stores the LCC impedances in ohms. The DC line is per unit on
 # `scheduled_dc_voltage^2 / base`.
@@ -1241,7 +1315,24 @@ function initialize_LCCParameters!(
     data.lcc.inverter.thyristor_angle_setpoint .= lcc_inverter_min_gamma
     lcc_rectifier_delay_angle .= lcc_rectifier_min_alpha
     lcc_inverter_extinction_angle .= lcc_inverter_min_gamma
-    foreach(ts -> _start_lcc_taps!(data, ts), axes(lcc_i_dc, 2))
+    # All time steps have the same voltages and orders here. Thus one time step gives them all,
+    # and one set of warnings.
+    _set_lcc_angles_from_taps!(data, 1)
+    _warn_lcc_outside_range(data, 1:1, "start")
+    without_tap = [
+        name for (i, name) in enumerate(data.lcc.names) if
+        any(c -> iszero(c.tap_base[i]), (data.lcc.rectifier, data.lcc.inverter))
+    ]
+    if !isempty(without_tap)
+        @warn "LCCs with a converter without transformer data (zero bridges, base voltage or \
+            ratio): $(join(without_tap, ", ")). It starts at its minimum thyristor angle."
+    end
+    for values in (lcc_p_set, lcc_i_dc, lcc_rectifier_tap, lcc_inverter_tap,
+        lcc_rectifier_delay_angle, lcc_inverter_extinction_angle,
+        data.lcc.rectifier.thyristor_angle_setpoint,
+        data.lcc.inverter.thyristor_angle_setpoint)
+        values .= values[:, 1]
+    end
     return
 end
 

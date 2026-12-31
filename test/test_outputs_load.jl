@@ -445,8 +445,9 @@ end
     @test source.q_limit_flipped[ix, 1]
     dir = write_outputs(mktempdir(), source, sys)
     target = PowerFlowData(pf, sys)
-    load_outputs!(
-        target, _reader_without(dir, in(PF.entry_name.(PF.LCC_OUTPUT_TYPES))), sys)
+    reader = _reader_without(dir, in(PF.entry_name.(PF.LCC_OUTPUT_TYPES)))
+    @test_logs (:warn, r"holds no LCC state") match_mode = :any load_outputs!(
+        target, reader, sys)
 
     # The angles of the taps at the solved voltages.
     reference = PowerFlowData(pf, sys)
@@ -1123,7 +1124,9 @@ end
     data = PowerFlowData(ACPowerFlow(; time_steps = _POM_HORIZON), sys)
     @test PF.get_unscheduled_buses(data) == [2]
     warning = r"1 PV or REF bus from the magnitudes of model decision_model: bus 2\."
-    @test_logs (:warn, warning) load_outputs!(data, dir, sys; execution = 2)
+    # The model holds no machine Q, so other warnings can come first.
+    @test_logs (:warn, warning) match_mode = :any min_level = Logging.Warn load_outputs!(
+        data, dir, sys; execution = 2)
     row = _row(data, 2)
     i = findfirst(==("Bus 2"), names)
     for t in 1:_POM_HORIZON
@@ -1204,7 +1207,8 @@ function _start_from_stored_voltages!(target, source)
     copyto!(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source))
     copyto!(PF.get_bus_angles(target), PF.get_bus_angles(source))
     copyto!(target.q_limit_start, PF.get_bus_magnitude(source))
-    PF._start_from_loaded_voltages!(target, zeros(Bool, 0, 0))
+    PF._start_from_loaded_voltages!(
+        target, zeros(Bool, 0, 0), copy(PF.get_bus_reactive_power_injections(target)))
     return target
 end
 
@@ -1346,7 +1350,61 @@ end
     more = build()
     load_outputs!(more, dir, sys)
     @test count(isnan, view(more.inner_control.loaded_u, :, 1)) == 1
-    @test solve_power_flow!(more)
+    @test_logs (:warn, r"do not list 1 devices") match_mode = :any min_level =
+        Logging.Warn begin
+        @test solve_power_flow!(more)
+    end
+end
+
+@testset "a FACTS device that the loaded settings do not list starts at its balance" begin
+    sys = _make_remote_statcom_system(; max_shunt_current = 100.0)
+    _add_switched_shunt!(
+        sys, 2; voltage_setpoint = 1.0, deadband = 0.4, n_steps = 5, mvar_per_step = 2.0,
+    )
+    pf = ACPowerFlow(; device_control = PF.ContinuousControl())
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    set = source.inner_control
+    facts = set.offsets.facts + 1
+    @test abs(set.u[facts, 1]) > 1e-2
+    target = PowerFlowData(pf, sys)
+    load_outputs!(target, write_outputs(mktempdir(), source, sys), sys)
+    target.inner_control.loaded_u[facts, 1] = NaN
+    @test_logs (:warn, r"do not list 1 FACTS") match_mode = :any min_level = Logging.Warn begin
+        @test solve_power_flow!(target)
+    end
+    @test only(PF.get_iterations(target)) <= 2
+    @test isapprox(target.inner_control.u, set.u; atol = 1e-6)
+end
+
+@testset "the FACTS balance counts the converters and the load cut at the bus" begin
+    sys = _build_vsc_pq_system(; q_set_from = 0.25)
+    vsc = only(PSY.get_components(PSY.TwoTerminalVSCLine, sys))
+    bus = PSY.get_from(PSY.get_arc(vsc))
+    other = PSY.get_to(PSY.get_arc(vsc))
+    _add_facts_shunt!(sys, PSY.get_number(bus); max_shunt_current = 5000.0)
+    _add_simple_lcc!(sys, bus, other, 0.01, 0.1, 0.1)
+    model = PF.ConstantImpedanceLoadModel(; v_break = 0.9)
+    pf = ACPowerFlow(;
+        device_control = PF.ContinuousControl(),
+        solution_parameters = PF.SolutionParameters(; low_voltage_load_model = model),
+    )
+    data = PowerFlowData(pf, sys)
+    set = data.inner_control
+    ix = only(data.controlled_devices.facts).bus_ix
+    data.bus_magnitude[ix, 1] = 0.7
+    dcn = PF.get_dc_network(data)
+    converters = findall(==(ix), dcn.converter_ac_bus_ix)
+    @test !iszero(sum(dcn.q_c[converters, 1]))
+    @test !iszero(data.bus_reactive_power_withdrawals[ix, 1])
+    PF._update_ybus_lcc!(data, 1)
+    k = set.offsets.facts + 1
+    x = PF.calculate_x0(data, 1)
+    x[set.tail_offset + set.tail_slot[k]] =
+        PF._balancing_facts_output(data, only(data.controlled_devices.facts), k, 1)
+    residual = PF.ACPowerFlowResidual(data, 1)
+    residual(data, x, 1)
+    @test abs(residual.Rv[2 * ix]) <= 1e-8
 end
 
 @testset "a FACTS device starts at the output that balances its bus" begin
@@ -1414,7 +1472,8 @@ end
     copyto!(PF.get_bus_magnitude(stale), PF.get_bus_magnitude(source))
     ix = PF.get_bus_lookup(stale)[3]
     PF.get_bus_magnitude(stale)[ix, 1] = 1.2
-    PF._start_from_loaded_voltages!(stale, zeros(Bool, 0, 0))
+    PF._start_from_loaded_voltages!(
+        stale, zeros(Bool, 0, 0), copy(PF.get_bus_reactive_power_injections(stale)))
     @test isapprox(PF.get_bus_magnitude(stale), PF.get_bus_magnitude(source); atol = 1e-8)
     @test isapprox(PF.get_bus_angles(stale), PF.get_bus_angles(source); atol = 1e-8)
 end
@@ -1475,4 +1534,142 @@ end
     @test solve_power_flow!(changed)
     @test solve_power_flow!(fresh)
     @test changed.inner_control.u ≈ fresh.inner_control.u atol = 1e-6
+end
+
+function _without_entry(dir, entry)
+    return _reader_without(dir, ==(entry))
+end
+
+@testset "load_outputs! takes the Q-limit start from the stored Q" begin
+    pf = ACPowerFlow(; check_reactive_power_limits = true)
+    sys = _make_ieee14_scaled_load_system(1.4)
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    limited = findall(view(source.q_limit_flipped, :, 1))
+    @test !isempty(limited)
+    dir = write_outputs(mktempdir(), source, sys)
+    function test_start(target, reader)
+        load_outputs!(target, reader, sys)
+        @test findall(!iszero, view(target.q_limit_start, :, 1)) == limited
+        @test solve_power_flow!(target)
+        @test PF.get_q_limit_round_count(target, 1) == 1
+        @test PF.get_bus_type(target) == PF.get_bus_type(source)
+    end
+    # The System holds Q setpoints that are not the stored Q.
+    test_start(PowerFlowData(pf, sys), IS.open_outputs_reader(dir))
+    # Data that already holds the limited buses as PQ.
+    test_start(source, IS.open_outputs_reader(dir))
+    # No machine Q: the balance at the loaded voltages decides.
+    @test_logs (:warn, r"holds no reactive power") match_mode = :any min_level =
+        Logging.Warn test_start(
+        PowerFlowData(pf, sys),
+        _without_entry(dir, "PowerFlowGeneratorReactivePower"),
+    )
+end
+
+@testset "load_outputs! does not take a shared slack as the REF base point, $F" for F in (
+    ACPolarPowerFlow, ACRectangularPowerFlow, ACMixedPowerFlow)
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    PSY.set_active_power_setpoint!(
+        PSY.get_component(PSY.ThermalStandard, sys, "Bus1"), nothing)
+    factors = Dict{Tuple{DataType, String}, Float64}(
+        (PSY.ThermalStandard, "Bus1") => 1.0, (PSY.ThermalStandard, "Bus2") => 2.0)
+    pf = F{NewtonRaphsonACPowerFlow}(; generator_slack_participation_factors = factors)
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    target = PowerFlowData(pf, sys)
+    load_outputs!(target, write_outputs(mktempdir(), source, sys), sys)
+    @test solve_power_flow!(target)
+    @test isapprox(
+        target.bus_active_power_injections, source.bus_active_power_injections;
+        atol = 1e-6)
+    @test isapprox(target.bus_angles, source.bus_angles; atol = 1e-7)
+end
+
+@testset "load_outputs! starts each area at its stored ΔP" begin
+    sys = _three_area_transfer_fixture(; slack_area3 = true)
+    pf = ACPolarPowerFlow(; net_interchange_control = true)
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    dp = copy(source.area_interchange.delta_p)
+    @test !all(iszero, dp)
+    dir = write_outputs(mktempdir(), source, sys)
+    target = PowerFlowData(pf, sys)
+    target.area_interchange.delta_p .= 7.0
+    load_outputs!(target, dir, sys)
+    @test isapprox(target.area_interchange.delta_p, dp; atol = 1e-8)
+    load_outputs!(target, _without_entry(dir, "PowerFlowGeneratorActivePower"), sys)
+    @test all(iszero, target.area_interchange.delta_p)
+end
+
+@testset "a load of a shunt group starts at the stored group state" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.2, 0.0)
+    _add_mp_load!(sys, b2, 0.5, 0.6)
+    for (name, mvar) in (("s1", 60.0), ("s2", 40.0))
+        shunt = _add_switched_shunt!(
+            sys, 2; voltage_setpoint = 1.0, deadband = 0.002, n_steps = 1,
+            mvar_per_step = mvar, name = name,
+        )
+        PSY.set_control_mode!(
+            shunt, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+    end
+    pf = ACPowerFlow(; device_control = PF.ContinuousControl())
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    @test abs(source.inner_control.ξ[1, 1] - 0.5) > 1e-2
+    dir = write_outputs(mktempdir(), source, sys)
+    target = PowerFlowData(pf, sys)
+    load_outputs!(target, dir, sys)
+    @test solve_power_flow!(target)
+    @test only(PF.get_iterations(target)) <= 2
+    @test isapprox(target.inner_control.u, source.inner_control.u; atol = 1e-6)
+
+    # A loaded setting outside the limits of its device starts at the limit.
+    load_outputs!(target, dir, sys)
+    target.inner_control.loaded_u[1, 1] = 10.0
+    @test_logs (:warn, r"outside the limits") match_mode = :any min_level = Logging.Warn begin
+        @test solve_power_flow!(target)
+    end
+
+    locked = PowerFlowData(ACPowerFlow(), sys)
+    @test_logs (:warn, r"does not use the settings of 2 devices") match_mode = :any min_level =
+        Logging.Warn load_outputs!(locked, dir, sys)
+end
+
+@testset "load_outputs! restores the converter states of a DC network" begin
+    sys = _build_vsc_pq_system(;
+        ac_control_to = PSY.VSCACControlModes.AC_VOLTAGE,
+        ac_voltage_setpoint_to = 1.05,
+    )
+    pf = ACPowerFlow(; time_steps = 2, solution_parameters = VSC_SOLUTION_PARAMETERS)
+    source = PowerFlowData(pf, sys)
+    solve_power_flow!(source)
+    solved = PF.get_dc_network(source)
+    dir = write_outputs(mktempdir(), source, sys)
+
+    target = PowerFlowData(pf, sys)
+    load_outputs!(target, dir, sys)
+    loaded = PF.get_dc_network(target)
+    @test loaded.p_c == solved.p_c
+    @test loaded.q_c == solved.q_c
+    @test loaded.node_vdc == solved.node_vdc
+
+    # An artifact without converter states, as from a case file.
+    reader = _reader_without(dir, startswith("PowerFlowConverter"))
+    target = PowerFlowData(pf, sys)
+    @test_logs (:warn, r"no converter states.*vsc_i1 \(from\)") match_mode = :any begin
+        load_outputs!(target, reader, sys)
+    end
+    loaded = PF.get_dc_network(target)
+    @test loaded.p_c ≈ solved.p_c atol = 1e-6
+    @test loaded.node_vdc ≈ solved.node_vdc atol = 1e-6
+
+    _test_failed_load_keeps_data(
+        r"does not hold one dataset of each of",
+        PowerFlowData(pf, sys),
+        _reader_without(dir, ==("PowerFlowConverterDCVoltage")), sys)
 end

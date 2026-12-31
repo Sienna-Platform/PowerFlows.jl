@@ -69,16 +69,20 @@ function BusRotation(
     is_ref = Bool[t == PSY.ACBusTypes.REF for t in bus_type]
     return BusRotation(
         true, usable, pair_start, pair_e, pair_f, is_ref, falses(n_bus),
-        ones(n_bus), zeros(n_bus), copy(Jv),
+        ones(n_bus), zeros(n_bus), _with_own_values(Jv),
     )
 end
+
+_with_own_values(A::SparseMatrixCSC{Float64, J_INDEX_TYPE}) = SparseMatrixCSC(
+    size(A)..., SparseArrays.getcolptr(A), SparseArrays.rowvals(A),
+    copy(SparseArrays.nonzeros(A)))
 
 """A rotation for a worker: the pattern arrays are shared, the values are private."""
 function _worker_rotation(rotation::BusRotation)
     return BusRotation(
         rotation.active, rotation.usable, rotation.pair_start, rotation.pair_e,
         rotation.pair_f, copy(rotation.is_ref), copy(rotation.rotates), copy(rotation.c),
-        copy(rotation.s), copy(rotation.matrix),
+        copy(rotation.s), _with_own_values(rotation.matrix),
     )
 end
 
@@ -95,12 +99,14 @@ function _set_ref_buses!(
 end
 
 """Write `J R` into `rotation.matrix` for the voltages in the state `x`. Keep `c` and `s`.
-`Jv` does not change. Return the matrix."""
+`Jv` does not change. Return the matrix that `factor!` gets: `J R`, or `Jv` for an inactive
+rotation."""
 function _rotate_values!(
     rotation::BusRotation,
     Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
     x::Vector{Float64},
 )
+    rotation.active || return Jv
     vals = SparseArrays.nonzeros(Jv)
     out = SparseArrays.nonzeros(rotation.matrix)
     n_bus = length(rotation.usable)
@@ -110,7 +116,7 @@ function _rotate_values!(
        length(vals) != length(out)
         error("The rotation does not fit the state or the Jacobian.")
     end
-    copyto!(out, vals)
+    colptr = SparseArrays.getcolptr(Jv)
     @inbounds for i in 1:n_bus
         e = x[2i - 1]
         f = x[2i]
@@ -128,8 +134,14 @@ function _rotate_values!(
                 out[p] = c * vals[p] + s * vals[q]
                 out[q] = c * vals[q] - s * vals[p]
             end
+        else
+            for k in colptr[2i - 1]:(colptr[2i + 1] - 1)
+                out[k] = vals[k]
+            end
         end
     end
+    tail = Int(colptr[2 * n_bus + 1])
+    copyto!(out, tail, vals, tail, length(vals) - tail + 1)
     return rotation.matrix
 end
 
@@ -152,16 +164,4 @@ function _unrotate_step!(rotation::BusRotation, step::Vector{Float64})
         end
     end
     return
-end
-
-# The matrix that `factor!` gets: `J R` for an active rotation, else `Jv`.
-function _factor_matrix!(
-    rotation::BusRotation,
-    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
-    x::Vector{Float64},
-)
-    if rotation.active
-        return _rotate_values!(rotation, Jv, x)
-    end
-    return Jv
 end

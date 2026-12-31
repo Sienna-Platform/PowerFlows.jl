@@ -948,17 +948,43 @@ An angle column resets to 0.0. A magnitude column resets to the current voltage 
 a caller, 1.0 for a bus without a setpoint (see [`get_unscheduled_buses`](@ref)) until
 [`load_outputs!`](@ref) or a caller writes one, and the start magnitude of a PQ bus. A failed
 AC solve leaves NaN in the whole column of its time step.
+
+The function also returns the LCC taps and angles, the VSC converter and DC node states, and the
+area slack powers of such a column to their start values.
 """
 function reset_nan_voltages!(data::PowerFlowData)
     angles = get_bus_angles(data)
     magnitudes = get_bus_magnitude(data)
     setpoints = get_bus_voltage_setpoint(data)
+    failed = [t for t in axes(magnitudes, 2) if any(isnan, view(magnitudes, :, t))]
     for t in axes(angles, 2)
         if any(isnan, view(angles, :, t))
             angles[:, t] .= 0.0
         end
     end
     _reset_nan_magnitudes!(magnitudes, setpoints)
+    # The start values of these states read the magnitudes above.
+    foreach(t -> _reset_solver_states!(data, t), failed)
+    return
+end
+
+_reset_solver_states!(::PowerFlowData, ::Int) = nothing
+# The Newton states that are not bus voltages. A failed solve leaves its last iterate in them.
+function _reset_solver_states!(data::ACPowerFlowData, ts::Int)
+    data.area_interchange.delta_p[:, ts] .= 0.0
+    if get_lcc_count(data) > 0
+        for converter in (data.lcc.rectifier, data.lcc.inverter)
+            converter.tap[:, ts] .= converter.tap_setpoint
+            converter.thyristor_angle[:, ts] .=
+                view(converter.thyristor_angle_setpoint, :, ts)
+        end
+        _start_lcc_taps!(data, ts)
+        _update_ybus_lcc!(data, ts)
+    end
+    dcn = get_dc_network(data)
+    if has_dc_network(dcn)
+        _start_dc_network!(dcn, view(data.bus_magnitude, :, ts), ts)
+    end
     return
 end
 

@@ -99,10 +99,18 @@ end
     @test isapprox(solved_data_vPTDF["1"]["bus_results"].θ, ref_bus_angles, atol = 1e-6)
 end
 
+# The taps can carry the schedule, so AC and DC transfer the same power.
+function _wide_tap_lcc_system()
+    sys, lcc = simple_lcc_system()
+    set_rectifier_tap_limits!(lcc, (min = 0.2, max = 1.5))
+    set_inverter_tap_limits!(lcc, (min = 0.2, max = 1.5))
+    return sys, lcc
+end
+
 @testset "DC power flow with an LCC" begin
     # DC holds the LCC at the schedule AC solves to (transfer_setpoint), so its terminal
     # powers equal AC's.
-    sys, lcc = simple_lcc_system()
+    sys, lcc = _wide_tap_lcc_system()
     @assert get_base_power(sys, u"NU") == 100.0 "Test system base power changed."
     ac = PowerFlowData(ACPowerFlow(; correct_bustypes = true), sys)
     @test solve_power_flow!(ac)
@@ -128,7 +136,7 @@ end
 @testset "DC power flow with a current-mode LCC" begin
     # PSS/E MDC=2: 62.5 A (0.0625 kA) at VSCHD = 800 kV holds the inverter at 50 MW and the rectifier at
     # 50 MW + R·I² (I = 0.5 pu, R = 0.05 pu on the system base).
-    sys, lcc = simple_lcc_system()
+    sys, lcc = _wide_tap_lcc_system()
     set_control_mode!(lcc, PSY.LCCControlMode.CURRENT)
     set_current_transfer_setpoint!(lcc, 0.0625)
     ac = PowerFlowData(ACPowerFlow(; correct_bustypes = true), sys)
@@ -146,7 +154,7 @@ end
 end
 
 @testset "DC power flow with an LCC: i_dc initialization edge cases" begin
-    sys, lcc = simple_lcc_system()
+    sys, lcc = _wide_tap_lcc_system()
     PSY.set_r!(lcc, 0.0)
 
     # In the normalized initialization equation R * I_dc^2 + I_dc - P_set = 0,

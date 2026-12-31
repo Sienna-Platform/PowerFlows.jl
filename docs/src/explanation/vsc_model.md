@@ -70,7 +70,12 @@ logs a warning when the solution violates them.
 
 A converter that controls the voltage of a PV or REF bus changes to reactive power control when the
 `PowerFlowData` is built. It keeps its reactive power setpoint, also after the generators of that bus
-reach their reactive power limits. Then the converter does not hold the voltage.
+reach their reactive power limits. Then the converter does not hold the voltage. The build logs a
+warning with the converter names.
+
+An `InterconnectingConverter` with a reactive power control holds its `reactive_power_setpoint`.
+Without a setpoint, it holds the reactive power nearest to 0 inside its limits, and the build logs a
+warning.
 
 ### DC network balance and converter losses
 

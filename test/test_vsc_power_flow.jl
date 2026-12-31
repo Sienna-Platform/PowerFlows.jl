@@ -1271,7 +1271,8 @@ end
     end
 
     sys, pf, pv_number, v_pv = vac_at_pv(identity)
-    data = PowerFlowData(pf, sys)
+    data = @test_logs (:warn, r"AC-voltage control at a PV or REF bus: vsc_pv") match_mode =
+        :any PowerFlowData(pf, sys)
     dcn = PF.get_dc_network(data)
     @test dcn.converter_mode == [PF.ControlVdc, PF.ControlPQ]
     solve_power_flow!(data)
@@ -1452,4 +1453,49 @@ end
     @test all(res.mtdc_converters.time_step .== 1)
     @test isempty(res.vsc)
     @test isempty(res.lcc)
+end
+
+@testset "InterconnectingConverter reactive power setpoint is the start and the target" begin
+    pf = ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS)
+    sys = _build_mtdc_system()
+    ic = PSY.get_component(PSY.InterconnectingConverter, sys, "ic2")
+    PSY.set_reactive_power_setpoint!(ic, 0.2u"SU")
+    data = PowerFlowData(pf, sys)
+    dcn = PF.get_dc_network(data)
+    c = findfirst(==("ic2"), dcn.converter_name)
+    @test dcn.q_c[c, 1] == 0.2
+    @test solve_power_flow!(data)
+    @test dcn.q_c[c, 1] ≈ 0.2
+
+    PSY.set_reactive_power_setpoint!(ic, nothing)
+    data = @test_logs (:warn, r"no `reactive_power_setpoint`: ic2") match_mode = :any begin
+        PowerFlowData(pf, sys)
+    end
+    @test PF.get_dc_network(data).q_c[c, 1] == 0.0
+end
+
+@testset "add_active_power! on a converter updates the start of the DC network" begin
+    pf = ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS)
+    sys = _build_mtdc_system()
+    data = PowerFlowData(pf, sys)
+    dcn = PF.get_dc_network(data)
+    c = findfirst(==("ic2"), dcn.converter_name)
+    slack = findfirst(==("ic1"), dcn.converter_name)
+    p_slack = dcn.p_c[slack, 1]
+    PF.add_active_power!(
+        data, PSY.get_component(PSY.InterconnectingConverter, sys, "ic2"), [1.5])
+    @test dcn.p_c[c, 1] ≈ 1.5
+    @test dcn.p_c[slack, 1] < p_slack - 1.0
+end
+
+@testset "A stored AC-voltage converter Q start is inside the limits" begin
+    sys = _build_vsc_pq_system(;
+        ac_control_to = PSY.VSCACControlModes.AC_VOLTAGE,
+        ac_voltage_setpoint_to = 1.05,
+        reactive_power_setpoint_to = 5.0,
+        reactive_power_limits_to = (min = -0.3, max = 0.3),
+    )
+    data = PowerFlowData(
+        ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS), sys)
+    @test PF.get_dc_network(data).q_c[2, 1] == 0.3
 end

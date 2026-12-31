@@ -20,9 +20,9 @@ Power flow calculation in PSSE often fails to converge with LCC. In this case, i
 
 ## Implementation in Sienna
 
-We implement the control logic of LCC based on the principle of maintaining the thyristor angles at their respective minimum limits, and using transformer tap adjustments for active power control. This control principle is better suited for representing realistic steady-state grid conditions.
+We implement the control logic of LCC based on the principle of starting at the tap settings, maintaining the thyristor angles inside their limits, and using transformer tap adjustments for active power control where the tap setting cannot transfer the power. This control principle is better suited for representing realistic steady-state grid conditions.
 
-The AC power flow calculation in Sienna is modified to directly solve for tap steps and thyristor angles of the LCC system. To this end, the state vector, the Jacobian matrix, the residuals are modified. The state vector is extended by 4 additional variables for each LCC system, namely 2 for tap positions and 2 for thyristor angles of the rectifier and inverter sides of the LCC system. The Jacobian matrix is extended by additional terms that represent the relevant partial derivatives. The residuals are extended by 4 terms per LCC system to match the additional state variables. The first two account for the active power set point and active power balance in the LCC system using the tap steps. The other two residual terms control for keeping the thyristor angles at their respective minimum limits. This approach follows the method in Panosyan, A. (2010). Modeling of Advanced Power Transmission System Controllers (PhD dissertation).
+The AC power flow calculation in Sienna is modified to directly solve for tap steps and thyristor angles of the LCC system. To this end, the state vector, the Jacobian matrix, the residuals are modified. The state vector is extended by 4 additional variables for each LCC system, namely 2 for tap positions and 2 for thyristor angles of the rectifier and inverter sides of the LCC system. The Jacobian matrix is extended by additional terms that represent the relevant partial derivatives. The residuals are extended by 4 terms per LCC system to match the additional state variables. The first two account for the active power set point and active power balance in the LCC system using the tap steps. The other two residual terms hold the thyristor angles at their targets. This approach follows the method in Panosyan, A. (2010). Modeling of Advanced Power Transmission System Controllers (PhD dissertation).
 
 LCC extensions are implemented for all three AC formulations —
 [`ACPolarPowerFlow`](@ref), [`ACRectangularPowerFlow`](@ref), and
@@ -40,11 +40,13 @@ t = \frac{\sqrt{3}\, N\, V_{base}\, k}{V_{dc} \, a}, \qquad x = \sqrt{3}\, N\, X
 
 where $N$ is the number of bridges in series, $V_{base}$ the base voltage of the converter transformer, $k$ its ratio, $a$ the tap setting, $V_{dc}$ the scheduled DC voltage, and $X_c$ the commutating reactance of one bridge in ohms. The results tables report the tap setting $a$.
 
-After [`load_outputs!`](@ref) of a solution without converter states, such as a parsed PSS/E case, each converter starts at its tap setting. The angles that transfer the scheduled power at the loaded voltages, inside their limits, take the place of the minimum angles as the target of the solve.
+Each converter starts at its tap setting. A solve from a `System`, and [`load_outputs!`](@ref) of a solution without converter states, use the same rule. The angles that transfer the scheduled power at the start voltages, inside their limits, take the place of the minimum angles as the target of the solve. When no angle inside its limits can transfer the power at the tap setting, the angle stays at the limit and the tap moves.
+
+The solve holds these angles, so it always has a tap that transfers the power. The product of the tap ratio ``t`` and the AC voltage ``V`` is fixed, and ``t`` is proportional to ``1/a``. Thus ``a_{solved} / a_{start} = V_{solved} / V_{start}``, where ``a_{start}`` is the tap setting, or the moved tap when the angle stayed at a limit. A flat start stage keeps the angles and changes only the taps. A solve gives a warning when a solved tap or angle is outside its range. The PSS/E export writes the solved tap settings.
 
 ### Converter limits
 
-After [`load_outputs!`](@ref), two rules apply at the converter limits, at the loaded voltages:
+Two rules apply at the converter limits, at the start voltages:
 
   - **Angle above its maximum.** An angle is at its maximum and the tap is at its largest setting
     (`TMX`): the tap stays there, and the angle goes above its maximum.
@@ -53,12 +55,10 @@ After [`load_outputs!`](@ref), two rules apply at the converter limits, at the l
     is fixed (``\gamma_{max} = \gamma_{min}``) and the tap is at `TMX`, the DC voltage can also rise
     above the schedule. The order does not change, so the DC current changes.
 
-A load of a solution with converter states takes the DC voltage from the loaded inverter state. The
-DC voltage rule applies only when the rectifier can supply the new voltage. The reduced voltage
-mode of PSS/E (the rectifier at its minimum angle limits the voltage) is not in the model. The DC
-voltage and the angle targets hold the values of the loaded voltages: the solve does not update
-them. A solve directly from a `System` does not apply these limits: it holds the minimum angles and
-the scheduled voltage, and the tap has no limit.
+A load of a solution with converter states takes the DC voltage from the loaded inverter state. When
+the rectifier cannot supply the DC voltage at its minimum angle and `TMN`, the DC voltage falls to
+the value that the rectifier gives. The DC voltage and the angle targets hold the values of the start voltages: the solve does not update
+them.
 
 The angle that gives the active power is
 
@@ -147,7 +147,7 @@ The residuals are defined as follows:
 \begin{aligned}
 F_{t_r} &= P_r - P_{\text{set}, r} \\
 F_{t_i} &= P_r + P_i - R_{dc} I_{dc}^2 \\
-F_{\alpha_r} &= \alpha_r - \alpha_{r, \min} \\
-F_{\alpha_i} &= \alpha_i - \alpha_{i, \min}
+F_{\alpha_r} &= \alpha_r - \alpha_{r, \text{set}} \\
+F_{\alpha_i} &= \alpha_i - \alpha_{i, \text{set}}
 \end{aligned}
 ```

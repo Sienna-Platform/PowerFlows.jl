@@ -528,6 +528,7 @@ end
             eta,
             true,
             fallback,
+            false,
         )
         consistent = _at_x(pf, sys, residual, J, sv.x)
         @test consistent
@@ -670,4 +671,25 @@ end
     ]
     # Only a solve with control rows has a next attempt, so only that one stops early.
     @test (first(iters) < max_iter) == (n > 0)
+end
+
+@testset "TR repeats a rejected step on the same factorization" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow{TrustRegionACPowerFlow}()
+    # With `eta = 2` each step is rejected, so `x` and `J` stay.
+    function second_step(keep_factor)
+        data, residual, J, cache, sv = _step_state(pf, sys)
+        step(delta, keep) = PF._trust_region_step(
+            1, sv, cache, residual, J, data, delta, 10.0, 2.0, false, false, keep)
+        delta, accepted = step(0.5, false)
+        @test !accepted
+        @test sv.last_step_ok[]
+        step(delta, keep_factor)
+        return copy(sv.Δx_proposed), PF.get_numeric_refactor_count(data)
+    end
+    again, n_again = second_step(false)
+    kept, n_kept = second_step(true)
+    @test kept == again
+    @test n_again == 2
+    @test n_kept == 1
 end

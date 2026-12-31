@@ -7,7 +7,7 @@ Only the structure of `pattern` counts. The order is complete: give it to
 
 `blocks[b]` holds the columns of block `b`. The blocks partition `1:size(pattern, 1)`. The
 columns of one block stay adjacent, in the order of `blocks[b]`. The function orders the
-graph of the blocks, not the columns. It applies `PNM.amd_order`, then takes the postorder
+graph of the blocks, not the columns. It applies `minimum_fill_order`, then takes the postorder
 of the elimination tree of that order.
 
 `delayed` lists blocks whose diagonal entry can be zero. Such a block has no pivot until the
@@ -21,7 +21,8 @@ neighbor of lower index moves the anchor to at least its own anchor. A delayed b
 filler is an ordinary block: it has no neighbor that is not delayed and no delayed neighbor
 of lower index.
 
-The time is near linear in the number of entries of `pattern`.
+The time is near linear in the number of entries of `pattern` for a network. It grows with the
+square of the degree of a block with very many neighbors.
 """
 function elimination_order(
     pattern::SparseMatrixCSC,
@@ -35,10 +36,10 @@ function elimination_order(
     block_of = _block_of(n, blocks)
     graph = _block_graph(pattern, block_of, n_blocks)
     declared = _delayed_flags(n_blocks, delayed)
-    fills = _delayed_with_fillers!(declared, graph)
+    fills = _delayed_with_fillers(declared, graph)
     ordinary = findall(!, fills)
     order, parent = _order_blocks(graph, ordinary)
-    block_order = _insert_delayed(graph, order, parent, findall(fills), fills)
+    block_order = _insert_delayed(graph, order, parent, fills)
     columns = Int[]
     sizehint!(columns, n)
     for b in block_order
@@ -96,7 +97,7 @@ end
 
 # `true` for a delayed block that has a filler: a neighbor that is not delayed, or a delayed
 # neighbor of lower index.
-function _delayed_with_fillers!(declared::BitVector, graph::SparseMatrixCSC)::BitVector
+function _delayed_with_fillers(declared::BitVector, graph::SparseMatrixCSC)::BitVector
     fills = falses(length(declared))
     rows = SparseArrays.rowvals(graph)
     for s in findall(declared)
@@ -111,14 +112,14 @@ function _delayed_with_fillers!(declared::BitVector, graph::SparseMatrixCSC)::Bi
     return fills
 end
 
-# The AMD order of the blocks in `keep`, in the block numbers of `graph`, and the parent of
+# The minimum fill order of the blocks in `keep`, in the block numbers of `graph`, and the parent of
 # each position in the elimination tree (zero for a root).
 function _order_blocks(graph::SparseMatrixCSC, keep::Vector{Int})
     if length(keep) <= 1
         return copy(keep), zeros(Int, length(keep))
     end
     sub = graph[keep, keep]
-    perm = PNM.amd_order(sub)
+    perm = minimum_fill_order(sub)
     order, parent = _postordered(sub, perm)
     return keep[order], parent
 end
@@ -199,14 +200,14 @@ function _common_ancestor(parent::Vector{Int}, root::Vector{Int}, x::Int, y::Int
     return x
 end
 
-# `order` with each block of `late` directly after its anchor.
+# `order` with each block in `fills` directly after its anchor.
 function _insert_delayed(
     graph::SparseMatrixCSC,
     order::Vector{Int},
     parent::Vector{Int},
-    late::Vector{Int},
     fills::BitVector,
 )::Vector{Int}
+    late = findall(fills)
     position = zeros(Int, length(fills))
     for (i, b) in enumerate(order)
         position[b] = i

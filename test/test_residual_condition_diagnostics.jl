@@ -505,8 +505,8 @@ function PNM.factor!(c::_RecordingCache, A::PF.SparseMatrixCSC)
     return used
 end
 
-function PNM.start_sequence!(c::_RecordingCache; fresh::Bool = false)
-    PNM.start_sequence!(c.inner; fresh)
+function PNM.start_sequence!(c::_RecordingCache; swapped_columns = (), fresh::Bool = false)
+    PNM.start_sequence!(c.inner; swapped_columns, fresh)
     return c
 end
 

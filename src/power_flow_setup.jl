@@ -21,7 +21,7 @@ function improve_x0!(x0::Vector{Float64},
     residual(data, x0, time_step)
     prev = findlast(@view(data.converged[1:(time_step - 1)]))
     if !isnothing(prev)
-        newx0 = _previous_solution_start(x0, data, prev)
+        newx0 = _previous_solution_start(x0, data, prev, time_step)
         _pick_better_x0(x0, newx0, time_step, residual, data, "previous converged solution")
     end
     # Warn on the given start: the start stage may replace it.
@@ -263,6 +263,12 @@ function _pick_stage_start!(
         @info "success: $stage yields smaller residual"
         copyto!(x0, newx0)
         _eval_stage_start!(x0, data, residual, time_step)
+        # A unit that ends at a limit cannot hold its voltage.
+        for k in _stage_holders(data, time_step)
+            if _is_at_stage_limit(x0, data, k, time_step)
+                data.inner_control.holds_voltage[k, time_step] = false
+            end
+        end
     end
     return
 end
@@ -723,9 +729,10 @@ function _previous_solution_start(
     x0::Vector{Float64},
     data::ACPowerFlowData,
     prev::Int64,
+    time_step::Int64,
 )
     newx0 = copy(x0)
-    update_state!(newx0, data, prev)
+    update_state!(newx0, data, prev, time_step)
     # The control tail always comes from the solving time step.
     control_tail =
         control_tail_offset(data, get_dc_network(data)) .+ (1:control_tail_length(data))

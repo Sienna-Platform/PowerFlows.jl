@@ -214,7 +214,8 @@ end
         data = PF.PowerFlowData(pf, _engine_fixture())
         data.inner_control.hold[:, 1] .= PF.ROW_HELD
         @test PF._newton_power_flow(pf, data, 1)
-        ok = PF._solve_with_inner_control!(pf, data, 1)
+        # A given `x0` keeps the held outputs, so the start solves the held system.
+        ok = PF._solve_with_inner_control!(pf, data, 1; x0 = PF.calculate_x0(data, 1))
         @test ok
         @test PF.get_inner_solve_count(data, 1) == 2
         @test PF.get_sensitivity_refactor_count(data, 1) == 1
@@ -280,7 +281,7 @@ end
         dcn = PF.get_dc_network(data)
         band = PF.control_tail_offset(data, dcn) .+ (1:PF.control_tail_length(data))
         x0 = PF.calculate_x0(data, 2)
-        newx0 = PF._previous_solution_start(x0, data, 1)
+        newx0 = PF._previous_solution_start(x0, data, 1, 2)
         @test newx0[band] == data.inner_control.u0[:, 2]
     end
 
@@ -941,12 +942,23 @@ end
         data = PF.PowerFlowData(pf, sys)
         pre = PF._snapshot_state(data, 1)
         failed = Ref(true)
-        @test_logs (:error, r"ε-continuation failed") match_mode = :any min_level =
-            Logging.Error (failed[] = PF.solve_power_flow!(data; maxIterations = 4))
+        logger = TestLogger(; respect_maxlog = false)
+        with_logger(logger) do
+            return failed[] = PF.solve_power_flow!(data; maxIterations = 4)
+        end
         @test !failed[]
+        logged(r) = any(l -> occursin(r, string(l.message)), logger.logs)
+        @test logged(r"ε-continuation failed")
+        # The second attempt ran, and its failure leaves the state of the first one.
+        @test logged(r"starts again with only the FACTS")
+        @test iszero(data.q_limit_start[:, 1])
+        @test all(==(0.5), data.inner_control.ξ[:, 1])
         # A failed continuation leaves the hold start, not a κ-refreshed mid-iterate value.
-        @test data.inner_control.u[:, 1] == data.inner_control.u0[:, 1]
-        @test data.inner_control.u_fix[:, 1] == data.inner_control.u0[:, 1]
+        set = data.inner_control
+        @test set.u[:, 1] == set.u_fix[:, 1]
+        @test set.u[1, 1] == set.u0[1, 1]
+        # The FACTS device starts at the output that holds its bus, not at zero.
+        @test !iszero(set.u[2, 1])
         @test iszero(PF.get_inner_control(data).ε[1])
         @test !all(
             k -> PF._is_held(data.inner_control, k, 1),
@@ -958,10 +970,10 @@ end
         @test isempty(control_residual_violations(pf, data, 1; tol = 1e-8))
     end
 
-    @testset "engine: a solve that fails plain is rescued by the ε-continuation" begin
-        # Fixture: load scale 1.4, FACTS at bus 13, switched shunt at bus 14. A cap of 5
-        # iterations is too tight for the plain solve; the continuation stages start warm.
-        function rescued(max_iter)
+    @testset "engine: a FACTS start at its balance solves under a tight cap" begin
+        # Fixture: load scale 1.4, FACTS at bus 13, switched shunt at bus 14. From a FACTS output
+        # of zero, 5 iterations were not enough and the ε-continuation had to rescue the solve.
+        function solved(max_iter)
             sys = _make_ieee14_scaled_load_system(1.4)
             _add_facts_shunt!(sys, 13)
             _add_switched_shunt!(sys, 14)
@@ -971,23 +983,47 @@ end
             end
             return ok, d
         end
-        ok, data = rescued(5)
+        ok, data = solved(5)
         set = data.inner_control
         @test ok
-        @test set.epsilon_continuations[1] == 1
+        @test iszero(set.epsilon_continuations[1])
         @test iszero(set.ε[1])
         for (k, row) in enumerate(set.rows)
             @test row.u_lo - 1e-9 <= set.u[k, 1] <= row.u_hi + 1e-9
         end
         @test isempty(control_residual_violations(_engine_pf(), data, 1; tol = 1e-8))
-        # A solve with a loose cap needs no continuation and reaches the same state.
-        ok_ref, ref = rescued(50)
+        # A solve with a loose cap reaches the same state.
+        ok_ref, ref = solved(50)
         @test ok_ref
         @test data !== ref
         @test iszero(ref.inner_control.epsilon_continuations[1])
         @test data.bus_magnitude ≈ ref.bus_magnitude atol = 1e-6
         @test data.bus_angles ≈ ref.bus_angles atol = 1e-6
         @test set.u[:, 1] ≈ ref.inner_control.u[:, 1] atol = 1e-6
+    end
+
+    @testset "engine: a new attempt starts from all settings of the step start" begin
+        data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
+        set = data.inner_control
+        set.u[:, 1] .= 0.1
+        set.ξ[:, 1] .= 0.7
+        set.loaded_u[:, 1] .= 0.2
+        set.resume[1] = true
+        data.q_limit_start[:, 1] .= 1.02
+        start = PF._snapshot_state(data, 1)
+        set.u[:, 1] .= 7.0
+        set.u_fix[:, 1] .= 7.0
+        set.ξ[:, 1] .= 7.0
+        set.loaded_u[:, 1] .= NaN
+        set.resume[1] = false
+        data.q_limit_start[:, 1] .= 0.0
+        PF._restore_stage_start!(data, 1, start)
+        @test all(==(0.1), view(set.u, :, 1))
+        @test all(==(0.7), view(set.ξ, :, 1))
+        @test all(==(0.2), view(set.loaded_u, :, 1))
+        @test set.u_fix[:, 1] == start.u_fix
+        @test set.resume[1]
+        @test all(==(1.02), view(data.q_limit_start, :, 1))
     end
 
     @testset "engine: ε-continuation start resets the group coordinator" begin

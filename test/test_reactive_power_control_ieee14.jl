@@ -617,6 +617,14 @@ end
     end
 end
 
+@testset "a solve without Q limits uses up the loaded Q limit starts" begin
+    pf = ACPolarPowerFlow(; check_reactive_power_limits = false)
+    data = PowerFlowData(pf, PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    data.q_limit_start .= 1.02
+    @test solve_power_flow!(data)
+    @test all(iszero, data.q_limit_start)
+end
+
 @testset "clear_injection_data! clears Q-limit flips and keeps PV/REF setpoints" begin
     pf = ACPolarPowerFlow(; check_reactive_power_limits = true)
     data = PowerFlowData(pf, PSB.build_system(PSB.PSITestSystems, "c_sys14"))

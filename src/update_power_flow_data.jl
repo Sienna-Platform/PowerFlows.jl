@@ -120,9 +120,12 @@ function _set_converter_p_set!(
     dcn::DCNetwork,
     converter_ix::Int,
     p::AbstractVector{Float64},
+    bus_magnitude::Matrix{Float64},
 )
     if !uses_vdc_setpoint(dcn.converter_mode[converter_ix])
         @views dcn.p_set[converter_ix, :] .= p
+        # The start of the DC network agrees with the new order.
+        _vsc_warm_start!(dcn, bus_magnitude)
     end
     return
 end
@@ -222,7 +225,7 @@ time steps of `data`. The function adds nothing when the network reduction remov
 
 When `data` has a DC network that holds `ic`, the DC network sets the injection of `ic`. For a
 converter in a power control mode (`ControlPQ` or `ControlPVac`), the function assigns `p[t]` to
-the power setpoint `p_set` of the converter. A converter in a DC voltage mode or a droop mode
+the power setpoint `p_set` of the converter, and computes the start of the DC network again. A converter in a DC voltage mode or a droop mode
 takes its power from the DC network, so the function writes nothing for it.
 
 Without a DC network, or when the DC network does not hold `ic`, the function adds `p[t]` to
@@ -240,7 +243,9 @@ function add_active_power!(
         dcn = get_dc_network(data)
         name = PSY.get_name(ic)
         if name in dcn.converter_name
-            _set_converter_p_set!(dcn, only(findall(==(name), dcn.converter_name)), p)
+            _set_converter_p_set!(
+                dcn, only(findall(==(name), dcn.converter_name)), p,
+                get_bus_magnitude(data))
         elseif _contributes_active_power(get_pf(data), ic)
             @views get_bus_active_power_injections(data)[bus_ix, :] .+= p
         end

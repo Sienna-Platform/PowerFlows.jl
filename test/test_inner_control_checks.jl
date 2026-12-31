@@ -739,7 +739,10 @@ end
 # Three FACTS devices on a weak corridor. The solve with the signed gain fails: the gain of one
 # device with the others fixed is negative. The network data must not depend on rounding, because
 # each linear solver rounds differently.
-@testset "a negative gain of a FACTS device with the others fixed is not a wrong rail" begin
+# REF(1) ─ PQ(2) ─ ... ─ PQ(5) with FACTS devices at buses 2, 3 and 4: without them the network has
+# no solution. `r(s)` scales a value by a factor in `1 ± s`. `n_split` devices share the rating at
+# each FACTS bus, as one group.
+function _facts_chain(r; n_split::Int = 1)
     sys = System(100.0)
     buses = [_add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)]
     _add_simple_source!(sys, buses[1], 0.0, 0.0)
@@ -747,23 +750,144 @@ end
         push!(buses, _add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0))
     end
     for (i, x) in enumerate((0.3, 0.26, 0.18, 0.18))
-        _add_simple_line!(sys, buses[i], buses[i + 1], 0.005, x, 0.0)
+        _add_simple_line!(sys, buses[i], buses[i + 1], 0.005, x * r(0.01), 0.0)
     end
     for (i, (p, q)) in enumerate(((0.1, 0.17), (0.24, 0.25), (0.02, 0.44), (0.32, 0.34)))
-        _add_mp_load!(sys, buses[i + 1], p, q)
+        _add_mp_load!(sys, buses[i + 1], p * r(0.01), q * r(0.01))
     end
-    _add_facts_shunt!(sys, 2; voltage_setpoint = 1.002, max_shunt_current = 500.0)
-    _add_facts_shunt!(sys, 3; voltage_setpoint = 1.025, max_shunt_current = 500.0)
-    _add_facts_shunt!(sys, 4; voltage_setpoint = 0.982, max_shunt_current = 50.0)
+    for (bus, setpoint, max_current) in
+        ((2, 1.002, 500.0), (3, 1.025, 500.0), (4, 0.982, 50.0))
+        target = setpoint * r(0.001)
+        for n in 1:n_split
+            _add_facts_shunt!(
+                sys, bus; voltage_setpoint = target,
+                max_shunt_current = max_current / n_split, name = "facts_$(bus)_$n")
+        end
+    end
+    return sys
+end
+
+@testset "a negative gain of a FACTS device with the others fixed is not a wrong rail" begin
+    sys = _facts_chain(Returns(1.0))
     data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
-    # The first attempt fails and logs its errors.
-    @test with_logger(() -> solve_power_flow!(data), NullLogger())
+    @test solve_power_flow!(data)
     @test isempty(
         control_residual_violations(_continuous_pf(ACPolarPowerFlow), data, 1; tol = 1e-8),
     )
     ix = PF.get_bus_lookup(data)
     @test data.bus_magnitude[ix[2], 1] ≈ 1.002 atol = 1e-6
     @test data.bus_magnitude[ix[3], 1] ≈ 1.025 atol = 1e-6
+end
+
+@testset "FACTS devices: flat and stored starts reach the normal voltages ($(nameof(F)), $(nameof(S)))" for F in
+                                                                                                            (
+        ACPolarPowerFlow,
+        ACRectangularPowerFlow,
+    ),
+    S in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow),
+    n_split in (1, 2)
+
+    rng = Random.MersenneTwister(636)
+    r(s) = 1 + s * (2 * rand(rng) - 1)
+    pf(; kw...) =
+        F{S}(; device_control = PF.ContinuousControl(), correct_bustypes = true, kw...)
+    for _ in 1:10
+        sys = _facts_chain(r; n_split = n_split)
+        flat = PowerFlowData(pf(), sys)
+        @test solve_power_flow!(flat)
+        # No attempt fails, and the last bus has a second solution at about 0.2 pu.
+        @test PF.get_inner_solve_count(flat, 1) == 1
+        @test all(>(0.8), flat.bus_magnitude)
+        # A start on the solution stays there.
+        stored = PowerFlowData(pf(), sys)
+        stored.bus_magnitude .= flat.bus_magnitude
+        stored.bus_angles .= flat.bus_angles
+        PF._start_facts_from_balance!(stored, 1)
+        @test solve_power_flow!(stored)
+        @test PF.get_iterations(stored)[1] <= 2
+        @test isapprox(stored.bus_magnitude, flat.bus_magnitude; atol = 1e-6)
+    end
+end
+
+@testset "a smoothing retry keeps the start of a FACTS group" begin
+    pf = _continuous_pf(ACPolarPowerFlow)
+    data = PowerFlowData(pf, _facts_chain(Returns(1.0); n_split = 2))
+    @test solve_power_flow!(data)
+    set = data.inner_control
+    set.ξ_fix[:, 1] .= 0.7
+    PF._reset_control_start!(data, 1, PF._snapshot_state(data, 1))
+    @test all(==(0.7), set.ξ[:, 1])
+    @test all(==(0.7), set.ξ_fix[:, 1])
+end
+
+@testset "FACTS gains: half solves equal full solves ($(nameof(F)))" for F in (
+    ACPolarPowerFlow, ACRectangularPowerFlow)
+    pf = _continuous_pf(F)
+    data = PowerFlowData(pf, _facts_chain(Returns(1.0)))
+    @test solve_power_flow!(data)
+    set = data.inner_control
+    residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
+    cache =
+        PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), J.Jv; single_block = true)
+    PNM.factor!(cache, J.Jv)
+    facts = PF._regulating_facts_rows(data, set, 1)
+    @test length(facts) >= 2
+    slots = [set.tail_offset + set.tail_slot[k] for k in facts]
+    full = PF._full_solve_responses(residual, data, set, facts, slots, cache, 1)
+    half = PF._half_solve_responses(
+        residual, data, set, facts, slots, cache, PF._half_solves(data, cache), 1)
+    for (x, y) in zip(full, half)
+        @test isapprox(x, y; rtol = 1e-10)
+    end
+end
+
+# Bus 3 has a generator with a small reactive range, so the FACTS device there holds the voltage
+# only after the generator reaches its limit.
+function _facts_at_generator_system()
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PV, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.10, 0.0)
+    _add_simple_line!(sys, b1, b3, 0.01, 0.8, 0.0)
+    _add_mp_load!(sys, b2, 0.2, 0.4)
+    _add_mp_load!(sys, b3, 0.3, 3.0)
+    _add_simple_thermal_standard!(
+        sys, b3, 0.1, 0.0; reactive_power_limits = (min = -0.05, max = 0.05))
+    _add_facts_shunt!(sys, 2; voltage_setpoint = 1.0, max_shunt_current = 600.0)
+    _add_facts_shunt!(sys, 3; voltage_setpoint = 1.0, max_shunt_current = 600.0)
+    return sys
+end
+
+@testset "a FACTS device starts at its balance when a limit frees its bus ($(nameof(F)), $(nameof(S)))" for F in
+                                                                                                            (
+        ACPolarPowerFlow,
+        ACRectangularPowerFlow,
+    ),
+    S in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow)
+
+    pf = F{S}(;
+        device_control = PF.ContinuousControl(), check_reactive_power_limits = true)
+    data = PowerFlowData(pf, _facts_at_generator_system())
+    @test solve_power_flow!(data)
+    # From an output of zero, the rectangular solve ended at -169 degrees.
+    at_generator = PF.get_bus_lookup(data)[3]
+    @test -0.3 < data.bus_angles[at_generator, 1] < 0.0
+    @test data.bus_magnitude[at_generator, 1] ≈ 1.0 atol = 1e-6
+    @test only(PF.get_iterations(data)) <= 4
+end
+
+@testset "a second solve keeps the voltage of a FACTS device at its rail" begin
+    data = PowerFlowData(
+        _continuous_pf(ACPolarPowerFlow), _make_svc_system(; max_shunt_current = 5.0))
+    @test solve_power_flow!(data)
+    set = data.inner_control
+    voltages = copy(data.bus_magnitude)
+    @test PF._is_at_facts_rail(data, set, set.offsets.facts + 1, 1)
+    @test solve_power_flow!(data)
+    @test data.bus_magnitude ≈ voltages atol = 1e-8
+    @test only(PF.get_iterations(data)) <= 1
 end
 
 @testset "a target without width needs no gain sign" begin
@@ -914,17 +1038,23 @@ end
     @test PF.get_inner_solve_count(data) > PF.get_inner_solve_count(reference)
 end
 
-@testset "a failed solve starts again with only the FACTS devices free" begin
+@testset "a FACTS device that carries the voltages of a chain solves in one attempt" begin
     sys = _radial_system(
         (0.246597, 0.090048), ((0.0003, 0.440802), (0.558651, 0.367219)),
         ((2, 1.029, 50.0), (3, 0.979, 500.0)), ((2, (1.031326, 1.041326), 2.0),))
     data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
-    @test_logs (:info, r"starts again with only the FACTS") match_mode = :any min_level =
-        Logging.Info @test solve_power_flow!(data)
+    logger = TestLogger()
+    @test with_logger(() -> solve_power_flow!(data), logger)
+    @test !any(l -> occursin("starts again", string(l.message)), logger.logs)
     @test isempty(
         control_residual_violations(_continuous_pf(ACPolarPowerFlow), data, 1; tol = 1e-8),
     )
     @test data.bus_magnitude[PF.get_bus_lookup(data)[3], 1] ≈ 0.979 atol = 1e-6
+    # The stage with only the FACTS devices free, which a failed solve would run, agrees.
+    pf = _continuous_pf(ACPolarPowerFlow)
+    staged = PowerFlowData(pf, sys)
+    @test PF._solve_absolute_gain_stage!(staged, pf, 1)
+    @test staged.bus_magnitude ≈ data.bus_magnitude atol = 1e-6
 end
 
 # Both solutions of the two-bus case in closed form, from the entries of the Y-bus: `|V|²` is a root
