@@ -820,27 +820,6 @@ end
     @test all(==(0.7), set.ξ_fix[:, 1])
 end
 
-@testset "FACTS gains: half solves equal full solves ($(nameof(F)))" for F in (
-    ACPolarPowerFlow, ACRectangularPowerFlow)
-    pf = _continuous_pf(F)
-    data = PowerFlowData(pf, _facts_chain(Returns(1.0)))
-    @test solve_power_flow!(data)
-    set = data.inner_control
-    residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
-    cache =
-        PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), J.Jv; single_block = true)
-    PNM.factor!(cache, J.Jv)
-    facts = PF._regulating_facts_rows(data, set, 1)
-    @test length(facts) >= 2
-    slots = [set.tail_offset + set.tail_slot[k] for k in facts]
-    full = PF._full_solve_responses(residual, data, set, facts, slots, cache, 1)
-    half = PF._half_solve_responses(
-        residual, data, set, facts, slots, cache, PF._half_solves(data, cache), 1)
-    for (x, y) in zip(full, half)
-        @test isapprox(x, y; rtol = 1e-10)
-    end
-end
-
 # Bus 3 has a generator with a small reactive range, so the FACTS device there holds the voltage
 # only after the generator reaches its limit.
 function _facts_at_generator_system()
@@ -1448,4 +1427,237 @@ end
     @test solve_power_flow!(data)
     @test !iszero(only(data.controlled_devices.shunts).current)
     @test _active_power_imbalance(data) < 1e-8
+end
+
+# A six-bus chain with three FACTS devices that the network needs and two shunts with a band
+# between them. `facts` is (bus, setpoint, rating in MVA), `bands` is (bus, band).
+function _facts_and_shunt_chain(x, loads, facts, bands)
+    sys = System(100.0)
+    buses = [_add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)]
+    _add_simple_source!(sys, buses[1], 0.0, 0.0)
+    for i in 2:6
+        push!(buses, _add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0))
+        _add_simple_line!(sys, buses[i - 1], buses[i], 0.005, x[i - 1], 0.0)
+        _add_mp_load!(sys, buses[i], loads[i - 1]...)
+    end
+    for (bus, vset, mva) in facts
+        _add_facts_shunt!(sys, bus; voltage_setpoint = vset, max_shunt_current = mva)
+    end
+    for (bus, band) in bands
+        _add_band_shunt!(sys, bus, "s$bus", band)
+    end
+    return sys
+end
+
+# Without the voltage holds, the first system accepts its shunts at their data setting. The second
+# one takes 227 iterations after a load of its own solution.
+const _HELD_GAIN_SYSTEMS = (
+    (
+        [0.1292, 0.2558, 0.1856, 0.2752, 0.1944],
+        [(0.0039, 0.3532), (0.293, 0.2017), (0.2418, 0.2881), (0.2172, 0.2253),
+            (0.2339, 0.1985)],
+        [(2, 1.0099, 60.0), (3, 0.984, 500.0), (6, 1.0033, 500.0)],
+        [(4, (0.9575, 0.9875)), (5, (0.994, 1.0254))],
+    ),
+    (
+        [0.1641, 0.2177, 0.283, 0.2506, 0.3422],
+        [(0.1348, 0.1111), (0.0605, 0.1818), (0.1962, 0.4327), (0.2947, 0.1498),
+            (0.1681, 0.1167)],
+        [(3, 1.0181, 500.0), (4, 0.9822, 500.0), (6, 1.0082, 500.0)],
+        [(2, (0.9569, 0.9698)), (5, (0.9815, 1.0064))],
+    ),
+)
+
+@testset "FACTS devices hold their buses at each gain calculation ($(nameof(F)))" for F in (
+    ACPolarPowerFlow, ACRectangularPowerFlow)
+    pf = _continuous_pf(F)
+    for parts in _HELD_GAIN_SYSTEMS
+        sys = _facts_and_shunt_chain(parts...)
+        data = PowerFlowData(pf, sys)
+        @test solve_power_flow!(data)
+        set = data.inner_control
+        for k in 1:(set.offsets.facts)
+            band = set.rows[k]
+            # A shunt at zero can leave its bus above the band.
+            @test set.y[k, 1] >= band.y_lo - 1e-6
+            @test set.y[k, 1] <= band.y_hi + 1e-6 || iszero(set.u[k, 1])
+            @test set.κ[k, 1] > 0.0
+        end
+        loaded = PowerFlowData(pf, sys)
+        load_outputs!(loaded, write_outputs(mktempdir(), data, sys), sys)
+        @test solve_power_flow!(loaded)
+        @test only(PF.get_iterations(loaded)) <= 2
+        @test PF.get_inner_solve_count(loaded, 1) == 1
+    end
+end
+
+@testset "one FACTS unit holds a bus; the others take its gain" begin
+    sys = _facts_chain(Returns(1.0))
+    b3 = PSY.get_bus(sys, 3)
+    b9 = _add_simple_bus!(sys, 9, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_line!(sys, b3, b9, 0.0, 0.0, 0.0)
+    for f in collect(get_components(FACTSControlDevice, sys))
+        PSY.get_number(PSY.get_bus(f)) == 3 && remove_component!(sys, f)
+    end
+    _add_facts_shunt!(
+        sys, 3; voltage_setpoint = 1.025, max_shunt_current = 20.0, name = "a_small")
+    _add_facts_shunt!(
+        sys, 9; voltage_setpoint = 1.02, max_shunt_current = 500.0, name = "b_big")
+    pf = _continuous_pf(ACPolarPowerFlow)
+    data = PowerFlowData(pf, sys)
+    data.bus_active_power_withdrawals .*= 0.6
+    data.bus_reactive_power_withdrawals .*= 0.6
+    @test solve_power_flow!(data)
+    set = data.inner_control
+    names = [d.name for d in data.controlled_devices.facts]
+    small = set.offsets.facts + findfirst(==("a_small"), names)
+    big = set.offsets.facts + findfirst(==("b_big"), names)
+    @test PF._is_at_facts_rail(data, set, small, 1)
+    # Both units free and without a gain.
+    set.hold[[small, big], 1] .= PF.ROW_FREE
+    set.pinned[[small, big], 1] .= false
+    set.has_gain[:, 1] .= false
+    set.release_pending[1] = true
+    PF._hold_facts_voltages!(set, data, 1, true)
+    @test !set.holds_voltage[small, 1]
+    @test set.holds_voltage[big, 1]
+    residual, J = PF._sensitivity_residual_jacobian(pf, data, 1)
+    @test PF._compute_control_kappa!(
+        residual, data, PF._local_state_factor!(J.Jv, data, 1), true, 1)
+    @test set.hold[small, 1] == PF.ROW_FREE
+    @test set.κ[small, 1] == set.κ[big, 1] > 0.0
+end
+
+@testset "a remote FACTS device holds its regulated bus; none holds a generator bus" begin
+    data = PowerFlowData(
+        _continuous_pf(ACPolarPowerFlow),
+        _make_remote_statcom_system(;
+            max_shunt_current = 500.0))
+    @test solve_power_flow!(data)
+    set = data.inner_control
+    k = set.offsets.facts + 1
+    set.release_pending[1] = true
+    PF._hold_facts_voltages!(set, data, 1, false)
+    @test !set.holds_voltage[k, 1]
+    PF._hold_facts_voltages!(set, data, 1, false, true)
+    @test set.holds_voltage[k, 1]
+    @test set.v_hold[k, 1] == data.bus_magnitude[set.rows[k].regulated_ix, 1]
+    data.bus_type[set.rows[k].regulated_ix, 1] = ACBusTypes.PV
+    PF._hold_facts_voltages!(set, data, 1, false, true)
+    @test !set.holds_voltage[k, 1]
+end
+
+# Generator bus 2 and FACTS bus 3 merge. The FACTS row regulates to the generator setpoint after the
+# generator reaches its reactive limit.
+function _merged_setpoint_system(vg::Float64)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, vg)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.4, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.0, 0.0, 0.0)
+    _add_mp_load!(sys, b2, 0.3, 0.8)
+    _add_simple_thermal_standard!(
+        sys, b2, 0.1, 0.0; reactive_power_limits = (min = -0.05, max = 0.05))
+    _add_facts_shunt!(sys, 3; voltage_setpoint = 1.0, max_shunt_current = 300.0)
+    return sys
+end
+
+@testset "a FACTS start reads the band that the row regulates to ($(nameof(F)))" for F in (
+    ACPolarPowerFlow, ACRectangularPowerFlow)
+    data = PowerFlowData(
+        _continuous_pf(F; check_reactive_power_limits = true),
+        _merged_setpoint_system(1.05))
+    @test solve_power_flow!(data)
+    @test only(PF.get_iterations(data)) <= 3
+    @test only(data.inner_control.v_hold) == 1.05
+end
+
+@testset "a FACTS bus behind a series capacitor is not set by its neighbors" begin
+    for (r, x, expected) in ((0.005, -0.05, false), (0.05, 1e-6, true))
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_source!(sys, b1, 0.0, 0.0)
+        _add_simple_line!(sys, b1, b2, r, x, 0.0)
+        _add_mp_load!(sys, b2, 0.3, 0.5)
+        _add_facts_shunt!(sys, 2; voltage_setpoint = 1.02, max_shunt_current = 500.0)
+        data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
+        ix = only(data.controlled_devices.facts).bus_ix
+        @test PF._neighbors_set_voltage(data, ix, 1) == expected
+    end
+end
+
+# Two FACTS devices on a merged bus with two setpoints: the second unit waits for the first.
+@testset "a waiting FACTS device without a loaded setting starts at its data setting" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.4, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.0, 0.0, 0.0)
+    _add_mp_load!(sys, b2, 0.3, 0.8)
+    _add_facts_shunt!(sys, 2; voltage_setpoint = 1.0, max_shunt_current = 300.0)
+    _add_facts_shunt!(sys, 3; voltage_setpoint = 1.02, max_shunt_current = 300.0)
+    pf = _continuous_pf(ACPolarPowerFlow)
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    data = PowerFlowData(pf, sys)
+    load_outputs!(data, write_outputs(mktempdir(), source, sys), sys)
+    set = data.inner_control
+    waiting = findfirst(view(source.inner_control.waiting, :, 1))
+    set.loaded_u[waiting, 1] = NaN
+    @test solve_power_flow!(data)
+    @test set.u[:, 1] ≈ source.inner_control.u[:, 1] atol = 1e-6
+end
+
+# Two PV buses that a load left at their reactive limits, each with a shunt that has one step of
+# 0.1. The loaded settings are off the grid.
+@testset "a solve from loaded settings pins the band of a bus at its reactive limit" begin
+    sys = System(100.0)
+    buses = [_add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)]
+    _add_simple_source!(sys, buses[1], 0.0, 0.0)
+    for i in 2:3
+        push!(buses, _add_simple_bus!(sys, i, ACBusTypes.PV, 230, 1.0))
+    end
+    _add_simple_line!(sys, buses[1], buses[2], 0.01, 0.2, 0.0)
+    _add_simple_line!(sys, buses[2], buses[3], 0.01, 0.1, 0.0)
+    for (i, q) in ((2, 0.33), (3, 0.41))
+        _add_mp_load!(sys, buses[i], 0.2, q)
+        _add_simple_thermal_standard!(
+            sys, buses[i], 0.1, 0.0; reactive_power_limits = (min = -0.02, max = 0.02))
+        add_component!(sys,
+            SwitchedAdmittance(;
+                name = "s$i", available = true, bus = buses[i], number_engaged = [0],
+                number_of_steps = [8], Y_increase = [0.1im],
+                voltage_limits = (min = 0.9, max = 1.1),
+                control_mode = PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE))
+    end
+    pf = ACPolarPowerFlow(;
+        device_control = PF.DiscreteControl(), check_reactive_power_limits = true)
+    data = PowerFlowData(pf, sys)
+    data.inner_control.loaded_u[:, 1] .= [0.44, 0.24]
+    data.q_limit_start[2:3, 1] .= 0.999
+    data.bus_reactive_power_injections[2:3, 1] .= 0.02
+    @test solve_power_flow!(data)
+    @test data.inner_control.u[:, 1] ≈ [0.5, 0.2]
+end
+
+@testset "a step without a solution reports the holds of its first attempt" begin
+    pf = ACPolarPowerFlow(;
+        device_control = PF.DiscreteControl(), check_reactive_power_limits = true)
+    data = PowerFlowData(pf, _make_shunt_snap_system())
+    data.bus_reactive_power_withdrawals[2, 1] = 3.2
+    first_attempt = PowerFlowData(pf, _make_shunt_snap_system())
+    first_attempt.bus_reactive_power_withdrawals[2, 1] = 3.2
+    with_logger(NullLogger()) do
+        @test !PF._ac_power_flow(first_attempt, pf, 1; stop_at_fold = true)
+        @test !solve_power_flow!(data)
+    end
+    set = data.inner_control
+    @test set.hold[:, 1] == first_attempt.inner_control.hold[:, 1]
+    @test data.q_limit_rounds[1] == first_attempt.q_limit_rounds[1]
+    @test [d.current for d in data.controlled_devices.shunts] == set.u[:, 1]
 end

@@ -333,6 +333,9 @@ function _read_converter_states(
     end
     rows = Int[findfirst(==(name), labels) for name in names]
     n_steps = length(get_time_step_map(data))
+    foreach(CONVERTER_OUTPUT_TYPES, found) do T, datasets
+        return _check_unit_system(T, only(datasets), model_name)
+    end
     p, q, v = map(found) do datasets
         (values, axis_names) = IS.read_dataset(
             Float64, reader, model_name, IS.get_name(only(datasets)))
@@ -353,11 +356,14 @@ function _read_converter_states(
     end
     push!(states, (dcn.p_c, p, trues(size(p))))
     push!(states, (dcn.q_c, q, trues(size(q))))
-    node_vdc = copy(dcn.node_vdc)
-    writes = falses(size(node_vdc))
+    node_vdc = similar(dcn.node_vdc)
     node_vdc[dcn.converter_dc_node_ix, :] .= v
-    writes[dcn.converter_dc_node_ix, :] .= true
-    push!(states, (dcn.node_vdc, node_vdc, writes))
+    # The DC current balance gives the nodes without a converter.
+    conv = unique(dcn.converter_dc_node_ix)
+    free = setdiff(axes(dcn.G_dc, 1), conv)
+    node_vdc[free, :] .=
+        -(dcn.G_dc[free, free] \ (dcn.G_dc[free, conv] * node_vdc[conv, :]))
+    push!(states, (dcn.node_vdc, node_vdc, trues(size(node_vdc))))
     return states
 end
 
@@ -456,18 +462,17 @@ function _injection_types_by_name(sys::PSY.System)
     return types
 end
 
-function _check_generator_unit_system(
+function _check_unit_system(
     ::Type{T},
     dataset::IS.OutputDataset,
     model_name::String,
-) where {T <: PowerFlowGeneratorOutputType}
+) where {T <: PowerFlowOutputType}
     found = IS.get_unit_system(dataset)
     if found != output_unit_system(T)
         throw(
             ArgumentError(
                 "Dataset $(IS.get_name(dataset)) of model $model_name holds $(entry_name(T)) " *
-                "in $found. Expected per unit on the system base " *
-                "($(output_unit_system(T))).",
+                "in $found. Expected $(output_unit_system(T)).",
             ),
         )
     end
@@ -533,7 +538,7 @@ function _listed_machines(
     by_type = Pair{DataType, Vector{PSY.StaticInjection}}[]
     for type_name in type_names
         dataset = IS.get_dataset(model, _entry_dataset_name(model, entry, type_name))
-        _check_generator_unit_system(T, dataset, model_name)
+        _check_unit_system(T, dataset, model_name)
         devices = PSY.StaticInjection[
             _listed_device(T, types_by_name, type_name, label, sys, model_name) for
             label in _component_axis_labels(reader, model_name, dataset)
@@ -861,11 +866,14 @@ function _read_area_delta_p(
     stored = _stored_bus_power(PowerFlowGeneratorActivePower, listed, reader, model_name,
         data, sys, execution)
     built = _built_injections(PowerFlowGeneratorActivePower, data, sys)
+    row_devices = _row_devices(data, sys)
     delta_p = zeros(size(aid.delta_p))
     for area in aid.pristine_areas, t in axes(delta_p, 2)
         row = area.slack_bus_ix
         if !isnan(stored[row, t])
-            delta_p[area.tail_ix, t] = stored[row, t] - built[row]
+            delta_p[area.tail_ix, t] =
+                stored[row, t] - built[row] -
+                _supplied_power(PowerFlowGeneratorActivePower, data, row_devices[row], t)
         end
     end
     for dest in (aid.delta_p, aid.pristine_delta_p)
@@ -883,23 +891,33 @@ _read_area_delta_p(
     ::Int,
 ) = Tuple{Matrix{Float64}, Matrix{Float64}, BitMatrix}[]
 
+# The AC solve ignores a factor at a PQ bus. The DC solve shares over each row with a factor.
+_takes_slack(::ACPowerFlowData, bus_type::PSY.ACBusTypes.Value) =
+    bus_type == PSY.ACBusTypes.PV
+_takes_slack(::PowerFlowData, bus_type::PSY.ACBusTypes.Value) =
+    bus_type != PSY.ACBusTypes.REF
+
 # Under distributed slack, the solved P of a REF machine holds its share of the slack. As the base
 # point of the next solve, that share would count twice. So a REF row that shares the slack with
-# another bus keeps the base of the data build.
-function _drop_shared_slack_power!(active::LoadedPowers, data::PowerFlowData)
+# another bus keeps the base of the data build: the load drops its value and does not write it.
+function _drop_shared_slack_power!(
+    active::LoadedPowers,
+    changed::BitMatrix,
+    data::PowerFlowData,
+)
     factors = data.bus_slack_participation_factors
     if iszero(SparseArrays.nnz(factors))
         return
     end
     types = initial_bus_types(data)
     bus_lookup = get_bus_lookup(data)
-    # `true` for the rows of an island where a PV bus takes a part of the slack.
+    # `true` for the rows of an island where another bus takes a part of the slack.
     shares = falses(size(factors))
     for buses in values(_island_buses(_island_matrix(data)))
         rows = [bus_lookup[bus] for bus in buses]
         for t in axes(factors, 2)
             shares[rows, t] .= any(
-                row -> types[row] == PSY.ACBusTypes.PV && !iszero(factors[row, t]), rows,
+                row -> _takes_slack(data, types[row]) && !iszero(factors[row, t]), rows,
             )
         end
     end
@@ -907,6 +925,7 @@ function _drop_shared_slack_power!(active::LoadedPowers, data::PowerFlowData)
         for t in eachindex(powers.values)
             if !iszero(factors[powers.row, t]) && shares[powers.row, t]
                 powers.values[t] = 0.0
+                changed[powers.row, t] = false
             end
         end
     end
@@ -962,7 +981,7 @@ function _read_generator_injections(
         removed_buses,
         execution,
     )
-    _drop_shared_slack_power!(active, data)
+    _drop_shared_slack_power!(active, active_changed, data)
     changed = Dict(
         PowerFlowGeneratorReactivePower => reactive_changed,
         PowerFlowGeneratorActivePower => active_changed,
@@ -1165,7 +1184,8 @@ function _push_bus_magnitude!(
     sys::PSY.System,
     execution::Int,
 )
-    seeds = .!_reactive_power_is_state.(get_bus_type(data))
+    # A bus that a solve held at a Q limit returns to PV with the load.
+    seeds = .!(_reactive_power_is_state.(get_bus_type(data)) .| data.q_limit_flipped)
     target_rows = falses(size(seeds))
     bus_lookup = get_bus_lookup(data)
     for bus in targets
@@ -1255,11 +1275,13 @@ end
 # Reactive injection that balances bus `ix` at the start voltages, with the converters at the bus and
 # the part of the load that a low voltage cuts.
 function _balancing_reactive_injection(data::ACPowerFlowData, ix::Int, ts::Int)
-    V = _start_magnitude(data, ix, ts) * cis(data.bus_angles[ix, ts])
+    vm = _start_magnitude(data, ix, ts)
+    V = vm * cis(data.bus_angles[ix, ts])
     Yii = data.power_network_matrix.data[ix, ix]
     return imag(V * conj(_transfer_current(data, ix, ts) + Yii * V)) +
-           get_bus_reactive_power_total_withdrawals(data, ix, ts) -
-           last(_load_cut_at(data, ix, ts)) - _converter_reactive_injection(data, ix, ts)
+           get_bus_reactive_power_total_withdrawals(data, ix, ts, vm) -
+           last(_bus_load_cut(data, vm, ix, ts)) -
+           _converter_reactive_injection(data, ix, ts, vm)
 end
 
 function _start_magnitude(data::ACPowerFlowData, ix::Int, ts::Int)
@@ -1327,8 +1349,11 @@ function _facts_reactive_range(d::ControlledFACTS, row::ControlRow, vm::Float64)
 end
 
 # Output of FACTS device `d` of row `k` that balances its bus, inside its rating. The devices at
-# one bus share the balance in proportion to their ranges.
-function _balancing_facts_output(data::ACPowerFlowData, d::ControlledFACTS, k::Int, ts::Int)
+# one bus share the balance in proportion to their ranges. A device whose row `is_fixed` accepts
+# keeps its output `u`, and the others share the rest.
+function _balancing_facts_output(
+    data::ACPowerFlowData, d::ControlledFACTS, k::Int, ts::Int, is_fixed = Returns(false),
+)
     ix = d.bus_ix
     vm = _start_magnitude(data, ix, ts)
     q =
@@ -1338,7 +1363,11 @@ function _balancing_facts_output(data::ACPowerFlowData, d::ControlledFACTS, k::I
     total = 0.0
     for (i, other) in enumerate(data.controlled_devices.facts)
         j = set.offsets.facts + i
-        if other.bus_ix == ix && !set.waiting[j, ts]
+        if other.bus_ix != ix
+            continue
+        elseif is_fixed(j)
+            q -= set.u[j, ts] * _injection_scale(other, vm)
+        elseif !set.waiting[j, ts]
             total += _facts_reactive_range(other, set.rows[j], vm)
         end
     end
@@ -1350,9 +1379,11 @@ function _balancing_facts_output(data::ACPowerFlowData, d::ControlledFACTS, k::I
     return clamp(share * q / _injection_scale(d, vm), u_lo, u_hi)
 end
 
-# Reactive power that the converters at bus `ix` inject: VSC converters give their state, and LCC
-# terminals draw through their admittance.
-function _converter_reactive_injection(data::ACPowerFlowData, ix::Int, ts::Int)::Float64
+# Reactive power that the converters at bus `ix` inject at the magnitude `vm`: VSC converters give
+# their state, and LCC terminals draw the Q of their state.
+function _converter_reactive_injection(
+    data::ACPowerFlowData, ix::Int, ts::Int, vm::Float64,
+)::Float64
     dcn = get_dc_network(data)
     q = 0.0
     for (c, bus) in enumerate(dcn.converter_ac_bus_ix)
@@ -1360,10 +1391,13 @@ function _converter_reactive_injection(data::ACPowerFlowData, ix::Int, ts::Int):
             q += dcn.q_c[c, ts]
         end
     end
-    for (buses, admittances) in zip(data.lcc.bus_indices, data.lcc.branch_admittances)
-        for (bus, y) in zip(buses, admittances)
+    for converter in (data.lcc.rectifier, data.lcc.inverter)
+        for (i, bus) in enumerate(converter.bus)
             if bus == ix
-                q += data.bus_magnitude[ix, ts]^2 * imag(y)
+                q -= _calculate_Q_lcc(
+                    converter.tap[i, ts], data.lcc.i_dc[i, ts],
+                    converter.transformer_reactance[i], vm,
+                    converter.thyristor_angle[i, ts])
             end
         end
     end
@@ -1377,7 +1411,9 @@ function _balancing_facts_share(
 )::Float64
     set = data.inner_control
     u = _balancing_facts_output(data, d, k, ts)
-    return _range_share(u, set.u0[k, ts], _row_rails(data, k, ts)...)
+    vm = _start_magnitude(data, d.bus_ix, ts)
+    u_lo, u_hi, _, _ = _effective_rails(d, set.rows[k], vm)
+    return _range_share(u, set.u0[k, ts], u_lo, u_hi)
 end
 
 # Place of `u` in the range from `u0` to its rail: -1 at `u_lo`, 0 at `u0`, 1 at `u_hi`.
@@ -1589,7 +1625,7 @@ Return `data`.
 
   - An error for a time step that did not converge, a `"power_flow"` model from PowerFlows without a `solver_stats` table, a `base_power` that differs from `sys`, time steps that differ from those of `data`, `execution != 1` for a model without an execution axis, a NaN value that the call takes, a voltage dataset with no value for a row it seeds, LCC labels that differ from the LCCs of `data`, and a model with only some of the LCC datasets. The same applies to the converter labels and the converter datasets.
   - An error for a voltage entry, or a machine entry on a device type, that the model holds only with qualifiers, and for more than one dataset without qualifiers of an entry that the call reads.
-  - An `ArgumentError` for a machine row of a device that `sys` does not hold or marks unavailable, a NaN in a machine value that the call takes, a missing machine row where the model holds the entry, and a machine dataset that is not in per unit on the system base.
+  - An `ArgumentError` for a machine row of a device that `sys` does not hold or marks unavailable, a NaN in a machine value that the call takes, a missing machine row where the model holds the entry, and a machine or converter dataset in another unit system than PowerFlows writes.
   - An `ArgumentError` for an angle dataset with no value for the REF bus of an island, and for a PV or REF bus without a voltage setpoint that the model gives no magnitude for.
 
 An error leaves `data` unchanged, its voltage setpoints and scheduled buses included.
@@ -1702,8 +1738,11 @@ function load_outputs!(
     if has_magnitudes
         _share_jumper_setpoints!(data)
         # Before the FACTS devices, which balance the converters too.
-        if isempty(converter_states)
-            _vsc_warm_start!(get_dc_network(data), data.bus_magnitude)
+        dcn = get_dc_network(data)
+        if isempty(converter_states) && has_dc_network(dcn)
+            for t in axes(data.bus_magnitude, 2)
+                _start_dc_network!(dcn, view(data.bus_magnitude, :, t), t)
+            end
         end
         _start_from_loaded_voltages!(data, at_schedule, stored_q)
     end

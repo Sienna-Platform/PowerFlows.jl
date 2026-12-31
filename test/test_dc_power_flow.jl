@@ -489,3 +489,35 @@ end
     @test PF._vptdf_linear_solver(klu_data, nothing) == "KLU"
     @test PF._vptdf_linear_solver(klu_data, "KLU") == "KLU"
 end
+
+@testset "DC power flow: a pocket joined only by zero susceptance" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    zero_x = ("Line1", "Line2", "Line11")
+    for name in zero_x
+        line = PSY.get_component(PSY.Line, sys, name)
+        PSY.set_x!(line, 0.0 * PSY.u"SU")
+        PSY.set_r!(line, 0.05 * PSY.u"SU")
+    end
+    # With these reactances the factorization accepts the singular matrix.
+    rng = Random.MersenneTwister(3)
+    for line in PSY.get_components(PSY.Line, sys)
+        PSY.get_name(line) in zero_x && continue
+        PSY.set_x!(line, (0.02 + 0.2 * rand(rng)) * PSY.u"SU")
+    end
+    @test_throws PF.UngroundedDCNetworkError solve_power_flow(DCPowerFlow(), sys)
+    # The PTDF matrices reject the network when they are built.
+    for pf in (PF.PTDFDCPowerFlow(), PF.vPTDFDCPowerFlow())
+        @test_throws LinearAlgebra.SingularException solve_power_flow(pf, sys)
+    end
+    # The message names buses of the pocket.
+    err = try
+        solve_power_flow(DCPowerFlow(), sys)
+    catch e
+        e
+    end
+    @test !isempty(err.buses)
+    @test occursin(string(first(err.buses)), sprint(showerror, err))
+    # The AC network is valid: only the DC start is not possible.
+    data = PF.PowerFlowData(ACPowerFlow(), sys)
+    @test !PF._dc_power_flow_fallback!(data, 1)
+end

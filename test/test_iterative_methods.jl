@@ -610,37 +610,146 @@ end
     end
 end
 
-# Rect/mixed chord steps evaluate F only, so an undone step must refill J at the restored x.
-@testset "Rectangular and mixed chord step undo refills F and J" begin
-    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
-    for (form, R, JT) in (
+# A KLU cache that runs a hook on the step of each solve, and can fail one factorization.
+struct _HookedCache{C <: PNM.LinearSolverCache, H} <: PNM.LinearSolverCache
+    inner::C
+    on_solve::H
+    fail_factor::Int
+    factors::Base.RefValue{Int}
+    lost::Base.RefValue{Bool}
+end
+
+function _HookedCache(J, on_solve; fail_factor::Int = 0)
+    inner = PNM.LinearSolverCache(PF.PNM.KLUSolver(), J.Jv)
+    return _HookedCache(inner, on_solve, fail_factor, Ref(0), Ref(false))
+end
+
+Base.size(c::_HookedCache) = size(c.inner)
+Base.eltype(c::_HookedCache) = eltype(c.inner)
+PNM.is_factored(c::_HookedCache) = !c.lost[] && PNM.is_factored(c.inner)
+
+function PNM.factor!(c::_HookedCache, A::PF.SparseMatrixCSC)
+    c.factors[] += 1
+    c.lost[] = c.factors[] == c.fail_factor
+    c.lost[] && throw(LinearAlgebra.SingularException(1))
+    return PNM.factor!(c.inner, A)
+end
+
+function PNM.solve!(c::_HookedCache, b::StridedVecOrMat)
+    c.lost[] && error("not factored yet")
+    PNM.solve!(c.inner, b)
+    c.on_solve(b)
+    return b
+end
+
+# An undone chord step must give back the same `x`, with F and J at it, for any step.
+@testset "Chord step undo restores x, F and J ($form, $bad)" for (form, R, JT) in (
+        (ACPolarPowerFlow, PF.ACPowerFlowResidual, PF.ACPowerFlowJacobian),
         (ACRectangularPowerFlow, PF.ACRectangularCIResidual, PF.ACRectangularCIJacobian),
         (ACMixedPowerFlow, PF.ACMixedCPBResidual, PF.ACMixedCPBJacobian),
-    )
-        pf = form{NewtonRaphsonACPowerFlow}()
-        data = PowerFlowData(pf, sys)
-        residual, J, x0 = PF._nr_initialize_with_jacobian_deferred(pf, data, 1)
-        J(data, 1)
-        cache = PNM.LinearSolverCache(PF.PNM.KLUSolver(), J.Jv)
-        PNM.factor!(cache, J.Jv)
-        sv = PF.StateVectorCache(copy(x0), copy(residual.Rv))
-        # Move x with a residual-only evaluation, as an accepted chord step does: J is stale.
-        sv.x .*= 1.01
-        residual(data, sv.x, 1)
-        x = copy(sv.x)
-        # A zero reference norm forces the undo branch.
-        _, accepted = PF._chord_step!(1, sv, cache, residual, J, data, 0.0, 0.0)
-        @test !accepted
-        # The undo adds the step back, so x returns up to round-off.
-        @test maximum(abs, sv.x .- x) <= 1e-12
-        ref = PowerFlowData(pf, sys)
-        r = R(ref, 1)
-        r(ref, sv.x, 1)
-        Jref = JT(ref, r, 1)
-        Jref(ref, 1)
-        @test maximum(abs, residual.Rv .- r.Rv) <= 1e-12
-        @test maximum(abs, J.Jv.nzval .- Jref.Jv.nzval) <= 1e-12
+    ),
+    bad in (nothing, NaN, Inf, 1e12)
+
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = form{NewtonRaphsonACPowerFlow}()
+    data = PowerFlowData(pf, sys)
+    residual = R(data, 1)
+    x = PF.calculate_x0(data, 1)
+    residual(data, x, 1)
+    J = JT(data, residual, 1)
+    J(data, 1)
+    damage(b) = isnothing(bad) || (b[1] = bad)
+    cache = _HookedCache(J, damage)
+    PNM.factor!(cache, J.Jv)
+    sv = PF.StateVectorCache(copy(x), copy(residual.Rv))
+    # Move x with a residual-only evaluation, as an accepted chord step does: J is stale.
+    sv.x .*= 1.01
+    residual(data, sv.x, 1)
+    x = copy(sv.x)
+    # A zero reference norm forces the undo branch.
+    _, accepted = PF._chord_step!(1, sv, cache, residual, J, data, 0.0, 0.0)
+    @test !accepted
+    @test sv.x == x
+    ref = PowerFlowData(pf, sys)
+    r = R(ref, 1)
+    r(ref, x, 1)
+    Jref = JT(ref, r, 1)
+    Jref(ref, 1)
+    # Polar updates P and Q by differences, so a large step leaves round-off.
+    @test maximum(abs, residual.Rv .- r.Rv) <= 1e-10
+    @test maximum(abs, J.Jv.nzval .- Jref.Jv.nzval) <= 1e-10
+end
+
+@testset "TR takes no chord step after a rejected step" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow{TrustRegionACPowerFlow}()
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    residual = PF.ACPowerFlowResidual(data, 1)
+    J = PF.ACPowerFlowJacobian(data, residual, 1)
+    x0 = PF.calculate_x0(data, 1)
+    x0 .+= 1e-4 .* sin.(1:length(x0))
+    PF._update_residual_and_jacobian!(residual, J, x0, data, 1)
+    cache = PNM.LinearSolverCache(PF.PNM.KLUSolver(), J.Jv)
+    sv = PF.StateVectorCache(x0, residual.Rv)
+    n0 = PF.get_numeric_refactor_count(data)
+    # With `eta = 2` each step is rejected, so the factor stays good for `x`.
+    converged, _ = PF._run_power_flow_method(
+        1, sv, cache, residual, J, data, TrustRegionACPowerFlow;
+        eta = 2.0, iwamoto_fallback = false, maxIterations = 10)
+    @test !converged
+    @test PF.get_numeric_refactor_count(data) - n0 == 1
+end
+
+@testset "TR factors again after the diagnostics lose the factor" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = ACPowerFlow{TrustRegionACPowerFlow}(; log_solver_diagnostics = true)
+    data, residual, J, _, sv = _step_state(pf, sys)
+    # The second factorization is the one of the diagnostics after the first step.
+    cache = _HookedCache(J, identity; fail_factor = 2)
+    converged, _ = PF._run_power_flow_method(
+        1, sv, cache, residual, J, data, TrustRegionACPowerFlow;
+        eta = 2.0, iwamoto_fallback = false, maxIterations = 3)
+    @test !converged
+    @test cache.factors[] > 2
+end
+
+@testset "TR autoscale follows a control update after a chord step" begin
+    sys = deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"))
+    _add_switched_shunt!(sys, 14)
+    pf = ACPowerFlow{TrustRegionACPowerFlow}(; device_control = PF.ContinuousControl())
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    set = data.inner_control
+    residual = PF.ACPowerFlowResidual(data, 1)
+    J = PF.ACPowerFlowJacobian(data, residual, 1)
+    x0 = PF._sensitivity_x0(residual, data, 1)
+    x0[1:2:end] .+= 1e-4
+    PF._update_residual_and_jacobian!(residual, J, x0, data, 1)
+    sv = PF.StateVectorCache(x0, residual.Rv)
+    solves = Ref(0)
+    d_chord = Float64[]
+    # The second solve is the chord step. Ask for a new gain there, which holds the rows.
+    function on_solve(_)
+        solves[] += 1
+        if solves[] == 2
+            append!(d_chord, sv.d)
+            set.release_pending[1] = false
+            set.gain_check[1] = false
+            set.kappa_refresh[1] = true
+        end
+        return
     end
+    set.release_pending[1] = false
+    set.gain_check[1] = false
+    set.kappa_refresh[1] = false
+    n0 = PF._CHORD_STEPS[]
+    PF._run_power_flow_method(
+        1, sv, _HookedCache(J, on_solve), residual, J, data, TrustRegionACPowerFlow;
+        autoscale = true, maxIterations = 2, tol = 0.0)
+    @test PF._CHORD_STEPS[] - n0 == 1
+    norms = [LinearAlgebra.norm(view(J.Jv, :, i)) for i in 1:size(J.Jv, 2)]
+    @test sv.d == max.(0.1 .* d_chord, norms)
 end
 
 @testset "Newton-Raphson stops on divergence with $n control rows" for n in (0, 1)

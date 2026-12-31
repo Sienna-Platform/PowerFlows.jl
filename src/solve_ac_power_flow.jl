@@ -1318,11 +1318,11 @@ function _solve_from_loaded_settings!(
     _refresh_u0!(set, cd, time_step)
     for k in eachindex(set.rows)
         set.hold[k, time_step] = _structural_hold(data, set, k, time_step)
+        _pin_band!(set, data, k, time_step)
     end
     _set_loaded_settings!(data, time_step)
     set.u_fix[:, time_step] .= view(set.u, :, time_step)
     _write_device_actuators!(cd, get_device_control(pf), data, time_step)
-    # The gain of a FACTS device with all other devices held can have the wrong sign at a solution.
     return _solve_at_settings!(get_device_control(pf), pf, data, time_step; kwargs...)
 end
 
@@ -1416,8 +1416,10 @@ function _balance_missing_facts!(data::ACPowerFlowData, ts::Int)::Vector{Int}
     missing_devices = String[]
     for (i, d) in enumerate(data.controlled_devices.facts)
         k = set.offsets.facts + i
-        if isnan(set.loaded_u[k, ts]) && _has_vm_state(data, d.bus_ix, ts)
-            set.u[k, ts] = _balancing_facts_output(data, d, k, ts)
+        if isnan(set.loaded_u[k, ts]) && !set.waiting[k, ts] &&
+           _has_vm_state(data, d.bus_ix, ts)
+            set.u[k, ts] = _balancing_facts_output(
+                data, d, k, ts, j -> !isnan(set.loaded_u[j, ts]))
             push!(balanced, k)
             push!(missing_devices, _control_device_name(data.controlled_devices, set, k))
         end
@@ -1473,10 +1475,14 @@ function _ac_power_flow_with_facts_stage!(
     _ac_power_flow(data, pf, time_step; kwargs...) && return true
     retry || return false
     failed = _snapshot_state(data, time_step)
+    hold = set.hold[:, time_step]
+    rounds = data.q_limit_rounds[time_step]
     _restore_stage_start!(data, time_step, start)
     _solve_absolute_gain_stage!(data, pf, time_step; kwargs...) && return true
     _restore_state!(data, time_step, failed)
     _restore_settings!(data, time_step, failed)
+    set.hold[:, time_step] .= hold
+    data.q_limit_rounds[time_step] = rounds
     _write_device_actuators!(
         data.controlled_devices, get_device_control(pf), data, time_step)
     return false

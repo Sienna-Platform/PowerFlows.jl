@@ -27,10 +27,6 @@ end
 # Map the PSY per-terminal DC-side / AC-side control enums to a `DCNetwork` control mode.
 function _vsc_control_mode(dc_control, ac_control)
     if dc_control == PSY.VSCDCControlModes.DC_VOLTAGE_DROOP
-        if ac_control == PSY.VSCACControlModes.AC_VOLTAGE
-            @warn "DC_VOLTAGE_DROOP with AC_VOLTAGE control is not supported; the converter's " *
-                  "AC side is treated as reactive-power control (Q pinned at its setpoint)."
-        end
         return ControlPVdcDroop
     end
     is_dc_voltage = dc_control == PSY.VSCDCControlModes.DC_VOLTAGE
@@ -441,6 +437,11 @@ function _push_converter!(
     q_set::Float64,
 )
     mode = _vsc_control_mode(dc_control, ac_control)
+    if mode == ControlPVdcDroop && ac_control == PSY.VSCACControlModes.AC_VOLTAGE
+        @warn "DC_VOLTAGE_DROOP with AC_VOLTAGE control is not supported; the AC side of " *
+              "converter $(name) is treated as reactive-power control (Q pinned at its " *
+              "setpoint)."
+    end
     # A V_dc target ≤ 0 makes the DC-KCL term P_dc/V_dc non-finite at the seed.
     if uses_vdc_setpoint(mode) && !(dc_set > 0.0)
         error(
@@ -900,6 +901,8 @@ end
 # DC voltage or droop converter on it, else at 1.0. A converter in power control has only a
 # placeholder target.
 function _start_dc_network!(dcn::DCNetwork, vm::AbstractVector{Float64}, t::Int)
+    # No converter is at a Q limit at its setpoints.
+    dcn.q_limit_side[:, t] .= 0
     dcn.p_c[:, t] .= view(dcn.p_set, :, t)
     dcn.q_c[:, t] .= view(dcn.q_set, :, t)
     dcn.node_vdc[:, t] .= 1.0

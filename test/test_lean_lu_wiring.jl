@@ -847,7 +847,7 @@ end
     a, b = (s.solver_cache[].stateVector.rotation for s in threaded.worker_slots)
     @test a.active && b.active
     @test a !== b && a.matrix !== b.matrix && a.c !== b.c
-    @test a.pair_e === b.pair_e
+    @test a.usable === b.usable
     serial = _lean_rm_data(ACRectangularPowerFlow; T = 24)
     @test solve_power_flow!(serial)
     @test isapprox(threaded.bus_magnitude, serial.bus_magnitude; atol = 1e-10)
@@ -1028,4 +1028,34 @@ end
     counts = PF._factor_counts(data)
     @test counts.reused > 0
     @test iszero(counts.fresh)
+end
+
+@testset "order: a change of the linear solver back to KLU makes the order again" begin
+    data = _lean_rm_data(ACRectangularPowerFlow; T = 4)
+    @test solve_power_flow!(data; linear_solver = "SparseQR")
+    data.bus_active_power_withdrawals .*= 1.01
+    @test solve_power_flow!(data; linear_solver = "KLU")
+    @test !isempty(data.solver_cache[].order_types)
+    @test _rotation(data).active
+    @test iszero(PF._factor_counts(data).fresh)
+end
+
+@testset "order: a per-call reactive limit keyword makes the order at the start point" begin
+    stored = _lean_rm_data(ACPolarPowerFlow; T = 1, check_reactive_power_limits = true)
+    @test solve_power_flow!(stored)
+    per_call = _lean_rm_data(ACPolarPowerFlow; T = 1)
+    @test solve_power_flow!(per_call; check_reactive_power_limits = true)
+    @test PF._factor_counts(per_call) == PF._factor_counts(stored)
+end
+
+@testset "order: a 0-iteration rectangular or mixed step makes the cache and order" begin
+    for F in (ACRectangularPowerFlow, ACMixedPowerFlow)
+        data = _lean_rm_data(F; T = 2)
+        @test solve_power_flow!(data)
+        data.solver_cache[] = nothing
+        @test solve_power_flow!(data; time_steps = [1])
+        @test iszero(data.iterations[1])
+        @test data.solver_cache[] isa PF.RectMixedNRCache
+        @test !isempty(data.solver_cache[].order_types)
+    end
 end

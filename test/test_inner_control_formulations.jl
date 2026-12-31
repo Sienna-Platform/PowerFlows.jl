@@ -448,17 +448,15 @@ function _form_release_kappa(F, make_sys; holds_voltage)
 end
 
 @testset "inner control release kappa" begin
-    # The last κ of the solve comes from the first release, where the FACTS device holds its voltage,
-    # or from a refresh near the solution, where it holds its output.
-    @testset "engine: κ of the Newton hook uses the state of its factor, $(nameof(F))" for (
-        F, holds_voltage) in (
-        (PF.ACRectangularPowerFlow, false),
-        (PF.ACMixedPowerFlow, true),
-    )
-        hook, fresh = _form_release_kappa(F, _form_fixture; holds_voltage)
+    # The last κ of the solve comes from the first release or from a refresh near the solution. The
+    # FACTS device holds its voltage at both.
+    @testset "engine: κ of the Newton hook uses the state of its factor, $(nameof(F))" for F in
+                                                                                           (
+        PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
+        hook, fresh = _form_release_kappa(F, _form_fixture; holds_voltage = true)
         @test !isempty(hook)
         @test hook ≈ fresh rtol = 1e-8
-        _, other = _form_release_kappa(F, _form_fixture; holds_voltage = !holds_voltage)
+        _, other = _form_release_kappa(F, _form_fixture; holds_voltage = false)
         @test !isapprox(hook, other; rtol = 1e-3)
     end
 end

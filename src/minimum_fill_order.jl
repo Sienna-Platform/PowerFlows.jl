@@ -6,7 +6,11 @@ diagonal does not count. The order depends on `graph` only.
 
 Each step eliminates the node with the lowest score: an approximation of the new edges between
 its neighbors, divided by the number of equal nodes that it stands for. Of two nodes with the
-same score, the one that changed last goes first.
+same score, the one that changed last goes first. The start score of a node is its degree: a
+node of degree 1 and a node with no fill have the same score.
+
+A node with more than `max(16, 10 sqrt(n))` neighbors goes last, after all other nodes, in
+the order of its index. The other nodes get the order of the graph without these nodes.
 
 The score is the approximate minimum mean local fill of Rothberg and Eisenstat (1998), on the
 quotient graph of Amestoy, Davis and Duff (1996). An eliminated node becomes an element, which
@@ -14,6 +18,27 @@ stands for the clique of its neighbors, so the memory does not grow with the fil
 equal neighbors are merged before the first step (Ashcraft, 1995) and in each step.
 """
 function minimum_fill_order(graph::SparseMatrixCSC)::Vector{Int}
+    size(graph, 1) == size(graph, 2) ||
+        throw(DimensionMismatch("graph must be square; got $(size(graph))"))
+    dense = _dense_nodes(graph)
+    if isempty(dense)
+        return _sparse_order(graph)
+    end
+    keep = setdiff(1:size(graph, 1), dense)
+    return vcat(keep[_sparse_order(graph[keep, keep])], dense)
+end
+
+# The nodes with more neighbors than the dense limit of AMD. Each elimination of a neighbor
+# reads all neighbors of such a node, so the time grows with the square of its degree.
+function _dense_nodes(graph::SparseMatrixCSC)::Vector{Int}
+    n = size(graph, 1)
+    limit = max(16, floor(Int, 10 * sqrt(n)))
+    rows = SparseArrays.rowvals(graph)
+    return findall(
+        j -> count(e -> rows[e] != j, SparseArrays.nzrange(graph, j)) > limit, 1:n)
+end
+
+function _sparse_order(graph::SparseMatrixCSC)::Vector{Int}
     q = QuotientGraph(graph)
     n = length(q.weight)
     _merge_equal_columns!(q)

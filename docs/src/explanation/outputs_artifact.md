@@ -159,7 +159,7 @@ An artifact of a case file does not hold every state. The loader derives these s
   - A bus with one neighbor and no device starts at the voltage that makes its current zero. The star point of a transformer with one winding in service is such a bus.
 
 A setpoint in the `System` takes precedence over the artifact for the start power of its machine. It does not decide the Q limit state or the `ΔP` of an area.
-Under distributed slack, the loader takes no stored P for a REF bus that shares the slack with a PV bus. That P holds a share of the slack, which the solve adds again.
+Under distributed slack, the loader takes no stored P for a REF bus that shares the slack with a PV bus, or, in DC data, with any other bus. That P holds a share of the slack, which the solve adds again.
 A load also returns each bus and converter that an earlier solve held at a Q limit to voltage control.
 A PV or REF bus with a voltage setpoint keeps it, and a machine with a setpoint keeps it.
 Only the representative bus of a row that a network reduction merged gives the voltage of that row, and the loader skips a bus that the power flow network does not include.
@@ -192,6 +192,7 @@ It also sums the injections again from the `System`, with the loaded machine val
 There the sums replace any injection that a caller set after the build, from time series or by POM.
 The loader logs one warning with the time steps that a failed solve left with NaN injections: set those injections again before the solve.
 A power that [`add_active_power!`](@ref) supplied for a null setpoint stays where the load does not write its row; where the load writes it, the null setpoint is an error.
+The LCC taps and angles, the converter and DC node states, and the area `ΔP` of such a time step also return to their start values.
 So data whose AC solve failed solves again after a load.
 The loader does not change the withdrawals or the `System`. It changes a bus type only to return a bus that a solve held at a Q limit to PV.
 

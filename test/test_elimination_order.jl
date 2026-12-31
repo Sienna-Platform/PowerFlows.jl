@@ -425,3 +425,38 @@ end
     position = _block_positions(order, blocks)
     @test all(position[7] > position[b] for b in 1:4)
 end
+
+@testset "minimum fill order: dense nodes go last" begin
+    # A grid of 2500 nodes and one node joined to 800 of them: above 10 sqrt(n).
+    n = 2501
+    edges = vcat(_grid_edges(50), [(b, n) for b in 1:800])
+    # The dense node has the lowest index, so its place does not come from the index.
+    renumber(i) = mod1(i + 1, n)
+    graph = _node_graph([(renumber(a), renumber(b)) for (a, b) in edges], n)
+    order = PF.minimum_fill_order(graph)
+    @test sort(order) == 1:n
+    @test last(order) == 1
+end
+
+@testset "minimum fill order: the graph is square" begin
+    @test_throws DimensionMismatch PF.minimum_fill_order(SparseArrays.sparse(trues(2, 3)))
+    @test_throws DimensionMismatch PF.minimum_fill_order(SparseArrays.sparse(trues(3, 2)))
+end
+
+@testset "elimination order: a delayed neighbor in another subtree" begin
+    # A star with center bus 1. Slot 1 touches bus 2. The row of slot 2 couples to slot 1 and
+    # its column to bus 3. The two buses lie in different subtrees below the center.
+    rng = Random.MersenneTwister(5)
+    A = _slot_dense(4, [(1, 2), (1, 3), (1, 4)], [(2, 2), (3, 3)], rng)
+    s5, s6 = 9, 10
+    A[s5, :] .= 0.0
+    A[:, s5] .= 0.0
+    A[s6, :] .= 0.0
+    A[:, s6] .= 0.0
+    A[s5, 3] = 1.0
+    A[3, s5] = -1.0
+    A[s6, s5] = 1.0
+    A[6, s6] = -1.0
+    pivots, _ = _slot_pivots(A, 4, 2)
+    @test all(>(1e-9), pivots)
+end

@@ -91,6 +91,8 @@ Each dataset is named `<entry type>__<component type>`, on the time axis and one
   - `PowerFlowGeneratorReactivePower__<machine type>`, on the axis `<machine type>__reactive_power`.
   - `PowerFlowGeneratorActivePower__<machine type>`, on the axis `<machine type>__active_power`.
 
+The converter datasets and the device settings are on a label axis, so their names are the entry type alone.
+
 `PowerFlowConverged` is on the time axis only, and the `solver_stats` table holds the convergence and iteration count of each step.
 The artifact holds no bus injection rows.
 

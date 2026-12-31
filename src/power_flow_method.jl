@@ -1431,8 +1431,9 @@ const _CHORD_STEPS = Threads.Atomic{Int}(0)
 """A step from the last factorization in `linSolveCache`, kept when `‖F‖∞` falls to
 `CHORD_CONTRACTION` of `residual_norm` or below `tol`; `J` is then left where it was. A rejected
 step that still lowers `‖F‖∞` is kept with `J` refilled there; any other is undone with `F` and
-`J` refilled at the restored `x`. Returns `(‖F(x)‖∞, accepted)`; on an undone step the norm is `residual_norm`,
-since the caller's Newton step recomputes it."""
+`J` refilled at the restored `x`. A step that is not finite is not applied. Returns
+`(‖F(x)‖∞, accepted)`; on an undone step the norm is `residual_norm`, since the caller's Newton
+step recomputes it."""
 function _chord_step!(time_step::Int,
     stateVector::StateVectorCache,
     linSolveCache::PNM.LinearSolverCache,
@@ -1446,6 +1447,12 @@ function _chord_step!(time_step::Int,
     _solve_Δx_nr!(stateVector, linSolveCache)
     _unrotate_step!(stateVector.rotation, stateVector.Δx_nr)
     stateVector.Δx_nr .= .-stateVector.Δx_nr
+    if !all(isfinite, stateVector.Δx_nr)
+        J(data, time_step)
+        return residual_norm, false
+    end
+    # A copy of `x`: `(x + Δx) - Δx` is not `x` for a large step.
+    copyto!(stateVector.r_predict, stateVector.x)
     stateVector.x .+= stateVector.Δx_nr
     residual(data, stateVector.x, time_step)
     new_norm = norm(residual.Rv, Inf)
@@ -1456,7 +1463,7 @@ function _chord_step!(time_step::Int,
         J(data, time_step)
         return new_norm, false
     end
-    stateVector.x .-= stateVector.Δx_nr
+    copyto!(stateVector.x, stateVector.r_predict)
     # After an accepted chord step `J` is older than the restored `x`.
     _residual_at_step!(residual, J, data, stateVector.x, time_step) || J(data, time_step)
     return residual_norm, false
@@ -1819,12 +1826,14 @@ function _run_power_flow_method(time_step::Int,
     factored = false
     keep_factor = false
     while i < maxIterations && !converged
-        if chord && factored && linf < CHORD_TRIGGER
+        # After a rejected step, the chord step is that step again.
+        if chord && factored && !keep_factor && linf < CHORD_TRIGGER
             linf, accepted, factored = _chord_step_with_controls!(
                 time_step, stateVector, linSolveCache, residual, J, data, linf, tol)
             copyto!(stateVector.r, residual.Rv)
-            keep_factor = false
             if accepted
+                factored ||
+                    _accept_trust_region_step!(stateVector, residual, J.Jv, autoscale)
                 converged = linf < tol
                 converged && keep_converged_J && J(data, time_step)
                 validate_vms && _validate_state_magnitudes(
@@ -1845,7 +1854,7 @@ function _run_power_flow_method(time_step::Int,
             eta,
             autoscale,
             iwamoto_fallback,
-            keep_factor,
+            keep_factor && PNM.is_factored(linSolveCache),
         )
         factored = stateVector.last_step_ok[]
         keep_factor = factored && !step_accepted
@@ -2251,9 +2260,10 @@ end
 
 _factor_counts(cache::RectMixedNRCache) = _factor_counts(cache.stateVector.factors[])
 
-# A rect/mixed solve with control rows whose start Jacobian gave no order gets it after the step
-# converges, on the Jacobian at the solved state with the start bus types: the rule of
-# `_plan_at_solved!`.
+# A rect/mixed NR or TR step with 0 iterations makes no cache: make it, with its order, at the
+# solved state, so that threaded workers share it. A solve with control rows whose start
+# Jacobian gave no order gets it after the step converges, on the Jacobian at the solved state
+# with the start bus types: the rule of `_plan_at_solved!`.
 function _settle_lean_plan!(
     pf::Union{ACRectangularPowerFlow, ACMixedPowerFlow},
     backend::PNM.LinearSolverType,
@@ -2262,11 +2272,23 @@ function _settle_lean_plan!(
     converged::Bool,
     start_types::Vector{PSY.ACBusTypes.Value},
 )
-    if converged && _plans_order(backend) && _has_control_rows(data)
+    converged && _plans_order(backend) || return
+    if _is_newton(pf) && isnothing(data.solver_cache[])
+        residual, J = _sensitivity_residual_jacobian(pf, data, time_step)
+        _build_rect_mixed_cache!(
+            pf, data, time_step, backend, J.Jv,
+            _sensitivity_x0(residual, data, time_step), residual.Rv, true)
+    end
+    if _has_control_rows(data)
         _plan_rect_mixed_at_solved!(data.solver_cache[], pf, data, time_step, start_types)
     end
     return
 end
+
+_is_newton(::AbstractACPowerFlow) = false
+_is_newton(
+    ::AbstractACPowerFlow{<:Union{NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow}},
+) = true
 
 _plan_rect_mixed_at_solved!(
     ::Union{Nothing, SolverCache},
@@ -2415,6 +2437,7 @@ end
 # flat state can have a singular Jacobian. Returns the cache of the solve.
 _order_at_start!(
     ::AbstractACPowerFlow, ::ACPowerFlowData, backend, J, cache, ::Int, make_order::Bool,
+    check_q_limits::Bool,
 ) = cache
 function _order_at_start!(
     pf::ACPolarPowerFlow,
@@ -2424,11 +2447,12 @@ function _order_at_start!(
     cache::PNM.LinearSolverCache,
     time_step::Int,
     make_order::Bool,
+    check_q_limits::Bool,
 )
     make_order || return cache
     memo = data.ac_jacobian_structure_cache[]::ACJacobianStructureCache
     entry = data.polar_nr_cache[]
-    restarts = get_check_reactive_power_limits(pf) || _has_control_rows(data)
+    restarts = check_q_limits || _has_control_rows(data)
     if !_plans_order(backend) || _tried(memo.order) || isnothing(entry) || !restarts
         return cache
     end
@@ -2491,8 +2515,10 @@ function _get_or_build_rect_mixed_cache!(
         return cache.linSolveCache, stateVector
     end
     # A new pattern on a reused slot (a contingency branch outage) gets no order: the order
-    # costs a factorization and an extract that its few remaining steps do not repay.
-    return _build_rect_mixed_cache!(pf, data, time_step, backend, Jv, x0, r0, false)
+    # costs a factorization and an extract that its few remaining steps do not repay. A new
+    # backend on the same pattern gets one.
+    return _build_rect_mixed_cache!(
+        pf, data, time_step, backend, Jv, x0, r0, _same_sparsity(cache, Jv))
 end
 
 """Newton workspace for one `_newton_power_flow` call. Returns
@@ -2653,6 +2679,7 @@ function _newton_power_flow(
     linear_solver::Union{Nothing, AbstractString} = nothing,
     # Only the solve that may write the shared order sets it, see `_order_at_start!`.
     make_order::Bool = false,
+    check_reactive_power_limits::Bool = get_check_reactive_power_limits(pf),
     _ignored...,
 ) where {T <: Union{TrustRegionACPowerFlow, NewtonRaphsonACPowerFlow}}
 
@@ -2672,8 +2699,9 @@ function _newton_power_flow(
     x_final = x0_init
     if !converged
         J = J_or_nothing
-        solve_cache =
-            _order_at_start!(pf, data, backend, J, linSolveCache, time_step, make_order)
+        solve_cache = _order_at_start!(
+            pf, data, backend, J, linSolveCache, time_step, make_order,
+            check_reactive_power_limits)
         run_method() = _run_power_flow_method(
             time_step,
             stateVector,

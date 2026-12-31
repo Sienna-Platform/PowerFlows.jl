@@ -72,9 +72,10 @@ Actuator and row evaluation, `[row, ts]`:
 
 Fixed rows, `[row, ts]`:
 - `hold`: the PV-bus rule, a device conflict, a waiting row, or the gain check.
-- `holds_voltage`: a FACTS row, or the first row of a FACTS group, that keeps its bus at the start
-  voltage `v_hold` until the release, as a PV bus does. Its output is free: a network that needs the device does not stand while
-  the output is fixed. A device that starts at a rail does not hold a voltage.
+- `holds_voltage`: a FACTS row, or the first row of a FACTS group, that keeps its bus at the
+  voltage `v_hold` while the rows wait for a release, as a PV bus does. Its output is free: a
+  network that needs the device does not stand while the output is fixed, and the gains of the
+  other rows then have the wrong sign. A device at a rail does not hold a voltage.
 - `waiting`: a row that waits for another unit of its bus, at `u0` or at a rail.
 - `pinned`: a pin of the discrete tier. It persists across solves.
 - `u_fix`: the value of a fixed row: `u0`, the value of the last Q-limit round in a

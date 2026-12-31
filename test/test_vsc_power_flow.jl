@@ -1499,3 +1499,36 @@ end
         ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS), sys)
     @test PF.get_dc_network(data).q_c[2, 1] == 0.3
 end
+
+@testset "VSC: a droop converter in AC voltage control warns once" begin
+    sys, _, _ = _vsc_system(;
+        dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE_DROOP,
+        ac_control_from = PSY.VSCACControlModes.AC_VOLTAGE,
+        ac_voltage_setpoint_from = 1.0,
+        dc_voltage_droop_from = 0.08,
+        dc_voltage_setpoint_from = 1.05,
+        rated_dc_voltage = 400.0,
+        reactive_power_setpoint_from = 0.0,
+        dc_control_to = PSY.VSCDCControlModes.DC_VOLTAGE_DROOP,
+        dc_voltage_droop_to = 0.12,
+        dc_voltage_setpoint_to = 1.03,
+    )
+    logs, _ = Test.collect_test_logs(; min_level = Logging.Warn) do
+        PowerFlowData(ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS), sys)
+    end
+    @test count(r -> occursin("DC_VOLTAGE_DROOP with AC_VOLTAGE", r.message), logs) == 1
+end
+
+@testset "VSC: the reset of a failed step releases the converter Q limit" begin
+    data = PowerFlowData(
+        ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS),
+        _build_vsc_pq_system(),
+    )
+    dcn = PF.get_dc_network(data)
+    dcn.q_limit_side[1, 1] = 1
+    dcn.q_c[1, 1] = 0.7
+    data.bus_magnitude[1, 1] = NaN
+    PF.reset_nan_voltages!(data)
+    @test iszero(dcn.q_limit_side)
+    @test dcn.q_c == dcn.q_set
+end

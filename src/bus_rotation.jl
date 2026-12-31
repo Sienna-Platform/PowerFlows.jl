@@ -11,14 +11,11 @@ the order stays possible, but it is rare.
 the `c` and `s` of its own values. [`_rotate_values!`](@ref) writes them, and a chord step
 rotates back with them. A bus is not rotated in three cases: it is a REF bus (its columns
 are `P` and `Q`), its voltage is zero or not finite, or its two columns have different
-patterns. `usable` and the pair arrays depend on the pattern only, so workers share them.
+patterns. `usable` depends on the pattern only, so workers share it.
 """
 mutable struct BusRotation
     active::Bool
     usable::Vector{Bool}
-    pair_start::Vector{Int}
-    pair_e::Vector{Int}
-    pair_f::Vector{Int}
     is_ref::Vector{Bool}
     rotates::Vector{Bool}
     c::Vector{Float64}
@@ -32,14 +29,14 @@ const _USE_BUS_ROTATION = Ref(true)
 """A rotation that does nothing: polar, mixed CPB, or a rectangular cache with no order."""
 function BusRotation()
     return BusRotation(
-        false, Bool[], Int[1], Int[], Int[], Bool[], Bool[], Float64[], Float64[],
+        false, Bool[], Bool[], Bool[], Float64[], Float64[],
         SparseMatrixCSC{Float64, J_INDEX_TYPE}(
             0, 0, J_INDEX_TYPE[1], J_INDEX_TYPE[], Float64[]),
     )
 end
 
-"""The active rotation of the bus blocks `(2i - 1, 2i)` of `Jv`. It finds the entries of the
-two columns of each bus once."""
+"""The active rotation of the bus blocks `(2i - 1, 2i)` of `Jv`. It compares the patterns of
+the two columns of each bus once."""
 function BusRotation(
     Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
     bus_type::AbstractVector{PSY.ACBusTypes.Value},
@@ -47,11 +44,7 @@ function BusRotation(
     n_bus = length(bus_type)
     rows = SparseArrays.rowvals(Jv)
     usable = Vector{Bool}(undef, n_bus)
-    pair_start = Vector{Int}(undef, n_bus + 1)
-    pair_e = Int[]
-    pair_f = Int[]
     for i in 1:n_bus
-        pair_start[i] = length(pair_e) + 1
         e = SparseArrays.nzrange(Jv, 2i - 1)
         f = SparseArrays.nzrange(Jv, 2i)
         usable[i] = length(e) == length(f)
@@ -60,15 +53,10 @@ function BusRotation(
                 usable[i] = false
             end
         end
-        if usable[i]
-            append!(pair_e, e)
-            append!(pair_f, f)
-        end
     end
-    pair_start[n_bus + 1] = length(pair_e) + 1
     is_ref = Bool[t == PSY.ACBusTypes.REF for t in bus_type]
     return BusRotation(
-        true, usable, pair_start, pair_e, pair_f, is_ref, falses(n_bus),
+        true, usable, is_ref, fill(false, n_bus),
         ones(n_bus), zeros(n_bus), _with_own_values(Jv),
     )
 end
@@ -80,9 +68,8 @@ _with_own_values(A::SparseMatrixCSC{Float64, J_INDEX_TYPE}) = SparseMatrixCSC(
 """A rotation for a worker: the pattern arrays are shared, the values are private."""
 function _worker_rotation(rotation::BusRotation)
     return BusRotation(
-        rotation.active, rotation.usable, rotation.pair_start, rotation.pair_e,
-        rotation.pair_f, copy(rotation.is_ref), copy(rotation.rotates), copy(rotation.c),
-        copy(rotation.s), _with_own_values(rotation.matrix),
+        rotation.active, rotation.usable, copy(rotation.is_ref), copy(rotation.rotates),
+        copy(rotation.c), copy(rotation.s), _with_own_values(rotation.matrix),
     )
 end
 
@@ -112,7 +99,8 @@ function _rotate_values!(
     n_bus = length(rotation.usable)
     if length(x) < 2 * n_bus || length(rotation.c) != n_bus ||
        length(rotation.s) != n_bus || length(rotation.rotates) != n_bus ||
-       length(rotation.is_ref) != n_bus || length(rotation.pair_start) != n_bus + 1 ||
+       length(rotation.is_ref) != n_bus ||
+       length(SparseArrays.getcolptr(Jv)) != size(rotation.matrix, 2) + 1 ||
        length(vals) != length(out)
         error("The rotation does not fit the state or the Jacobian.")
     end
@@ -128,9 +116,10 @@ function _rotate_values!(
             s = f / m
             rotation.c[i] = c
             rotation.s[i] = s
-            for k in rotation.pair_start[i]:(rotation.pair_start[i + 1] - 1)
-                p = rotation.pair_e[k]
-                q = rotation.pair_f[k]
+            # The two columns have the same pattern and are adjacent.
+            width = colptr[2i] - colptr[2i - 1]
+            for p in colptr[2i - 1]:(colptr[2i] - 1)
+                q = p + width
                 out[p] = c * vals[p] + s * vals[q]
                 out[q] = c * vals[q] - s * vals[p]
             end

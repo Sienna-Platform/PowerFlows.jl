@@ -932,6 +932,8 @@ function _rectifier_supplies(
     data::ACPowerFlowData, i::Int, p_set::Float64, i_dc::Float64, ts::Int,
 )::Bool
     rec = data.lcc.rectifier
+    # Without transformer data there is no tap range, so there is no voltage limit.
+    iszero(rec.tap_base[i]) && return true
     p_r = first(
         _lcc_terminal_powers(
             data.lcc.order[i].at_rectifier, p_set, data.lcc.dc_line_resistance[i], i_dc,

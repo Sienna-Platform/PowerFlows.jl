@@ -1043,7 +1043,11 @@ end
         set.latched[:, 1] .= true
         set.release_pending[1] = false
         PF._reset_control_start!(data, 1, pre)
-        @test all(k -> PF._row_fixed(set, k, 1), eachindex(set.rows))
+        @test all(
+            k -> PF._row_fixed(set, k, 1) || PF._row_holds_voltage(set, k, 1),
+            eachindex(set.rows),
+        )
+        @test any(k -> PF._row_holds_voltage(set, k, 1), eachindex(set.rows))
         @test !any(view(set.latched, :, 1))
         @test set.release_pending[1]
         # A failed solve after the release leaves that state; the continuation must recover.

@@ -570,3 +570,21 @@ end
     @test solve_power_flow!(failed)
     @test failed.bus_magnitude ≈ data.bus_magnitude atol = 1e-6
 end
+
+# An incomplete rectifier record has no tap range. It does not limit the DC voltage.
+@testset "LCC start: a rectifier without transformer data" begin
+    function start(bridges)
+        sys, lcc = simple_lcc_system()
+        PSY.set_rectifier_transformer_ratio!(lcc, 3.5)
+        PSY.set_inverter_transformer_ratio!(lcc, 2.0)
+        PSY.set_inverter_tap_limits!(lcc, (min = 0.9, max = 1.1))
+        PSY.set_rectifier_bridges!(lcc, bridges)
+        data = PowerFlowData(ACPowerFlow(), sys)
+        PF._set_lcc_angles_from_taps!(data, 1)
+        return data
+    end
+    complete, incomplete = start(1), start(0)
+    inv = incomplete.lcc.inverter
+    @test inv.tap[1, 1] <= inv.max_tap[1] + PF.BOUNDS_TOLERANCE
+    @test incomplete.lcc.i_dc[1, 1] ≈ complete.lcc.i_dc[1, 1]
+end

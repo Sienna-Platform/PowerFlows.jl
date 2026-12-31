@@ -119,6 +119,7 @@ function _reset_control_start!(data::ACPowerFlowData, ts::Int, pre::ControlState
     set.ξ[:, ts] .= view(set.ξ_fix, :, ts)
     set.has_gain[:, ts] .= false
     set.release_pending[ts] = true
+    _hold_facts_voltages!(set, data, ts, false)
     set.kappa_refresh[ts] = false
     set.gain_check[ts] = false
     set.f_min[ts] = Inf

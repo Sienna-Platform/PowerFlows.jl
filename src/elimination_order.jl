@@ -17,12 +17,15 @@ anchor: the lowest common ancestor of its ordinary neighbors in the elimination 
 diagonal of the block can be nonzero only when a row bus and a column bus of the block are
 connected inside the eliminated set, and this is true from the anchor on. When the neighbors
 lie in several components, the anchor is the last root of these components. A delayed
-neighbor of lower index moves the anchor to at least its own anchor. A delayed block with no
-filler is an ordinary block: it has no neighbor that is not delayed and no delayed neighbor
-of lower index.
+neighbor of lower index counts with its anchor as one more ordinary neighbor. A delayed block
+with no filler is an ordinary block: it has no neighbor that is not delayed and no delayed
+neighbor of lower index.
 
-The time is near linear in the number of entries of `pattern` for a network. It grows with the
-square of the degree of a block with very many neighbors.
+With several delayed blocks, the rule does not guarantee a nonzero pivot. For example, two
+blocks can share one column bus while a third block separates them. `PNM.factor!` then takes
+another pivot.
+
+The time is near linear in the number of entries of `pattern` for a network.
 """
 function elimination_order(
     pattern::SparseMatrixCSC,
@@ -118,7 +121,11 @@ function _order_blocks(graph::SparseMatrixCSC, keep::Vector{Int})
     if length(keep) <= 1
         return copy(keep), zeros(Int, length(keep))
     end
-    sub = graph[keep, keep]
+    if length(keep) == size(graph, 1)
+        sub = graph
+    else
+        sub = graph[keep, keep]
+    end
     perm = minimum_fill_order(sub)
     order, parent = _postordered(sub, perm)
     return keep[order], parent
@@ -224,20 +231,22 @@ function _insert_delayed(
     anchor = zeros(Int, length(fills))
     for s in late
         a = 0
-        lowest_delayed = 0
         for e in SparseArrays.nzrange(graph, s)
             u = rows[e]
             if !fills[u]
-                if iszero(a)
-                    a = position[u]
-                else
-                    a = _common_ancestor(parent, root, a, position[u])
-                end
+                p = position[u]
             elseif u < s
-                lowest_delayed = max(lowest_delayed, anchor[u])
+                p = anchor[u]
+            else
+                continue
+            end
+            if iszero(a)
+                a = p
+            else
+                a = _common_ancestor(parent, root, a, p)
             end
         end
-        anchor[s] = max(a, lowest_delayed)
+        anchor[s] = a
     end
     # A block of lower index comes first when two share an anchor.
     late_order = sort(late; by = s -> (anchor[s], s))

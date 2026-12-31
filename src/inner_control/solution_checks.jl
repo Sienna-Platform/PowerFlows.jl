@@ -264,6 +264,9 @@ function _hold_at_solution!(set::InnerControlSet, data::ACPowerFlowData, ts::Int
     end
     _fix_groups_at_state!(set, ts)
     set.release_pending[ts] = !isempty(_rows_without_gain(set, ts))
+    if set.release_pending[ts]
+        _hold_facts_voltages!(set, data, ts, true)
+    end
     set.kappa_refresh[ts] = false
     set.f_min[ts] = Inf
     set.ε[ts] = 0.0

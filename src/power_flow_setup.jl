@@ -403,7 +403,8 @@ function _fdnr_voltages(
     for k in _stage_holders(data, time_step)
         row = data.inner_control.rows[k]
         data.bus_type[row.regulated_ix, time_step] = PSY.ACBusTypes.PV
-        data.bus_magnitude[row.regulated_ix, time_step] = row.y_lo
+        data.bus_magnitude[row.regulated_ix, time_step] =
+            first(_row_band(data.inner_control, k, time_step))
     end
     try
         residual, x = _eval_polar_residual(data, time_step)
@@ -841,7 +842,8 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
     solver_cache = try
         _dc_start_factor(data)
     catch e
-        e isa LinearAlgebra.SingularException || rethrow()
+        e isa Union{LinearAlgebra.SingularException, UngroundedDCNetworkError} ||
+            rethrow()
         @warn "DC start skipped in time step $time_step: the ABA matrix is singular."
         return false
     end

@@ -892,17 +892,17 @@ forms `P_net` from, so state and data must both be built from it rather than fro
 end
 
 """Total reactive power withdrawn at a bus, including the ZIP terms. The reactive
-counterpart of [`get_bus_active_power_total_withdrawals`](@ref)."""
+counterpart of [`get_bus_active_power_total_withdrawals`](@ref). `vm` is the voltage
+magnitude of the ZIP terms."""
 @inline function get_bus_reactive_power_total_withdrawals(
     pfd::PowerFlowData,
     ix::Int,
     time_step::Int,
+    vm::Float64 = pfd.bus_magnitude[ix, time_step],
 )
     return pfd.bus_reactive_power_withdrawals[ix, time_step] +
-           pfd.bus_reactive_power_constant_current_withdrawals[ix, time_step] *
-           pfd.bus_magnitude[ix, time_step] +
-           pfd.bus_reactive_power_constant_impedance_withdrawals[ix, time_step] *
-           pfd.bus_magnitude[ix, time_step]^2
+           pfd.bus_reactive_power_constant_current_withdrawals[ix, time_step] * vm +
+           pfd.bus_reactive_power_constant_impedance_withdrawals[ix, time_step] * vm^2
 end
 
 """Withdrawals excluding the constant-impedance term, which rectangular/mixed fold into
@@ -1249,11 +1249,14 @@ function PowerFlowData(
 
     # The ABA drops one REF bus per island: a network of one-bus islands has nothing to factor.
     n_ref = length(PNM.get_ref_bus_position(power_network_matrix))
+    dc_start_factor = nothing
     if get_dc_warm_start(pf) && n_ref < size(power_network_matrix, 1)
-        dc_start_factor = _dc_initial_cache(
-            PNM.linear_solver_backend("KLU"), PNM.ABA_Matrix(power_network_matrix))
-    else
-        dc_start_factor = nothing
+        aba_matrix = PNM.ABA_Matrix(power_network_matrix)
+        # An AC network can have a singular ABA: it has no DC start then.
+        if isempty(_ungrounded_buses(aba_matrix))
+            dc_start_factor =
+                _dc_initial_cache(PNM.linear_solver_backend("KLU"), aba_matrix)
+        end
     end
 
     controlled_devices = _build_controlled_devices(pf, sys, power_network_matrix)
