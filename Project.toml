@@ -22,8 +22,8 @@ SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 
 [sources]
 InfrastructureSystems = {url = "https://github.com/Sienna-Platform/InfrastructureSystems.jl.git", rev = "IS4"}
-PowerNetworkMatrices = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "psy6", subdir = "PowerNetworkMatrices.jl"}
-PowerMatricesCore = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "psy6", subdir = "PowerMatricesCore.jl"}
+PowerNetworkMatrices = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "jd/solver-speedups", subdir = "PowerNetworkMatrices.jl"}
+PowerMatricesCore = {url = "https://github.com/Sienna-Platform/PowerNetworkMatrices.jl.git", rev = "jd/solver-speedups", subdir = "PowerMatricesCore.jl"}
 PowerOutputSchemas = {url = "https://github.com/Sienna-Platform/PowerAnalytics.jl.git", rev = "psy6", subdir = "PowerOutputSchemas.jl"}
 PowerSystems = {url = "https://github.com/Sienna-Platform/PowerSystems.jl.git", rev = "psy6"}
 
