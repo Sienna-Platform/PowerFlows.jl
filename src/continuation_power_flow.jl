@@ -101,7 +101,7 @@ function _check_continuation_data(data::ACPowerFlowData, time_step::Int)
     n_controlled_areas(data) > 0 && _refuse_continuation(
         "net_interchange_control", "the path does not hold the area schedules")
     isnothing(get_controlled_devices(data)) || _refuse_continuation(
-        "control_discrete_devices", "taps and shunts stay at their base values")
+        "device_control", "taps, shunts and FACTS devices stay at their base settings")
     not_ref = view(get_bus_type(data), :, time_step) .!= PSY.ACBusTypes.REF
     iszero(get_bus_slack_participation_factors(data)[not_ref, time_step]) ||
         _refuse_continuation(
@@ -177,20 +177,15 @@ function ContinuationProblem(
     parameters = get_solution_parameters(get_pf(data))
     residual = ACPowerFlowResidual(data, time_step)
     n = length(residual.Rv)
-    residual_slope = zeros(n)
     weights = [zeros(n); 1.0]
-    # The powers that the direction moves are states at a REF bus (P, Q) and at a PV bus (Q), so
-    # their rows do not depend on λ.
     bus_types = view(get_bus_type(data), :, time_step)
     for (ix, bus_type) in enumerate(bus_types)
         bus_type == PSY.ACBusTypes.REF && continue
-        residual_slope[2 * ix - 1] = direction.p_load[ix] - direction.p_gen[ix]
         weights[2 * ix] = 1 / length(bus_types)
-        if bus_type == PSY.ACBusTypes.PQ
-            residual_slope[2 * ix] = direction.q_load[ix]
-            weights[2 * ix - 1] = 1 / length(bus_types)
-        end
+        bus_type == PSY.ACBusTypes.PQ && (weights[2 * ix - 1] = 1 / length(bus_types))
     end
+    residual_slope = zeros(n)
+    _fill_residual_slope!(residual_slope, data, direction, time_step)
     jacobian = ACPowerFlowJacobian(data, residual, time_step)
     # Ones, because a concatenation drops the stored zeros of J.
     pattern = copy(jacobian.Jv)
@@ -207,11 +202,30 @@ function ContinuationProblem(
         residual,
         jacobian,
         bordered,
-        make_linear_solver_cache(
+        PNM.LinearSolverCache(
             resolve_linear_solver_backend(parameters.linear_solver), bordered),
         residual_slope,
         weights,
     )
+end
+
+# ∂F/∂λ at the voltages in `data`. The powers that the direction moves are states at a REF bus
+# (P, Q) and at a PV bus (Q), so their rows do not depend on λ.
+function _fill_residual_slope!(
+    residual_slope::Vector{Float64}, data::ACPowerFlowData,
+    direction::ContinuationInjections, time_step::Int,
+)
+    for (ix, bus_type) in enumerate(view(get_bus_type(data), :, time_step))
+        bus_type == PSY.ACBusTypes.REF && continue
+        # The part of a constant-power load that the bus draws at a low voltage.
+        drawn =
+            1 - first(_load_cut_factors(data.load_cut, data.bus_magnitude[ix, time_step]))
+        residual_slope[2 * ix - 1] = drawn * direction.p_load[ix] - direction.p_gen[ix]
+        if bus_type == PSY.ACBusTypes.PQ
+            residual_slope[2 * ix] = drawn * direction.q_load[ix]
+        end
+    end
+    return
 end
 
 # Evaluate the power flow residual at `u`. It also leaves `data` at `u`.
@@ -230,6 +244,8 @@ function _solve_bordered(
 )
     (; bordered, linear_solver) = problem
     problem.jacobian(problem.data, problem.time_step)
+    _fill_residual_slope!(
+        problem.residual_slope, problem.data, problem.direction, problem.time_step)
     J = problem.jacobian.Jv
     values = SparseArrays.nonzeros(bordered)
     for column in axes(J, 2)
@@ -241,14 +257,13 @@ function _solve_bordered(
     λ_column = SparseArrays.nzrange(bordered, size(bordered, 2))
     values[λ_column] .= [problem.residual_slope; last(row)]
     try
-        # The full factorization starts afresh, also after a singular matrix.
-        full_factor!(linear_solver, bordered)
+        PNM.factor!(linear_solver, bordered)
     catch e
         e isa LinearAlgebra.SingularException || rethrow()
         return nothing
     end
     y = copy(rhs)
-    solve!(linear_solver, y)
+    PNM.solve!(linear_solver, y)
     error_norm = norm(bordered * y .- rhs, 1)
     return error_norm <= DEFAULT_REFINEMENT_THRESHOLD * norm(rhs, 1) ? y : nothing
 end
@@ -457,11 +472,12 @@ case itself does not converge, the function throws and `data` keeps its inputs.
 - `time_step::Int = 1`: the time step to solve.
 
 # Limitations
-- Constant-current and constant-impedance loads stay at their base values.
+- Constant-current and constant-impedance loads stay at their base values. A
+  `low_voltage_load_model` that reduces the constant-power loads can move the nose or remove it.
 - No generator limit, active or reactive, is checked.
 - The function throws an `ArgumentError` for the rectangular and mixed formulations,
   `check_reactive_power_limits`, LCC and VSC lines, `net_interchange_control`,
-  `control_discrete_devices` with devices to control, and distributed slack.
+  `device_control` with devices to control, and distributed slack.
 
 See also [`solve_continuation_power_flow`](@ref), [`set_continuation_point!`](@ref) and
 [`ContinuationResults`](@ref).

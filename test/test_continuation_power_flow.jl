@@ -367,6 +367,34 @@ end
     end
 end
 
+@testset "continuation: loads that change at a low voltage" begin
+    # Below `v_break` the load is an impedance, so the loading has no maximum.
+    v_break = 0.9
+    model(low_voltage_load_model) = _cpf_model(;
+        solution_parameters = PF.SolutionParameters(; low_voltage_load_model))
+    sys = _cpf_two_bus_system(0.0)
+    pf = model(ConstantImpedanceLoadModel(; v_break))
+    data, path = solve_continuation_power_flow(pf, sys; target = 9.0)
+    @test path.stop_reason == :target
+    @test isnothing(path.nose)
+    conductance = (1 + 9.0) / v_break^2
+    @test minimum(last(path.points).bus_magnitude) ≈
+          1 / sqrt(1 + (_CPF_X * conductance)^2) atol = 1e-8
+    # Few points show that the corrections have the slope of the reduced load.
+    @test length(path.points) < 60
+    # Each point is a solution of the plain power flow with the same loads.
+    for pf in (pf, model(EllipticalLoadModel(; v_break)))
+        data, path = solve_continuation_power_flow(
+            pf, _cpf_two_bus_system(0.3); target = 3.0, full_curve = true)
+        @test any(point -> minimum(point.bus_magnitude) < v_break, path.points)
+        for k in eachindex(path.points)
+            @test with_logger(() -> set_continuation_point!(data, path, k), NullLogger())
+            @test PF.get_bus_magnitude(data)[:, 1] ≈ path.points[k].bus_magnitude atol =
+                1e-6
+        end
+    end
+end
+
 @testset "continuation: refused options" begin
     refusal(pf, sys) = _argument_error_message(() -> solve_continuation_power_flow(pf, sys))
     sys = _cpf_ieee14()
@@ -376,11 +404,11 @@ end
         "check_reactive_power_limits",
         refusal(_cpf_model(; check_reactive_power_limits = true), sys),
     )
-    @test occursin(
-        "control_discrete_devices",
-        refusal(
-            _cpf_model(; control_discrete_devices = true), _make_solvable_tap_shunt_system(),
-        ))
+    for device_control in (ContinuousControl(), DiscreteControl())
+        @test occursin(
+            "device_control",
+            refusal(_cpf_model(; device_control), _make_solvable_tap_shunt_system()))
+    end
     factors = Dict(
         (ThermalStandard, get_name(g)) => 1.0 for
         g in get_components(ThermalStandard, sys)
