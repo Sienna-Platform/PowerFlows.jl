@@ -844,7 +844,7 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
         [_net_active_power_injection(data, ix, time_step) for ix in axes(data.bus_type, 1)]
     _add_converter_power!(p_bus, data, time_step)
     _spread_surplus!(p_bus, data, time_step)
-    p_inj = p_bus[rows]
+    p_inj = keepat!(p_bus, rows)
     # Threaded time-step workers share the factored ABA, and a KLU solve writes its numeric
     # workspace. One global lock is enough: the fallback runs only on a cold start or a large
     # residual.

@@ -15,6 +15,8 @@ Public = false
 Private = true
 Pages = [
     "power_flow_method.jl",
+    "elimination_order.jl",
+    "bus_rotation.jl",
     "gradient_descent_ac_power_flow.jl",
 ]
 ```
