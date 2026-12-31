@@ -203,6 +203,9 @@ function _state_residual_jacobian(
     ts::Int,
     entry::PolarNRCache,
 )
+    # The solved injections hold the slack shares. With the setpoints from before the solve, the
+    # residual distributes the share of the REF bus again and writes the result to `data`.
+    _refresh_residual_setpoints!(entry.residual, data, ts)
     entry.residual(data, _sensitivity_x0(entry.residual, data, ts), ts)
     entry.J(data, ts)
     return entry.residual, entry.J
