@@ -513,16 +513,17 @@ function _add_simple_transformer_3w!(
     r_tertiary::Float64 = 0.01,
     x_tertiary::Float64 = 0.05,
     available_tertiary::Bool = false,
+    leg_base_powers::NTuple{3, Float64} = (100.0, 100.0, 100.0),
 )
     star_bus = _add_simple_bus!(sys, star_number, ACBusTypes.PQ, get_base_voltage(bus_p))
-    function _star_circuit(bus::ACBus, r::Float64, x::Float64, avail::Bool)
+    function _star_circuit(bus::ACBus, r::Float64, x::Float64, avail::Bool, base::Float64)
         return TransformerCircuit(;
             available = avail,
             arc = Arc(; from = bus, to = star_bus),
             r = r,
             x = x,
             rating = 1.0,
-            base_power = 100.0, input_basis = u"CU",
+            base_power = base, input_basis = u"CU",
         )
     end
     xfmr = ThreeWindingTransformer(;
@@ -530,9 +531,12 @@ function _add_simple_transformer_3w!(
             sys,
             "xfmr3w_$(get_number(bus_p))_$(get_number(bus_s))_$(get_number(bus_t))",
             ThreeWindingTransformer),
-        primary_circuit = _star_circuit(bus_p, r_primary, x_primary, true),
-        secondary_circuit = _star_circuit(bus_s, r_secondary, x_secondary, true),
-        tertiary_circuit = _star_circuit(bus_t, r_tertiary, x_tertiary, available_tertiary),
+        primary_circuit = _star_circuit(
+            bus_p, r_primary, x_primary, true, leg_base_powers[1]),
+        secondary_circuit = _star_circuit(
+            bus_s, r_secondary, x_secondary, true, leg_base_powers[2]),
+        tertiary_circuit = _star_circuit(
+            bus_t, r_tertiary, x_tertiary, available_tertiary, leg_base_powers[3]),
         star_bus = star_bus, input_basis = u"CU",
     )
     add_component!(sys, xfmr)
