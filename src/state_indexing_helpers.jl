@@ -76,7 +76,8 @@ end
 The REF/PV power slots hold the *net* injection `P_gen - P_load_total`, where
 `P_load_total` includes the constant-current and constant-impedance ZIP terms evaluated at
 the bus's current voltage magnitude (see [`get_bus_active_power_total_withdrawals`](@ref)) —
-matching how `ACPowerFlowResidual` forms `P_net`/`Q_net`. Inverse of [`update_data!`](@ref).
+matching how `ACPowerFlowResidual` forms `P_net`/`Q_net`. The REF active power slot also
+includes the fixed power of the DC lines. Inverse of [`update_data!`](@ref).
 """
 function update_state!(x::Vector{Float64},
     data::ACPowerFlowData,
@@ -92,7 +93,8 @@ function update_state!(x::Vector{Float64},
         if b == PSY.ACBusTypes.REF
             x[state_variable_count] =
                 data.bus_active_power_injections[ix, time_step] -
-                get_bus_active_power_total_withdrawals(data, ix, time_step)
+                get_bus_active_power_total_withdrawals(data, ix, time_step) +
+                get_bus_total_hvdc_power(data, ix, time_step)
             x[state_variable_count + 1] =
                 data.bus_reactive_power_injections[ix, time_step] -
                 get_bus_reactive_power_total_withdrawals(data, ix, time_step)
@@ -145,8 +147,9 @@ end
 
 At REF/PV buses the bus injections are recovered by adding back the total withdrawals,
 including the constant-current and constant-impedance ZIP terms at the bus's voltage
-magnitude. PQ magnitudes are written before they are read for any ZIP term, because a bus's
-ZIP withdrawal depends only on its own magnitude and REF/PV magnitudes are fixed setpoints.
+magnitude. At a REF bus, the fixed power of the DC lines is subtracted. PQ magnitudes are
+written before they are read for any ZIP term, because a bus's ZIP withdrawal depends only on
+its own magnitude and REF/PV magnitudes are fixed setpoints.
 Inverse of [`update_state!`](@ref).
 """
 function update_data!(data::ACPowerFlowData,
@@ -184,7 +187,8 @@ function _set_state_variables_at_bus(
     # When bustype == REFERENCE PSY.Bus, state variables are Active and Reactive Power Generated
     data.bus_active_power_injections[ix, time_step] =
         StateVector[2 * ix - 1] +
-        get_bus_active_power_total_withdrawals(data, ix, time_step)
+        get_bus_active_power_total_withdrawals(data, ix, time_step) -
+        get_bus_total_hvdc_power(data, ix, time_step)
     data.bus_reactive_power_injections[ix, time_step] =
         StateVector[2 * ix] +
         get_bus_reactive_power_total_withdrawals(data, ix, time_step)
