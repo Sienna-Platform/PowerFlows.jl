@@ -359,6 +359,39 @@ end
     @test loaded.bus_magnitude ≈ fresh.bus_magnitude atol = 1e-6
 end
 
+# The converter states of the writer do not tell if a limit gave the DC voltage when the line had no
+# current or when its data changed. The artifact holds it.
+@testset "a load with LCC states gives the solution of the changed line, $label" for (
+    label, written!, changed!) in (
+    ("order from zero",
+        lcc -> PSY.set_power_transfer_setpoint!(lcc, 0.0 * u"SU"),
+        lcc -> PSY.set_power_transfer_setpoint!(lcc, 5.0 * u"SU")),
+    ("negative order from zero",
+        lcc -> PSY.set_power_transfer_setpoint!(lcc, 0.0 * u"SU"),
+        lcc -> PSY.set_power_transfer_setpoint!(lcc, -5.0 * u"SU")),
+    ("compounding resistance",
+        lcc -> nothing,
+        lcc -> PSY.set_compounding_resistance!(lcc, 10.0)),
+    ("commutation reactance",
+        lcc -> nothing,
+        lcc -> PSY.set_inverter_xc!(lcc, 24.0)),
+)
+    sys, lcc = _psse_lcc_system()
+    written!(lcc)
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}()
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    dir = write_outputs(mktempdir(), source, sys)
+    changed!(lcc)
+    fresh = PowerFlowData(pf, sys)
+    @test solve_power_flow!(fresh)
+    loaded = PowerFlowData(pf, sys)
+    load_outputs!(loaded, dir, sys)
+    @test loaded.lcc.i_dc ≈ fresh.lcc.i_dc rtol = 1e-8
+    @test solve_power_flow!(loaded)
+    @test loaded.lcc.rectifier.tap ≈ fresh.lcc.rectifier.tap atol = 1e-6
+end
+
 # The states of the writer belong to its bus voltages. After a change of a setpoint, the DC voltage
 # must be the schedule and not the voltage that the old tap gives at the new setpoint.
 @testset "a load with LCC states keeps the schedule when a setpoint changed" begin
@@ -428,7 +461,7 @@ end
     k = PF.SQRT6_DIV_PI * data.lcc.inverter.transformer_reactance[1] / sqrt(2)
     scheduled = copy(data.lcc.i_dc)
     @test k * scheduled[1] > 1.0
-    PF._set_lcc_operating_point_from_states!(data, 1, data.bus_magnitude[:, 1])
+    PF._set_lcc_operating_point_from_states!(data, 1, data.bus_magnitude[:, 1], [true])
     @test data.lcc.i_dc == scheduled
 end
 

@@ -25,12 +25,13 @@ const BRANCH_OUTPUT_TYPES = (
     PowerFlowBranchReactivePowerToFrom,
 )
 
-const LCC_OUTPUT_TYPES = (
+const LCC_STATE_TYPES = (
     PowerFlowLCCRectifierTap,
     PowerFlowLCCInverterTap,
     PowerFlowLCCRectifierThyristorAngle,
     PowerFlowLCCInverterThyristorAngle,
 )
+const LCC_OUTPUT_TYPES = (LCC_STATE_TYPES..., PowerFlowLCCAtSchedule)
 
 const GENERATOR_OUTPUT_TYPES = (
     PowerFlowGeneratorReactivePower,
@@ -185,7 +186,7 @@ function _add_setting!(settings::Dict{String, Any}, key::String, value::Abstract
     return settings
 end
 
-function _add_setting!(settings::Dict{String, Any}, key::String, value::Symbol)
+function _add_setting!(settings::Dict{String, Any}, key::String, value::Union{Symbol, Enum})
     settings[key] = string(value)
     return settings
 end

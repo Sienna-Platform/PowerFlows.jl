@@ -85,7 +85,7 @@ Each dataset is named `<entry type>__<component type>`, on the time axis and one
   - The branch flows and losses, one dataset per entry and branch type, on the axis of that branch type; a `ThreeWindingTransformer` dataset adds a `winding` axis, one slice per circuit, zero for an unavailable circuit.
     A branch that a network reduction removed has no row, since the solved data does not hold its flow.
     The row of a controlled transformer circuit comes from its solved tap ratio or phase shift, not from the PSY component.
-  - The LCC taps and thyristor angles of AC data, on the `TwoTerminalLCCLine` axis.
+  - The LCC taps and thyristor angles of AC data, and whether the DC voltage is the scheduled one, on the `TwoTerminalLCCLine` axis.
   - The settings of the devices that the solve controls, on the `controlled_device` axis.
   - `PowerFlowGeneratorReactivePower__<machine type>`, on the axis `<machine type>__reactive_power`.
   - `PowerFlowGeneratorActivePower__<machine type>`, on the axis `<machine type>__active_power`.

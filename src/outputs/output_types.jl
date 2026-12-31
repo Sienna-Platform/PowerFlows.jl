@@ -39,8 +39,8 @@ abstract type PowerFlowBranchOutputType <: PowerFlowOutputType end
 
 """
 Outputs with one value per `TwoTerminalLCCLine` and time step: the LCC taps and thyristor
-angles, which are state variables of the AC solve. `load_outputs!` reads them back as the start
-state of the solve.
+angles, which are state variables of the AC solve, and the origin of the DC voltage.
+`load_outputs!` reads them back as the start state of the solve.
 """
 abstract type PowerFlowLCCOutputType <: PowerFlowOutputType end
 
@@ -104,6 +104,9 @@ struct PowerFlowControlSetting <: PowerFlowOutputType end
 struct PowerFlowLCCRectifierThyristorAngle <: PowerFlowLCCOutputType end
 "Inverter thyristor angle of each LCC (`get_lcc_inverter_thyristor_angle`), in radians."
 struct PowerFlowLCCInverterThyristorAngle <: PowerFlowLCCOutputType end
+"`false` when a converter limit gave the DC voltage of an LCC with current, else `true`. The converter
+states alone do not tell it when the order or the data of the line change."
+struct PowerFlowLCCAtSchedule <: PowerFlowLCCOutputType end
 
 "Active power of each machine that [`generator_output_rows`](@ref) lists, per unit on the system base."
 struct PowerFlowGeneratorActivePower <: PowerFlowGeneratorOutputType end
@@ -117,6 +120,7 @@ entry_name(::Type{T}) where {T <: PowerFlowOutputType} = string(nameof(T))
 natural_units(::Type{<:PowerFlowOutputType}) = ""
 output_dtype(::Type{<:PowerFlowOutputType}) = "f64"
 output_dtype(::Type{PowerFlowConverged}) = "bool"
+output_dtype(::Type{PowerFlowLCCAtSchedule}) = "bool"
 
 quantity_kind(::Type{PowerFlowVoltageMagnitude}) = "Voltage"
 quantity_kind(::Type{PowerFlowVoltageAngle}) = "Angle"
@@ -135,6 +139,7 @@ quantity_kind(::Type{PowerFlowLCCRectifierTap}) = "Dimensionless"
 quantity_kind(::Type{PowerFlowLCCInverterTap}) = "Dimensionless"
 quantity_kind(::Type{PowerFlowLCCRectifierThyristorAngle}) = "Angle"
 quantity_kind(::Type{PowerFlowLCCInverterThyristorAngle}) = "Angle"
+quantity_kind(::Type{PowerFlowLCCAtSchedule}) = "Dimensionless"
 quantity_kind(::Type{PowerFlowGeneratorActivePower}) = "ActivePower"
 quantity_kind(::Type{PowerFlowGeneratorReactivePower}) = "ReactivePower"
 quantity_kind(::Type{PowerFlowConverged}) = "Dimensionless"
@@ -162,6 +167,7 @@ natural_units(::Type{PowerFlowLCCRectifierTap}) = "1"
 natural_units(::Type{PowerFlowLCCInverterTap}) = "1"
 natural_units(::Type{PowerFlowLCCRectifierThyristorAngle}) = "rad"
 natural_units(::Type{PowerFlowLCCInverterThyristorAngle}) = "rad"
+natural_units(::Type{PowerFlowLCCAtSchedule}) = "1"
 
 output_array(::Type{PowerFlowVoltageMagnitude}, data::PowerFlowData) =
     get_bus_magnitude(data)
@@ -173,9 +179,10 @@ output_array(::Type{PowerFlowLoadReactivePower}, data::ACPowerFlowData) =
 
 output_array(::Type{PowerFlowControlSetting}, data::ACPowerFlowData) = data.inner_control.u
 
-# The labels of the `controlled_device` axis. A name is unique for its component type only.
+# The labels of the `controlled_device` axis. A name is unique for its component type only. A circuit
+# also has its actuator, because its setting is a ratio or an angle.
 _setting_label(d::ControlledBranch) =
-    "$(nameof(d.transformer_type))__$(d.device_name)__$(d.circuit_index)"
+    "$(nameof(d.transformer_type))__$(d.device_name)__$(d.circuit_index)__$(control_actuator(d))"
 _setting_label(d::ControlledSwitchedShunt) = "SwitchedAdmittance__$(d.name)"
 _setting_label(d::ControlledFACTS) = "FACTSControlDevice__$(d.name)"
 function _setting_labels(data::ACPowerFlowData)::Vector{String}
@@ -221,6 +228,7 @@ output_array(::Type{PowerFlowLCCRectifierThyristorAngle}, data::PowerFlowData) =
     get_lcc_rectifier_thyristor_angle(data)
 output_array(::Type{PowerFlowLCCInverterThyristorAngle}, data::PowerFlowData) =
     get_lcc_inverter_thyristor_angle(data)
+output_array(::Type{PowerFlowLCCAtSchedule}, data::ACPowerFlowData) = _lcc_at_schedule(data)
 output_array(T::Type{PowerFlowLossFactors}, data::PowerFlowData) =
     _stored_matrix(T, get_loss_factors(data))
 output_array(T::Type{PowerFlowVoltageStabilityFactors}, data::PowerFlowData) =

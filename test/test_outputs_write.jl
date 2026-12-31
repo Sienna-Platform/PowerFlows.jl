@@ -871,6 +871,7 @@ end
             solution_parameters = params,
             correct_bustypes = true,
             check_reactive_power_limits = true,
+            flat_start_stage = PF.FlatStartStage.GA,
             network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
                 reduce_reactive_power_injectors = false,
             )],
@@ -895,6 +896,7 @@ end
             "handoff_solver" => "NoHandoff",
             "correct_bustypes" => true,
             "check_reactive_power_limits" => true,
+            "flat_start_stage" => "GA",
             "network_reductions" => "DegreeTwoReduction",
             "network_reductions_DegreeTwoReduction_reduce_reactive_power_injectors" =>
                 false,

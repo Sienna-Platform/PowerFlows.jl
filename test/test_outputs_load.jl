@@ -117,7 +117,7 @@ end
 end
 
 function _lcc_state(data)
-    return [copy(PF.output_array(T, data)) for T in PF.LCC_OUTPUT_TYPES]
+    return [copy(PF.output_array(T, data)) for T in PF.LCC_STATE_TYPES]
 end
 
 function _load_state(data)
@@ -497,7 +497,7 @@ end
     # An artifact with the LCC rows in reverse order. A copy of `data` is unsafe (it holds
     # factorization handles), so reverse `source` in place.
     reverse!(PF.get_lcc_names(source))
-    for T in PF.LCC_OUTPUT_TYPES
+    for T in PF.LCC_STATE_TYPES
         reverse!(PF.output_array(T, source); dims = 1)
     end
     dir = write_outputs(mktempdir(), source, sys)
@@ -507,7 +507,7 @@ end
     @test PF.get_lcc_names(source) == reverse(names)
     load_outputs!(target, dir, sys)
     @test _lcc_state(target) == expected
-    for (T, array) in zip(PF.LCC_OUTPUT_TYPES, expected), (i, name) in enumerate(names)
+    for (T, array) in zip(PF.LCC_STATE_TYPES, expected), (i, name) in enumerate(names)
         j = findfirst(==(name), PF.get_lcc_names(source))
         @test PF.output_array(T, target)[i, :] == PF.output_array(T, source)[j, :]
         @test PF.output_array(T, target)[i, :] == array[i, :]
@@ -526,7 +526,7 @@ end
     PF.get_lcc_names(target)[1] = "other_lcc"
     _test_failed_load_keeps_data(r"differ from the LCCs.*other_lcc", target, dir, sys)
 
-    # A partial set of the four datasets.
+    # A partial set of the LCC datasets.
     _test_failed_load_keeps_data(
         r"some but not all LCC state rows.*PowerFlowLCCRectifierTap",
         PowerFlowData(pf, sys), _reader_without(dir, ==("PowerFlowLCCRectifierTap")), sys)
@@ -1204,7 +1204,7 @@ function _start_from_stored_voltages!(target, source)
     copyto!(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source))
     copyto!(PF.get_bus_angles(target), PF.get_bus_angles(source))
     copyto!(target.q_limit_start, PF.get_bus_magnitude(source))
-    PF._start_from_loaded_voltages!(target, true)
+    PF._start_from_loaded_voltages!(target, zeros(Bool, 0, 0))
     return target
 end
 
@@ -1414,7 +1414,7 @@ end
     copyto!(PF.get_bus_magnitude(stale), PF.get_bus_magnitude(source))
     ix = PF.get_bus_lookup(stale)[3]
     PF.get_bus_magnitude(stale)[ix, 1] = 1.2
-    PF._start_from_loaded_voltages!(stale, true)
+    PF._start_from_loaded_voltages!(stale, zeros(Bool, 0, 0))
     @test isapprox(PF.get_bus_magnitude(stale), PF.get_bus_magnitude(source); atol = 1e-8)
     @test isapprox(PF.get_bus_angles(stale), PF.get_bus_angles(source); atol = 1e-8)
 end
@@ -1454,4 +1454,25 @@ end
             t, α, data.lcc.i_dc[1, 1], converter.transformer_reactance[1], 1.0)
         @test cos(ϕ) ≈ Vdc / Vd0
     end
+end
+
+@testset "a load does not read a tap ratio as a phase angle, $mode" for mode in (
+    PF.DiscreteControl(), PF.ContinuousControl())
+    sys = _make_flow_tap_system()
+    pf = ACPolarPowerFlow(; device_control = mode)
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    dir = write_outputs(mktempdir(), source, sys)
+
+    circuit = PSY.get_circuit(only(get_components(TwoWindingTransformer, sys)))
+    PSY.set_control_objective!(circuit, PSY.TransformerControlObjective.ACTIVE_POWER_FLOW)
+    PSY.set_phase_angle_limits!(circuit, (min = -pi / 6, max = pi / 6))
+    PSY.set_controlled_active_power_flow_limits!(
+        circuit, (min = -5.0u"SU", max = 0.0u"SU"))
+    changed, fresh = PowerFlowData(pf, sys), PowerFlowData(pf, sys)
+    load_outputs!(changed, dir, sys)
+    @test all(isnan, changed.inner_control.loaded_u)
+    @test solve_power_flow!(changed)
+    @test solve_power_flow!(fresh)
+    @test changed.inner_control.u ≈ fresh.inner_control.u atol = 1e-6
 end

@@ -737,7 +737,8 @@ end
 end
 
 # Three FACTS devices on a weak corridor. The solve with the signed gain fails: the gain of one
-# device with the others fixed is negative.
+# device with the others fixed is negative. The network data must not depend on rounding, because
+# each linear solver rounds differently.
 @testset "a negative gain of a FACTS device with the others fixed is not a wrong rail" begin
     sys = System(100.0)
     buses = [_add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)]
@@ -745,25 +746,24 @@ end
     for i in 2:5
         push!(buses, _add_simple_bus!(sys, i, ACBusTypes.PQ, 230, 1.0))
     end
-    lines = (0.27327106802949114, 0.08155455664635755, 0.3779447823932382,
-        0.19530849409283702)
-    for (i, x) in enumerate(lines)
+    for (i, x) in enumerate((0.3, 0.26, 0.18, 0.18))
         _add_simple_line!(sys, buses[i], buses[i + 1], 0.005, x, 0.0)
     end
-    _add_mp_load!(sys, buses[2], 0.08718718486322123, 0.03820384973793625)
-    _add_mp_load!(sys, buses[3], 1.53929830081001e-5, -0.01804818668602161)
-    _add_mp_load!(sys, buses[4], 0.1258662046333092, 0.46686696370627656)
-    _add_mp_load!(sys, buses[5], 0.3075086781395609, 0.14011177387323268)
-    _add_facts_shunt!(sys, 2; voltage_setpoint = 1.021, max_shunt_current = 500.0)
-    _add_facts_shunt!(sys, 3; voltage_setpoint = 0.981, max_shunt_current = 500.0)
-    _add_facts_shunt!(sys, 4; voltage_setpoint = 1.0, max_shunt_current = 50.0)
+    for (i, (p, q)) in enumerate(((0.1, 0.17), (0.24, 0.25), (0.02, 0.44), (0.32, 0.34)))
+        _add_mp_load!(sys, buses[i + 1], p, q)
+    end
+    _add_facts_shunt!(sys, 2; voltage_setpoint = 1.002, max_shunt_current = 500.0)
+    _add_facts_shunt!(sys, 3; voltage_setpoint = 1.025, max_shunt_current = 500.0)
+    _add_facts_shunt!(sys, 4; voltage_setpoint = 0.982, max_shunt_current = 50.0)
     data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
     # The first attempt fails and logs its errors.
     @test with_logger(() -> solve_power_flow!(data), NullLogger())
     @test isempty(
         control_residual_violations(_continuous_pf(ACPolarPowerFlow), data, 1; tol = 1e-8),
     )
-    @test data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] ≈ 1.021 atol = 1e-6
+    ix = PF.get_bus_lookup(data)
+    @test data.bus_magnitude[ix[2], 1] ≈ 1.002 atol = 1e-6
+    @test data.bus_magnitude[ix[3], 1] ≈ 1.025 atol = 1e-6
 end
 
 @testset "a target without width needs no gain sign" begin
