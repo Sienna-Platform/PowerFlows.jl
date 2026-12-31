@@ -62,6 +62,13 @@ export solve_continuation_power_flow!
 export set_continuation_point!
 export ContinuationResults
 export ContinuationPoint
+export get_points
+export get_stop_reason
+export has_nose
+export get_nose
+export get_loading
+export get_bus_magnitude
+export get_bus_angles
 export get_hvdc_results
 export write_outputs
 export load_outputs!
@@ -80,6 +87,7 @@ import LinearAlgebra: norm, normalize!, dot, ldiv!, mul!
 import JSON
 import SparseArrays
 import InfrastructureSystems as IS
+import InfrastructureSystems: get_points
 import PowerOutputSchemas
 import PowerNetworkMatrices as PNM
 import PowerNetworkMatrices: YBUS_ELTYPE

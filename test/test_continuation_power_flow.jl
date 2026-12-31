@@ -58,8 +58,8 @@ function _cpf_plain_solve(pf, sys::System, loading::Float64)
 end
 
 const _CPF_COLUMN_GETTERS = (
-    PF.get_bus_magnitude,
-    PF.get_bus_angles,
+    get_bus_magnitude,
+    get_bus_angles,
     PF.get_bus_active_power_injections,
     PF.get_bus_reactive_power_injections,
     PF.get_bus_active_power_withdrawals,
@@ -84,62 +84,71 @@ _cpf_same(a, b) = all(isapprox.(a, b; atol = 1e-12))
         (-0.3, _cpf_two_bus_nose(-0.3)...),
     )
         _, path = solve_continuation_power_flow(_cpf_model(), _cpf_two_bus_system(q_load))
-        @test path.stop_reason == :nose
-        @test isapprox(1 + path.nose.loading, loading; atol = 1e-8)
-        @test isapprox(path.nose.bus_magnitude[2], voltage; atol = 1e-8)
-        @test path.nose === last(path.points)
-        @test issorted([p.loading for p in path.points])
+        @test get_stop_reason(path) == :nose
+        @test isapprox(1 + get_loading(get_nose(path)), loading; atol = 1e-8)
+        @test isapprox(get_bus_magnitude(get_nose(path))[2], voltage; atol = 1e-8)
+        @test get_nose(path) === last(get_points(path))
+        @test issorted([get_loading(p) for p in get_points(path)])
     end
 end
 
 @testset "continuation: a generator holds the voltage of the load bus" begin
     # P = sin(θ) / X, so the nose is at θ = 90 degrees.
     _, path = solve_continuation_power_flow(_cpf_model(), _cpf_pv_load_system())
-    @test path.stop_reason == :nose
-    @test isapprox(1 + path.nose.loading, 5.0; atol = 1e-8)
-    @test path.nose.bus_magnitude[2] == 1.0
+    @test get_stop_reason(path) == :nose
+    @test isapprox(1 + get_loading(get_nose(path)), 5.0; atol = 1e-8)
+    @test get_bus_magnitude(get_nose(path))[2] == 1.0
 end
 
 @testset "continuation: full curve" begin
     _, path = solve_continuation_power_flow(
         _cpf_model(), _cpf_two_bus_system(0.5); full_curve = true)
-    @test path.stop_reason == :full
-    @test isapprox(1 + path.nose.loading, 1.5450849718747373; atol = 1e-8)
-    @test isapprox(last(path.points).loading, 0.0; atol = 1e-8)
+    @test get_stop_reason(path) == :full
+    @test isapprox(1 + get_loading(get_nose(path)), 1.5450849718747373; atol = 1e-8)
+    @test isapprox(get_loading(last(get_points(path))), 0.0; atol = 1e-8)
     # The base load has two solutions: V² = (1 - 2QX ± sqrt(1 - 4QX - 4P²X²)) / 2.
     root = sqrt(1 - 4 * 0.5 * _CPF_X - 4 * _CPF_X^2)
     v_high, v_low = (sqrt((1 - 2 * 0.5 * _CPF_X + s * root) / 2) for s in (1, -1))
-    @test isapprox(first(path.points).bus_magnitude[2], v_high; atol = 1e-8)
-    @test isapprox(last(path.points).bus_magnitude[2], v_low; atol = 1e-8)
+    @test isapprox(get_bus_magnitude(first(get_points(path)))[2], v_high; atol = 1e-8)
+    @test isapprox(get_bus_magnitude(last(get_points(path)))[2], v_low; atol = 1e-8)
 end
 
 @testset "continuation: target loading" begin
     sys = _cpf_ieee14()
     # Any real number is a loading.
     _, path = solve_continuation_power_flow(_cpf_model(), sys; target = 1)
-    @test path.stop_reason == :target
-    @test isnothing(path.nose)
-    last_point = last(path.points)
-    @test isapprox(last_point.loading, 1.0; atol = 1e-8)
+    @test get_stop_reason(path) == :target
+    @test !has_nose(path)
+    @test_throws r"has no nose.*:target"s get_nose(path)
+    last_point = last(get_points(path))
+    @test isapprox(get_loading(last_point), 1.0; atol = 1e-8)
     data = _cpf_scaled_data(_cpf_model(), sys, 2.0)
     @test solve_power_flow!(data)
-    @test isapprox(PF.get_bus_magnitude(data)[:, 1], last_point.bus_magnitude; atol = 1e-7)
-    @test isapprox(PF.get_bus_angles(data)[:, 1], last_point.bus_angles; atol = 1e-7)
+    @test isapprox(
+        get_bus_magnitude(data)[:, 1],
+        get_bus_magnitude(last_point);
+        atol = 1e-7,
+    )
+    @test isapprox(get_bus_angles(data)[:, 1], get_bus_angles(last_point); atol = 1e-7)
 
     # A target close to the nose is not skipped.
     _, path = solve_continuation_power_flow(_cpf_model(), sys)
     _, near = solve_continuation_power_flow(
-        _cpf_model(), sys; target = 0.999 * path.nose.loading)
-    @test near.stop_reason == :target
-    @test isapprox(last(near.points).loading, 0.999 * path.nose.loading; atol = 1e-8)
+        _cpf_model(), sys; target = 0.999 * get_loading(get_nose(path)))
+    @test get_stop_reason(near) == :target
+    @test isapprox(
+        get_loading(last(get_points(near))),
+        0.999 * get_loading(get_nose(path));
+        atol = 1e-8,
+    )
 end
 
 @testset "continuation: plain solves confirm the nose of 14_bus.raw" begin
     sys = _cpf_ieee14()
     pf = _cpf_model()
     _, path = solve_continuation_power_flow(pf, sys)
-    @test path.stop_reason == :nose
-    nose = 1 + path.nose.loading
+    @test get_stop_reason(path) == :nose
+    nose = 1 + get_loading(get_nose(path))
     @test _cpf_plain_solve(pf, sys, nose - 0.001)
     @test !_cpf_plain_solve(pf, sys, nose + 0.001)
 end
@@ -172,7 +181,7 @@ function _cpf_two_branch_case(case::Symbol)
     data = PowerFlowData(_cpf_model(), sys)
     data.start_bus_type[pv] .= ACBusTypes.PV
     PF.get_bus_type(data)[pv, 1] .= ACBusTypes.PV
-    PF.get_bus_magnitude(data)[pv, 1] .= v
+    get_bus_magnitude(data)[pv, 1] .= v
     PF.get_bus_voltage_setpoint(data)[pv, 1] .= v
     PF.get_bus_active_power_withdrawals(data)[:, 1] .= p_load ./ 1000
     PF.get_bus_reactive_power_withdrawals(data)[:, 1] .= q_load ./ 1000
@@ -187,9 +196,10 @@ end
             data, direction = _cpf_two_branch_case(case)
             path = solve_continuation_power_flow!(
                 data; direction, step, max_step, max_points = 1000)
-            @test path.stop_reason == :nose
-            @test isapprox(path.nose.loading, loading; atol = 1e-6)
-            @test path.nose.loading == maximum(p.loading for p in path.points)
+            @test get_stop_reason(path) == :nose
+            @test isapprox(get_loading(get_nose(path)), loading; atol = 1e-6)
+            @test get_loading(get_nose(path)) ==
+                  maximum(get_loading(p) for p in get_points(path))
         end
     end
 end
@@ -202,8 +212,8 @@ end
     path = solve_continuation_power_flow!(
         data; direction = map(values -> values ./ scale, direction),
         step = 0.1 * scale, max_step = 0.5 * scale, tol = 1e-11)
-    @test path.stop_reason == :nose
-    @test isapprox(last(path.points).loading / scale, 13.050408; atol = 1e-6)
+    @test get_stop_reason(path) == :nose
+    @test isapprox(get_loading(last(get_points(path))) / scale, 13.050408; atol = 1e-6)
 end
 
 @testset "continuation: direction chosen by the caller" begin
@@ -211,11 +221,11 @@ end
     # The load grows by 2 pu for a unit of λ, so the nose at 2.5 pu is at λ = 0.75.
     direction = (p_gen = [0.0, 0.0], p_load = [0.0, 2.0], q_load = [0.0, 0.0])
     _, path = solve_continuation_power_flow(_cpf_model(), sys; direction)
-    @test isapprox(path.nose.loading, 0.75; atol = 1e-8)
+    @test isapprox(get_loading(get_nose(path)), 0.75; atol = 1e-8)
     # Generation at the load bus that grows at the same rate as the load cancels it in part.
     direction = (p_gen = [0.0, 1.0], p_load = [0.0, 2.0], q_load = [0.0, 0.0])
     _, path = solve_continuation_power_flow(_cpf_model(), sys; direction)
-    @test isapprox(path.nose.loading, 1.5; atol = 1e-8)
+    @test isapprox(get_loading(get_nose(path)), 1.5; atol = 1e-8)
 
     for bad in (
         (p_gen = [0.0, 0.0], p_load = [0.0, 2.0]),
@@ -238,10 +248,10 @@ end
     data, path = solve_continuation_power_flow(_cpf_model(), sys)
     # A shunt reactor of 0.1 pu: Thevenin voltage and reactance both scale by 1 / (1 + 0.1 X).
     k = 1 / (1 + 0.1 * _CPF_X)
-    @test isapprox(1 + path.nose.loading, k^2 / (2 * k * _CPF_X); atol = 1e-8)
-    for k in eachindex(path.points)
+    @test isapprox(1 + get_loading(get_nose(path)), k^2 / (2 * k * _CPF_X); atol = 1e-8)
+    for k in eachindex(get_points(path))
         @test set_continuation_point!(data, path, k)
-        @test PF.get_bus_magnitude(data)[:, 1] == path.points[k].bus_magnitude
+        @test get_bus_magnitude(data)[:, 1] == get_bus_magnitude(get_points(path)[k])
     end
 end
 
@@ -250,17 +260,17 @@ end
         solve_continuation_power_flow(_cpf_model(), _cpf_ieee14(); full_curve = true)
     row = _row(data, 14)
     base_load = PF.get_bus_active_power_withdrawals(data)[row, 1]
-    for k in reverse(eachindex(path.points))
-        point = path.points[k]
+    for k in reverse(eachindex(get_points(path)))
+        point = get_points(path)[k]
         @test set_continuation_point!(data, path, k)
         @test isapprox(
             PF.get_bus_active_power_withdrawals(data)[row, 1],
-            (1 + point.loading) * base_load; atol = 1e-12)
+            (1 + get_loading(point)) * base_load; atol = 1e-12)
         # The second solve starts from `data`: it holds the whole case of the point.
         for _ in 1:2
             @test isapprox(
-                PF.get_bus_magnitude(data)[:, 1], point.bus_magnitude; atol = 1e-8)
-            @test isapprox(PF.get_bus_angles(data)[:, 1], point.bus_angles; atol = 1e-8)
+                get_bus_magnitude(data)[:, 1], get_bus_magnitude(point); atol = 1e-8)
+            @test isapprox(get_bus_angles(data)[:, 1], get_bus_angles(point); atol = 1e-8)
             @test solve_power_flow!(data)
         end
     end
@@ -269,13 +279,13 @@ end
 @testset "continuation: an earlier time step does not change the branch of a point" begin
     data = PowerFlowData(_cpf_model(; time_steps = 2), _cpf_two_bus_system(0.5))
     path = solve_continuation_power_flow!(data; time_step = 2, full_curve = true)
-    k = length(path.points)
+    k = length(get_points(path))
     # Time step 1 has the same injections, solved on the high-voltage branch.
-    PF._set_loading!(data, path.base, path.direction, path.points[k].loading, 1)
+    PF._set_loading!(data, path.base, path.direction, get_loading(get_points(path)[k]), 1)
     @test solve_power_flow!(data; time_steps = [1], tol = 1e-13)
     @test set_continuation_point!(data, path, k)
     @test isapprox(
-        PF.get_bus_magnitude(data)[:, 2], path.points[k].bus_magnitude; atol = 1e-8)
+        get_bus_magnitude(data)[:, 2], get_bus_magnitude(get_points(path)[k]); atol = 1e-8)
     @test all(PF.get_converged(data))
 end
 
@@ -285,7 +295,7 @@ end
     data = PowerFlowData(_cpf_model(; check_reactive_power_limits = true), sys)
     inputs, bus_types = _cpf_snapshot(data), copy(PF.get_bus_type(data))
     message = _argument_error_message() do
-        set_continuation_point!(data, path, length(path.points))
+        set_continuation_point!(data, path, length(get_points(path)))
     end
     @test occursin("check_reactive_power_limits", message)
     @test _cpf_snapshot(data) == inputs
@@ -323,11 +333,16 @@ end
                 sys;
                 full_curve = true,
             )
-        @test isapprox(path.nose.loading, reference.nose.loading; atol = 1e-8)
-        # The last point is on the lower branch, which a solve from a flat start misses.
-        @test set_continuation_point!(data, path, length(path.points))
         @test isapprox(
-            PF.get_bus_magnitude(data)[2, 1], last(reference.points).bus_magnitude[2];
+            get_loading(get_nose(path)),
+            get_loading(get_nose(reference));
+            atol = 1e-8,
+        )
+        # The last point is on the lower branch, which a solve from a flat start misses.
+        @test set_continuation_point!(data, path, length(get_points(path)))
+        @test isapprox(
+            get_bus_magnitude(data)[2, 1],
+            get_bus_magnitude(last(get_points(reference)))[2];
             atol = 1e-8)
     end
 end
@@ -339,7 +354,7 @@ end
     @test solve_power_flow!(base; time_steps = [2])
     data = PowerFlowData(pf, sys)
     path = solve_continuation_power_flow!(data; time_step = 2)
-    @test path.stop_reason == :nose
+    @test get_stop_reason(path) == :nose
     @test _cpf_same(_cpf_snapshot(data), _cpf_snapshot(base))
     @test PF.get_bus_type(data) == PF.get_bus_type(base)
 
@@ -367,9 +382,9 @@ end
 @testset "continuation: early stops" begin
     sys = _cpf_two_bus_system(0.0)
     _, path = solve_continuation_power_flow(_cpf_model(), sys; max_points = 3)
-    @test path.stop_reason == :max_points
-    @test length(path.points) == 3
-    @test isnothing(path.nose)
+    @test get_stop_reason(path) == :max_points
+    @test length(get_points(path)) == 3
+    @test !has_nose(path)
 
     for kwargs in (
         (; step = 1.0),
@@ -394,21 +409,21 @@ end
     sys = _cpf_two_bus_system(0.0)
     pf = model(ConstantImpedanceLoadModel(; v_break))
     data, path = solve_continuation_power_flow(pf, sys; target = 9.0)
-    @test path.stop_reason == :target
-    @test isnothing(path.nose)
+    @test get_stop_reason(path) == :target
+    @test !has_nose(path)
     conductance = (1 + 9.0) / v_break^2
-    @test minimum(last(path.points).bus_magnitude) ≈
+    @test minimum(get_bus_magnitude(last(get_points(path)))) ≈
           1 / sqrt(1 + (_CPF_X * conductance)^2) atol = 1e-8
     # Few points show that the corrections have the slope of the reduced load.
-    @test length(path.points) < 60
+    @test length(get_points(path)) < 60
     # Each point is a solution of the plain power flow with the same loads.
     for pf in (pf, model(EllipticalLoadModel(; v_break)))
         data, path = solve_continuation_power_flow(
             pf, _cpf_two_bus_system(0.3); target = 3.0, full_curve = true)
-        @test any(point -> minimum(point.bus_magnitude) < v_break, path.points)
-        for k in eachindex(path.points)
+        @test any(point -> minimum(get_bus_magnitude(point)) < v_break, get_points(path))
+        for k in eachindex(get_points(path))
             @test with_logger(() -> set_continuation_point!(data, path, k), NullLogger())
-            @test PF.get_bus_magnitude(data)[:, 1] ≈ path.points[k].bus_magnitude atol =
+            @test get_bus_magnitude(data)[:, 1] ≈ get_bus_magnitude(get_points(path)[k]) atol =
                 1e-6
         end
     end

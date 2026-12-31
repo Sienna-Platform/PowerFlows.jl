@@ -145,13 +145,13 @@ The keywords `step` and `max_step` set the distance between the points.
 The nose is located inside its step, so in general its loading does not depend on that distance.
 It does in two cases: when a step ends on another solution, and when the loading has more than one maximum along the path and a step passes over the first one.
 Use a smaller `step` and `max_step` to check a result.
-The path can also stop before the nose: then `path.nose` is `nothing`, and `path.stop_reason` gives the reason.
+The path can also stop before the nose: then [`has_nose`](@ref) is `false`, and [`get_stop_reason`](@ref) gives the reason.
 
 ```julia
 using PowerFlows, PowerSystemCaseBuilder
 sys = build_system(PSITestSystems, "c_sys14"; add_forecasts = false)
 data, path = solve_continuation_power_flow(ACPolarPowerFlow(), sys)
-[(1 + p.loading, p.bus_magnitude[14]) for p in path.points]
+[(1 + get_loading(p), get_bus_magnitude(p)[14]) for p in get_points(path)]
 ```
 
 All loads of this system have constant power, so the load at a point is $1 + \lambda$ times the base.
@@ -170,7 +170,7 @@ The path has 12 points; these are six of them:
 [`set_continuation_point!`](@ref) moves it to a point of the path, with the injections, voltages and branch flows of that loading:
 
 ```julia
-set_continuation_point!(data, path, length(path.points))
+set_continuation_point!(data, path, length(get_points(path)))
 ```
 
 The nose is the limit of the power flow equations alone: the path does not check generator limits, so the real limit can be lower.

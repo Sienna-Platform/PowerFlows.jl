@@ -21,37 +21,19 @@ const ContinuationInjections =
     @NamedTuple{p_gen::Vector{Float64}, p_load::Vector{Float64}, q_load::Vector{Float64}}
 
 """
-One solution on the path of a continuation power flow.
-
-# Fields
-- `loading::Float64`: the loading `λ`. The injections are `base + λ * direction`.
-- `x::Vector{Float64}`: the polar state.
-- `bus_magnitude::Vector{Float64}`, `bus_angles::Vector{Float64}`: the bus voltages, in per unit
-  and radians, in the bus order of the `PowerFlowData`.
+One solution on the path of a continuation power flow. Read it with [`get_loading`](@ref),
+[`get_bus_magnitude`](@ref) and [`get_bus_angles`](@ref).
 """
 struct ContinuationPoint
     loading::Float64
-    x::Vector{Float64}
+    x::Vector{Float64}  # the polar state
     bus_magnitude::Vector{Float64}
     bus_angles::Vector{Float64}
 end
 
 """
-The path of a continuation power flow.
-
-# Fields
-- `points::Vector{ContinuationPoint}`: the solutions in path order. The first is the base case.
-- `nose::Union{Nothing, ContinuationPoint}`: the first maximum of the loading, or `nothing` when the
-  path stopped before it.
-- `stop_reason::Symbol`: why the path ends.
-    - `:nose`: the first maximum of the loading, where the Jacobian is singular.
-    - `:target`: the loading `target`.
-    - `:full`: the base loading on the low-voltage branch, with `full_curve = true`.
-    - `:step_too_small`: the path needs a step shorter than `min_step`.
-    - `:max_points`: the path has `max_points` points.
-- `base::NamedTuple`, `direction::NamedTuple`: the injections at `λ = 0` and their change for a
-  unit of `λ`, as `(; p_gen, p_load, q_load)`.
-- `time_step::Int`: the time step of the data that the path belongs to.
+The path of a continuation power flow. Read it with [`get_points`](@ref), [`has_nose`](@ref),
+[`get_nose`](@ref) and [`get_stop_reason`](@ref).
 """
 struct ContinuationResults
     points::Vector{ContinuationPoint}
@@ -60,6 +42,61 @@ struct ContinuationResults
     base::ContinuationInjections
     direction::ContinuationInjections
     time_step::Int
+end
+
+"""
+The loading `λ` of a [`ContinuationPoint`](@ref). The injections are `base + λ * direction`.
+"""
+get_loading(point::ContinuationPoint) = point.loading
+
+"""
+    get_bus_magnitude(point::ContinuationPoint)
+
+The voltage magnitudes in per unit, in the bus order of the `PowerFlowData`.
+"""
+get_bus_magnitude(point::ContinuationPoint) = point.bus_magnitude
+
+"""
+    get_bus_angles(point::ContinuationPoint)
+
+The voltage angles in radians, in the bus order of the `PowerFlowData`.
+"""
+get_bus_angles(point::ContinuationPoint) = point.bus_angles
+
+"""
+    get_points(results::ContinuationResults)
+
+Each [`ContinuationPoint`](@ref) in path order. The first is the base case.
+"""
+get_points(results::ContinuationResults) = results.points
+
+"""
+Why the path of a [`ContinuationResults`](@ref) ends:
+- `:nose`: the first maximum of the loading, where the Jacobian is singular.
+- `:target`: the loading `target`.
+- `:full`: the base loading on the low-voltage branch, with `full_curve = true`.
+- `:step_too_small`: the path needs a step shorter than `min_step`.
+- `:max_points`: the path has `max_points` points.
+"""
+get_stop_reason(results::ContinuationResults) = results.stop_reason
+
+"""
+Whether the path of a [`ContinuationResults`](@ref) got to the nose, the first maximum of the
+loading.
+"""
+has_nose(results::ContinuationResults) = !isnothing(results.nose)
+
+"""
+The [`ContinuationPoint`](@ref) at the nose. It is an error if the path stopped before the nose:
+check [`has_nose`](@ref) first.
+"""
+function get_nose(results::ContinuationResults)
+    has_nose(results) || throw(
+        ArgumentError(
+            "The path has no nose. It stopped before with the reason :$(results.stop_reason).",
+        ),
+    )
+    return results.nose
 end
 
 # The equations of the path at one time step.
@@ -464,7 +501,7 @@ case itself does not converge, the function throws and `data` keeps its inputs.
 - `step::Real = 0.1`, `min_step::Real = 1e-7`, `max_step::Real = 0.5`: first, smallest and
   largest length of a step. A step that fails, or that has a large correction, is refused and
   becomes shorter, but not shorter than `min_step`. When that is not enough, the path ends with
-  `:step_too_small`, and `nose` is `nothing` when the path did not get there. When the loading has
+  `:step_too_small`, and [`has_nose`](@ref) is `false` when the path did not get there. When the loading has
   more than one maximum along the path, a long step can pass over the first one.
 - `max_points::Int = 500`: largest number of points.
 - `tol::Real = 1e-9`: tolerance on the largest mismatch of a point, in per unit. A smaller `tol`
@@ -532,8 +569,8 @@ holds the solved base case, and the [`ContinuationResults`](@ref). The function 
 # Examples
 ```julia
 data, path = solve_continuation_power_flow(ACPolarPowerFlow(), sys)
-path.nose.loading                                # the load can grow by this fraction
-[p.loading => minimum(p.bus_magnitude) for p in path.points]
+get_loading(get_nose(path))  # the load can grow by this fraction
+[get_loading(p) => minimum(get_bus_magnitude(p)) for p in get_points(path)]
 ```
 """
 function solve_continuation_power_flow(
