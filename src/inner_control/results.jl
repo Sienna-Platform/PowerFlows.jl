@@ -50,7 +50,7 @@ per-step results are available. Returns an empty frame when the data was built w
 `LockedControl`. Under `ContinuousControl` or `DiscreteControl`, the frame holds the rows of
 every enrolled family, FACTS included.
 """
-function get_controlled_device_results(data)
+function get_controlled_device_results(data::PowerFlowData)
     cols = (
         family = String[],
         name = String[],
@@ -92,7 +92,13 @@ function get_controlled_device_results(data)
 end
 
 # Function barrier: `devices` has a concrete type here, so the per-device calls dispatch statically.
-function _append_family_results!(cols, set, devices::Vector, data, ts::Int)
+function _append_family_results!(
+    cols::NamedTuple,
+    set::ControlledDeviceSet,
+    devices::Vector,
+    data::ACPowerFlowData,
+    ts::Int,
+)
     for (i, d) in enumerate(devices)
         lo, hi = stored_parameter_limits(set, d, i, ts)
         push!(cols.family, control_family(d))

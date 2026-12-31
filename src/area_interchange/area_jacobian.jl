@@ -55,9 +55,14 @@ function _push_area_row_endpoint_cols!(push3, row::Int, tie::AreaTie)
 end
 
 # `∂/∂|V|` of `_off_area_load_active_power`: the load term depends on its bus |V| only.
-function _off_area_load_dV(load::OffAreaLoad, Vm::AbstractVector{Float64}, time_step::Int)
+function _off_area_load_dV(
+    cut::LoadCut, load::OffAreaLoad, Vm::AbstractVector{Float64},
+    time_step::Int,
+)
+    _, da, _, db = _load_cut_factors(cut, Vm[load.bus_ix])
     return load.sign * (
-        load.p_constant_current[time_step] +
+        load.p_constant_current[time_step] * (1 - db) -
+        load.p_constant_power[time_step] * da +
         2 * load.p_constant_impedance[time_step] * Vm[load.bus_ix]
     )
 end
@@ -423,7 +428,7 @@ function _set_entries_for_area(
     @inbounds for load in aid.off_area_loads
         bus_type[load.bus_ix] == PSY.ACBusTypes.PQ || continue
         Jv[area_off + load.area_tail, _off_area_load_vm_col(load)] +=
-            _off_area_load_dV(load, Vm, time_step)
+            _off_area_load_dV(data.load_cut, load, Vm, time_step)
     end
     return
 end

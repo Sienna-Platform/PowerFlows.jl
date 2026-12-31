@@ -224,7 +224,7 @@ end
 # A FACTS in the device set is owned by the control set; any other FACTS in voltage mode is locked.
 function _is_locked_facts(
     ::DeviceControlMode,
-    controlled_devices,
+    controlled_devices::Union{Nothing, ControlledDeviceSet},
     fd::PSY.FACTSControlDevice,
 )
     return !_is_enrolled_facts(controlled_devices, fd) && _is_voltage_mode(fd)

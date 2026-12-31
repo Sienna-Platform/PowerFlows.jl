@@ -55,7 +55,7 @@ end
 
 """Write the control tail of `x` from column `time_step`: the held setting `u` of each inner-engine
 row, or `ξ` for a group slot. Return the number of slots written."""
-function _fill_control_tail!(x::Vector{Float64}, set, time_step::Int)
+function _fill_control_tail!(x::Vector{Float64}, set::InnerControlSet, time_step::Int)
     n = 0
     for row in eachindex(set.rows)
         g = set.row_group[row]

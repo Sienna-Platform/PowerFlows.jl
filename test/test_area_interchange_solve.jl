@@ -551,7 +551,7 @@ end
     cache = data_fd.solver_cache[]
     @test cache isa PF.FastDecoupledCache
     # The bordered area-interchange correction must reuse the once-factored B′ (extra
-    # back-solves only) — never a `full_factor!`/refactor of it.
+    # back-solves only) — never a factor or refactor of it.
     @test cache.bp_factor_count == 1
 
     # Regression: a pure-AC FD solve (no controlled areas) is unaffected by the area-border

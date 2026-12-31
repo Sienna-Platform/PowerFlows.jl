@@ -481,6 +481,27 @@ end
     @test d.current == d.initial
 end
 
+@testset "a solve from the solution as x0 converges, load $scale, $(nameof(typeof(mode)))" for scale in
+                                                                                               (
+        1.0, 1.1),
+    mode in (PF.ContinuousControl(), PF.DiscreteControl())
+
+    # The two devices share a bus, so one variable ξ moves both.
+    sys = _make_ieee14_scaled_load_system(scale)
+    _add_facts_shunt!(sys, 14; max_shunt_current = 5.0)
+    _add_switched_shunt!(sys, 14; n_steps = 8, mvar_per_step = 5.0, deadband = 0.0)
+    data = PowerFlowData(ACPolarPowerFlow(; device_control = mode), sys)
+    @test solve_power_flow!(data)
+    V, u = copy(data.bus_magnitude), copy(data.inner_control.u)
+    x0 = PF.calculate_x0(data, 1)
+    given = copy(x0)
+    @test solve_power_flow!(data; x0)
+    @test x0 == given
+    @test data.bus_magnitude ≈ V
+    @test data.inner_control.u ≈ u atol = 1e-8
+    @test iszero(data.inner_control.epsilon_continuations[1])
+end
+
 @testset "a tap that responds against its direction stays at its setting" begin
     data = PowerFlowData(
         ACPolarPowerFlow(; device_control = PF.ContinuousControl()),
@@ -595,6 +616,49 @@ end
     data, v, _ = solve_case(q - 0.02)
     @test data.q_limit_rounds[1] == 2
     @test v ≈ 0.99 atol = 1e-6
+end
+
+# The generator at bus 2 holds the voltage near the shunt in the first round and is at its limit in
+# the second. The gain of the shunt is then 4 times the kept gain, and `κ` must follow.
+@testset "a bus at its Q limit makes a kept gain larger, $(nameof(F))" for F in (
+    ACPolarPowerFlow, ACRectangularPowerFlow, ACMixedPowerFlow)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.007)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.036)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1)
+    _add_simple_thermal_standard!(
+        sys, b2, 0.0, 0.0; reactive_power_limits = (min = -0.06, max = 0.153))
+    _add_simple_line!(sys, b1, b2, 0.01, 0.1564, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.01, 0.05, 0.0)
+    _add_mp_load!(sys, b3, 0.2, 0.7019)
+    _add_band_shunt!(sys, 3, "cap", (0.98, 1.02); b_max = 1.5)
+    pf = F(; device_control = PF.ContinuousControl(), check_reactive_power_limits = true)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    @test data.q_limit_rounds[1] == 2
+    @test data.bus_magnitude[PF.get_bus_lookup(data)[3], 1] ≈ 0.98 atol = 1e-6
+    @test PF.get_numeric_refactor_count(data, 1) <= 12
+end
+
+@testset "a later Q-limit round keeps the gains, $(nameof(typeof(mode)))" for mode in (
+    PF.ContinuousControl(), PF.DiscreteControl())
+    sensitivity_solves = map(((0.1, 2), (0.3, 3))) do (q_max, rounds)
+        pf = ACPolarPowerFlow(;
+            device_control = mode, check_reactive_power_limits = true,
+            correct_bustypes = true)
+        data = PowerFlowData(pf, _engine_fixture())
+        pv = findall(==(ACBusTypes.PV), data.bus_type[:, 1])
+        data.bus_reactive_power_bounds[pv, 1] .= Ref((-0.1, q_max))
+        @test solve_power_flow!(data)
+        @test data.q_limit_rounds[1] == rounds
+        solves = data.solve_counters.counts[PF.SENSITIVITY_SOLVES, 1]
+        @test isempty(control_residual_violations(pf, data, 1; tol = 1e-8))
+        # Each later round checks the size of the kept gains one time.
+        return solves - 2 * (rounds - 1)
+    end
+    # The first round and the final sign check calculate the other gains.
+    @test sensitivity_solves[1] == sensitivity_solves[2] == 6
 end
 
 # Active power balance of the published injections against the network flows of the voltages.

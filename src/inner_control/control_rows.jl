@@ -1,9 +1,7 @@
-"""One control row of the inner engine. `device_index` indexes the device in its group vector of
-`ControlledDeviceSet`. `terminal_ix` is the bus where a shunt or FACTS actuator injects (0 for
-branch rows). `regulated_ix` is the regulated bus (0 for flow targets). `u_lo` and `u_hi` are the
+"""One control row of the inner engine. `terminal_ix` is the bus where a shunt or FACTS actuator
+injects (0 for branch rows). `regulated_ix` is the regulated bus (0 for flow targets). `u_lo` and `u_hi` are the
 static rails. Rails that depend on voltage are evaluated at the state."""
 struct ControlRow
-    device_index::Int
     terminal_ix::Int
     regulated_ix::Int
     y_lo::Float64
@@ -89,6 +87,8 @@ Progress of the solve, `[ts]`:
 - `f_min`: the lowest residual norm of the solve, while the rows wait for release.
 - `release_pending`: true until the engine releases the rows.
 - `kappa_refresh`: true from the release until the second `κ` computation.
+- `gain_check`: true from the start of a later Q-limit round that keeps its gains until its first
+  accepted step, which shortens the gains `κ` that the new bus types made too long.
 - `resume`: the next engine solve starts at the settings of the last one.
 - `epsilon_continuations`: the number of ε-continuation fallbacks of the solve.
 
@@ -131,6 +131,7 @@ mutable struct InnerControlSet
     f_min::Vector{Float64}
     release_pending::Vector{Bool}
     kappa_refresh::Vector{Bool}
+    gain_check::Vector{Bool}
     resume::Vector{Bool}
     epsilon_continuations::Vector{Int}
 
@@ -145,36 +146,27 @@ mutable struct InnerControlSet
     end
 end
 
-"""`true` when the solve of `pf` runs the inner control engine: a device control mode on a
-Newton, trust-region or Levenberg-Marquardt solver."""
-_engine_active(::PowerFlowEvaluationModel) = false
-_engine_active(pf::AbstractACPowerFlow) = _engine_active(pf, get_device_control(pf))
-function _engine_active(pf::AbstractACPowerFlow, mode::DeviceControlMode)
-    return _controls_devices(mode) && _engine_solver(pf)
-end
-
-_engine_solver(::AbstractACPowerFlow) = false
-_engine_solver(::AbstractACPowerFlow{NewtonRaphsonACPowerFlow}) = true
-_engine_solver(::AbstractACPowerFlow{TrustRegionACPowerFlow}) = true
-_engine_solver(::AbstractACPowerFlow{LevenbergMarquardtACPowerFlow}) = true
+"""`true` when the solve of `pf` runs the inner control engine: a device control mode. The
+formulation constructors reject a mode with a solver that the engine does not support."""
+_engine_active(pf::PowerFlowEvaluationModel) = _controls_devices(get_device_control(pf))
 
 # A voltage tap regulates a bus; a flow tap or phase shifter regulates a branch flow.
 _regulated_bus_ix(::BusVoltage, d::ControlledBranch) = d.controlled_ix
 _regulated_bus_ix(::Union{ReactivePowerFlow, ActivePowerFlow}, ::ControlledBranch) = 0
 
-function _control_row(i::Int, d::ControlledBranch)
+function _control_row(d::ControlledBranch)
     return ControlRow(
-        i, 0, _regulated_bus_ix(regulated_quantity(d), d), d.band_lo, d.band_hi,
+        0, _regulated_bus_ix(regulated_quantity(d), d), d.band_lo, d.band_hi,
         d.p_min, d.p_max,
     )
 end
 
-function _control_row(i::Int, d::ControlledSwitchedShunt)
-    return ControlRow(i, d.bus_ix, d.controlled_ix, d.vset_lo, d.vset_hi, d.b_min, d.b_max)
+function _control_row(d::ControlledSwitchedShunt)
+    return ControlRow(d.bus_ix, d.controlled_ix, d.vset_lo, d.vset_hi, d.b_min, d.b_max)
 end
 
-function _control_row(i::Int, d::ControlledFACTS)
-    return ControlRow(i, d.bus_ix, d.controlled_ix, d.vset, d.vset, -d.rating, d.rating)
+function _control_row(d::ControlledFACTS)
+    return ControlRow(d.bus_ix, d.controlled_ix, d.vset, d.vset, -d.rating, d.rating)
 end
 
 """Rewrite column `ts` of `set.u0` from the held settings in `cd`. `add_switched_admittance!`
@@ -213,7 +205,8 @@ end
 
 """Latch each unlatched, free row whose regulated value is out of band. Return `true` when a row
 latched. `BandEdge` never latches (`band_midpoint` is false). A held row (`_is_held`, which
-includes a conflicting tap and a row without authority) never latches."""
+includes a conflicting tap and a row without authority) never latches. A group latches the row of
+its first member, because the group row reads that band."""
 function _update_latches!(set::InnerControlSet, ts::Int)::Bool
     if !set.band_midpoint
         return false
@@ -221,9 +214,16 @@ function _update_latches!(set::InnerControlSet, ts::Int)::Bool
     changed = false
     for (k, row) in enumerate(set.rows)
         y = set.y[k, ts]
-        if !_is_held(set, k, ts) && !set.latched[k, ts] && (y < row.y_lo || y > row.y_hi)
-            set.latched[k, ts] = true
-            changed = true
+        if !_is_held(set, k, ts) && (y < row.y_lo || y > row.y_hi)
+            lead = k
+            g = set.row_group[k]
+            if !iszero(g)
+                lead = first(set.groups[g].members)
+            end
+            if !set.latched[lead, ts]
+                set.latched[lead, ts] = true
+                changed = true
+            end
         end
     end
     return changed
@@ -241,7 +241,8 @@ end
 # An offset counts the rows before a family: `taps` are voltage tap rows, `devs` are shunt
 # and FACTS rows.
 function _resolve_conflict!(
-    groups, conflict_held, offs::FamilyOffsets, cd, cluster::Vector{Int},
+    groups::Vector{ControlGroup}, conflict_held::Vector{Bool}, offs::FamilyOffsets,
+    cd::ControlledDeviceSet, cluster::Vector{Int},
 )
     taps = Int[k for k in cluster if k <= offs.flow_taps]
     devs = Int[k for k in cluster if k > offs.shunts]
@@ -261,7 +262,8 @@ end
 # One discrete shunt per regulated bus. The shunt with the largest range regulates, then the first
 # name. The others keep their data setting. Return the rows of `ks` that stay.
 function _hold_extra_discrete_shunts!(
-    conflict_held::Vector{Bool}, offs::FamilyOffsets, cd, ks::Vector{Int}, bus_number::Int,
+    conflict_held::Vector{Bool}, offs::FamilyOffsets, cd::ControlledDeviceSet,
+    ks::Vector{Int}, bus_number::Int,
 )
     shunts = Int[
         k for k in ks if
@@ -285,7 +287,8 @@ end
 the same band. Two discrete shunts at one regulated bus always conflict, and only one regulates.
 Flow rows never conflict. Return the groups and `conflict_held`."""
 function _find_control_groups(
-    rows::Vector{ControlRow}, offsets::FamilyOffsets, cd, bus_axis,
+    rows::Vector{ControlRow}, offsets::FamilyOffsets, cd::ControlledDeviceSet,
+    bus_axis::Vector{Int},
 )::Tuple{Vector{ControlGroup}, Vector{Bool}}
     conflict_held = zeros(Bool, length(rows))
     by_bus = Dict{Int, Vector{Int}}()
@@ -403,6 +406,7 @@ function _size_inner_control_set!(
     set.f_min = fill(Inf, n_ts)
     set.release_pending = zeros(Bool, n_ts)
     set.kappa_refresh = zeros(Bool, n_ts)
+    set.gain_check = zeros(Bool, n_ts)
     set.resume = zeros(Bool, n_ts)
     set.epsilon_continuations = zeros(Int, n_ts)
     return
@@ -414,11 +418,11 @@ function _fill_inner_control_set!(
     cd::ControlledDeviceSet,
     band_midpoint::Bool,
 )
-    rows = ControlRow[_control_row(i, d) for (i, d) in enumerate(cd.voltage_taps)]
-    append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.flow_taps)))
-    append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.phase_shifters)))
-    append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.shunts)))
-    append!(rows, (_control_row(i, d) for (i, d) in enumerate(cd.facts)))
+    rows = ControlRow[_control_row(d) for d in cd.voltage_taps]
+    append!(rows, (_control_row(d) for d in cd.flow_taps))
+    append!(rows, (_control_row(d) for d in cd.phase_shifters))
+    append!(rows, (_control_row(d) for d in cd.shunts))
+    append!(rows, (_control_row(d) for d in cd.facts))
     offsets = FamilyOffsets(cd)
     groups, conflict_held = _find_control_groups(rows, offsets, cd, get_bus_axis(data))
     dcn = get_dc_network(data)
@@ -439,7 +443,7 @@ _fill_inner_control_set!(::InnerControlSet, data, ::Nothing, ::Bool) = nothing
 
 """Fill `data.inner_control` from the controlled devices when the engine is active for `pf`. Call it after the DC network is built, because the tail offset
 depends on it."""
-function build_inner_control_set!(data, pf)
+function build_inner_control_set!(data, pf::PowerFlowEvaluationModel)
     if _engine_active(pf)
         _fill_inner_control_set!(
             data.inner_control,
@@ -487,6 +491,6 @@ vector."""
 control_tail_length(data) = maximum(data.inner_control.tail_slot; init = 0)
 
 """`x`-index offset of the control tail: `[bus block][LCC][VSC]` come first."""
-function control_tail_offset(data, dcn)
+function control_tail_offset(data, dcn::DCNetwork)
     return 2 * size(data.bus_type, 1) + 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn)
 end

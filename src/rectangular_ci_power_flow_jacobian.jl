@@ -318,6 +318,7 @@ function _update_rect_ci_jacobian_values!(
             Jvnz[diag_nz[4, i]] = Ir[i] - f * b - e * g + J.const_I_Q[i] * f * inv_Vm
         end
     end
+    _subtract_load_cut_slope_rect!(Jvnz, diag_nz, e_state, f_state, data, time_step)
     # Distributed-slack cross-terms: the P_spec of bus k carries c_k·(x[ref_off] − P_net_set).
     @inbounds for k in eachindex(J.slack_nz_idx_e)
         Jvnz[J.slack_nz_idx_e[k]] = -J.slack_c_k[k]

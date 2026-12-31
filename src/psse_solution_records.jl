@@ -30,7 +30,7 @@ const SOLUTION_RECORD_RATING_LABELS = [
 
 # Format defaults for the fields PowerFlows does map, used when no solve is attached.
 const SOLUTION_RECORD_DEFAULT_THRSHZ = 0.0001
-const SOLUTION_RECORD_DEFAULT_PQBRAK = 0.7
+const SOLUTION_RECORD_DEFAULT_PQBRAK = DEFAULT_LOAD_BREAK_VOLTAGE
 const SOLUTION_RECORD_DEFAULT_BLOWUP = 5.0
 const SOLUTION_RECORD_DEFAULT_ITMXN = 20
 const SOLUTION_RECORD_DEFAULT_TOLN = 0.1
@@ -68,7 +68,7 @@ Base.@kwdef struct SolutionRecordValues
     solver::String = ""
     # PSS/E zero-impedance line threshold. Round-tripped only; no PowerFlows consumer.
     thrshz::Float64 = SOLUTION_RECORD_DEFAULT_THRSHZ
-    # PSS/E fast-decoupled PQ-brake parameter. Round-tripped only; no PowerFlows consumer.
+    # Voltage (pu) below which PSS/E reduces a constant-power load; see `EllipticalLoadModel`.
     pqbrak::Float64 = SOLUTION_RECORD_DEFAULT_PQBRAK
     # Divergence (blow-up) detection threshold; a fast-decoupled step-control parameter.
     blowup::Float64 = SOLUTION_RECORD_DEFAULT_BLOWUP
@@ -105,6 +105,22 @@ _is_fast_decoupled(::Type{<:ACPowerFlowSolverType}) = false
 
 _solver_code(::Type{<:FastDecoupledACPowerFlow}) = SOLUTION_RECORD_SOLVER_DECOUPLED
 _solver_code(::Type{<:ACPowerFlowSolverType}) = SOLUTION_RECORD_SOLVER_FULL_NEWTON
+
+# A PQBRAK of zero means that the reader never reduces a constant-power load.
+_pqbrak(::StrictConstantPower) = 0.0
+_pqbrak(m::ThresholdLoadModel) = m.v_break
+
+function _load_model_from_pqbrak(pqbrak::Float64)
+    0.0 <= pqbrak <= 1.0 || throw(
+        ArgumentError(
+            "GENERAL record field PQBRAK is $pqbrak. The allowed range is 0 to 1 pu.",
+        ),
+    )
+    if pqbrak > 0.0
+        return EllipticalLoadModel(; v_break = pqbrak)
+    end
+    return StrictConstantPower()
+end
 
 _areain_code(::LinesOnly) = 1
 _areain_code(::LinesAndLoads) = 2
@@ -190,6 +206,7 @@ function solution_record_values(
 
     return SolutionRecordValues(;
         solver = _solver_code(solver),
+        pqbrak = _pqbrak(params.low_voltage_load_model),
         itmxn = iterations,
         # Rounded: the per-unit-to-MW conversion leaves float noise (1e-7*100 =
         # 9.999999999999999e-6), and no solver tolerance is meaningful past twelve digits.
@@ -506,6 +523,7 @@ function solution_parameters(values::SolutionRecordValues, base_power::Float64)
         maxIterations = maxIterations,
         check_reactive_power_limits = values.varlim >= 0,
         device_control = device_control,
+        low_voltage_load_model = _load_model_from_pqbrak(values.pqbrak),
         net_interchange_control = values.areain != 0,
         tie_definition = _tie_definition_from_areain(values.areain),
         fd_step_control...,
@@ -529,6 +547,13 @@ in that case can write `something(read_solution_parameters(path), SolutionParame
 
 `base_power` is the system base in MVA, used to convert the file's MW/MVAr mismatch target
 into a per-unit tolerance. It is read from the case identification record when not given.
+
+A file with a `PQBRAK` above zero selects [`EllipticalLoadModel`](@ref). A `PQBRAK` of zero selects
+[`StrictConstantPower`](@ref). A `PQBRAK` below 0 or above 1 throws an `ArgumentError`.
+
+The export after an AC solve writes `PQBRAK = 0` for [`StrictConstantPower`](@ref) and `v_break`
+for the other models. The reader selects [`EllipticalLoadModel`](@ref) for the `v_break` of
+[`ConstantImpedanceLoadModel`](@ref), so that model does not survive a round trip.
 
 Parameters the format cannot express — the formulation, the linear-solver backend, slack
 distribution, refinement settings — keep their defaults.
