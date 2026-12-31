@@ -15,10 +15,10 @@
 #     steps.
 #
 # Both device families are co-solved with the network equations by passing
-# `device_control = DiscreteControl()` to the AC solver: the device's parameter
-# (susceptance, in either case) is adjusted between outer iterations until the
-# controlled bus voltage settles at its target, or the device saturates at its
-# own limit.
+# `device_control = DiscreteControl()` to the AC solver: the Newton solve moves the
+# device's susceptance until the controlled bus voltage reaches its target, or the
+# device saturates at its own limit. `DiscreteControl` then puts a discrete device
+# on its grid.
 
 # ## Building and stressing the system
 # To get started, load the needed packages.
@@ -112,8 +112,8 @@ res = PowerFlows.get_controlled_device_results(data)
 # device had to be clamped to `lower_limit`/`upper_limit` to converge — `false`
 # here means the bus was held at setpoint without exhausting the device's
 # capacity. Note that `final` is **not** snapped to any grid: this is a
-# continuous device, so it lands on whatever real susceptance value the
-# outer-loop continuation converges to.
+# continuous device, so it lands on whatever real susceptance value holds the
+# setpoint. The solver finds it together with the bus voltages.
 
 # ## Discrete switched shunt
 # A `SwitchedAdmittance` in `DISCRETE_VOLTAGE` mode models a block-switched
@@ -122,8 +122,8 @@ res = PowerFlows.get_controlled_device_results(data)
 # bank is switched. Build a fresh copy of the stressed system
 # (so this device doesn't coexist with the FACTS device above), and add a
 # 60-step, 1 MVar-per-step bank at the same weak bus. `voltage_limits` is a
-# voltage deadband: once the bus voltage falls inside it, the continuation
-# stops switching in more blocks.
+# voltage deadband: the bank holds its setting while the bus voltage is inside
+# it. The solver then moves the bank to one of its block levels and solves again.
 
 sys2 = build_stressed_system(load_scale)
 weak_bus2 = get_bus(sys2, weak_bus_number)

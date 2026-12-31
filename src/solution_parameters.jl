@@ -89,7 +89,7 @@ on every Q-limit retry, so a per-call override takes effect.
 - `device_control::DeviceControlMode`: how the solve treats controllable devices.
   [`LockedControl`](@ref) (the default) holds them at their data settings,
   [`ContinuousControl`](@ref) treats each one that regulates as continuous, and
-  [`DiscreteControl`](@ref) moves the devices in a loop around the solve.
+  [`DiscreteControl`](@ref) solves continuously, then runs a discrete stage.
 - `band_target::BandTarget`: target of a device whose regulated value starts out of its
   deadband. [`BandEdge`](@ref) (the default) regulates to the nearest band edge.
   [`BandMidpoint`](@ref) regulates to the band midpoint once the value leaves the band; the

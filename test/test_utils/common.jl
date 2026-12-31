@@ -1393,6 +1393,37 @@ function _psse14_controlled_tap_system()
     return sys
 end
 
+"""Build a 4-bus system for the snap failure path. REF(1) feeds a Q-limited PV bus (2) that
+feeds a PQ bus with heavy Q load and the culprit shunt (levels `[0, 3]`). REF(1) also feeds a PQ
+bus with the innocent shunt (ten 0.05 steps). Snapping the culprit to level 0 makes the solve
+diverge. `culprit_first` gives the culprit the lower bus number, so its shunt sorts first."""
+function _make_snap_failure_system(; culprit_first::Bool)
+    culprit_number = 4
+    innocent_number = 3
+    if culprit_first
+        culprit_number = 3
+        innocent_number = 4
+    end
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PV, 230, 1.0)
+    culprit_bus = _add_simple_bus!(sys, culprit_number, ACBusTypes.PQ, 230, 1.0)
+    innocent_bus = _add_simple_bus!(sys, innocent_number, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    gen = _add_simple_thermal_standard!(sys, b2, 0.0, 0.0)
+    set_reactive_power_limits!(gen, (min = -0.5 * u"SU", max = 0.5 * u"SU"))
+    _add_simple_line!(sys, b1, b2, 0.01, 0.4, 0.0)
+    _add_simple_line!(sys, b2, culprit_bus, 0.01, 0.1, 0.0)
+    _add_simple_load!(sys, culprit_bus, 50.0, 150.0)
+    _add_simple_line!(sys, b1, innocent_bus, 0.01, 0.1, 0.0)
+    _add_simple_load!(sys, innocent_bus, 50.0, 35.0)
+    _add_switched_shunt!(
+        sys, culprit_number; n_steps = 1, mvar_per_step = 300.0, deadband = 0.02)
+    _add_switched_shunt!(
+        sys, innocent_number; n_steps = 10, mvar_per_step = 5.0, deadband = 0.005)
+    return sys
+end
+
 """Build a 4-bus system where the transformer's FROM bus is the controlled bus,
 exercising the from-side control orientation (the plant-sign probe must measure the
 opposite dV/dp sign to the usual to-side wiring).

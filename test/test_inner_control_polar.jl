@@ -494,12 +494,17 @@ end
                 ),
             )
         end
-        data = PF.PowerFlowData(
-            _limit_pf(; device_control = PF.ContinuousControl()), sys)
-        @test PF.solve_power_flow!(data)
+        results = Dict{Any, Vector{Float64}}()
+        for mode in (PF.ContinuousControl(), PF.DiscreteControl())
+            data = PF.PowerFlowData(_limit_pf(; device_control = mode), deepcopy(sys))
+            @test PF.solve_power_flow!(data)
+            results[typeof(mode)] = [d.current for d in data.controlled_devices.shunts]
+        end
+        discrete = results[PF.DiscreteControl]
+        @test all(lv -> any(isapprox(lv, g; atol = 1e-9) for g in 0.0:0.3:1.5), discrete)
         @test any(
-            d -> !any(isapprox(d.current, g; atol = 1e-6) for g in 0.0:0.3:1.5),
-            data.controlled_devices.shunts,
+            v -> !any(isapprox(v, g; atol = 1e-6) for g in 0.0:0.3:1.5),
+            results[PF.ContinuousControl],
         )
     end
 
@@ -969,7 +974,7 @@ end
         @test all(==(0.5), view(set.ξ, :, 1))
     end
 
-    @testset "engine: ε-continuation start re-holds the rows and clears the latches" begin
+    @testset "engine: ε-continuation start re-holds the rows and restores the latches" begin
         data = PF.PowerFlowData(_engine_pf(), _two_facts_system())
         set = data.inner_control
         pre = PF._snapshot_state(data, 1)

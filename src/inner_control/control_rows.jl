@@ -71,7 +71,7 @@ Actuator and row evaluation, `[row, ts]`:
 Fixed rows, `[row, ts]`:
 - `hold`: the PV-bus rule, a device conflict, a waiting row, or the gain check.
 - `waiting`: a row that waits for another unit of its bus, at `u0` or at a rail.
-- `pinned`: the row holds a fixed level across solves. No mode sets it.
+- `pinned`: a pin of the discrete tier. It persists across solves.
 - `u_fix`: the value of a fixed row: `u0`, the value of the last Q-limit round in a
   later round, or the pin level. The κ refresh rewrites it for the free, unpinned rows.
 - `latched`: a row that `BandMidpoint` moved to the band midpoint.
@@ -145,12 +145,13 @@ mutable struct InnerControlSet
     end
 end
 
-"""`true` when the solve of `pf` runs the inner control engine: `ContinuousControl` on a
+"""`true` when the solve of `pf` runs the inner control engine: a device control mode on a
 Newton, trust-region or Levenberg-Marquardt solver."""
 _engine_active(::PowerFlowEvaluationModel) = false
 _engine_active(pf::AbstractACPowerFlow) = _engine_active(pf, get_device_control(pf))
-_engine_active(::AbstractACPowerFlow, ::DeviceControlMode) = false
-_engine_active(pf::AbstractACPowerFlow, ::ContinuousControl) = _engine_solver(pf)
+function _engine_active(pf::AbstractACPowerFlow, mode::DeviceControlMode)
+    return _controls_devices(mode) && _engine_solver(pf)
+end
 
 _engine_solver(::AbstractACPowerFlow) = false
 _engine_solver(::AbstractACPowerFlow{NewtonRaphsonACPowerFlow}) = true

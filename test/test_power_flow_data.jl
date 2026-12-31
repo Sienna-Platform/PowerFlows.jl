@@ -382,7 +382,10 @@ end
     data = @test_logs (:info,) match_mode = :any PF.PowerFlowData(pf_on, sys)
     ix2 = PF.get_bus_lookup(data)[2]
     @test data.bus_type[ix2, 1] == PSY.ACBusTypes.PQ
-    @test PF.solve_power_flow!(data)
+    # The shunt saturates below the band, and the solve says so.
+    @test @test_logs (:warn, r"cannot reach band: sa2") match_mode = :any PF.solve_power_flow!(
+        data,
+    )
     @test iszero(data.bus_reactive_power_injections[ix2, 1])
 
     # A remote regulated bus that is the shunt's own bus is local regulation.

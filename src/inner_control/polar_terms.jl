@@ -827,7 +827,7 @@ end
 
 """Fill `X[j, i] = c_iᵀ z_j` with `z_j = A⁻¹ e_{t_j}`, one forward solve per row,
 `KLU_RHS_PER_PASS` rows at a time. With `full = false` fill only the diagonal, which is all the κ
-computation reads."""
+computation reads. The discrete tier uses `full = true`."""
 function _forward_rows!(
     X::Matrix{Float64},
     residual,
@@ -1201,6 +1201,10 @@ end
 _write_device_actuators!(::Nothing, mode, data, ts::Int) = nothing
 
 _snap_held_shunt!(::ContinuousControl, d) = nothing
+function _snap_held_shunt!(::DiscreteControl, d)
+    d.continuous || snap_to_discrete(d, d.current)
+    return
+end
 
 """Store the solved actuators in the device scratch. `save_device_state!` then copies them to the
 per-time-step store that the results read."""
@@ -1243,8 +1247,8 @@ function _write_device_actuators!(
     return
 end
 
-"""Classify the FACTS saturation of the final state of a time step. A Q-limit round
-can change the states that `_write_device_actuators!` stored before."""
+"""Classify the FACTS saturation of the final state of a time step. The Q-limit rounds and the
+discrete tier call `_write_device_actuators!` on states that can still change."""
 function _classify_facts_saturation!(
     cd::ControlledDeviceSet,
     data,
@@ -1285,7 +1289,17 @@ function _refresh_group_pin!(set::InnerControlSet, g::Int, ts::Int)::Nothing
     return
 end
 
+# A held discrete row that a Q-limit round moved stays on its grid. A row that did not move keeps
+# its data value, also when it is off the grid.
 _carried_hold(::ContinuousControl, d, u::Float64, u0::Float64) = u
+function _carried_hold(::DiscreteControl, d, u::Float64, u0::Float64)::Float64
+    if _is_continuous(d)
+        return u
+    elseif abs(u - u0) < _param_tol(d)
+        return u0
+    end
+    return snap_to_discrete(d, u)
+end
 
 """Run one counted Newton solve. When it ends with the rows still held, no accepted step had a
 usable factor (always so for LM): compute `κ` at the solved state, release the rows and solve
@@ -1343,6 +1357,7 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
     set.resume[ts] = false
     if !carry
         _reset_waiting!(set, ts)
+        set.latched[:, ts] .= false
     end
     _hold_rows_at_start!(get_device_control(pf), set, data, cd, ts, carry)
     for g in eachindex(set.groups)
@@ -1353,10 +1368,6 @@ function _solve_with_inner_control!(pf, data, ts::Int; kwargs...)::Bool
             set.ξ_fix[g, ts] = ξ
         end
         set.ξ[g, ts] = set.ξ_fix[g, ts]
-    end
-    # A later round keeps the latch, or its devices would go from the midpoint to the band edge.
-    if !carry
-        set.latched[:, ts] .= false
     end
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false

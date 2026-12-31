@@ -432,6 +432,55 @@ end
     end
 end
 
+@testset "shared bus: a pinned member does not keep its group from acting" begin
+    sys = _shared_bus_system(0.3)
+    _add_band_shunt!(sys, 2, "narrow", (0.995, 1.005); b_max = 0.05)
+    _add_band_shunt!(sys, 2, "continuous", (0.99, 1.01))
+    discrete = _add_switched_shunt!(
+        sys, 2; voltage_setpoint = 1.0, deadband = 0.01, n_steps = 20,
+        mvar_per_step = 5.0, name = "discrete")
+    PSY.set_control_mode!(
+        discrete, PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE)
+    data = PowerFlowData(
+        ACPolarPowerFlow(; device_control = PF.DiscreteControl()), sys)
+    @test solve_power_flow!(data)
+    set = data.inner_control
+    members = only(set.groups).members
+    pinned = only(
+        k for k in members if
+        !PF._is_continuous(PF._row_device(data.controlled_devices, set.offsets, k)))
+    data.bus_magnitude[PF.get_bus_lookup(data)[2], 1] = 0.95
+    for (pins, released) in (([pinned], true), (members, false))
+        set.waiting[:, 1] .= false
+        set.waiting[members, 1] .= true
+        set.pinned[:, 1] .= false
+        set.pinned[pins, 1] .= true
+        set.u[members, 1] .= set.u0[members, 1]
+        PF._update_waiting!(
+            set, data, zeros(Int, length(set.shared_buses)),
+            fill(false, length(set.rows)), 1)
+        @test set.waiting[first(members), 1] == !released
+    end
+end
+
+@testset "discrete tier: a group member that did not move keeps an off-grid data setting" begin
+    sys = _make_ieee14_scaled_load_system(1.0)
+    discrete = _add_switched_shunt!(
+        sys, 13; deadband = 0.2, n_steps = 1, mvar_per_step = 10.0, name = "discrete")
+    PSY.set_admittance_setting!(discrete, 0.04)
+    continuous = _add_switched_shunt!(
+        sys, 13; deadband = 0.2, n_steps = 1, mvar_per_step = 10.0, name = "continuous",
+    )
+    PSY.set_control_mode!(
+        continuous, PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE)
+    data = PowerFlowData(
+        ACPolarPowerFlow(; device_control = PF.DiscreteControl()), sys)
+    @test length(data.inner_control.groups) == 1
+    @test solve_power_flow!(data)
+    d = only(d for d in data.controlled_devices.shunts if d.name == "discrete")
+    @test d.current == d.initial
+end
+
 @testset "a tap that responds against its direction stays at its setting" begin
     data = PowerFlowData(
         ACPolarPowerFlow(; device_control = PF.ContinuousControl()),

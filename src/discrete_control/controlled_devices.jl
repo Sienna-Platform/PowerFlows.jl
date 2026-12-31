@@ -82,11 +82,11 @@ end
 """Continuous shunt SVC/STATCOM (`FACTSControlDevice`). Holds `vset` at `controlled_ix`
 (the regulated bus, possibly remote via FCREG) by varying a symmetric shunt susceptance
 `b ∈ [-b_lim, b_lim]` (negative = inductive, positive = capacitive); the injected reactive
-power is `b·|V|²`. Applied through the constant-Z reactive-withdrawal slot (never the
-Y-bus), so a step does not invalidate a fast-decoupled B″ factorization. `svc` selects the
-limit law (`_facts_b_limit`); `b_lim` is the current effective |b| bound, refreshed each
-outer iteration from the measured terminal bus voltage. At a susceptance limit the clamp
-holds it there — the homotopy equivalent of the PV→PQ Q-limit release."""
+power is `b·|V|²`. The control engine adds the injection to the power balance of the
+terminal bus and does not change the Y-bus. `svc` selects the limit law (`_facts_b_limit`);
+`b_lim` is the current effective |b| bound, which follows the terminal bus voltage in the
+solve. At a susceptance limit the clamp holds it there — the equivalent of the PV→PQ Q-limit
+release."""
 mutable struct ControlledFACTS <: AbstractShuntControl
     name::String
     bus_ix::Int
@@ -561,42 +561,142 @@ function snap_to_discrete(d::ControlledSwitchedShunt, b::Float64)
     best = 0.0
     best_steps = 0
     best_positive = true
-    @inbounds for positive in (true, false)
-        total = 0.0
-        steps_taken = 0
-        for k in eachindex(d.block_steps, d.block_dB)
-            dB = d.block_dB[k]
-            on_side = if positive
-                dB > 0.0
-            else
-                dB < 0.0
-            end
-            on_side || continue
-            for _ in 1:d.block_steps[k]
-                total += dB
-                steps_taken += 1
-                if abs(total - target) < abs(best - target)
-                    best = total
-                    best_steps = steps_taken
-                    best_positive = positive
-                end
-            end
+    for (total, positive, steps) in _ShuntLevels(d)
+        if abs(total - target) < abs(best - target)
+            best = total
+            best_steps = steps
+            best_positive = positive
         end
     end
     # Record the winning side's prefix in block_n; the other side's blocks are 0.
     fill!(d.block_n, 0)
     remaining = best_steps
     @inbounds for k in eachindex(d.block_steps)
-        dB = d.block_dB[k]
-        on_winning_side = if best_positive
-            dB > 0.0
-        else
-            dB < 0.0
-        end
-        if on_winning_side
+        if _on_side(d.block_dB[k], best_positive)
             n = min(remaining, d.block_steps[k])
             d.block_n[k] = n
             remaining -= n
+        end
+    end
+    return best
+end
+
+# Level after `s` steps of a block of step `dB`, when the earlier blocks of the chain total
+# `prefix`. The last level of a chain equals `b_max` (or `b_min`) bit for bit: enrollment sums
+# `steps .* dB` in the same order.
+_block_level(prefix::Float64, s::Int, dB::Float64) = prefix + s * dB
+
+_on_side(dB::Float64, positive::Bool) = ifelse(positive, dB > 0.0, dB < 0.0)
+
+# The realizable levels of a switched shunt bank other than the all-off level 0, as
+# `(level, positive_chain, steps_taken)`: the capacitor chain first, then the reactor chain.
+# `steps_taken` counts within the chain. Allocation-free.
+struct _ShuntLevels
+    d::ControlledSwitchedShunt
+end
+
+Base.IteratorSize(::Type{_ShuntLevels}) = Base.SizeUnknown()
+
+function Base.iterate(it::_ShuntLevels, state = (true, 0, 0, 0.0, 0))
+    d = it.d
+    positive, k, s, prefix, steps = state
+    n_blocks = length(d.block_steps)
+    while true
+        if k >= 1 && s < d.block_steps[k]
+            s += 1
+            steps += 1
+            return (_block_level(prefix, s, d.block_dB[k]), positive, steps),
+            (positive, k, s, prefix, steps)
+        end
+        if k >= 1
+            prefix += d.block_steps[k] * d.block_dB[k]
+        end
+        k += 1
+        s = 0
+        while k <= n_blocks && !_on_side(d.block_dB[k], positive)
+            k += 1
+        end
+        if k > n_blocks
+            if !positive
+                return nothing
+            end
+            positive = false
+            k = 0
+            prefix = 0.0
+            steps = 0
+        end
+    end
+end
+
+# The two adjacent grid levels around `p`: `lo <= p <= hi`, `lo == hi` when `p` is on the
+# grid. Outside the grid both ends are the nearest level.
+function _bracketing_levels(d::ControlledBranch, p::Float64)
+    return _bracket(d.levels, clamp(p, d.p_min, d.p_max), -Inf, Inf)
+end
+
+function _bracketing_levels(d::ControlledSwitchedShunt, b::Float64)
+    target = clamp(b, d.b_min, d.b_max)
+    # The all-off level 0 is always realizable, so it starts the bound on its side.
+    lo = -Inf
+    if target >= 0.0
+        lo = 0.0
+    end
+    hi = Inf
+    if target <= 0.0
+        hi = 0.0
+    end
+    return _bracket((total for (total, _, _) in _ShuntLevels(d)), target, lo, hi)
+end
+
+function _bracket(levels, x::Float64, lo::Float64, hi::Float64)
+    for lv in levels
+        if lv <= x && lv > lo
+            lo = lv
+        end
+        if lv >= x && lv < hi
+            hi = lv
+        end
+    end
+    if isinf(lo)
+        lo = hi
+    end
+    if isinf(hi)
+        hi = lo
+    end
+    return lo, hi
+end
+
+function _grid_levels(d::ControlledSwitchedShunt)
+    levels = [0.0]
+    for (total, _, _) in _ShuntLevels(d)
+        push!(levels, total)
+    end
+    return levels
+end
+
+# The level nearest `b` among the levels that keep the generator Q inside its limits. If no
+# level does, the level with the smallest Q excess. `d.current` must be the susceptance that
+# the generator Q in `data` belongs to.
+function _pick_level_in_q_limits(d::ControlledSwitchedShunt, data, ts::Int, b::Float64)
+    ix = d.bus_ix
+    q = data.bus_reactive_power_injections[ix, ts]
+    q_min, q_max = data.bus_reactive_power_bounds[ix, ts]
+    v2 = data.bus_magnitude[ix, ts]^2
+    target = clamp(b, d.b_min, d.b_max)
+    best = target
+    best_excess = Inf
+    best_dist = Inf
+    for lv in _grid_levels(d)
+        q_lv = q + (d.current - lv) * v2
+        excess = max(q_min - q_lv, q_lv - q_max, 0.0)
+        if excess <= BOUNDS_TOLERANCE
+            excess = 0.0
+        end
+        dist = abs(lv - target)
+        if excess < best_excess || (excess == best_excess && dist < best_dist)
+            best = lv
+            best_excess = excess
+            best_dist = dist
         end
     end
     return best
@@ -628,7 +728,7 @@ delivered_q_mvar(d::ControlledFACTS, vmag::Float64) =
 
 # Post-solve classification of one FACTS endpoint against its final (voltage-dependent) bound
 # and setpoint. `saturated` = pinned at the |b| bound while off setpoint — the device cannot
-# supply the bus's reactive deficit (the homotopy analogue of a PV→PQ Q-limit release). A
+# supply the bus's reactive deficit (the equivalent of a PV→PQ Q-limit release). A
 # device that reaches setpoint with headroom, or is at its limit AND at setpoint (exactly
 # enough), is not saturated. Mutates `d.saturated`; returns it. `@warn`s only on genuine
 # saturation so it stays quiet on the common regulating case.

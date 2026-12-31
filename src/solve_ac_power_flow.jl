@@ -924,6 +924,19 @@ end
 # The value a row backs off to. A continuous device takes the exact value.
 _backoff_level(::ContinuousControl, d, data, ts::Int, u_old::Float64, u_new::Float64) =
     u_new
+function _backoff_level(
+    ::DiscreteControl,
+    d::ControlledSwitchedShunt,
+    data,
+    ts::Int,
+    u_old::Float64,
+    u_new::Float64,
+)
+    d.continuous && return u_new
+    d.current = u_old
+    return _pick_level_in_q_limits(d, data, ts, u_new)
+end
+
 """Move each engine shunt row that
 regulates its own PV bus until the generator Q of the bus is inside its limits, clamped to the row
 rails. The bus holds `|V|`, so the generator Q changes by `Δu·|V|²` and no other bus changes. The
@@ -1079,17 +1092,15 @@ function _ac_power_flow(
     kwargs...,
 )
     if _engine_active(pf) || isempty(cd)
+        _clear_pins!(data, time_step)
         converged = _solve_with_q_limits!(pf, data, time_step; kwargs...)
+        converged = _discrete_stage!(
+            get_device_control(pf), converged, pf, data, time_step; kwargs...)
         _engine_active(pf) && _classify_facts_saturation!(cd, data, converged, time_step)
         return converged
     end
-    return _run_device_control!(get_device_control(pf), pf, data, time_step; kwargs...)
+    return _solve_with_q_limits!(pf, data, time_step; kwargs...)
 end
-
-_run_device_control!(::DeviceControlMode, pf, data, ts::Int; kwargs...) =
-    _solve_with_q_limits!(pf, data, ts; kwargs...)
-_run_device_control!(::DiscreteControl, pf, data, ts::Int; kwargs...) =
-    _control_continuation!(pf, data, ts; kwargs...)
 
 """
     _ac_power_flow_with_area_relax!(data, pf, time_step; kwargs...) -> Bool

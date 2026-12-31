@@ -1057,7 +1057,10 @@ function _start_facts_from_balance!(data::ACPowerFlowData, ts::Int)
     if isempty(set.rows)
         return
     end
+    # The loaded solution gives no device settings: drop those of an earlier solve of `data`.
     _reset_waiting!(set, ts)
+    set.latched[:, ts] .= false
+    set.u[:, ts] .= set.u0[:, ts]
     set.ξ[:, ts] .= 0.5
     for (i, d) in enumerate(data.controlled_devices.facts)
         k = set.offsets.facts + i

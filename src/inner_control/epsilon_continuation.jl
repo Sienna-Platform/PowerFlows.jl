@@ -17,6 +17,7 @@ struct ControlStateSnapshot
     lcc_inverter_angle::Vector{Float64}
     lcc_i_dc::Vector{Float64}
     area_dp::Vector{Float64}
+    latched::Vector{Bool}
 end
 
 @inline function _dc_state_cols(data, ts::Int)
@@ -35,6 +36,13 @@ end
     end
     return Float64[], Float64[], Float64[], Float64[], Float64[]
 end
+# An empty set has no time steps.
+@inline function _latched_col(set::InnerControlSet, ts::Int)
+    if isempty(set.rows)
+        return Bool[]
+    end
+    return set.latched[:, ts]
+end
 @inline function _snapshot_state(data, ts::Int)
     dc_p, dc_q, dc_v = _dc_state_cols(data, ts)
     lcc_rt, lcc_it, lcc_ra, lcc_ia, lcc_idc = _lcc_state_cols(data, ts)
@@ -48,6 +56,7 @@ end
         dc_p, dc_q, dc_v,
         lcc_rt, lcc_it, lcc_ra, lcc_ia, lcc_idc,
         data.area_interchange.delta_p[:, ts],
+        _latched_col(data.inner_control, ts),
     )
 end
 @inline function _restore_state!(data, ts::Int, snap::ControlStateSnapshot)
@@ -59,6 +68,9 @@ end
     data.bus_reactive_power_injections[:, ts] .= snap.qinj
     _invalidate_newton_factor!(data.polar_nr_cache[])
     data.area_interchange.delta_p[:, ts] .= snap.area_dp
+    if !isempty(snap.latched)
+        data.inner_control.latched[:, ts] .= snap.latched
+    end
     if !isempty(snap.dc_v)
         dcn = get_dc_network(data)
         dcn.p_c[:, ts] .= snap.dc_p
@@ -96,7 +108,6 @@ function _reset_control_start!(data, ts::Int, pre::ControlStateSnapshot)
     set.release_pending[ts] = true
     set.kappa_refresh[ts] = false
     set.f_min[ts] = Inf
-    set.latched[:, ts] .= false
     set.ε[ts] = 0.0
     return
 end
