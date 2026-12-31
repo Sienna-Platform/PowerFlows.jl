@@ -125,10 +125,10 @@ function get_active_and_reactive_power_from_generator(gen, units = u"SU")
     return pg, qg
 end
 
-# PSS/E counts buses with switched shunts as PV, so a switched admittance makes its bus PV.
+# A switched shunt or a FACTS device does not make its bus PV: under discrete control it regulates
+# a PQ bus (`_enrolled_bus_regulators`).
 _must_be_pv(::PSY.StaticInjection) = false
 _must_be_pv(::PSY.Generator) = true
-_must_be_pv(::PSY.SwitchedAdmittance) = true
 _must_be_pv(::PSY.SynchronousCondenser) = true
 
 _can_be_pv(device::PSY.StaticInjection) =
@@ -136,7 +136,6 @@ _can_be_pv(device::PSY.StaticInjection) =
 
 _regulates_bus(device::PSY.StaticInjection) =
     _injects_reactive_power(device) && _regulates_voltage(device)
-_regulates_bus(::PSY.SwitchedAdmittance) = true
 
 function _available_device_buses(predicate::F, sys::System) where {F <: Function}
     buses = Set{Int}()
@@ -185,11 +184,36 @@ _has_reactive_range(limits::PSY.MinMax) = limits.max > limits.min
     regulating_buses(sys::PSY.System) -> Set{Int}
 
 The numbers of the buses whose voltage an available device holds: a device that injects
-reactive power and regulates ([`_regulates_voltage`](@ref)), or a switched admittance, which
-PSS/E counts as PV. A PV or REF bus outside this set with an available device is PQ in the
-power flow, unless it is the key bus of an island (see [`_start_bus_types`](@ref)).
+reactive power and regulates ([`_regulates_voltage`](@ref)). A PV or REF bus outside this set
+with an available device is PQ in the power flow, unless it is the key bus of an island (see
+[`_start_bus_types`](@ref)).
 """
 regulating_buses(sys::System) = _available_device_buses(_regulates_bus, sys)
+
+_is_voltage_mode(sa::PSY.SwitchedAdmittance) =
+    PSY.get_control_mode(sa) in (
+        PSY.SwitchedAdmittanceControlMode.DISCRETE_VOLTAGE,
+        PSY.SwitchedAdmittanceControlMode.CONTINUOUS_VOLTAGE,
+    )
+function _is_voltage_mode(fd::PSY.FACTSControlDevice)
+    # In each mode except OOS the shunt link operates, also when the series link is
+    # bypassed.
+    mode = PSY.get_control_mode(fd)
+    return !isnothing(mode) && mode != PSY.FACTSOperationModes.OOS
+end
+
+_is_local_regulation(device) =
+    _is_local_regulation(device, PSY.get_remote_regulated_bus(device))
+_is_local_regulation(device, ::Nothing) = true
+function _is_local_regulation(device, remote::PSY.ACBus)
+    return PSY.get_number(remote) == PSY.get_number(PSY.get_bus(device))
+end
+
+_target_description(sa::PSY.SwitchedAdmittance) =
+    "voltage band $(PSY.get_voltage_limits(sa))"
+_target_description(::PSY.FACTSControlDevice) = "the bus voltage setpoint as its target"
+
+_bus_voltage_setpoint(bus::PSY.ACBus) = something(PSY.get_voltage_setpoint(bus), 1.0)
 
 # The bus numbers of `must_be_PV`, `can_be_PV` and `regulating_buses`, in one pass over the
 # available devices.

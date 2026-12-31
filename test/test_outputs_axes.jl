@@ -136,7 +136,7 @@ end
     sys = _make_flow_tap_system()
     line = PSY.get_component(PSY.Line, sys, "line_1_3")
     PSY.set_name!(sys, line, "flow_tap_1_2")
-    data = PowerFlowData(ACPowerFlow(; control_discrete_devices = true), sys)
+    data = PowerFlowData(ACPowerFlow(; device_control = PF.DiscreteControl()), sys)
     controlled = keys(PF._solved_branch_terms(data, 1))
     @test Set(controlled) == Set([((PSY.TwoWindingTransformer, 1), "flow_tap_1_2")])
     @test !(((PSY.Line, 1), "flow_tap_1_2") in controlled)

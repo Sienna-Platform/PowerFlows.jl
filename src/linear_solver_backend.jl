@@ -23,3 +23,13 @@ function resolve_linear_solver_backend(name::AbstractString)
     )
     return PNM.linear_solver_backend(name)
 end
+
+"""Half-solve workspace of one Newton cache, with the factor that it reads. Each vector holds
+zero entries or one entry. Each Newton cache owns one, so parallel workers do not share it."""
+struct ControlHalfSolves
+    factor::Vector{PNM.LinearSolverCache}
+    solves::Vector{PNM.HalfSolves{J_INDEX_TYPE}}
+end
+
+ControlHalfSolves() = ControlHalfSolves(
+    PNM.LinearSolverCache[], PNM.HalfSolves{J_INDEX_TYPE}[])

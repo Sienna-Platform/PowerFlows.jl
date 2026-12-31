@@ -335,6 +335,10 @@ function _previous_solution_start(
 )
     newx0 = copy(x0)
     update_state!(newx0, data, prev)
+    # The control tail always comes from the solving time step.
+    control_tail =
+        control_tail_offset(data, get_dc_network(data)) .+ (1:control_tail_length(data))
+    copyto!(view(newx0, control_tail), view(x0, control_tail))
     return newx0
 end
 

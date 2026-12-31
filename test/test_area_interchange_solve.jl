@@ -622,7 +622,7 @@ end
     sys = _three_area_transfer_fixture(; slack_area3 = true)
     gen6 = PSY.get_component(PSY.ThermalStandard, sys, "Bus6")
     # Natural (unconstrained) Q at Bus6 solves to about -0.0156 pu; this tightened min just
-    # barely excludes it so `_check_q_limit_bounds!` flips the bus PV -> PQ mid-solve.
+    # barely excludes it so `_apply_q_limits!` flips the bus PV -> PQ mid-solve.
     PSY.set_reactive_power_limits!(gen6, (min = -0.012 * u"SU", max = 0.24 * u"SU"))
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
         net_interchange_control = true,
@@ -910,6 +910,34 @@ end
     @test area3_row.delta_p == 0.0
     # Infeasibility certificate: achieved NI is far short of the 200 MW (2.0 pu) target.
     @test area3_row.ni_solved < 0.5 * area3_row.pdes
+end
+
+@testset "area interchange relax retry does not use x0" begin
+    sys = _weak_tie_three_area_fixture()
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; net_interchange_control = true)
+    data = PowerFlowData(pf, sys)
+    x0 = PF.initialize_power_flow_variables(pf, data, 1)[3]
+    @test with_logger(() -> solve_power_flow!(data; x0 = x0), NullLogger())
+    @test only(data.area_interchange.relaxed[1]).name == "Area3"
+end
+
+@testset "area interchange relax retry restarts the Q-limit round count" begin
+    sys = _weak_tie_three_area_fixture()
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
+        net_interchange_control = true,
+        check_reactive_power_limits = true,
+    )
+    data = PowerFlowData(pf, sys)
+    @test_logs(
+        (:error, r"Area interchange:.*de-enrolling"),
+        (:error, r"converged only after relaxing"),
+        match_mode = :any,
+        min_level = Logging.Warn,
+        solve_power_flow!(data)
+    )
+    @test only(data.area_interchange.relaxed[1]).name == "Area3"
+    # The failed first attempt does not count: only the converged retry does.
+    @test PF.get_q_limit_round_count(data, 1) == 1
 end
 
 # SAME strong-tie topology as `_weak_tie_three_area_fixture` -- the schedule is achievable,
@@ -2634,6 +2662,19 @@ end
     @test only(a for a in aid.pristine_areas if a.name == "Area2").pdes == [0.06, 0.07]
     PF._restore_pristine_area_set!(data, nothing)
     @test only(a for a in aid.areas if a.name == "Area2").pdes == [0.06, 0.07]
+end
+
+@testset "control rollback restores the area interchange ΔP column" begin
+    sys = _three_area_transfer_fixture(; slack_area3 = true)
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; net_interchange_control = true)
+    data = PowerFlowData(pf, sys)
+    @test solve_power_flow!(data)
+    delta_p = data.area_interchange.delta_p
+    ref = copy(delta_p[:, 1])
+    snap = PF._snapshot_state(data, 1)
+    delta_p[:, 1] .= 100.0
+    PF._restore_state!(data, 1, snap)
+    @test delta_p[:, 1] == ref
 end
 
 @testset "area interchange relax restarts each solve from the start of the step" begin

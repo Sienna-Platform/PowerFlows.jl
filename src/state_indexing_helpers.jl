@@ -29,12 +29,18 @@ function partition_state(x::Vector{Float64},
 end
 
 """
-Length of the shared non-bus state tail (LCC + VSC + area interchange), identical across
+Length of the shared non-bus state tail (LCC + VSC + control + area interchange), identical across
 polar/rectangular/mixed formulations. The ONLY place the tail composition is defined — every
 state/residual sizing site calls this.
 """
 function state_tail_length(data::ACPowerFlowData, dcn::DCNetwork)
-    return 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn) +
+    return _state_tail_length(data, dcn, control_tail_length(data))
+end
+
+# `n_control` is the length of the control tail.
+# The inner control set calls this while it is built.
+function _state_tail_length(data::ACPowerFlowData, dcn::DCNetwork, n_control::Int)
+    return 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn) + n_control +
            area_tail_length(data.area_interchange)
 end
 
@@ -44,8 +50,25 @@ end
 row `r_a` at the same index.
 """
 function area_tail_offset(data::ACPowerFlowData, dcn::DCNetwork)
-    n_buses = size(data.bus_type, 1)
-    return 2 * n_buses + 4 * size(data.lcc.p_set, 1) + vsc_tail_length(dcn)
+    return control_tail_offset(data, dcn) + control_tail_length(data)
+end
+
+"""Write the control tail of `x` from column `time_step`: the held setting `u` of each inner-engine
+row, or `ξ` for a group slot. Return the number of slots written."""
+function _fill_control_tail!(x::Vector{Float64}, set, time_step::Int)
+    n = 0
+    for row in eachindex(set.rows)
+        g = set.row_group[row]
+        slot = set.tail_offset + set.tail_slot[row]
+        if iszero(g)
+            x[slot] = set.u[row, time_step]
+            n += 1
+        elseif row == first(set.groups[g].members)
+            x[slot] = set.ξ[g, time_step]
+            n += 1
+        end
+    end
+    return n
 end
 
 """Update state vector based on values of fields of data.
@@ -53,7 +76,8 @@ end
 The REF/PV power slots hold the *net* injection `P_gen - P_load_total`, where
 `P_load_total` includes the constant-current and constant-impedance ZIP terms evaluated at
 the bus's current voltage magnitude (see [`get_bus_active_power_total_withdrawals`](@ref)) —
-matching how `ACPowerFlowResidual` forms `P_net`/`Q_net`. Inverse of [`update_data!`](@ref).
+matching how `ACPowerFlowResidual` forms `P_net`/`Q_net`. The REF active power slot also
+includes the fixed power of the DC lines. Inverse of [`update_data!`](@ref).
 """
 function update_state!(x::Vector{Float64},
     data::ACPowerFlowData,
@@ -69,7 +93,8 @@ function update_state!(x::Vector{Float64},
         if b == PSY.ACBusTypes.REF
             x[state_variable_count] =
                 data.bus_active_power_injections[ix, time_step] -
-                get_bus_active_power_total_withdrawals(data, ix, time_step)
+                get_bus_active_power_total_withdrawals(data, ix, time_step) +
+                get_bus_total_hvdc_power(data, ix, time_step)
             x[state_variable_count + 1] =
                 data.bus_reactive_power_injections[ix, time_step] -
                 get_bus_reactive_power_total_withdrawals(data, ix, time_step)
@@ -107,6 +132,7 @@ function update_state!(x::Vector{Float64},
         x[state_variable_count] = dcn.node_vdc[k, time_step]
         state_variable_count += 1
     end
+    state_variable_count += _fill_control_tail!(x, data.inner_control, time_step)
     # Area-interchange tail (ΔP_a): mirrored on `delta_p` every residual evaluation and
     # read back here (time-step indexed, like the LCC/VSC tails above) so a warm re-solve
     # resumes from the converged ΔP_a instead of resetting to 0.
@@ -121,8 +147,9 @@ end
 
 At REF/PV buses the bus injections are recovered by adding back the total withdrawals,
 including the constant-current and constant-impedance ZIP terms at the bus's voltage
-magnitude. PQ magnitudes are written before they are read for any ZIP term, because a bus's
-ZIP withdrawal depends only on its own magnitude and REF/PV magnitudes are fixed setpoints.
+magnitude. At a REF bus, the fixed power of the DC lines is subtracted. PQ magnitudes are
+written before they are read for any ZIP term, because a bus's ZIP withdrawal depends only on
+its own magnitude and REF/PV magnitudes are fixed setpoints.
 Inverse of [`update_state!`](@ref).
 """
 function update_data!(data::ACPowerFlowData,
@@ -160,7 +187,8 @@ function _set_state_variables_at_bus(
     # When bustype == REFERENCE PSY.Bus, state variables are Active and Reactive Power Generated
     data.bus_active_power_injections[ix, time_step] =
         StateVector[2 * ix - 1] +
-        get_bus_active_power_total_withdrawals(data, ix, time_step)
+        get_bus_active_power_total_withdrawals(data, ix, time_step) -
+        get_bus_total_hvdc_power(data, ix, time_step)
     data.bus_reactive_power_injections[ix, time_step] =
         StateVector[2 * ix] +
         get_bus_reactive_power_total_withdrawals(data, ix, time_step)

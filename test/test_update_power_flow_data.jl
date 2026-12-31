@@ -484,7 +484,10 @@ end
     sys = _make_tap_shunt_system()
     sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
     data =
-        PowerFlowData(ACPowerFlow(; control_discrete_devices = true, time_steps = 2), sys)
+        PowerFlowData(
+            ACPowerFlow(; device_control = PF.DiscreteControl(), time_steps = 2),
+            sys,
+        )
     set = PF.get_controlled_devices(data)
     @test length(set.shunts) == 1
     @test set.shunt_current[1, :] == [0.0, 0.0]
@@ -493,12 +496,32 @@ end
     @test set.shunt_current[1, :] == [0.1, 0.2]
 end
 
+@testset "the susceptance writer rejects a value outside the range of the controller" begin
+    sys = _make_tap_shunt_system()
+    sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
+    data =
+        PowerFlowData(
+            ACPowerFlow(; device_control = PF.DiscreteControl(), time_steps = 2),
+            sys,
+        )
+    d = only(PF.get_controlled_devices(data).shunts)
+    PF.clear_injection_data!(data)
+    before = copy(data.bus_reactive_power_constant_impedance_withdrawals)
+    for b in (d.b_max + 0.1, d.b_min - 0.1, NaN)
+        @test_throws r"time step 2 is.*outside its range"s PF.add_switched_admittance!(
+            data, sa, [0.1, b])
+    end
+    @test data.bus_reactive_power_constant_impedance_withdrawals == before
+    PF.add_switched_admittance!(data, sa, [d.b_min, d.b_max])
+    @test PF.get_controlled_devices(data).shunt_current[1, :] == [d.b_min, d.b_max]
+end
+
 @testset "the one-argument writer keeps the shunt controller in step after a solve" begin
     function tap_shunt_data()
         sys = _make_tap_shunt_system()
         sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
         PSY.set_voltage_limits!(sa, (min = 1.03, max = 1.03))
-        pf = ACPowerFlow(; control_discrete_devices = true, time_steps = 2)
+        pf = ACPowerFlow(; device_control = PF.DiscreteControl(), time_steps = 2)
         return (sys, sa, PowerFlowData(pf, sys))
     end
     function rewrite_all!(data, sys)
@@ -532,7 +555,10 @@ end
     sys = _make_tap_shunt_system()
     sa = only(PSY.get_components(PSY.SwitchedAdmittance, sys))
     data =
-        PowerFlowData(ACPowerFlow(; control_discrete_devices = true, time_steps = 2), sys)
+        PowerFlowData(
+            ACPowerFlow(; device_control = PF.DiscreteControl(), time_steps = 2),
+            sys,
+        )
     set = PF.get_controlled_devices(data)
     PF.clear_injection_data!(data)
     # One block of 4 steps of 0.05 p.u. 0.1 is on the grid, 0.12 is not.
@@ -543,10 +569,6 @@ end
     for ts in 1:2
         PF.load_device_state!(set, data, ts)
         @test d.initial == d.current
-        before = data.bus_reactive_power_constant_impedance_withdrawals[d.bus_ix, ts]
-        PF._snap_device_group!(set.shunts, data, ts)
-        @test data.bus_reactive_power_constant_impedance_withdrawals[d.bus_ix, ts] == before
-        @test d.current == d.initial
     end
 end
 
@@ -614,7 +636,7 @@ end
     @test data.bus_active_power_withdrawals ≈ expected
 end
 
-@testset "the reactive power of a FACTS device adds nothing" begin
+@testset "the reactive power of a FACTS device is a withdrawal only under LockedControl" begin
     sys = _build_zip_2bus_system()
     facts = PSY.FACTSControlDevice(;
         name = "facts_1",
@@ -627,8 +649,17 @@ end
     data = PowerFlowData(ACPowerFlow(; time_steps = 2), sys)
     PF.clear_injection_data!(data)
     PF.add_reactive_power!(data, facts, [0.1, 0.2])
+    ix = PF.get_bus_lookup(data)[PSY.get_number(PSY.get_bus(facts))]
     @test iszero(data.bus_reactive_power_injections)
+    @test data.bus_reactive_power_withdrawals[ix, :] == -[0.1, 0.2]
     @test_throws DimensionMismatch PF.add_reactive_power!(data, facts, [0.1])
+    PSY.set_voltage_setpoint!(PSY.get_bus(facts), 1.0)
+    data = PowerFlowData(
+        ACPowerFlow(; time_steps = 2, device_control = PF.DiscreteControl()), sys)
+    PF.clear_injection_data!(data)
+    PF.add_reactive_power!(data, facts, [0.1, 0.2])
+    @test iszero(data.bus_reactive_power_injections)
+    @test iszero(data.bus_reactive_power_withdrawals[ix, :])
 end
 
 # ---- pump withdrawal ----
@@ -835,4 +866,33 @@ end
     @test_throws "voltage exponent" PF.exponential_load_reactive_parts(
         data, odd, [-0.1, -0.1],
     )
+end
+
+@testset "set_bus_voltage_setpoint! rejects a bus that a VSC regulates" begin
+    sys = _build_mtdc_system()
+    ic = PSY.get_component(PSY.InterconnectingConverter, sys, "ic2")
+    PSY.set_ac_control!(ic, PSY.VSCACControlModes.AC_VOLTAGE)
+    bus = PSY.get_bus(ic)
+    PSY.set_voltage_setpoint!(bus, 1.0)
+    data = PowerFlowData(ACPolarPowerFlow(), sys)
+    before = copy(data.bus_voltage_setpoint)
+    @test_throws r"regulated by VSC converter ic2" PF.set_bus_voltage_setpoint!(
+        data, bus, [1.03])
+    @test data.bus_voltage_setpoint == before
+    # A converter that controls reactive power does not hold the voltage of its bus.
+    other = PSY.get_bus(PSY.get_component(PSY.InterconnectingConverter, sys, "ic1"))
+    PF.set_bus_voltage_setpoint!(data, other, [1.03])
+    @test data.bus_voltage_setpoint[PF.get_bus_lookup(data)[PSY.get_number(other)], 1] ==
+          1.03
+end
+
+@testset "set_bus_voltage_setpoint! rejects the value $value" for value in
+                                                                  (0.0, -1.0, NaN, Inf)
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    bus = first(PSY.get_components(b -> PSY.get_number(b) == 2, ACBus, sys))
+    for pf in (ACPolarPowerFlow(), DCPowerFlow())
+        data = PowerFlowData(pf, sys)
+        @test_throws r"bus 2 at time step 1 is not finite and positive" PF.set_bus_voltage_setpoint!(
+            data, bus, [value])
+    end
 end

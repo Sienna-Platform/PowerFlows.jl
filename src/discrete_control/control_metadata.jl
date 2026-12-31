@@ -7,6 +7,12 @@ function _validate_shunt(
     steps::Vector{Int},
     dB::Vector{Float64},
 )::Bool
+    if !(isfinite(b_min) && isfinite(b_max))
+        @warn "ControlledSwitchedShunt \"$name\": the susceptance range \
+            [b_min=$b_min, b_max=$b_max] is not finite; leaving the shunt locked at its \
+            current setting."
+        return false
+    end
     if !(b_min <= 0.0 <= b_max)
         @warn "ControlledSwitchedShunt \"$name\": the all-off susceptance 0.0 is outside \
             [b_min=$b_min, b_max=$b_max]; leaving the shunt locked at its current setting."
@@ -288,11 +294,14 @@ function _shunt_susceptance_model(
     current = imag(_switched_admittance(solved, engaged, y_increase))
     b_min = sum(min.(steps .* dB, 0.0); init = 0.0)
     b_max = sum(max.(steps .* dB, 0.0); init = 0.0)
-    if !(b_min - BOUNDS_TOLERANCE <= current <= b_max + BOUNDS_TOLERANCE)
+    # A shunt without a block range stays locked: `_validate_shunt` rejects it.
+    if b_min < b_max &&
+       !(b_min - BOUNDS_TOLERANCE <= current <= b_max + BOUNDS_TOLERANCE)
         @warn "ControlledSwitchedShunt \"$name\": initial susceptance $current p.u. lies \
-            outside the block-reachable range [$b_min, $b_max]; clamping the control \
-            baseline into the range."
-        current = clamp(current, b_min, b_max)
+            outside the block-reachable range [$b_min, $b_max]; the range now includes it."
+        # The network holds this value. A clamp here makes the reported setting differ from it.
+        b_min = min(b_min, current)
+        b_max = max(b_max, current)
     end
     return current, b_min, b_max
 end
@@ -414,7 +423,7 @@ _transformer_type(branch::PSY.ACTransmission) = typeof(branch)
 _transformer_type(winding::PNM.ThreeWindingTransformerCircuit) =
     typeof(PNM.get_transformer(winding))
 
-# Enroll one regulating circuit into its device group. Any data problem de-enrolls the circuit
+# Enroll one regulating circuit into its device family. Any data problem de-enrolls the circuit
 # with a `@warn`; it stays at its current setting.
 function _enroll_circuit!(
     devices::Vector{ControlledBranch{A, Q}},
@@ -489,9 +498,32 @@ function _enroll_circuit!(
             device_name,
             circuit_index,
             _transformer_type(branch),
+            _tap_direction(circuit, fix, tix, cix),
         ),
     )
     return
+end
+
+# The sign of `∂V/∂tap` that the side of the regulated bus gives: a higher ratio raises the voltage
+# on the from side (1) and lowers it on the to side (-1). An end of the arc gives the side. For
+# another bus the circuit states it, and 0 means that it does not.
+function _tap_direction(
+    circuit::PSY.TransformerCircuit,
+    from_ix::Int,
+    to_ix::Int,
+    controlled_ix::Int,
+)::Float64
+    orientation = PSY.get_regulated_bus_orientation(circuit)
+    if controlled_ix == from_ix
+        return 1.0
+    elseif controlled_ix == to_ix
+        return -1.0
+    elseif orientation == PSY.TransformerRegulationOrientation.FROM
+        return 1.0
+    elseif orientation == PSY.TransformerRegulationOrientation.TO
+        return -1.0
+    end
+    return 0.0
 end
 
 # Continuous shunt FACTS (SVC/STATCOM) voltage control. `rating` (SHMX) bounds the SVC
@@ -526,7 +558,7 @@ function _enroll_facts!(
         cix = _resolve_bus_ix(bus_lookup, reverse_bus_search_map, reg)
         if isnothing(cix)
             @warn "ControlledFACTS \"$name\": regulated bus $reg is not in the \
-                (reduced) network; device not enrolled."
+                (reduced) network; device not enrolled; it is held at its constant Q."
             continue
         end
         # `rating` (SHMX) is MVA at unity voltage ⇒ the SVC susceptance-at-unity bound or
@@ -536,7 +568,18 @@ function _enroll_facts!(
         svc = PSY.get_shunt_control_type(fd) == PSY.FACTSShuntControlType.SVC
         if rating <= 0.0
             @warn "ControlledFACTS \"$name\": max_shunt_current must be positive \
-                (series-only FACTS records parse with 0.0); device not enrolled."
+                (series-only FACTS records parse with 0.0); device not enrolled, \
+                held at its constant Q."
+            continue
+        end
+        if !isfinite(rating)
+            @warn "ControlledFACTS \"$name\": max_shunt_current must be finite, got \
+                $rating; device not enrolled, held at its constant Q."
+            continue
+        end
+        if q_cap <= 0.0
+            @warn "ControlledFACTS \"$name\": max_reactive_power must be positive; \
+                device not enrolled; it is held at its constant Q."
             continue
         end
         vset = _regulated_voltage_target(fd, reg_bus)
@@ -561,4 +604,111 @@ function _enroll_facts!(
         )
     end
     return
+end
+
+const RegulatorEntry = Tuple{String, Float64, Float64}
+
+"""Map each reduced bus index to the `(label, lo, hi)` of the enrolled devices that regulate
+that bus from that bus. An empty map when device control is off or no device set exists."""
+_enrolled_bus_regulators(::Nothing, ::Bool) = Dict{Int, Vector{RegulatorEntry}}()
+function _enrolled_bus_regulators(cd::ControlledDeviceSet, control_on::Bool)
+    regulators = Dict{Int, Vector{RegulatorEntry}}()
+    control_on || return regulators
+    for d in cd.shunts
+        d.bus_ix == d.controlled_ix || continue
+        push!(
+            get!(() -> RegulatorEntry[], regulators, d.bus_ix),
+            ("PowerSystems.SwitchedAdmittance $(d.name)", d.vset_lo, d.vset_hi),
+        )
+    end
+    for d in cd.facts
+        d.bus_ix == d.controlled_ix || continue
+        push!(
+            get!(() -> RegulatorEntry[], regulators, d.bus_ix),
+            ("PowerSystems.FACTSControlDevice $(d.name)", d.vset, d.vset),
+        )
+    end
+    return regulators
+end
+
+const NO_REGULATORS = RegulatorEntry[]
+_regulators_at(::Dict{Int, Vector{RegulatorEntry}}, ::Nothing) = NO_REGULATORS
+function _regulators_at(regulators::Dict{Int, Vector{RegulatorEntry}}, ix::Int)
+    return get(regulators, ix, NO_REGULATORS)
+end
+
+function _regulator_matches(entry::RegulatorEntry, bus_vset::Float64)
+    return entry[2] - BOUNDS_TOLERANCE <= bus_vset <= entry[3] + BOUNDS_TOLERANCE
+end
+
+function _has_matching_regulator(entries::Vector{RegulatorEntry}, bus_vset::Float64)
+    return any(e -> _regulator_matches(e, bus_vset), entries)
+end
+
+"""Label of the first entry that matches `bus_vset`. Call only when `_has_matching_regulator`."""
+function _matching_regulator_label(entries::Vector{RegulatorEntry}, bus_vset::Float64)
+    return entries[findfirst(e -> _regulator_matches(e, bus_vset), entries)][1]
+end
+
+_is_enrolled(::Nothing, ::PSY.StaticInjection) = false
+function _is_enrolled(cd::ControlledDeviceSet, sa::PSY.SwitchedAdmittance)
+    return any(d -> d.name == PSY.get_name(sa), cd.shunts)
+end
+function _is_enrolled(cd::ControlledDeviceSet, fd::PSY.FACTSControlDevice)
+    return any(d -> d.name == PSY.get_name(fd), cd.facts)
+end
+
+function _unmatched_device_note(
+    ::Nothing,
+    device::PSY.StaticInjection,
+    ::Float64,
+)
+    return "$(typeof(device)) $(PSY.get_name(device)) regulates voltage, but it is not \
+        enrolled: enrollment rejected it (see the earlier warning) or no ControlledDeviceSet \
+        reached make_and_initialize_power_flow_data. It does not run."
+end
+function _unmatched_device_note(
+    cd::ControlledDeviceSet,
+    device::PSY.StaticInjection,
+    bus_vset::Float64,
+)
+    name = PSY.get_name(device)
+    if !_is_enrolled(cd, device)
+        return "$(typeof(device)) $name was not enrolled as a regulator: its control \
+            data was rejected (see the earlier warning)."
+    end
+    return "$(typeof(device)) $name has $(_target_description(device)), but the bus \
+        voltage setpoint is $bus_vset."
+end
+
+"""Explain why no regulator holds an unsourced `PV` or `REF` bus. Build it only on the
+warning or error path."""
+function _unsourced_regulator_note(
+    sys::System,
+    control_on::Bool,
+    cd::Union{Nothing, ControlledDeviceSet},
+    bus_no::Int,
+    bus_vset::Float64,
+)
+    if !control_on
+        names = [
+            PSY.get_name(sa) for
+            sa in PSY.get_available_components(PSY.SwitchedAdmittance, sys) if
+            PSY.get_number(PSY.get_bus(sa)) == bus_no
+        ]
+        isempty(names) && return ""
+        return " The bus has no enabled voltage control device. Switched shunt(s) \
+            $(join(names, ", ")) regulate only when device_control is not LockedControl() \
+            and the shunt regulates voltage."
+    end
+    notes = String[]
+    for T in (PSY.SwitchedAdmittance, PSY.FACTSControlDevice)
+        for device in PSY.get_available_components(T, sys)
+            PSY.get_number(PSY.get_bus(device)) == bus_no || continue
+            _is_voltage_mode(device) && _is_local_regulation(device) || continue
+            push!(notes, _unmatched_device_note(cd, device, bus_vset))
+        end
+    end
+    isempty(notes) && return ""
+    return " " * join(notes, " ")
 end

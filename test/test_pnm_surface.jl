@@ -45,6 +45,7 @@ const PNM_INTERNAL_NAMES = [
     "get_transformer",
     "get_winding_number",
     "has_single_pi_equivalent",
+    "is_factored",
     "solve!",
     "ybus_branch_entries",
 ]

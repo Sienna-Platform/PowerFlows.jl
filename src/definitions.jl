@@ -2,6 +2,11 @@ const MAX_INIT_RESIDUAL = 10.0
 const BOUNDS_TOLERANCE = 1e-6
 const INFINITE_BOUND = 1e6 # used as default when a branch has rating 0.0, as implied by the PSSE Manual
 const MAX_REACTIVE_POWER_ITERATIONS = 10
+# Returns to PV of one bus in one Q-limit loop. After them the bus stays at its limit.
+const MAX_Q_LIMIT_RETURNS = 3
+
+# (bus number, Q, Qmin, Qmax, reason)
+const QLimitViolation = Tuple{Int, Float64, Float64, Float64, String}
 
 # Discrete control device λ-continuation outer loop.
 # Pass budget PER STEEPNESS STAGE (each of the ~7 stages settles independently; one
@@ -33,6 +38,8 @@ const CONTROL_OSCILLATION_LIMIT = 3
 # above this is reported saturated (the homotopy analogue of a PV→PQ Q-limit release). Matches
 # the codebase's "setpoint unreached" threshold used elsewhere in the reactive-control tests.
 const CONTROL_FACTS_SETPOINT_BAND = 1e-3
+# Lowest terminal |V| in the FACTS susceptance limit. The limit is constant below it.
+const FACTS_VM_FLOOR = 1e-3
 # "At the |b| bound" tolerance for the same classification, RELATIVE to the bound: the final
 # clamped `current` can sit a small fraction below the last-refreshed `b_lim` (the bound is
 # refreshed from the final voltage after the last clamp), so an absolute settle tolerance is
@@ -246,6 +253,29 @@ IS.@scoped_enum(
   - BRANCH_FLOWS = 1: Report flows for individual branches.
  " FlowReporting
 
+IS.@scoped_enum(
+    ExitStatus,
+    NOT_SOLVED = 0,
+    CONVERGED = 1,
+    CONVERGED_OUT_OF_BOUNDS = 2,
+    FAILED = 3,
+)
+@doc "
+  ExitStatus
+
+  Enumeration describing how the solve of a time step ended. See `get_exit_status`.
+
+  Values
+  - NOT_SOLVED = 0: No solve finished for the time step, or the call that solved it threw.
+  - CONVERGED = 1: The solve converged and the check found no limit violation.
+  - CONVERGED_OUT_OF_BOUNDS = 2: The solve converged, and a generator reactive power limit or a VSC
+    converter limit is violated.
+  - FAILED = 3: The solve did not converge.
+ " ExitStatus
+
+_is_converged(status::ExitStatus.Value) =
+    status == ExitStatus.CONVERGED || status == ExitStatus.CONVERGED_OUT_OF_BOUNDS
+
 # Bordered fold monitor (`stop_at_fold`, see `residual_condition_diagnostics.jl`).
 # The monitor is g = 1/(d − cᵀJ⁻¹b) = det(J)/det(M) for the bordered matrix
 # M = [J b; cᵀ d]; sign(g) tracks sign(det J) up to the constant sign(det M).
@@ -258,3 +288,19 @@ const FOLD_N_BORDERINGS = 2
 # Stride of the deterministic bordering vectors: v[i] = sin(i * k * stride). Irrational
 # so the samples never fall into a short cycle, whatever the state size.
 const FOLD_BORDER_STRIDE = 0.7390851332151607
+
+# Right-hand sides per solve of the control gains. `klu_solve` splits a wider block into passes of
+# 4 columns, so 4 is its natural width. The width changes the speed only, not the gains.
+const KLU_RHS_PER_PASS = 4
+# More solves after a wrong sign of the control-row gain κ at the solution.
+const CONTROL_GAIN_SIGN_RETRIES = 2
+# Floor on `|∂y/∂u|` in the control-row gain κ.
+const CONTROL_KAPPA_FLOOR = 1e-3
+# The gain κ is computed again once at the first accepted step with a residual below this norm.
+const CONTROL_KAPPA_REFRESH_NORM = 1e-2
+# The rows do not release at a step whose residual grew more than this factor.
+const CONTROL_RELEASE_GROWTH = 1e3
+# Two control rows on one bus conflict when their bands match within this tolerance.
+const CONTROL_GROUP_BAND_TOL = 1e-9
+# The control gains of fewer rows than this use forward solves.
+const HALF_SOLVE_MIN_ROWS = 4

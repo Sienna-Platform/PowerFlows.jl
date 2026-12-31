@@ -1,4 +1,4 @@
-# LCC closed form. With the tail pinned at α = α_min and γ = γ_min, each
+# LCC closed form. With α and γ held at the thyristor angle setpoint, each
 # terminal's complex power is constant: P from the setpoint + DC-line balance, Q from
 # Q = √((V·t)·K·I)² − P². The products (V·t) are |V|-independent, so the P+jQ withdrawals
 # are fixed per time step and fold into the constant sP terms. Terminal powers are
@@ -19,7 +19,7 @@ function _ga_lcc_q(vt::Float64, I::Float64, P::Float64, l::Int, side::String)
         error(
             "GeneralizedAdmittanceACPowerFlow: LCC $l $side is infeasible: V·t = $vt, " *
             "|S| = $(abs(S)) < |P| = $(abs(P)). Check the commutation reactance, DC " *
-            "current, and minimum firing/extinction angle.",
+            "current, and thyristor angle setpoint.",
         )
     end
     return sqrt(max(d, 0.0))
@@ -40,10 +40,10 @@ function _ga_add_lcc_terms!(conv::GAConverterTerms, data::ACPowerFlowData, time_
         KI = SQRT6_DIV_PI * I
         vt_r =
             (P_r / KI + get_lcc_rectifier_transformer_reactance(data)[l] * I / sqrt(2)) /
-            cos(get_lcc_rectifier_min_thyristor_angle(data)[l])
+            cos(data.lcc.rectifier.thyristor_angle_setpoint[l, time_step])
         vt_i =
             (-P_i / KI + get_lcc_inverter_transformer_reactance(data)[l] * I / sqrt(2)) /
-            cos(get_lcc_inverter_min_thyristor_angle(data)[l])
+            cos(data.lcc.inverter.thyristor_angle_setpoint[l, time_step])
         fb, tb = data.lcc.bus_indices[l]
         conv.p_lcc[fb] += P_r
         conv.q_lcc[fb] += _ga_lcc_q(vt_r, I, P_r, l, "rectifier")

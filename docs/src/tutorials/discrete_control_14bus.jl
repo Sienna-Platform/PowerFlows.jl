@@ -15,7 +15,7 @@
 #     steps.
 #
 # Both device families are co-solved with the network equations by passing
-# `control_discrete_devices = true` to the AC solver: the device's parameter
+# `device_control = DiscreteControl()` to the AC solver: the device's parameter
 # (susceptance, in either case) is adjusted between outer iterations until the
 # controlled bus voltage settles at its target, or the device saturates at its
 # own limit.
@@ -85,12 +85,12 @@ facts = FACTSControlDevice(;
 set_voltage_setpoint!(weak_bus, 1.0)
 add_component!(sys, facts)
 
-# Solve with `control_discrete_devices = true` so the FACTS device's
+# Solve with `device_control = DiscreteControl()` so the FACTS device's
 # susceptance is co-solved with the network. This requires building a
 # `PowerFlowData` and calling `solve_power_flow!` in place, rather than the
 # `solve_power_flow` convenience wrapper used above:
 
-pf = ACPolarPowerFlow(; control_discrete_devices = true)
+pf = ACPolarPowerFlow(; device_control = DiscreteControl())
 data = PowerFlows.PowerFlowData(pf, sys)
 PowerFlows.solve_power_flow!(data)
 

@@ -183,7 +183,7 @@ function _update_rect_ci_residual_values!(
         off = Int(bus_state_offset[i])
         bt = bus_types[i]
         if bt == PSY.ACBusTypes.REF
-            Vm = data.bus_magnitude[i, time_step]
+            Vm = data.bus_voltage_setpoint[i, time_step]
             θ = data.bus_angles[i, time_step]
             e_state[i] = Vm * cos(θ)
             f_state[i] = Vm * sin(θ)
@@ -300,6 +300,11 @@ function _update_rect_ci_residual_values!(
         _read_vsc_state!(dcn, x, vsc_off, time_step)
         _apply_vsc_bus_injections_rect!(F, dcn, bus_state_offset, bus_types, time_step)
         _set_vsc_tail_residuals_rect!(F, dcn, e_state, f_state, vsc_off, time_step)
+    end
+
+    # 7) Inner control engine: actuator injections and the control rows.
+    if _has_control_rows(data)
+        _add_control_terms_rect!(F, R, data, x, time_step)
     end
     return
 end

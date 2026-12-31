@@ -23,6 +23,10 @@ mutable struct LMWorkspace
     x_trial::Vector{Float64}
 end
 
+# LM has no plain factor of J and no StateVectorCache, so the control gains are never
+# computed inside the loop; `_fresh_control_kappa!` computes them after the held solve.
+_has_usable_factor(::LMWorkspace, ::LMWorkspace) = false
+
 """Build the fixed-pattern normal-equations matrix `N = JᵀJ` (values zeroed)
 once, its CHOLMOD symbolic factorization, and the JᵀJ row-pair refill cache."""
 function LMWorkspace(
@@ -235,6 +239,15 @@ function _run_power_flow_method(
     while i < maxIterations && !converged && isfinite(λ) && μ < DEFAULT_μ_MAX
         λ, μ, step_accepted =
             update_damping_factor!(x, residual, J, data, μ, time_step, ws, step_accepted)
+        if step_accepted
+            changed = _update_control_rows!(
+                data, residual, ws, ws, x, time_step,
+            )
+            # The next ratio test needs residualSize and the trial value at one ε.
+            if changed
+                residual(data, x, time_step)
+            end
+        end
         if !isnothing(diag_state)
             # One-iterate lag: update_damping_factor! evaluated J at the pre-step
             # iterate but residual.Rv is already post-step, so κ̂/λ_min describe the
