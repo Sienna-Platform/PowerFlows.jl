@@ -117,7 +117,7 @@ end
 end
 
 function _lcc_state(data)
-    return [copy(PF.output_array(T, data)) for T in PF.LCC_OUTPUT_TYPES]
+    return [copy(PF.output_array(T, data)) for T in PF.LCC_STATE_TYPES]
 end
 
 function _load_state(data)
@@ -468,6 +468,16 @@ end
     @test isequal(_load_state(data), before)
 end
 
+@testset "load_outputs! that fails in the LCC state leaves data" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14_hvdc_lcc"; add_forecasts = false)
+    pf = ACPowerFlow(; time_steps = 2)
+    dir = write_outputs(mktempdir(), _solved_two_step_data(pf, sys), sys)
+    data = PowerFlowData(pf, sys)
+    # A power order that no DC current can supply.
+    data.lcc.order[1] = PF.LCCOrder("line", false, false, 1.0e6, 0.01, 0.0, 0.0, 0.0)
+    _test_failed_load_keeps_data(r"cannot transfer its power setpoint", data, dir, sys)
+end
+
 @testset "load_outputs! maps the LCC state by name" begin
     sys = system_from_openapi(
         PFP.PowerModelsData(joinpath(TEST_DATA_DIR, "case5_2_lcc.raw"));
@@ -487,7 +497,7 @@ end
     # An artifact with the LCC rows in reverse order. A copy of `data` is unsafe (it holds
     # factorization handles), so reverse `source` in place.
     reverse!(PF.get_lcc_names(source))
-    for T in PF.LCC_OUTPUT_TYPES
+    for T in PF.LCC_STATE_TYPES
         reverse!(PF.output_array(T, source); dims = 1)
     end
     dir = write_outputs(mktempdir(), source, sys)
@@ -497,7 +507,7 @@ end
     @test PF.get_lcc_names(source) == reverse(names)
     load_outputs!(target, dir, sys)
     @test _lcc_state(target) == expected
-    for (T, array) in zip(PF.LCC_OUTPUT_TYPES, expected), (i, name) in enumerate(names)
+    for (T, array) in zip(PF.LCC_STATE_TYPES, expected), (i, name) in enumerate(names)
         j = findfirst(==(name), PF.get_lcc_names(source))
         @test PF.output_array(T, target)[i, :] == PF.output_array(T, source)[j, :]
         @test PF.output_array(T, target)[i, :] == array[i, :]
@@ -516,7 +526,7 @@ end
     PF.get_lcc_names(target)[1] = "other_lcc"
     _test_failed_load_keeps_data(r"differ from the LCCs.*other_lcc", target, dir, sys)
 
-    # A partial set of the four datasets.
+    # A partial set of the LCC datasets.
     _test_failed_load_keeps_data(
         r"some but not all LCC state rows.*PowerFlowLCCRectifierTap",
         PowerFlowData(pf, sys), _reader_without(dir, ==("PowerFlowLCCRectifierTap")), sys)
@@ -1194,7 +1204,7 @@ function _start_from_stored_voltages!(target, source)
     copyto!(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source))
     copyto!(PF.get_bus_angles(target), PF.get_bus_angles(source))
     copyto!(target.q_limit_start, PF.get_bus_magnitude(source))
-    PF._start_from_loaded_voltages!(target, true)
+    PF._start_from_loaded_voltages!(target, zeros(Bool, 0, 0))
     return target
 end
 
@@ -1264,39 +1274,79 @@ end
     @test isapprox(PF.get_bus_angles(target), PF.get_bus_angles(source); atol = 1e-8)
 end
 
-@testset "load_outputs! keeps the voltage of a radial converter bus" begin
-    sys = System(100.0)
-    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
-    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
-    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
-    b4 = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230, 1.0)
-    _add_simple_source!(sys, b1, 0.0, 0.0)
-    _add_simple_line!(sys, b1, b2, 0.01, 0.1, 0.0)
-    _add_simple_line!(sys, b2, b3, 0.01, 0.1, 0.0)
-    _add_simple_line!(sys, b2, b4, 0.01, 0.1, 0.0)
-    _add_simple_load!(sys, b2, 0.2, 0.05)
-    add_component!(
-        sys,
-        TwoTerminalVSCLine(;
-            name = "vsc", available = true, arc = _get_or_make_arc(sys, b3, b4),
-            rating = 2.0, g = 1 / 32.0, rated_dc_voltage = 400.0,
-            dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
-            ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
-            power_factor_setpoint_from = 1.0, dc_voltage_setpoint_from = 1.05,
-            reactive_power_setpoint_from = 0.3,
-            dc_control_to = PSY.VSCDCControlModes.DC_POWER,
-            ac_control_to = PSY.VSCACControlModes.AC_REACTIVE_POWER,
-            power_factor_setpoint_to = 1.0, dc_power_setpoint_to = 0.4,
-            reactive_power_setpoint_to = 0.2, input_basis = u"CU",
-        ),
+function _with_scaled_second_step!(data)
+    data.bus_active_power_withdrawals[:, 2] .*= 0.95
+    data.bus_reactive_power_withdrawals[:, 2] .*= 0.9
+    return data
+end
+
+# A restart does not search for the device settings again, and it ends at the same solution.
+@testset "a load of a solution with controls starts at its device settings, $mode, $(nameof(S))" for mode in
+                                                                                                     (
+        PF.DiscreteControl(), PF.ContinuousControl()),
+    S in (PF.NewtonRaphsonACPowerFlow, PF.TrustRegionACPowerFlow)
+
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_facts_shunt!(sys, 14)
+    _add_switched_shunt!(
+        sys, 9; voltage_setpoint = 1.03, deadband = 0.02, n_steps = 10, mvar_per_step = 5.0,
     )
-    source = PowerFlowData(ACPowerFlow(), sys)
+    _add_switched_shunt!(
+        sys, 13; voltage_setpoint = 1.02, deadband = 0.02, n_steps = 10, mvar_per_step = 2.0,
+    )
+    pf = ACPolarPowerFlow{S}(;
+        device_control = mode, check_reactive_power_limits = true, time_steps = 2)
+    build() = _with_scaled_second_step!(PowerFlowData(pf, sys))
+    source = build()
     @test solve_power_flow!(source)
-    dir = write_outputs(joinpath(mktempdir(), "artifact"), source, sys)
-    target = PowerFlowData(ACPowerFlow(), sys)
-    load_outputs!(target, dir, sys)
-    @test isapprox(PF.get_bus_magnitude(target), PF.get_bus_magnitude(source); atol = 1e-8)
-    @test isapprox(PF.get_bus_angles(target), PF.get_bus_angles(source); atol = 1e-8)
+    set = source.inner_control
+    @test maximum(abs, set.u .- set.u0) > 0.01
+    dir = write_outputs(mktempdir(), source, sys)
+
+    restart = build()
+    load_outputs!(restart, dir, sys)
+    @test restart.inner_control.loaded_u == set.u
+    @test solve_power_flow!(restart)
+    @test all(isnan, restart.inner_control.loaded_u)
+    @test all(<=(3), PF.get_inner_solve_count(restart, t) for t in 1:2)
+    @test all(PF.get_inner_solve_count(restart, t) >= 1 for t in 1:2)
+    @test isapprox(restart.inner_control.u, set.u; atol = 1e-6)
+    @test isapprox(restart.bus_magnitude, source.bus_magnitude; atol = 1e-6)
+
+    # With another load, the settings are only a start: the devices still regulate.
+    changed = build()
+    load_outputs!(changed, dir, sys)
+    changed.bus_reactive_power_withdrawals .*= 0.6
+    fresh = build()
+    fresh.bus_reactive_power_withdrawals .*= 0.6
+    @test solve_power_flow!(changed)
+    @test solve_power_flow!(fresh)
+    # A discrete device can stay on another step that is also in its band.
+    for (k, row) in enumerate(set.rows), t in 1:2
+        y = changed.bus_magnitude[row.regulated_ix, t]
+        in_band = row.y_lo - 1e-6 <= y <= row.y_hi + 1e-6
+        @test in_band ||
+              isapprox(
+            changed.inner_control.u[k, t],
+            fresh.inner_control.u[k, t];
+            atol = 1e-6,
+        )
+    end
+
+    # A load without settings removes those of an earlier load.
+    load_outputs!(restart, dir, sys)
+    load_outputs!(restart, _reader_without(dir, ==("PowerFlowControlSetting")), sys)
+    @test all(isnan, restart.inner_control.loaded_u)
+    @test solve_power_flow!(restart)
+
+    # A device without a listed setting starts at its data setting.
+    _add_switched_shunt!(
+        sys, 10; voltage_setpoint = 1.03, deadband = 0.06, n_steps = 5, mvar_per_step = 2.0,
+    )
+    more = build()
+    load_outputs!(more, dir, sys)
+    @test count(isnan, view(more.inner_control.loaded_u, :, 1)) == 1
+    @test solve_power_flow!(more)
 end
 
 @testset "a FACTS device starts at the output that balances its bus" begin
@@ -1364,7 +1414,7 @@ end
     copyto!(PF.get_bus_magnitude(stale), PF.get_bus_magnitude(source))
     ix = PF.get_bus_lookup(stale)[3]
     PF.get_bus_magnitude(stale)[ix, 1] = 1.2
-    PF._start_from_loaded_voltages!(stale, true)
+    PF._start_from_loaded_voltages!(stale, zeros(Bool, 0, 0))
     @test isapprox(PF.get_bus_magnitude(stale), PF.get_bus_magnitude(source); atol = 1e-8)
     @test isapprox(PF.get_bus_angles(stale), PF.get_bus_angles(source); atol = 1e-8)
 end
@@ -1404,4 +1454,25 @@ end
             t, α, data.lcc.i_dc[1, 1], converter.transformer_reactance[1], 1.0)
         @test cos(ϕ) ≈ Vdc / Vd0
     end
+end
+
+@testset "a load does not read a tap ratio as a phase angle, $mode" for mode in (
+    PF.DiscreteControl(), PF.ContinuousControl())
+    sys = _make_flow_tap_system()
+    pf = ACPolarPowerFlow(; device_control = mode)
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    dir = write_outputs(mktempdir(), source, sys)
+
+    circuit = PSY.get_circuit(only(get_components(TwoWindingTransformer, sys)))
+    PSY.set_control_objective!(circuit, PSY.TransformerControlObjective.ACTIVE_POWER_FLOW)
+    PSY.set_phase_angle_limits!(circuit, (min = -pi / 6, max = pi / 6))
+    PSY.set_controlled_active_power_flow_limits!(
+        circuit, (min = -5.0u"SU", max = 0.0u"SU"))
+    changed, fresh = PowerFlowData(pf, sys), PowerFlowData(pf, sys)
+    load_outputs!(changed, dir, sys)
+    @test all(isnan, changed.inner_control.loaded_u)
+    @test solve_power_flow!(changed)
+    @test solve_power_flow!(fresh)
+    @test changed.inner_control.u ≈ fresh.inner_control.u atol = 1e-6
 end

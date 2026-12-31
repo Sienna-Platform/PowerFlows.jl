@@ -102,7 +102,7 @@ allocation-free.
 [`TrustRegionACPowerFlow`](@ref) and [`LevenbergMarquardtACPowerFlow`](@ref)
 solvers. Robust Homotopy and Gradient Descent operate on the polar
 formulation only and are rejected at construction. Voltage stability factors,
-loss factors, and the generalized-admittance flat start are not provided for this
+loss factors, and the `flat_start_stage` option are not provided for this
 formulation.
 
 The formulation is validated to machine precision against both the polar and

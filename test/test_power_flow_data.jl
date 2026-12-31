@@ -587,3 +587,46 @@ end
         @test PF.solve_power_flow!(data)
     end
 end
+
+@testset "AC data infers to one concrete type" begin
+    polar = (
+        NewtonRaphsonACPowerFlow,
+        TrustRegionACPowerFlow,
+        LevenbergMarquardtACPowerFlow,
+        RobustHomotopyPowerFlow,
+        GradientDescentACPowerFlow,
+        PF.GeneralizedAdmittanceACPowerFlow,
+        PF.FastDecoupledACPowerFlow,
+    )
+    nonpolar = (
+        NewtonRaphsonACPowerFlow,
+        TrustRegionACPowerFlow,
+        LevenbergMarquardtACPowerFlow,
+        PF.FastDecoupledFixed,
+    )
+    pfs = [
+        [ACPolarPowerFlow{S}() for S in polar]
+        [ACRectangularPowerFlow{S}() for S in nonpolar]
+        [PF.ACMixedPowerFlow{S}() for S in nonpolar]
+    ]
+    for pf in pfs
+        T = only(Base.return_types(PowerFlowData, (typeof(pf), PSY.System)))
+        @test isconcretetype(T)
+        @test T <: PF.ACPowerFlowData
+    end
+end
+
+# Each island is one bus, so the ABA matrix is empty and has no factor.
+@testset "AC solve of a network of one-bus islands" begin
+    sys = System(100.0)
+    for i in 1:2
+        bus = _add_simple_bus!(sys, i, ACBusTypes.REF, 230, 1.0)
+        _add_simple_source!(sys, bus)
+        _add_simple_load!(sys, bus, 10.0, 5.0)
+    end
+    for dc_warm_start in (true, false)
+        data = PowerFlowData(ACPowerFlow(; dc_warm_start = dc_warm_start), sys)
+        @test isnothing(data.dc_start_factor)
+        @test PF.solve_power_flow!(data)
+    end
+end

@@ -42,7 +42,7 @@ function _ga_iterate!(cache::GeneralizedAdmittanceCache, np::GANodalPower,
     end
     # Schur on q: the i_v that gives ũ_v with no added q current
     mul!(ws.w, cache.blocks.Yqv, ws.ut)
-    PNM.solve!(cache.Fq, ws.w)
+    isempty(ws.w) || PNM.solve!(cache.Fq, ws.w)
     mul!(ws.iv_raw, cache.blocks.Yvv, ws.ut)
     mul!(ws.iv_raw, cache.blocks.Yvq, ws.w, -1.0, 1.0)
     @inbounds for k in 1:nv

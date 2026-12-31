@@ -447,12 +447,13 @@ function _update_residual_state!(
 
     if num_lcc > 0
         lcc_end = vsc_off
-        data.lcc.rectifier.tap[:, time_step] = x[(lcc_end - 4 * num_lcc + 1):4:lcc_end]
-        data.lcc.inverter.tap[:, time_step] = x[(lcc_end - 4 * num_lcc + 2):4:lcc_end]
+        data.lcc.rectifier.tap[:, time_step] =
+            @view x[(lcc_end - 4 * num_lcc + 1):4:lcc_end]
+        data.lcc.inverter.tap[:, time_step] = @view x[(lcc_end - 4 * num_lcc + 2):4:lcc_end]
         data.lcc.rectifier.thyristor_angle[:, time_step] =
-            x[(lcc_end - 4 * num_lcc + 3):4:lcc_end]
+            @view x[(lcc_end - 4 * num_lcc + 3):4:lcc_end]
         data.lcc.inverter.thyristor_angle[:, time_step] =
-            x[(lcc_end - 4 * num_lcc + 4):4:lcc_end]
+            @view x[(lcc_end - 4 * num_lcc + 4):4:lcc_end]
         _update_ybus_lcc!(data, time_step)
     end
     if has_dc_network(dcn)
@@ -530,14 +531,16 @@ function _finish_residual!(
         _apply_vsc_bus_injections_polar!(F, dcn, time_step)
         _set_vsc_tail_residuals!(F, dcn, Vm, vsc_off, time_step)
     end
-    if n_controlled_areas(data) > 0
-        area_off = area_tail_offset(data, dcn)
-        _set_area_tail_residuals!(F, x, data, area_off, time_step)
-    end
     if _has_control_rows(data)
         _add_control_injections!(F, R, data, x, time_step)
         _add_branch_control_injections!(F, R, data, x, time_step)
         _add_control_rows!(F, R, data, x, time_step)
+    end
+    # The control rows refresh `u_eval`, which the area rows read.
+    if n_controlled_areas(data) > 0
+        area_off = area_tail_offset(data, dcn)
+        _set_area_tail_residuals!(
+            F, data.inner_control.u_eval, data, area_off, time_step)
     end
     return
 end

@@ -264,8 +264,7 @@ _fd_needs_handoff_jacobian(::Type{<:ACPowerFlowSolverType}) = true
 # FD converges linearly: once a cycle cuts ‖Rv‖∞ by less than half, the handoff's Newton steps
 # cost less than more cycles.
 const FD_HANDOFF_CONTRACTION = 0.5
-_fd_stage_stalled(::Type{NoHandoff}, ::Float64, ::Float64) = false
-_fd_stage_stalled(::Type{<:ACPowerFlowSolverType}, rinf::Float64, rinf_prev::Float64) =
+_fd_stage_stalled(rinf::Float64, rinf_prev::Float64) =
     !(rinf < FD_HANDOFF_CONTRACTION * rinf_prev)
 
 # The Type methods live in levenberg-marquardt.jl; this instance form lets call sites pass `pf`
@@ -1131,13 +1130,7 @@ function _fd_area_substep!(
         t = tie.to_bus_ix
         (_, dPm_dθf, _, dPm_dθt) =
             _tie_metered_active_power_partials(tie, Vm[f], θ[f], Vm[t], θ[t], ybus_nzval)
-        if tie.metered_from
-            metered_tail = tie.from_area_tail
-            other_tail = tie.to_area_tail
-        else
-            metered_tail = tie.to_area_tail
-            other_tail = tie.from_area_tail
-        end
+        metered_tail, other_tail = _tie_tails(tie)
         kf = pos[f]
         kt = pos[t]
         if !iszero(metered_tail)
@@ -1189,95 +1182,32 @@ function _fd_area_row_accumulate!(
 end
 
 """
-    _fd_decoupled_power_flow(pf, data, time_step; ...) -> (converged::Bool, iters::Int)
+    _fd_decoupled_stage!(sv, cache, pqdata, residual, data, time_step; ...) -> (converged, iters)
 
-Polar classic fast-decoupled (B′/B″ half-iteration) FD loop. Builds the constant B′/B″ matrices
-once (factor-once via `build_fd_matrices`/`extract_bpp`), then iterates strict P-θ → Q-V
-half-steps with an exact residual re-evaluation after EACH half-step (the mid-cycle refresh
-prevents convergence cycling — do NOT skip it). Shared safeguards (non-divergent backtracking
-with best-state restore, BLOWUP, DVLIM, V≈0 abort) protect the documented FD failure modes. The
-FD stage converges on `‖Rv‖∞ < stage_tol`, where `stage_tol` is the real `tol` for pure FD
-(`handoff_solver === NoHandoff`) or the loose `handoff_tol` when an opt-in handoff is configured —
-the handoff then refines to the real `tol` (`_maybe_handoff!`).
-
-Distributed slack is supported via the per-iteration rank-1 slack sync in
-[`_sync_explicit_state!`]. Returns `(converged, iters)`; the public driver returns only
-`converged`, so this is wrapped by `_newton_power_flow`. When `_return_iters = true` the tuple
-is returned directly; when `_return_stage_iters = true` it returns
-`(converged, fd_iters, handoff_iters)`.
+The B′/B″ iterations from the state `sv.x`, on a given cache. `residual` must hold the evaluation
+at `sv.x`. The stage chooses no start, builds no Jacobian and finalizes nothing. The FD solver and
+the FDNR flat start use it.
 """
-function _fd_decoupled_power_flow(
-    pf::AbstractACPowerFlow{<:FastDecoupledACPowerFlow},
+function _fd_decoupled_stage!(
+    sv::StateVectorCache,
+    cache::FastDecoupledCache,
+    pqdata::FDPQData,
+    residual::ACPowerFlowResidual,
     data::ACPowerFlowData,
-    time_step::Int64,
-    scheme::FDScheme;
-    tol::Float64 = DEFAULT_NR_TOL,
-    maxIterations::Int = DEFAULT_FD_MAX_ITER,
-    fd_non_divergent::Bool = DEFAULT_FD_NON_DIVERGENT,
-    fd_blowup::Float64 = DEFAULT_FD_BLOWUP,
-    fd_dvlim::Float64 = DEFAULT_FD_DVLIM,
-    fd_vm_abort::Float64 = DEFAULT_FD_VM_ABORT,
-    fd_ndvfct::Float64 = DEFAULT_FD_NDVFCT,
-    fd_max_step_halvings::Int = DEFAULT_FD_MAX_STEP_HALVINGS,
-    handoff_solver = NoHandoff,
-    handoff_tol::Float64 = DEFAULT_FD_HANDOFF_TOL,
-    validate_voltage_magnitudes::Bool = DEFAULT_VALIDATE_VOLTAGES,
-    vm_validation_range::MinMax = DEFAULT_VALIDATION_RANGE,
-    x0 = nothing,
-    linear_solver::Union{Nothing, AbstractString} = nothing,
-    _return_iters::Bool = false,
-    _return_stage_iters::Bool = false,
-    _ignored...,
+    time_step::Int64;
+    solver_name::String,
+    stage_tol::Float64,
+    maxIterations::Int,
+    stop_on_stall::Bool,
+    fd_non_divergent::Bool,
+    fd_blowup::Float64,
+    fd_dvlim::Float64,
+    fd_vm_abort::Float64,
+    fd_ndvfct::Float64,
+    fd_max_step_halvings::Int,
+    validate_voltage_magnitudes::Bool,
+    vm_validation_range::MinMax,
 )
-    # FD stage exits on `stage_tol`: the loose `handoff_tol` when a handoff is configured
-    # (the handoff polishes to the real `tol`), else the real `tol` (pure FD).
-    stage_tol = _stage_tol(handoff_solver, tol, handoff_tol)
-    init_kwargs = if isnothing(x0)
-        (; validate_voltage_magnitudes, vm_validation_range)
-    else
-        (; validate_voltage_magnitudes, vm_validation_range, x0)
-    end
-    # The :decoupled half-steps run on B′/B″ from the cache and never touch the formulation
-    # Jacobian. Build it ONLY when its sole consumers are active — a handoff solver, or loss/
-    # voltage-stability factors — otherwise skip the full sparse-Jacobian allocation + evaluation
-    # entirely (a per-solve, per-time-step saving; see `_initialize_residual_x0`).
-    need_jacobian =
-        _fd_needs_handoff_jacobian(handoff_solver) ||
-        get_calculate_loss_factors(data) ||
-        get_calculate_voltage_stability_factors(data)
-    residual, x0_init = _initialize_residual_x0(pf, data, time_step; init_kwargs...)
-    # Structure only: its consumers evaluate J at the state they need (handoff, solution).
-    J = nothing
-    if need_jacobian
-        J = ACPowerFlowJacobian(data, residual, time_step)
-    end
-
-    solver_name = "FastDecoupled(FDDecoupled,$(nameof(typeof(scheme))))"
-
-    # The sequential VSC sub-solve pins each converter's Q at its setpoint (`_vsc_warm_start!`),
-    # which cannot honor an AC-voltage control row — those converters need the full coupled
-    # Jacobian. Reject before any B′/B″ factorization work.
-    dcn = get_dc_network(data)
-    has_vsc = has_dc_network(dcn)
-    if has_vsc && any(controls_ac_voltage, dcn.converter_mode)
-        throw(
-            ArgumentError(
-                "FastDecoupled (FDDecoupled) does not support AC-voltage-controlling VSC " *
-                "converters. Use FastDecoupledACPowerFlow{FDFixedJacobian, <scheme>} or a " *
-                "full-Newton solver (NR/TR/LM).",
-            ),
-        )
-    end
-
-    # Factor-once cache: B′ over fd.pvpq factored exactly once per (data, scheme, backend)
-    # lifetime; the [pq, pq] B″ submatrix + half-step buffers factored once per distinct PQ set
-    # (bus-type signature) and reused across Q-limit retries / multi-period steps. The hot loop
-    # fetches its matrices, index vectors, and rp/rq buffers from the cache (no per-invocation
-    # build_fd_matrices/extract_bpp call, no per-iteration allocation).
-    backend_id = _fd_backend_id(linear_solver)
-    cache = _get_or_build_fd_cache!(data, time_step, scheme, backend_id, linear_solver)
-    pqdata = _get_pq_data!(cache, data, time_step, linear_solver)
-
     fd = cache.fd
     bpp = pqdata.bpp
     # Position maps (cached). θ entry x[2i] for i∈pvpq; V entry x[2i-1] for i∈pq;
@@ -1295,11 +1225,11 @@ function _fd_decoupled_power_flow(
     # Live view of |V| at the PQ buses (reflects residual updates); built once, not per iteration.
     vm_pq = view(Vm, bpp.pq)
 
-    sv = StateVectorCache(x0_init, residual.Rv)
     # Sequential AC–DC method: with LCC or VSC present the B′/B″ half-steps solve the AC network
     # while a per-converter sub-solve refreshes the DC boundary conditions each cycle. Neither
     # present ⇒ the sub-solves are never invoked (pure-AC path unchanged).
     n_lcc = get_lcc_count(data)
+    has_vsc = has_dc_network(get_dc_network(data))
     # Same structural reason as LCC/VSC: the B′/B″ half-steps never touch the ΔP_a tail, so the
     # bordered Schur substep (`_fd_area_substep!`) runs every cycle a controlled area exists.
     has_area = !iszero(n_controlled_areas(data))
@@ -1469,13 +1399,116 @@ function _fd_decoupled_power_flow(
             residual, sv.x, vm_validation_range, i,
         )
         i += 1
-        _fd_stage_stalled(handoff_solver, rinf, rinf_prev) && break
+        stop_on_stall && _fd_stage_stalled(rinf, rinf_prev) && break
         rinf_prev = rinf
     end
 
     if !converged && ss > sg.best_ss
         _fd_restore_best!(sv, residual, sg, data, time_step)
     end
+    return converged, i
+end
+
+"""
+    _fd_decoupled_power_flow(pf, data, time_step; ...) -> (converged::Bool, iters::Int)
+
+Polar classic fast-decoupled (B′/B″ half-iteration) FD loop. Builds the constant B′/B″ matrices
+once (factor-once via `build_fd_matrices`/`extract_bpp`), then iterates strict P-θ → Q-V
+half-steps with an exact residual re-evaluation after EACH half-step (the mid-cycle refresh
+prevents convergence cycling — do NOT skip it). Shared safeguards (non-divergent backtracking
+with best-state restore, BLOWUP, DVLIM, V≈0 abort) protect the documented FD failure modes. The
+FD stage converges on `‖Rv‖∞ < stage_tol`, where `stage_tol` is the real `tol` for pure FD
+(`handoff_solver === NoHandoff`) or the loose `handoff_tol` when an opt-in handoff is configured —
+the handoff then refines to the real `tol` (`_maybe_handoff!`).
+
+Distributed slack is supported via the per-iteration rank-1 slack sync in
+[`_sync_explicit_state!`]. Returns `(converged, iters)`; the public driver returns only
+`converged`, so this is wrapped by `_newton_power_flow`. When `_return_iters = true` the tuple
+is returned directly; when `_return_stage_iters = true` it returns
+`(converged, fd_iters, handoff_iters)`.
+"""
+function _fd_decoupled_power_flow(
+    pf::AbstractACPowerFlow{<:FastDecoupledACPowerFlow},
+    data::ACPowerFlowData,
+    time_step::Int64,
+    scheme::FDScheme;
+    tol::Float64 = DEFAULT_NR_TOL,
+    maxIterations::Int = DEFAULT_FD_MAX_ITER,
+    fd_non_divergent::Bool = DEFAULT_FD_NON_DIVERGENT,
+    fd_blowup::Float64 = DEFAULT_FD_BLOWUP,
+    fd_dvlim::Float64 = DEFAULT_FD_DVLIM,
+    fd_vm_abort::Float64 = DEFAULT_FD_VM_ABORT,
+    fd_ndvfct::Float64 = DEFAULT_FD_NDVFCT,
+    fd_max_step_halvings::Int = DEFAULT_FD_MAX_STEP_HALVINGS,
+    handoff_solver = NoHandoff,
+    handoff_tol::Float64 = DEFAULT_FD_HANDOFF_TOL,
+    validate_voltage_magnitudes::Bool = DEFAULT_VALIDATE_VOLTAGES,
+    vm_validation_range::MinMax = DEFAULT_VALIDATION_RANGE,
+    x0 = nothing,
+    linear_solver::Union{Nothing, AbstractString} = nothing,
+    _return_iters::Bool = false,
+    _return_stage_iters::Bool = false,
+    _ignored...,
+)
+    # FD stage exits on `stage_tol`: the loose `handoff_tol` when a handoff is configured
+    # (the handoff polishes to the real `tol`), else the real `tol` (pure FD).
+    stage_tol = _stage_tol(handoff_solver, tol, handoff_tol)
+    init_kwargs = if isnothing(x0)
+        (; validate_voltage_magnitudes, vm_validation_range)
+    else
+        (; validate_voltage_magnitudes, vm_validation_range, x0)
+    end
+    # The :decoupled half-steps run on B′/B″ from the cache and never touch the formulation
+    # Jacobian. Build it ONLY when its sole consumers are active — a handoff solver, or loss/
+    # voltage-stability factors — otherwise skip the full sparse-Jacobian allocation + evaluation
+    # entirely (a per-solve, per-time-step saving; see `_initialize_residual_x0`).
+    need_jacobian =
+        _fd_needs_handoff_jacobian(handoff_solver) ||
+        get_calculate_loss_factors(data) ||
+        get_calculate_voltage_stability_factors(data)
+    residual, x0_init = _initialize_residual_x0(pf, data, time_step; init_kwargs...)
+    # Structure only: its consumers evaluate J at the state they need (handoff, solution).
+    J = nothing
+    if need_jacobian
+        J = ACPowerFlowJacobian(data, residual, time_step)
+    end
+
+    solver_name = "FastDecoupled(FDDecoupled,$(nameof(typeof(scheme))))"
+
+    # The sequential VSC sub-solve pins each converter's Q at its setpoint (`_vsc_warm_start!`),
+    # which cannot honor an AC-voltage control row — those converters need the full coupled
+    # Jacobian. Reject before any B′/B″ factorization work.
+    dcn = get_dc_network(data)
+    has_vsc = has_dc_network(dcn)
+    if has_vsc && any(controls_ac_voltage, dcn.converter_mode)
+        throw(
+            ArgumentError(
+                "FastDecoupled (FDDecoupled) does not support AC-voltage-controlling VSC " *
+                "converters. Use FastDecoupledACPowerFlow{FDFixedJacobian, <scheme>} or a " *
+                "full-Newton solver (NR/TR/LM).",
+            ),
+        )
+    end
+
+    # Factor-once cache: B′ over fd.pvpq factored exactly once per (data, scheme, backend)
+    # lifetime; the [pq, pq] B″ submatrix + half-step buffers factored once per distinct PQ set
+    # (bus-type signature) and reused across Q-limit retries / multi-period steps. The hot loop
+    # fetches its matrices, index vectors, and rp/rq buffers from the cache (no per-invocation
+    # build_fd_matrices/extract_bpp call, no per-iteration allocation).
+    backend_id = _fd_backend_id(linear_solver)
+    cache = _get_or_build_fd_cache!(data, time_step, scheme, backend_id, linear_solver)
+    pqdata = _get_pq_data!(cache, data, time_step, linear_solver)
+
+    sv = StateVectorCache(x0_init, residual.Rv)
+    converged, i = _fd_decoupled_stage!(
+        sv, cache, pqdata, residual, data, time_step;
+        solver_name, stage_tol, maxIterations,
+        stop_on_stall = _fd_needs_handoff_jacobian(handoff_solver), fd_non_divergent,
+        fd_blowup,
+        fd_dvlim, fd_vm_abort, fd_ndvfct, fd_max_step_halvings,
+        validate_voltage_magnitudes,
+        vm_validation_range,
+    )
     # Opt-in handoff: refine the FD state to the real `tol` with NR/TR. No-op when handoff
     # is disabled or the FD state already met `tol`. Threads handoff iters into the reported
     # count so finalize happens ONCE, on the refined state.

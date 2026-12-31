@@ -14,13 +14,13 @@ struct LinesAndLoads <: TieDefinition end
 """
 What a Q-limit solve does after the final solve when a generator breaks its Q limits.
 Two kinds count: a PV bus with Q outside its limits, and a bus the Q-limit loop holds at a
-limit on the wrong side of its voltage setpoint (Q inside its limits). The REF bus is not
-checked.
+limit on the wrong side of its voltage setpoint (Q inside its limits). A VSC converter that
+controls an AC voltage counts in the same way. The REF bus is not checked.
 Subtypes: [`IgnoreViolation`](@ref), [`WarnViolation`](@ref), [`StrictViolation`](@ref).
 """
 abstract type QLimitViolationPolicy end
 
-"""Return the result with no generator warning. [`get_exit_status`](@ref) reports the violation.
+"""Return the result with no Q-limit warning. [`get_exit_status`](@ref) reports the violation.
 Converter capability violations always log a warning."""
 struct IgnoreViolation <: QLimitViolationPolicy end
 
@@ -133,7 +133,7 @@ on every Q-limit retry, so a per-call override takes effect.
 
 # Network controls
 - `check_reactive_power_limits::Bool`: enforce generator reactive limits by switching PV
-  buses to PQ between solves.
+  buses to PQ between solves. A VSC converter that controls an AC voltage obeys its limits too.
 - `q_limit_violation::QLimitViolationPolicy`: what to do when a generator breaks its Q
   limits after the final Q-limit solve. [`IgnoreViolation`](@ref) returns the result,
   [`WarnViolation`](@ref) (the default) also logs a warning, and [`StrictViolation`](@ref)

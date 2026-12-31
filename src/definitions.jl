@@ -38,6 +38,9 @@ const AREA_SLACK_ABSORPTION_LIMIT = 0.9
 const FLAT_ANGLE_TOL = 1e-12 # angle spread of a flat rectangular/mixed start, radians
 const LARGE_RESIDUAL = 10 # threshold for "bad initial guess": default
 # norm(residual, 1)/length(residual) > 10.
+# Largest part of the island load that the DC start adds as losses. Losses are a few percent of
+# the load. A larger surplus is an export, which the REF bus takes.
+const DC_START_LOSS_SHARE = 0.25
 
 const ISAPPROX_ZERO_TOLERANCE = 1e-6
 # Largest difference, in per unit on the system base, between the injection of a row in the
@@ -53,7 +56,7 @@ const MIN_VOLTAGE_MAGNITUDE = 1e-4
 # FIXME really belongs in PowerFlowFileParser
 const PSSE_EXPORT_METADATA_EXTENSION = "_export_metadata.json"
 
-const LCC_sinϕ_TOLERANCE = 1e-8 # if sin(ϕ) < this, treat dQ/dV as zero to avoid singularity in Jacobian
+const LCC_sinϕ_TOLERANCE = 1e-8 # below this sin(ϕ), the chain terms of dP and d2P are zero
 const LCC_SMALL_ANGLE_THRESHOLD = deg2rad(5) # warn if converged LCC thyristor angle α_r/α_i falls outside (this, π/2 − this)
 
 # Fixed-point iteration for the sending-end DC power of a VSC line ordered at its receiving end.
@@ -128,6 +131,8 @@ const DEFAULT_Δt_k = 0.2
 
 const AC_PF_KW = []
 
+# Reactance floor, system base, for the r = x = 0 branches that area control keeps.
+const AREA_JUMPER_MIN_REACTANCE = 1e-4
 const BUS_VOLTAGE_MAGNITUDE_CUTOFF_MIN = 0.8
 const BUS_VOLTAGE_MAGNITUDE_CUTOFF_MAX = 1.2
 
@@ -180,6 +185,8 @@ const GA_CONSISTENCY_FACTOR = 10.0 # no-handoff case: gap ≤ tol but residual >
 const DEFAULT_VALIDATE_VOLTAGES = true
 const MinMax = NamedTuple{(:min, :max), Tuple{Float64, Float64}}
 const DEFAULT_LOAD_BREAK_VOLTAGE = 0.7 # pu; PSS/E default of PQBRAK
+# A converged solve with a lower voltage magnitude than this (pu) gives a warning.
+const LOW_VOLTAGE_WARNING = 0.7
 const DEFAULT_VALIDATION_RANGE = (min = 0.5, max = 1.5)
 # The DVLIM guard can leave |V| at 0.01·|V|. The floor is the validation minimum, above that.
 const DEFAULT_FD_VM_ABORT = DEFAULT_VALIDATION_RANGE.min
@@ -236,6 +243,22 @@ IS.@scoped_enum(
  " FlowReporting
 
 IS.@scoped_enum(
+    FlatStartStage,
+    NONE = 0,
+    GA = 1,
+    FDNR = 2,
+)
+@doc "
+  FlatStartStage
+
+Enumeration of the middle stage of a flat start: the stage between the DC angles and the solve.
+
+  - NONE = 0: No stage.
+  - GA = 1: A [`GeneralizedAdmittanceACPowerFlow`](@ref) stage.
+  - FDNR = 2: A fast decoupled (XB) stage.
+" FlatStartStage
+
+IS.@scoped_enum(
     ExitStatus,
     NOT_SOLVED = 0,
     CONVERGED = 1,
@@ -288,6 +311,9 @@ const CONTROL_RELEASE_GROWTH = 1e3
 const CONTROL_KAPPA_MAX_RATIO = 2.0
 # Two control rows on one bus conflict when their bands match within this tolerance.
 const CONTROL_GROUP_BAND_TOL = 1e-9
+# A branch with at least this |y| (p.u.) joins the regulated buses at its ends to one shared bus.
+# The impedance limit, 0.002 p.u., is far below that of a transformer.
+const CONTROL_SHARED_BUS_ADMITTANCE = 500.0
 # The control gains of fewer rows than this use forward solves.
 const HALF_SOLVE_MIN_ROWS = 4
 

@@ -114,6 +114,7 @@ _axis_labels(reader::IS.OutputsReader, model_name::String, axis_name::String) =
 # Values of `entry` on its one `U` axis as a `n_labels × n_time_steps` matrix, and the name of
 # that axis. `noun` names a label in errors.
 function _read_component_matrix(
+    ::Type{E},
     reader::IS.OutputsReader,
     model_name::String,
     entry::String,
@@ -121,7 +122,7 @@ function _read_component_matrix(
     noun::String,
     data::PowerFlowData,
     execution::Int,
-) where {U}
+) where {E, U}
     axis_of(name) = IS.get_axis(reader, model_name, name)
     model = IS.get_model(reader, model_name)
     dataset_name = _entry_dataset_name(model, entry, string(nameof(U)))
@@ -136,7 +137,7 @@ function _read_component_matrix(
         )
     end
     (values, axis_names) = IS.read_dataset(
-        Float64, reader, model_name, dataset_name;
+        E, reader, model_name, dataset_name;
         execution = selection,
     )
     component_dims = findall(name -> IS.takes_axis_data(axis_of(name)), axis_names)
@@ -147,7 +148,7 @@ function _read_component_matrix(
         )
     end
     component_dim = only(component_dims)
-    matrix = values::Matrix{Float64}
+    matrix = values::Matrix{E}
     if component_dim == 2
         matrix = permutedims(matrix)
     end
@@ -182,7 +183,7 @@ function _read_bus_dataset(
     execution::Int,
 )
     (matrix, axis_name) = _read_component_matrix(
-        reader, model_name, entry, PSY.ACBus, "bus", data, execution,
+        Float64, reader, model_name, entry, PSY.ACBus, "bus", data, execution,
     )
     (labels, rows, is_representative) = get!(bus_axes, axis_name) do
         labels_of_axis = _axis_labels(reader, model_name, axis_name)
@@ -191,7 +192,15 @@ function _read_bus_dataset(
     return (matrix, labels, rows, is_representative)
 end
 
-function _check_loaded_value(value::Float64, entry, model_name, data, t, noun, label)
+function _check_loaded_value(
+    value::Union{Float64, Bool},
+    entry,
+    model_name,
+    data,
+    t,
+    noun,
+    label,
+)
     if isnan(value)
         error(
             "Dataset $entry of model $model_name holds NaN at time step " *
@@ -202,17 +211,18 @@ function _check_loaded_value(value::Float64, entry, model_name, data, t, noun, l
 end
 
 # The LCC state of `T` as a `n_lcc × n_time_steps` matrix in the row order of `data`. The labels
-# of the dataset must be the LCC names of `data`, in any order.
+# of the dataset must be the LCC names of `data`, in any order. `E` is its element type.
 function _read_lcc_state(
+    ::Type{E},
     ::Type{T},
     reader::IS.OutputsReader,
     model_name::String,
     data::PowerFlowData,
     execution::Int,
-) where {T <: PowerFlowLCCOutputType}
+) where {E, T <: PowerFlowLCCOutputType}
     entry = entry_name(T)
     (matrix, axis_name) = _read_component_matrix(
-        reader, model_name, entry, PSY.TwoTerminalLCCLine, "LCC", data, execution,
+        E, reader, model_name, entry, PSY.TwoTerminalLCCLine, "LCC", data, execution,
     )
     labels = _axis_labels(reader, model_name, axis_name)
     n_steps = size(matrix, 2)
@@ -226,7 +236,7 @@ function _read_lcc_state(
         )
     end
     row_of = Dict(name => i for (i, name) in enumerate(names))
-    buffer = zeros(length(names), n_steps)
+    buffer = zeros(E, length(names), n_steps)
     for t in 1:n_steps, (i, label) in enumerate(labels)
         _check_loaded_value(matrix[i, t], entry, model_name, data, t, "LCC", label)
         buffer[row_of[label], t] = matrix[i, t]
@@ -235,7 +245,7 @@ function _read_lcc_state(
 end
 
 # The LCC state arrays of `data`, each with its values and every entry to write. Empty when
-# `data` has no LCC state or the model holds none of it. A model that holds only some of the four
+# `data` has no LCC state or the model holds none of it. A model that holds only some of the LCC
 # datasets throws.
 function _read_lcc_states(
     model::IS.OutputsModel,
@@ -260,11 +270,57 @@ function _read_lcc_states(
             "It has no $(join(entry_name.(missing_types), ", ")) dataset on TwoTerminalLCCLine.",
         )
     end
-    for T in LCC_OUTPUT_TYPES
-        buffer = _read_lcc_state(T, reader, model_name, data, execution)
+    for T in LCC_STATE_TYPES
+        buffer = _read_lcc_state(Float64, T, reader, model_name, data, execution)
         push!(states, (output_array(T, data), buffer, trues(size(buffer))))
     end
     return states
+end
+
+# The start settings of the controlled devices of `data`, with every entry to write. Empty when
+# `data` has no controlled device. NaN gives the start at the data setting: for a device that the
+# model does not list, and for each device when the model has no settings or no voltages of their
+# solution. So the settings of an earlier load do not stay.
+function _read_control_settings(
+    model::IS.OutputsModel,
+    reader::IS.OutputsReader,
+    model_name::String,
+    data::PowerFlowData,
+    execution::Int,
+    has_magnitudes::Bool,
+)
+    settings = Tuple{Matrix{Float64}, Matrix{Float64}, BitMatrix}[]
+    if !has_output(PowerFlowControlSetting, data)
+        return settings
+    end
+    buffer = fill(NaN, size(output_array(PowerFlowControlSetting, data)))
+    push!(settings, (data.inner_control.loaded_u, buffer, trues(size(buffer))))
+    entry = entry_name(PowerFlowControlSetting)
+    found = filter(d -> IS.get_entry_type(d) == entry, IS.get_datasets(model))
+    if !has_magnitudes || isempty(found)
+        return settings
+    elseif length(found) > 1
+        error("Model $model_name has $(length(found)) $entry datasets. Expected one.")
+    end
+    (values, axis_names) =
+        IS.read_dataset(Float64, reader, model_name, IS.get_name(only(found)))
+    n_steps = length(get_time_step_map(data))
+    axis = IS.get_axis(reader, model_name, CONTROLLED_DEVICE_AXIS_NAME)
+    if execution != 1 || size(values) != (length(axis.labels), n_steps) ||
+       first(axis_names) != CONTROLLED_DEVICE_AXIS_NAME
+        error(
+            "Dataset $entry of model $model_name has the axes $axis_names and the size " *
+            "$(size(values)) for execution $execution. Expected execution 1 with " *
+            "$(length(axis.labels)) devices and $n_steps time steps.",
+        )
+    end
+    row_of = Dict(label => i for (i, label) in enumerate(axis.labels))
+    for (k, label) in enumerate(_setting_labels(data))
+        if haskey(row_of, label)
+            buffer[k, :] .= view(values, row_of[label], :)
+        end
+    end
+    return settings
 end
 
 const GENERATOR_ENTRIES = map(entry_name, GENERATOR_OUTPUT_TYPES)
@@ -505,7 +561,8 @@ function _read_generator_powers(
     changed = falses(length(start), n_steps)
     for (U, devices) in listed.by_type
         (matrix, _) =
-            _read_component_matrix(reader, model_name, entry, U, "device", data, execution)
+            _read_component_matrix(
+                Float64, reader, model_name, entry, U, "device", data, execution)
         for (i, device) in enumerate(devices)
             if !_applies_listed_value(T, data, device, start, removed_buses)
                 continue
@@ -894,9 +951,9 @@ end
 
 # The magnitudes go into the PQ rows, as start values, and into both the magnitude and the
 # voltage setpoint of the rows of `targets` (the buses without a voltage setpoint), as the
-# voltage targets of the solve. Those of the other PV rows go into `q_limit_start`, from which
-# `_keep_starts_at_q_limits!` takes the ones that count. Return false when the model has no
-# magnitude dataset.
+# voltage targets of the solve. All go into `q_limit_start`: the converter states belong to them,
+# and `_keep_starts_at_q_limits!` takes the ones that count for the solve. Return false when the
+# model has no magnitude dataset.
 function _push_bus_magnitude!(
     voltages,
     bus_axes::BusAxisCache,
@@ -927,9 +984,8 @@ function _push_bus_magnitude!(
     end
     entry = VOLTAGE_MAGNITUDE_ENTRIES[i]
     writes = seeds .| target_rows
-    regulated = get_bus_type(data) .== PSY.ACBusTypes.PV
     (buffer, first_label) = _read_bus_voltage(
-        bus_axes, writes .| regulated, entry, reader, model_name, data, sys, execution,
+        bus_axes, trues(size(seeds)), entry, reader, model_name, data, sys, execution,
     )
     _check_voltage_targets(targets, first_label, "row in its $entry dataset", model_name,
         data, sys)
@@ -937,7 +993,6 @@ function _push_bus_magnitude!(
         sys)
     push!(voltages, (get_bus_magnitude(data), buffer, writes))
     push!(voltages, (data.q_limit_start, buffer, trues(size(buffer))))
-    buffer[.!writes .& .!regulated] .= 0.0
     if !isempty(targets)
         push!(voltages, (get_bus_voltage_setpoint(data), buffer, target_rows))
     end
@@ -945,14 +1000,20 @@ function _push_bus_magnitude!(
 end
 
 # Keep the loaded magnitude of a PV bus only when its generators are at a Q limit. The side of the
-# setpoint does not count: a generator that regulates a remote bus can be on each side.
+# setpoint does not count: a generator that regulates a remote bus can be on each side. With the
+# settings of a solution of this package, a bus at its setpoint was a PV bus.
 function _keep_starts_at_q_limits!(data::ACPowerFlowData, ts::Int)
+    own_solution = _has_loaded_settings(data.inner_control, ts)
     for ix in axes(data.q_limit_start, 1)
         q = data.bus_reactive_power_injections[ix, ts]
         q_min, q_max = data.bus_reactive_power_bounds[ix, ts]
         at_limit =
             q >= q_max - STORED_POWER_TOLERANCE || q <= q_min + STORED_POWER_TOLERANCE
-        if data.bus_type[ix, ts] != PSY.ACBusTypes.PV || !at_limit
+        was_pv =
+            own_solution && isapprox(
+                data.q_limit_start[ix, ts], data.bus_voltage_setpoint[ix, ts];
+                atol = BOUNDS_TOLERANCE)
+        if data.bus_type[ix, ts] != PSY.ACBusTypes.PV || !at_limit || was_pv
             data.q_limit_start[ix, ts] = 0.0
         end
     end
@@ -1096,13 +1157,59 @@ function _hold_loaded_lcc_angles!(data::PowerFlowData)
     return
 end
 
-# What a stored voltage solution implies for the states that it does not hold.
-function _start_from_loaded_voltages!(data::ACPowerFlowData, set_lcc_angles::Bool)
+# The values that `array` of `data` has after the load, from `start`.
+function _after_load(loaded, array::Matrix{Float64}, start::Matrix{Float64} = array)
+    values = copy(start)
+    for (dest, buffer, writes) in loaded
+        if dest === array
+            values .= ifelse.(writes, buffer, values)
+        end
+    end
+    return values
+end
+
+# The bus magnitudes of the writer. A bus without a loaded magnitude has the value of `start`.
+function _written_magnitudes(magnitudes::AbstractArray, start::AbstractArray)
+    return ifelse.(iszero.(magnitudes), start, magnitudes)
+end
+
+# The load computes the DC state from the converter states after it writes them. Do the
+# calculation before, so that an error leaves `data` unchanged.
+function _check_loaded_lcc_states(data::ACPowerFlowData, loaded)
+    inv = data.lcc.inverter
+    # The load resets the NaN of a failed solve before it writes.
+    start = copy(data.bus_magnitude)
+    _reset_nan_magnitudes!(start, data.bus_voltage_setpoint)
+    vm = _written_magnitudes(
+        _after_load(loaded, data.q_limit_start),
+        _after_load(loaded, data.bus_magnitude, start),
+    )
+    tap = _after_load(loaded, inv.tap)
+    α = _after_load(loaded, inv.thyristor_angle)
+    i_dc = _after_load(loaded, data.lcc.i_dc)
+    for ts in axes(vm, 2), (i, o) in enumerate(data.lcc.order)
+        if !iszero(i_dc[i, ts])
+            _lcc_point_from_state(
+                o, vm[inv.bus[i], ts], tap[i, ts], α[i, ts],
+                inv.transformer_reactance[i])
+        end
+    end
+    return
+end
+
+# What a stored voltage solution implies for the states that it does not hold. `at_schedule` is empty
+# when the load gives no LCC states.
+function _start_from_loaded_voltages!(data::ACPowerFlowData, at_schedule::Matrix{Bool})
     for ts in axes(data.bus_magnitude, 2)
+        written = _written_magnitudes(
+            view(data.q_limit_start, :, ts), view(data.bus_magnitude, :, ts))
         _keep_starts_at_q_limits!(data, ts)
         _set_dead_end_voltages!(data, ts)
-        if set_lcc_angles
+        if isempty(at_schedule)
             _set_lcc_angles_from_taps!(data, ts)
+        else
+            _set_lcc_operating_point_from_states!(
+                data, ts, written, view(at_schedule, :, ts))
         end
         _start_facts_from_balance!(data, ts)
     end
@@ -1163,8 +1270,8 @@ end
 """
     load_outputs!(data, source, sys; model = "", execution = 1, allow_unconverged = false)
 
-Load the start state of a power flow into `data` from an outputs artifact: the voltages, the voltage targets of the PV and REF buses without a voltage setpoint, the LCC state, and the solved power of the machines that `sys` gives no setpoint for.
-A value in `sys` takes precedence over the artifact.
+Load the start state of a power flow into `data` from an outputs artifact: the voltages, the voltage targets of the PV and REF buses without a voltage setpoint, the LCC state, the settings of the controlled devices, and the solved power of the machines that `sys` gives no setpoint for.
+A setpoint in `sys` takes precedence over the artifact.
 See [Setpoints and the Outputs Artifact](@ref) for the rules of each dataset.
 
 # Arguments
@@ -1186,7 +1293,7 @@ Return `data`.
 
 # Throws
 
-  - An error for a time step that did not converge, a `"power_flow"` model from PowerFlows without a `solver_stats` table, a `base_power` that differs from `sys`, time steps that differ from those of `data`, `execution != 1` for a model without an execution axis, a NaN value that the call takes, a voltage dataset with no value for a row it seeds, LCC labels that differ from the LCCs of `data`, and a model with only some of the four LCC datasets.
+  - An error for a time step that did not converge, a `"power_flow"` model from PowerFlows without a `solver_stats` table, a `base_power` that differs from `sys`, time steps that differ from those of `data`, `execution != 1` for a model without an execution axis, a NaN value that the call takes, a voltage dataset with no value for a row it seeds, LCC labels that differ from the LCCs of `data`, and a model with only some of the LCC datasets.
   - An error for a voltage entry, or a machine entry on a device type, that the model holds only with qualifiers, and for more than one dataset without qualifiers of an entry that the call reads.
   - An `ArgumentError` for a machine row of a device that `sys` does not hold or marks unavailable, a NaN in a machine value that the call takes, a missing machine row where the model holds the entry, and a machine dataset that is not in per unit on the system base.
   - An `ArgumentError` for an angle dataset with no value for the REF bus of an island, and for a PV or REF bus without a voltage setpoint that the model gives no magnitude for.
@@ -1260,9 +1367,20 @@ function load_outputs!(
     end
     lcc_states = _read_lcc_states(outputs_model, reader, model_name, data, execution)
     append!(loaded, lcc_states)
+    at_schedule = zeros(Bool, 0, 0)
+    if !isempty(lcc_states)
+        at_schedule = _read_lcc_state(
+            Bool, PowerFlowLCCAtSchedule, reader, model_name, data, execution)
+    end
     append!(loaded,
         _read_generator_injections(listed, reader, model_name, data, sys, execution))
+    append!(loaded,
+        _read_control_settings(
+            outputs_model, reader, model_name, data, execution, has_magnitudes))
 
+    if has_magnitudes && !isempty(lcc_states)
+        _check_loaded_lcc_states(data, loaded)
+    end
     reset_nan_voltages!(data)
     for (dest, buffer, writes) in loaded
         dest .= ifelse.(writes, buffer, dest)
@@ -1274,7 +1392,8 @@ function load_outputs!(
         _hold_loaded_lcc_angles!(data)
     end
     if has_magnitudes
-        _start_from_loaded_voltages!(data, isempty(lcc_states))
+        _share_jumper_setpoints!(data)
+        _start_from_loaded_voltages!(data, at_schedule)
     end
     if !isempty(loaded)
         fill!(get_converged(data), false)

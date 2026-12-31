@@ -264,7 +264,8 @@ the respective type of power flow evaluations.
         depending on the method considered.
 - `aux_network_matrix::N`:
         matrix used for the evaluation of either the power flows or bus angles,
-        depending on the method considered.
+        depending on the method considered. It is `nothing` for AC data: a type that changes
+        with the settings or the network makes Julia compile the solver two times.
 - `ba_matrix::SparseMatrixCSC{Float64, Int}`:
         the BA matrix (bus × arc) of the virtual PTDF method. It is 0×0 for the other methods.
 - `dc_start_factor`:
@@ -389,10 +390,7 @@ configured for an AC power flow method (`ACPolarPowerFlow` or
 const ACPowerFlowData = PowerFlowData{
     <:AbstractACPowerFlow,
     PNM.AC_Ybus_Matrix,
-    <:Union{
-        PNM.DC_ABA_Matrix_Unfactorized,
-        Nothing,
-    },
+    Nothing,
 }
 get_metadata_matrix(pfd::ACPowerFlowData) = pfd.power_network_matrix
 
@@ -833,6 +831,7 @@ function PowerFlowData(
             Dict{Int, Vector{RelaxedAreaRecord}}(),
             OffAreaLoad[],
             OffAreaLoad[],
+            Vector{Int}[],
         ), # area_interchange (populated in initialize_power_flow_data!)
         Base.RefValue{DCNetwork}(DCNetwork()), # dc_network (built in initialize_DCNetwork!)
         arc_lossy_admittance_from_to,
@@ -936,6 +935,7 @@ function _reset_all_q_limit_states!(pfd::ACPowerFlowData)
         _reset_q_limit_state!(pfd, ts)
     end
     fill!(pfd.q_limit_start, 0.0)
+    fill!(pfd.inner_control.loaded_u, NaN)
     return
 end
 
@@ -957,6 +957,13 @@ function reset_nan_voltages!(data::PowerFlowData)
         if any(isnan, view(angles, :, t))
             angles[:, t] .= 0.0
         end
+    end
+    _reset_nan_magnitudes!(magnitudes, setpoints)
+    return
+end
+
+function _reset_nan_magnitudes!(magnitudes::Matrix{Float64}, setpoints::Matrix{Float64})
+    for t in axes(magnitudes, 2)
         if any(isnan, view(magnitudes, :, t))
             for row in axes(magnitudes, 1)
                 # NaN marks a bus without a voltage target.
@@ -1101,10 +1108,16 @@ function make_and_initialize_power_flow_data(
     return data
 end
 
-# The components whose buses every network reduction keeps for `pf`: those `pf` selects, and the
-# converter AC terminals whatever the solve mode.
-_irreducible_component_selector(pf::PowerFlowEvaluationModel) =
-    PSY.make_selector(_dc_converter_selector(), get_irreducible_components(pf))
+# The components whose buses every network reduction keeps for `pf`: those `pf` selects, the
+# converter AC terminals whatever the solve mode, and the area ties under area control.
+function _irreducible_component_selector(pf::PowerFlowEvaluationModel)
+    selector = PSY.make_selector(_dc_converter_selector(), get_irreducible_components(pf))
+    if get_net_interchange_control(pf)
+        return PSY.make_selector(
+            selector, PSY.make_selector(_joins_two_areas, PSY.ACTransmission))
+    end
+    return selector
+end
 
 # `PNM.find_subnetworks(sys)` builds a second, default Ybus only to find the islands; a matrix
 # already built stores them, keyed by reference bus. A reduced matrix has reduced bus axes, so
@@ -1201,7 +1214,7 @@ function PowerFlowData(
     network_reduction_message(network_reductions, pf)
     power_network_matrix = PNM.Ybus(
         sys;
-        network_reductions = network_reductions,
+        network_reductions = _area_network_reductions(pf, sys),
         irreducible_components = _irreducible_component_selector(pf),
         make_arc_admittance_matrices = true,
         include_constant_impedance_loads = false,
@@ -1211,11 +1224,9 @@ function PowerFlowData(
     # The ABA drops one REF bus per island: a network of one-bus islands has nothing to factor.
     n_ref = length(PNM.get_ref_bus_position(power_network_matrix))
     if get_dc_warm_start(pf) && n_ref < size(power_network_matrix, 1)
-        aux_network_matrix = PNM.ABA_Matrix(power_network_matrix)
-        dc_start_factor =
-            _dc_initial_cache(PNM.linear_solver_backend("KLU"), aux_network_matrix)
+        dc_start_factor = _dc_initial_cache(
+            PNM.linear_solver_backend("KLU"), PNM.ABA_Matrix(power_network_matrix))
     else
-        aux_network_matrix = nothing
         dc_start_factor = nothing
     end
 
@@ -1225,7 +1236,7 @@ function PowerFlowData(
         pf,
         sys,
         power_network_matrix,
-        aux_network_matrix;
+        nothing;
         neighbors = neighbors,
         dc_start_factor = dc_start_factor,
         controlled_devices = controlled_devices,

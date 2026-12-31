@@ -75,6 +75,9 @@ median is the representative figure.
     [`ACPowerFlow`](@ref)`{`[`GeneralizedAdmittanceACPowerFlow`](@ref)`}`() — the
     generalized-admittance solver: cheap linear-rate fixed-point iterations, two reused
     KLU factors each; pair with `handoff_solver` for Newton polish.
+  - **A flat start that fails or is slow:** set `flat_start_stage` to `FlatStartStage.GA` or
+    `FlatStartStage.FDNR` on a polar model. The stage runs between the DC angles and the solve. Use
+    `GA` first.
 
 See also the explanation pages
 [Mixed Current-Power Balance Formulation](@ref),

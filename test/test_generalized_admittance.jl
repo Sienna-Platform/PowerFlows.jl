@@ -294,7 +294,7 @@ end
         data = PowerFlowData(
             ACPowerFlow{GA}(; solution_parameters = VSC_SOLUTION_PARAMETERS),
             ga_vsc_ac_voltage_system())
-        targets = PF._ga_vsc_ac_voltage_targets(data, 1)
+        targets = PF._ga_ac_voltage_targets(data, 1)
         @test length(targets) == 2
         part = PF.GAPartition(data, 1, targets)
         npv = length(PF.bus_type_idx(data, 1)[2])
@@ -671,7 +671,7 @@ end
             ga_compare(data_nr, data)
 
             pf_nr = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-                correct_bustypes = true, ga_flat_start = true)
+                correct_bustypes = true, flat_start_stage = PF.FlatStartStage.GA)
             data_flat = PowerFlowData(pf_nr, sys)
             ga_true_flat_start!(data_flat)
             @test solve_power_flow!(data_flat; pf = pf_nr)
@@ -727,13 +727,19 @@ end
     end
 
     @testset "NR flat-start option" begin
-        @test PF.get_ga_flat_start(ACPowerFlow(; ga_flat_start = true))
-        @test !PF.get_ga_flat_start(ACPowerFlow())
-        @test !PF.get_ga_flat_start(PF.ACRectangularPowerFlow())
-        @test_throws MethodError PF.ACRectangularPowerFlow(; ga_flat_start = true)
+        @test PF.get_flat_start_stage(
+            ACPowerFlow(; flat_start_stage = PF.FlatStartStage.GA),
+        ) == PF.FlatStartStage.GA
+        @test PF.get_flat_start_stage(ACPowerFlow()) == PF.FlatStartStage.NONE
+        @test PF.get_flat_start_stage(PF.ACRectangularPowerFlow()) ==
+              PF.FlatStartStage.NONE
+        @test_throws MethodError PF.ACRectangularPowerFlow(;
+            flat_start_stage = PF.FlatStartStage.GA,
+        )
 
         pf = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-            ga_flat_start = true, solution_parameters = VSC_SOLUTION_PARAMETERS)
+            flat_start_stage = PF.FlatStartStage.GA,
+            solution_parameters = VSC_SOLUTION_PARAMETERS)
         data = PowerFlowData(pf, ga_vsc_ac_voltage_system())
         dcn = PF.get_dc_network(data)
         dc_before = (copy(dcn.p_c), copy(dcn.q_c), copy(dcn.node_vdc))
@@ -750,7 +756,7 @@ end
         # The stage builds its cache with the backend it receives.
         @test_throws MethodError PF._ga_flat_start(x0, data, residual, 1, 1e-3, nothing)
         pf_klu = ACPowerFlow{NewtonRaphsonACPowerFlow}(;
-            ga_flat_start = true,
+            flat_start_stage = PF.FlatStartStage.GA,
             solution_parameters = SolutionParameters(; linear_solver = "KLU"))
         @test PF.resolve_linear_solver_backend(
             PF.get_solution_parameters(pf_klu).linear_solver) == PNM.KLUSolver()
@@ -765,12 +771,107 @@ end
         ga_compare(data_nr, data)
 
         pf_fd =
-            ACPowerFlow{FastDecoupledACPowerFlow}(; ga_flat_start = true, time_steps = 2)
+            ACPowerFlow{FastDecoupledACPowerFlow}(;
+                flat_start_stage = PF.FlatStartStage.GA,
+                time_steps = 2,
+            )
         data_fd = PowerFlowData(pf_fd, GA_SYS14)
         data_fd.bus_active_power_withdrawals[:, 2] .*= 1.1
         data_fd.bus_angles .= 0.0
         @test solve_power_flow!(data_fd; pf = pf_fd)
         @test typeof(data_fd.solver_cache[]) !== PF.GeneralizedAdmittanceCache
+    end
+
+    @testset "NR FDNR flat start" begin
+        for (make, kw) in (
+                (ga_sys14, (;)),
+                (ga_vsc_ac_voltage_system,
+                    (; solution_parameters = VSC_SOLUTION_PARAMETERS)),
+                (() -> first(simple_lcc_system()), (;)),
+            ),
+            solver in (NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow)
+
+            function solve(stage)
+                pf = ACPowerFlow{solver}(; flat_start_stage = stage, kw...)
+                data = PowerFlowData(pf, make())
+                ga_true_flat_start!(data)
+                @test solve_power_flow!(data; pf = pf)
+                return data
+            end
+            fdnr = solve(PF.FlatStartStage.FDNR)
+            ga_compare(solve(PF.FlatStartStage.GA), fdnr)
+            # A solve that does not take the stage voltages needs as many iterations as `NONE`.
+            if make === ga_sys14
+                @test fdnr.iterations[1] < solve(PF.FlatStartStage.NONE).iterations[1]
+            end
+        end
+
+        # The stage leaves `data` and its cache slot as they were.
+        data = PowerFlowData(
+            ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS),
+            ga_vsc_ac_voltage_system())
+        ga_true_flat_start!(data)
+        dcn = PF.get_dc_network(data)
+        state() = map(
+            copy,
+            (data.bus_type, data.bus_magnitude, data.bus_angles,
+                data.bus_active_power_injections, data.bus_reactive_power_injections,
+                dcn.p_c, dcn.q_c, dcn.node_vdc, data.iterations),
+        )
+        before = state()
+        slot = data.solver_cache[]
+        ok, _, _ = PF._fdnr_voltages(data, VSC_SOLUTION_PARAMETERS, 1)
+        @test ok
+        @test state() == before
+        @test data.solver_cache[] === slot
+    end
+
+    # Each count changes without its rule: the stage tolerance is `handoff_tol` (c_sys14), and the
+    # stage backtracks and stops when a cycle does not halve the mismatch (LCC).
+    @testset "the FDNR stage stops at its rules" begin
+        for (sys, message) in (
+            (ga_sys14(), "converged = true after 2 iterations"),
+            (first(simple_lcc_system()), "converged = false after 2 iterations"),
+        )
+            pf = ACPowerFlow(;
+                flat_start_stage = PF.FlatStartStage.FDNR,
+                solution_parameters = SolutionParameters(; fd_non_divergent = false),
+            )
+            data = PowerFlowData(pf, sys)
+            ga_true_flat_start!(data)
+            @test_logs (:info, "Fast decoupled flat start: $message.") match_mode = :any min_level =
+                Logging.Info @test solve_power_flow!(data; pf = pf)
+        end
+    end
+
+    @testset "a singular B″ keeps the DC start" begin
+        sys = System(100.0)
+        b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+        b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+        _add_simple_source!(sys, b1, 0.0, 0.0)
+        _add_simple_line!(sys, b1, b2, 0.3, 0.1, 0.0)
+        _add_mp_load!(sys, b2, 0.1, 0.02)
+        # The shunt cancels the only B″ entry.
+        add_component!(sys,
+            FixedAdmittance(; name = "sh", available = true, bus = b2, Y = 0.0 + 1.0im))
+        pf = ACPowerFlow(; flat_start_stage = PF.FlatStartStage.FDNR)
+        data = PowerFlowData(pf, sys)
+        @test_logs (:warn, r"B′ or B″ is singular") match_mode = :any min_level =
+            Logging.Warn @test solve_power_flow!(data)
+    end
+
+    @testset "the FDNR stage has no area interchange" begin
+        voltages = map((true, false)) do control
+            data = PowerFlowData(
+                ACPowerFlow(; net_interchange_control = control),
+                _three_area_transfer_fixture())
+            @test (PF.n_controlled_areas(data) > 0) == control
+            areas = copy(data.area_interchange.areas)
+            out = PF._fdnr_voltages(data, SolutionParameters(), 1)
+            @test data.area_interchange.areas == areas
+            return out
+        end
+        @test voltages[1] == voltages[2]
     end
 
     @testset "handoff paths on c_sys14" begin
@@ -941,11 +1042,14 @@ end
             @test_throws r"LCC 1 rectifier is infeasible" PF._ga_lcc_q(
                 1.0,
                 1.0,
+                0.0,
+                0.0,
                 5.0,
                 1,
                 "rectifier",
             )
-            @test PF._ga_lcc_q(2.0, 1.0, 0.0, 1, "inverter") ≈ 2.0 * PF.SQRT6_DIV_PI
+            @test PF._ga_lcc_q(2.0, 1.0, 0.0, π / 2, 0.0, 1, "inverter") ≈
+                  2.0 * PF.SQRT6_DIV_PI
         end
 
         @testset "parity with NR, zero_setpoint = $zero_setpoint" for zero_setpoint in

@@ -53,12 +53,16 @@ Fixed at build time:
 - `rows`, `offsets`: the control rows, and the row offset of each device family.
 - `groups`, `row_group`: the groups, and the group of each row (0 for none).
 - `tail_offset`, `tail_slot`: the state and the residual of `row` are at `tail_offset + tail_slot[row]`.
+- `row_tie`: the area tie that holds the branch of each row (0 for none), an index into `ties` and
+  `pristine_ties` of [`AreaInterchangeData`](@ref). An area relax keeps the order of `ties`.
 - `conflict_held`: a voltage tap or a discrete shunt that a device conflict holds.
-- `shared_buses`: the units of each bus that more than one unit regulates (see `_find_shared_buses`).
+- `shared_buses`: the units of each bus section that more than one unit regulates (see `_find_shared_buses`).
 - `band_midpoint`: true for the `BandMidpoint` target.
 
 Actuator and row evaluation, `[row, ts]`:
 - `u0`, `u`, `y`, `κ`: the start value, actuator, regulated value and inverse gain.
+- `has_gain`: `κ` of the row is from this solve. `κ` only scales the row equation, so the next
+  solves of a round keep it, and `_settle_gain_signs!` checks its sign at the solution.
 - `dr`: `(∂r/∂u, ∂r/∂y, ∂r/∂u_lo, ∂r/∂u_hi)` at the last residual evaluation, indexed
   `[:, row, ts]`. The first is `∂r/∂ξ` for a group. The Jacobian reads it.
 - `u_eval`: the actuator of the last residual evaluation. The Jacobian reads it.
@@ -71,7 +75,8 @@ Fixed rows, `[row, ts]`:
 - `waiting`: a row that waits for another unit of its bus, at `u0` or at a rail.
 - `pinned`: a pin of the discrete tier. It persists across solves.
 - `u_fix`: the value of a fixed row: `u0`, the value of the last Q-limit round in a
-  later round, or the pin level. The κ refresh rewrites it for the free, unpinned rows.
+  later round, the start output of a FACTS device after a flat start stage, or the pin level. The κ
+  refresh rewrites it for the free, unpinned rows.
 - `latched`: a row that `BandMidpoint` moved to the band midpoint.
 - `band_pinned`, `band_pin`: a row whose regulated bus the Q-limit loop flipped. Its band is the
   point `band_pin`, the generator setpoint.
@@ -90,6 +95,10 @@ Progress of the solve, `[ts]`:
 - `gain_check`: true from the start of a later Q-limit round that keeps its gains until its first
   accepted step, which shortens the gains `κ` that the new bus types made too long.
 - `resume`: the next engine solve starts at the settings of the last one.
+- `facts_only`: the first stage of the FACTS stage solve, which holds all rows but the FACTS rows.
+- `absolute_gain`: a later attempt, which takes the gain of a shunt or FACTS row as positive.
+- `loaded_u`: `[row, ts]`, the settings of a loaded solution, from which the next solve starts. NaN
+  for a row without one.
 - `epsilon_continuations`: the number of ε-continuation fallbacks of the solve.
 
 The inner constructor leaves every field undefined. `_size_inner_control_set!` assigns each
@@ -102,12 +111,14 @@ mutable struct InnerControlSet
     row_group::Vector{Int}
     tail_slot::Vector{Int}
     tail_offset::Int
+    row_tie::Vector{Int}
     conflict_held::Vector{Bool}
     shared_buses::Vector{Vector{Vector{Int}}}
     band_midpoint::Bool
     # Indexed [row, ts].
     u0::Matrix{Float64}
     κ::Matrix{Float64}
+    has_gain::Matrix{Bool}
     u::Matrix{Float64}
     y::Matrix{Float64}
     u_eval::Matrix{Float64}
@@ -133,13 +144,17 @@ mutable struct InnerControlSet
     kappa_refresh::Vector{Bool}
     gain_check::Vector{Bool}
     resume::Vector{Bool}
+    facts_only::Vector{Bool}
+    absolute_gain::Vector{Bool}
+    loaded_u::Matrix{Float64}
     epsilon_continuations::Vector{Int}
 
     # An empty set: the engine is off.
     function InnerControlSet()
         set = new()
         _size_inner_control_set!(
-            set, ControlRow[], FamilyOffsets(0, 0, 0, 0, 0), ControlGroup[], Bool[], 0, 0,
+            set, ControlRow[], FamilyOffsets(0, 0, 0, 0, 0), ControlGroup[], Bool[], 0,
+            Int[], 0,
             false,
         )
         return set
@@ -189,6 +204,10 @@ function _refresh_u0!(set::InnerControlSet, cd::ControlledDeviceSet, ts::Int)
     end
     return
 end
+
+# An empty set has no column.
+_has_loaded_settings(set::InnerControlSet, ts::Int)::Bool =
+    !isempty(set.rows) && any(!isnan, view(set.loaded_u, :, ts))
 
 """Band `(y_lo, y_hi)` that row `k` regulates to at time step `ts`: the midpoint for a latched row."""
 function _row_band(set::InnerControlSet, k::Int, ts::Int)::Tuple{Float64, Float64}
@@ -359,6 +378,7 @@ function _size_inner_control_set!(
     groups::Vector{ControlGroup},
     conflict_held::Vector{Bool},
     tail_offset::Int,
+    bus_section::Vector{Int},
     n_ts::Int,
     band_midpoint::Bool,
 )
@@ -377,12 +397,14 @@ function _size_inner_control_set!(
     set.row_group = row_group
     set.tail_slot = tail_slot
     set.tail_offset = tail_offset
+    set.row_tie = zeros(Int, n_rows)
     set.conflict_held = conflict_held
-    set.shared_buses = _find_shared_buses(set)
+    set.shared_buses = _find_shared_buses(set, bus_section)
     set.band_midpoint = band_midpoint
     # [row, ts]
     set.u0 = zeros(n_rows, n_ts)
     set.κ = ones(n_rows, n_ts)
+    set.has_gain = zeros(Bool, n_rows, n_ts)
     set.u = zeros(n_rows, n_ts)
     set.y = zeros(n_rows, n_ts)
     set.u_eval = zeros(n_rows, n_ts)
@@ -408,7 +430,22 @@ function _size_inner_control_set!(
     set.kappa_refresh = zeros(Bool, n_ts)
     set.gain_check = zeros(Bool, n_ts)
     set.resume = zeros(Bool, n_ts)
+    set.facts_only = zeros(Bool, n_ts)
+    set.absolute_gain = zeros(Bool, n_ts)
+    set.loaded_u = fill(NaN, size(set.u))
     set.epsilon_continuations = zeros(Int, n_ts)
+    return
+end
+
+function _fill_row_ties!(
+    row_tie::Vector{Int},
+    tie_of::Dict,
+    devs::AbstractVector{<:ControlledBranch},
+    off::Int,
+)
+    for (i, d) in enumerate(devs)
+        row_tie[off + i] = get(tie_of, _tie_key(d.from_ix, d.to_ix), 0)
+    end
     return
 end
 
@@ -429,8 +466,16 @@ function _fill_inner_control_set!(
     n_ts = size(data.bus_type, 2)
     _size_inner_control_set!(
         set, rows, offsets, groups, conflict_held, control_tail_offset(data, dcn),
-        n_ts, band_midpoint,
+        _bus_sections(_uncontrolled_ybus(data.power_network_matrix.data, cd)), n_ts,
+        band_midpoint,
     )
+    tie_of = Dict(
+        _tie_key(t.from_bus_ix, t.to_bus_ix) => k for
+        (k, t) in enumerate(data.area_interchange.ties)
+    )
+    _fill_row_ties!(set.row_tie, tie_of, cd.voltage_taps, 0)
+    _fill_row_ties!(set.row_tie, tie_of, cd.flow_taps, offsets.flow_taps)
+    _fill_row_ties!(set.row_tie, tie_of, cd.phase_shifters, offsets.phase_shifters)
     for ts in 1:n_ts
         _refresh_u0!(set, cd, ts)
     end
@@ -442,7 +487,7 @@ end
 _fill_inner_control_set!(::InnerControlSet, data, ::Nothing, ::Bool) = nothing
 
 """Fill `data.inner_control` from the controlled devices when the engine is active for `pf`. Call it after the DC network is built, because the tail offset
-depends on it."""
+depends on it, and after the area ties are enrolled."""
 function build_inner_control_set!(data, pf::PowerFlowEvaluationModel)
     if _engine_active(pf)
         _fill_inner_control_set!(
@@ -458,11 +503,15 @@ end
 _is_band_midpoint(::BandEdge) = false
 _is_band_midpoint(::BandMidpoint) = true
 
-# A row that the PV-bus rule, a device conflict or another free unit of its bus holds, from the bus
-# types of column `ts`.
+# The first stage of the FACTS stage solve holds every row before the FACTS rows.
+_stage_holds(set::InnerControlSet, k::Int, ts::Int)::Bool =
+    set.facts_only[ts] && k <= set.offsets.facts
+
+# A row that the PV-bus rule, a device conflict, another free unit of its bus or the FACTS stage
+# holds, from the bus types of column `ts`.
 function _structural_hold(data, set::InnerControlSet, k::Int, ts::Int)::ControlRowHold
     if _pv_bus_rule_holds(data, set.rows[k], ts) || set.conflict_held[k] ||
-       set.waiting[k, ts]
+       set.waiting[k, ts] || _stage_holds(set, k, ts)
         return ROW_HELD
     end
     return ROW_FREE

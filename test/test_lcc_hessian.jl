@@ -10,10 +10,11 @@
         u = σ * (cos(α) - β / (V * t))
         return V * t * K * I_dc * u
     end
-    function Q_lcc(V, t, α, x_t, I_dc, σ)
-        β = x_t * I_dc / sqrt(2)
-        u = σ * (cos(α) - β / (V * t))
-        return V * t * K * I_dc * sqrt(1 - u^2)
+    # Q = P·tan ϕ_o with the overlap angle `d − α`; both sides absorb Q.
+    function Q_lcc(V, t, α, x_t, I_dc)
+        d = acos(cos(α) - sqrt(2) * x_t * I_dc / (V * t))
+        return P_lcc(V, t, α, x_t, I_dc, +1) *
+               (2 * (d - α) + sin(2α) - sin(2d)) / (cos(2α) - cos(2d))
     end
     function ϕ_lcc(V, t, α, x_t, I_dc, σ)
         β = x_t * I_dc / sqrt(2)
@@ -55,10 +56,10 @@
         ϕ = ϕ_lcc(V, t, α, x_t, I_dc, σ)
 
         d2P = PF._d2P_lcc(V, t, α, I_dc, ϕ, σ)
-        d2Q = PF._d2Q_lcc(V, t, α, x_t, I_dc, ϕ, σ)
+        d2Q = PF._d2Q_lcc(V, t, α, x_t, I_dc)
 
         P_at = (a, b, c) -> P_lcc(a, b, c, x_t, I_dc, σ)
-        Q_at = (a, b, c) -> Q_lcc(a, b, c, x_t, I_dc, σ)
+        Q_at = (a, b, c) -> Q_lcc(a, b, c, x_t, I_dc)
 
         for (name, ix, iy, analytic) in (
             ("VV", 1, 1, d2P.VV), ("tt", 2, 2, d2P.tt),
@@ -92,10 +93,10 @@
         ϕ = ϕ_lcc(V, t, α, x_t, I_dc, σ)
 
         d2P = PF._d2P_lcc(V, t, α, I_dc, ϕ, σ)
-        d2Q = PF._d2Q_lcc(V, t, α, x_t, I_dc, ϕ, σ)
+        d2Q = PF._d2Q_lcc(V, t, α, x_t, I_dc)
 
         P_at = (a, b, c) -> P_lcc(a, b, c, x_t, I_dc, σ)
-        Q_at = (a, b, c) -> Q_lcc(a, b, c, x_t, I_dc, σ)
+        Q_at = (a, b, c) -> Q_lcc(a, b, c, x_t, I_dc)
 
         for (ix, iy, analytic) in (
             (1, 1, d2P.VV), (2, 2, d2P.tt), (1, 2, d2P.Vt),
@@ -113,16 +114,7 @@
         end
     end
 
-    @testset "Clamp guard returns zeros" begin
-        # Pass a ϕ with sin(ϕ) below the tolerance directly; mirrors how the
-        # existing Jacobian helpers behave on the clamp branch.
-        V, t, α = 1.0, 1.0, deg2rad(10)
-        x_t, I_dc = 0.05, 1.5
-        ϕ = 1e-10                # sin(ϕ) ≈ 1e-10 < LCC_sinϕ_TOLERANCE
-        @test sin(ϕ) < PF.LCC_sinϕ_TOLERANCE
-        d2Q = PF._d2Q_lcc(V, t, α, x_t, I_dc, ϕ, +1)
-        @test d2Q == (VV = 0.0, tt = 0.0, Vt = 0.0, Vα = 0.0, tα = 0.0, αα = 0.0)
-
+    @testset "P clamp keeps only the V–t partial" begin
         # Clamp regime: cos ϕ pinned at ±1 ⇒ only the V–t mixed partial survives.
         ϕ_clamped = Float64(π)   # sin(ϕ) = 0 < LCC_sinϕ_TOLERANCE, cos(ϕ) = −1
         d2p = PF._d2P_lcc(1.0, 1.0, 0.3, 1.2, ϕ_clamped, +1)

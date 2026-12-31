@@ -39,8 +39,8 @@ abstract type PowerFlowBranchOutputType <: PowerFlowOutputType end
 
 """
 Outputs with one value per `TwoTerminalLCCLine` and time step: the LCC taps and thyristor
-angles, which are state variables of the AC solve. `load_outputs!` reads them back as the start
-state of the solve.
+angles, which are state variables of the AC solve, and the origin of the DC voltage.
+`load_outputs!` reads them back as the start state of the solve.
 """
 abstract type PowerFlowLCCOutputType <: PowerFlowOutputType end
 
@@ -95,10 +95,18 @@ struct PowerFlowLCCRectifierTap <: PowerFlowLCCOutputType end
 "Internal ratio `tap_base / TAP` of the inverter transformer of each LCC (`get_lcc_inverter_tap`).
 The results tables give the tap setting `TAP`."
 struct PowerFlowLCCInverterTap <: PowerFlowLCCOutputType end
+"Setting of each device that the solve controls: the ratio or the angle (rad) of a transformer
+circuit, or the susceptance (per unit) of a shunt or FACTS device. `load_outputs!` reads it back as
+the start of the next solve."
+struct PowerFlowControlSetting <: PowerFlowOutputType end
+
 "Rectifier thyristor angle of each LCC (`get_lcc_rectifier_thyristor_angle`), in radians."
 struct PowerFlowLCCRectifierThyristorAngle <: PowerFlowLCCOutputType end
 "Inverter thyristor angle of each LCC (`get_lcc_inverter_thyristor_angle`), in radians."
 struct PowerFlowLCCInverterThyristorAngle <: PowerFlowLCCOutputType end
+"`false` when a converter limit gave the DC voltage of an LCC with current, else `true`. The converter
+states alone do not tell it when the order or the data of the line change."
+struct PowerFlowLCCAtSchedule <: PowerFlowLCCOutputType end
 
 "Active power of each machine that [`generator_output_rows`](@ref) lists, per unit on the system base."
 struct PowerFlowGeneratorActivePower <: PowerFlowGeneratorOutputType end
@@ -112,6 +120,7 @@ entry_name(::Type{T}) where {T <: PowerFlowOutputType} = string(nameof(T))
 natural_units(::Type{<:PowerFlowOutputType}) = ""
 output_dtype(::Type{<:PowerFlowOutputType}) = "f64"
 output_dtype(::Type{PowerFlowConverged}) = "bool"
+output_dtype(::Type{PowerFlowLCCAtSchedule}) = "bool"
 
 quantity_kind(::Type{PowerFlowVoltageMagnitude}) = "Voltage"
 quantity_kind(::Type{PowerFlowVoltageAngle}) = "Angle"
@@ -130,9 +139,11 @@ quantity_kind(::Type{PowerFlowLCCRectifierTap}) = "Dimensionless"
 quantity_kind(::Type{PowerFlowLCCInverterTap}) = "Dimensionless"
 quantity_kind(::Type{PowerFlowLCCRectifierThyristorAngle}) = "Angle"
 quantity_kind(::Type{PowerFlowLCCInverterThyristorAngle}) = "Angle"
+quantity_kind(::Type{PowerFlowLCCAtSchedule}) = "Dimensionless"
 quantity_kind(::Type{PowerFlowGeneratorActivePower}) = "ActivePower"
 quantity_kind(::Type{PowerFlowGeneratorReactivePower}) = "ReactivePower"
 quantity_kind(::Type{PowerFlowConverged}) = "Dimensionless"
+quantity_kind(::Type{PowerFlowControlSetting}) = "Dimensionless"
 
 output_unit_system(::Type{<:PowerFlowBranchOutputType}) = IS.SU
 output_unit_system(::Type{<:PowerFlowGeneratorOutputType}) = IS.SU
@@ -144,16 +155,19 @@ output_unit_system(::Type{PowerFlowVoltageAngle}) = IS.NU
 output_unit_system(::Type{PowerFlowLossFactors}) = IS.NU
 output_unit_system(::Type{PowerFlowVoltageStabilityFactors}) = IS.NU
 output_unit_system(::Type{PowerFlowConverged}) = IS.NU
+output_unit_system(::Type{PowerFlowControlSetting}) = IS.NU
 output_unit_system(::Type{<:PowerFlowLCCOutputType}) = IS.NU
 
 natural_units(::Type{PowerFlowVoltageAngle}) = "rad"
 natural_units(::Type{PowerFlowLossFactors}) = "1"
 natural_units(::Type{PowerFlowVoltageStabilityFactors}) = "1"
 natural_units(::Type{PowerFlowConverged}) = "1"
+natural_units(::Type{PowerFlowControlSetting}) = "1"
 natural_units(::Type{PowerFlowLCCRectifierTap}) = "1"
 natural_units(::Type{PowerFlowLCCInverterTap}) = "1"
 natural_units(::Type{PowerFlowLCCRectifierThyristorAngle}) = "rad"
 natural_units(::Type{PowerFlowLCCInverterThyristorAngle}) = "rad"
+natural_units(::Type{PowerFlowLCCAtSchedule}) = "1"
 
 output_array(::Type{PowerFlowVoltageMagnitude}, data::PowerFlowData) =
     get_bus_magnitude(data)
@@ -162,6 +176,22 @@ output_array(::Type{PowerFlowLoadActivePower}, data::ACPowerFlowData) =
     first(_bus_load_powers(data))
 output_array(::Type{PowerFlowLoadReactivePower}, data::ACPowerFlowData) =
     last(_bus_load_powers(data))
+
+output_array(::Type{PowerFlowControlSetting}, data::ACPowerFlowData) = data.inner_control.u
+
+# The labels of the `controlled_device` axis. A name is unique for its component type only. A circuit
+# also has its actuator, because its setting is a ratio or an angle.
+_setting_label(d::ControlledBranch) =
+    "$(nameof(d.transformer_type))__$(d.device_name)__$(d.circuit_index)__$(control_actuator(d))"
+_setting_label(d::ControlledSwitchedShunt) = "SwitchedAdmittance__$(d.name)"
+_setting_label(d::ControlledFACTS) = "FACTSControlDevice__$(d.name)"
+function _setting_labels(data::ACPowerFlowData)::Vector{String}
+    set = data.inner_control
+    return String[
+        _with_row_device(_setting_label, data.controlled_devices, set.offsets, k) for
+        k in eachindex(set.rows)
+    ]
+end
 
 # `(P, Q)` load matrices, bus × time step.
 function _bus_load_powers(data::ACPowerFlowData)
@@ -198,6 +228,7 @@ output_array(::Type{PowerFlowLCCRectifierThyristorAngle}, data::PowerFlowData) =
     get_lcc_rectifier_thyristor_angle(data)
 output_array(::Type{PowerFlowLCCInverterThyristorAngle}, data::PowerFlowData) =
     get_lcc_inverter_thyristor_angle(data)
+output_array(::Type{PowerFlowLCCAtSchedule}, data::ACPowerFlowData) = _lcc_at_schedule(data)
 output_array(T::Type{PowerFlowLossFactors}, data::PowerFlowData) =
     _stored_matrix(T, get_loss_factors(data))
 output_array(T::Type{PowerFlowVoltageStabilityFactors}, data::PowerFlowData) =
@@ -229,6 +260,9 @@ function _holds_values(
         for t in axes(data.bus_magnitude, 2) if get_converged(data)[t]
     )
 end
+_holds_values(::Type{PowerFlowControlSetting}, ::PowerFlowData) = false
+_holds_values(::Type{PowerFlowControlSetting}, data::ACPowerFlowData) =
+    _has_control_rows(data)
 _holds_values(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData) =
     get_lcc_count(data) > 0
 
@@ -236,6 +270,7 @@ _holds_values(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData) =
 # and thyristor angles).
 _needs_ac(::Type{<:PowerFlowOutputType}) = false
 _needs_ac(::Type{PowerFlowVoltageMagnitude}) = true
+_needs_ac(::Type{PowerFlowControlSetting}) = true
 _needs_ac(::Type{PowerFlowLoadActivePower}) = true
 _needs_ac(::Type{PowerFlowLoadReactivePower}) = true
 _needs_ac(::Type{<:PowerFlowLoadReductionOutputType}) = true

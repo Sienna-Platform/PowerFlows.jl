@@ -679,12 +679,11 @@ end
 # =====================================================================================
 
 # STEP 1 — phase-shifter gate. Closes the one coverage gap before the :decoupled loop
-# relies on B′: c_sys14 / WECC240 have NO phase shifters, so the phase-retention path
-# (|τ|=1 in B′ but phase shift retained) is otherwise untested. Build a small
+# relies on B′: c_sys14 / WECC240 have NO phase shifters. Build a small
 # system WITH a phase-shifting transformer (constructed directly via PowerSystems) plus a
 # FixedAdmittance shunt, and assert:
 #   (a) restamp(_arc_params) ≈ original Ybus within ComplexF32 noise,
-#   (b) B′ is ASYMMETRIC (phase shifter retained) while B″ is SYMMETRIC (phase dropped).
+#   (b) B′ and B″ are SYMMETRIC (phase shift dropped).
 # If this FAILS it is a real phase-shifter bug — DO NOT patch it here; report it.
 function _phase_shifter_system()
     sys = PSY.System(100.0)
@@ -697,7 +696,7 @@ function _phase_shifter_system()
     # Plain lines so the network is connected.
     _add_simple_line!(sys, b1, b2, 0.01, 0.10, 0.02)
     _add_simple_line!(sys, b1, b3, 0.01, 0.12, 0.02)
-    # A phase-shifting transformer between b2 and b3 (nonzero α ⇒ asymmetric B′).
+    # A phase-shifting transformer between b2 and b3 (nonzero α).
     pst = PSY.TwoWindingTransformer(;
         name = "pst_2_3",
         circuit = PSY.TransformerCircuit(;
@@ -725,7 +724,7 @@ function _phase_shifter_system()
     return sys
 end
 
-@testset "FastDecoupled phase-shifter gate (restamp + B′ asymmetry)" begin
+@testset "FastDecoupled phase-shifter gate (restamp + symmetric B′)" begin
     sys = _phase_shifter_system()
     pf = ACPowerFlow()
     data = PowerFlowData(pf, sys)
@@ -737,28 +736,13 @@ end
     relerr = norm(Yrec - Yb) / norm(Yb)
     @test relerr <= 1e-4
 
-    # (b) Phase-retention path: B′ stamps the phase shift but |τ|=1, so the
-    # off-diagonal admittances pick up the e^{±jα} rotation. Because B′ = −imag(Ybus_temp),
-    # the rotation only produces an ASYMMETRIC B′ when the series admittance has a nonzero
-    # real part (resistance): under BX (full ys retained in B′) the phase shifter makes B′
-    # asymmetric; under XB (ys → 1/(jx), purely reactive) −imag(j·B·e^{±jα}) = B·cos α is
-    # symmetric in α, so XB's B′ stays symmetric — correct behavior, matching MATPOWER
-    # makeB's resistance-neglect rule. B″ drops the phase shift entirely, so it is symmetric
-    # under both schemes regardless of the phase shifter.
+    # (b) B′ and B″ have no phase shift, so both are symmetric.
     ref, pv, pq = PF.bus_type_idx(data, time_step)
-
-    # BX: B′ asymmetric due to the retained phase shift acting on a resistive ys.
     fd_bx = PF.build_fd_matrices(data, time_step, PF.FDSchemeBX())
-    Bp_bx = Matrix(PF.get_bp_matrix(fd_bx))
-    @test !isapprox(Bp_bx, transpose(Bp_bx); atol = 1e-6, rtol = 0)
-
-    # XB: B′ symmetric (resistance neglected → phase rotation is symmetric under −imag).
     fd_xb = PF.build_fd_matrices(data, time_step, PF.FDSchemeXB())
-    Bp_xb = Matrix(PF.get_bp_matrix(fd_xb))
-    @test isapprox(Bp_xb, transpose(Bp_xb); atol = 1e-6, rtol = 0)
-
-    # B″ symmetric under both schemes (phase shift dropped in B″).
     for fd in (fd_xb, fd_bx)
+        Bp = Matrix(PF.get_bp_matrix(fd))
+        @test isapprox(Bp, transpose(Bp); atol = 1e-6, rtol = 0)
         Bpp = Matrix(PF.get_bpp_matrix(PF.extract_bpp(fd, sort(pq))))
         @test isapprox(Bpp, transpose(Bpp); atol = 1e-6, rtol = 0)
     end
@@ -774,6 +758,40 @@ end
 _fd_decoupled_pf(; scheme::PF.FDScheme = PF.FDSchemeXB(), kwargs...) =
     ACPowerFlow{PF.FastDecoupledACPowerFlow{PF.FDDecoupled, typeof(scheme)}}(;
         solution_parameters = SolutionParameters(; tol = PF.DEFAULT_NR_TOL, kwargs...))
+
+# The only coupling of bus 3 is a branch with a -90° shift.
+@testset "FastDecoupled converges with a -90° phase shifter as the only branch of a bus" begin
+    sys = PSY.System(100.0)
+    b1 = _add_simple_bus!(sys, 1, PSY.ACBusTypes.REF, 230.0, 1.0)
+    b2 = _add_simple_bus!(sys, 2, PSY.ACBusTypes.PQ, 230.0, 1.0)
+    b3 = _add_simple_bus!(sys, 3, PSY.ACBusTypes.PQ, 230.0, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.10, 0.02)
+    _add_simple_load!(sys, b3, 15.0, 6.0)
+    pst = PSY.TwoWindingTransformer(;
+        name = "pst_2_3",
+        circuit = PSY.TransformerCircuit(;
+            available = true,
+            arc = PSY.Arc(; from = b2, to = b3),
+            r = 0.005,
+            x = 0.08,
+            tap = 1.0,
+            alpha = -π / 2,
+            rating = 2.0,
+            base_power = 100.0,
+            input_basis = u"CU",
+        ), input_basis = u"CU",
+    )
+    add_component!(sys, pst)
+    reference = PowerFlowData(ACPowerFlow(), sys)
+    @test solve_power_flow!(reference)
+    for scheme in (PF.FDSchemeXB(), PF.FDSchemeBX())
+        data = PowerFlowData(_fd_decoupled_pf(; scheme), sys)
+        @test solve_power_flow!(data)
+        @test data.bus_magnitude ≈ reference.bus_magnitude atol = 1e-4
+        @test data.bus_angles ≈ reference.bus_angles atol = 1e-4
+    end
+end
 
 # T2 — Polar FDNR solution parity. For each scheme and system, the pure FD :decoupled
 # solve must (1) converge to tol=1e-9 within DEFAULT_FD_MAX_ITER, (2) match an INDEPENDENT
@@ -956,10 +974,9 @@ end
 end
 
 @testset "FastDecoupled stage hands off once contraction is lost" begin
-    @test !PF._fd_stage_stalled(PF.NoHandoff, 0.9, 1.0)
-    @test PF._fd_stage_stalled(NewtonRaphsonACPowerFlow, 0.9, 1.0)
-    @test !PF._fd_stage_stalled(NewtonRaphsonACPowerFlow, 0.1, 1.0)
-    @test PF._fd_stage_stalled(NewtonRaphsonACPowerFlow, NaN, 1.0)
+    @test PF._fd_stage_stalled(0.9, 1.0)
+    @test !PF._fd_stage_stalled(0.1, 1.0)
+    @test PF._fd_stage_stalled(NaN, 1.0)
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = _fd_handoff_pf(:decoupled, NewtonRaphsonACPowerFlow)
     data = PowerFlowData(pf, sys)

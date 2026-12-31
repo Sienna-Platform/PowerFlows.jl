@@ -827,3 +827,120 @@ _has_reduction_datasets(dir) = count(
     dc = PowerFlowData(DCPowerFlow(), _low_voltage_load_system(1.6))
     @test !any(T -> PF.has_output(T, dc), (LOAD_TYPES..., LOAD_REDUCTION_TYPES...))
 end
+
+# The settings of a solved and written `pf` on c_sys14, after the schema check of the document.
+function _written_settings(pf)
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(pf, sys)
+    solve_power_flow!(data)
+    dir = write_outputs(mktempdir(), data, sys)
+    @test isnothing(_check_power_convention(dir))
+    reader =
+        IS.open_outputs_reader(dir; check = PowerOutputSchemas.check_power_convention)
+    return IS.get_settings(IS.get_model(reader, "model"))
+end
+
+# A field is at its key, or at keys with that prefix.
+_has_setting(settings, name::Symbol) = any(
+    k -> k == PF._setting_key(name) || startswith(k, PF._setting_key(name) * "_"),
+    keys(settings),
+)
+
+function _test_expected_settings(settings, expected)
+    for (key, value) in expected
+        @testset "$key" begin
+            @test get(settings, key, missing) == value
+        end
+    end
+end
+
+@testset "write_outputs writes every setting of an AC polar model" begin
+    params = PF.SolutionParameters(;
+        tol = 1e-7,
+        maxIterations = 17,
+        q_limit_violation = PF.IgnoreViolation(),
+        band_target = PF.BandMidpoint(),
+        tie_definition = PF.LinesAndLoads(),
+        low_voltage_load_model = PF.EllipticalLoadModel(; v_break = 0.6),
+        vm_validation_range = (min = 0.5, max = Inf),
+        iwamoto = true,
+        linear_solver = "KLU",
+    )
+    settings = _written_settings(
+        ACPowerFlow(;
+            solution_parameters = params,
+            correct_bustypes = true,
+            check_reactive_power_limits = true,
+            flat_start_stage = PF.FlatStartStage.GA,
+            network_reductions = PNM.NetworkReduction[PNM.DegreeTwoReduction(;
+                reduce_reactive_power_injectors = false,
+            )],
+        ),
+    )
+    _test_expected_settings(
+        settings,
+        (
+            "formulation" => "ACPolarPowerFlow",
+            "solver" => "NewtonRaphsonACPowerFlow",
+            "tolerance" => 1e-7,
+            "max_iterations" => 17,
+            "q_limit_violation" => "IgnoreViolation",
+            "band_target" => "BandMidpoint",
+            "tie_definition" => "LinesAndLoads",
+            "low_voltage_load_model" => "EllipticalLoadModel",
+            "low_voltage_load_model_v_break" => 0.6,
+            "vm_validation_range_min" => 0.5,
+            "vm_validation_range_max" => "Inf",
+            "iwamoto" => true,
+            "linear_solver" => "KLU",
+            "handoff_solver" => "NoHandoff",
+            "correct_bustypes" => true,
+            "check_reactive_power_limits" => true,
+            "flat_start_stage" => "GA",
+            "network_reductions" => "DegreeTwoReduction",
+            "network_reductions_DegreeTwoReduction_reduce_reactive_power_injectors" =>
+                false,
+            "irreducible_components" => "[]",
+        ),
+    )
+    for name in fieldnames(PF.SolutionParameters)
+        @test _has_setting(settings, name)
+    end
+    # A `nothing` value has no key, and the exporter is not a setting.
+    @test !haskey(settings, "generator_slack_participation_factors")
+    @test !haskey(settings, "exporter")
+end
+
+@testset "write_outputs writes the settings of rectangular and fast decoupled models" begin
+    participation = Dict((ThermalStandard, "Bus1") => 1.0)
+    settings = _written_settings(
+        ACRectangularPowerFlow(; generator_slack_participation_factors = participation),
+    )
+    @test settings["formulation"] == "ACRectangularPowerFlow"
+    @test settings["generator_slack_participation_factors"] == "1 entries"
+    @test settings["marquardt_scaling"] == true
+
+    settings = _written_settings(ACPowerFlow{PF.FastDecoupledACPowerFlow}())
+    @test settings["fd_variant"] == "FDDecoupled"
+    @test settings["fd_scheme"] == "FDSchemeXB"
+end
+
+@testset "write_outputs writes the settings of a DC model" begin
+    settings = _written_settings(DCPowerFlow(; lossy_flows = true))
+    _test_expected_settings(
+        settings,
+        (
+            "formulation" => "DCPowerFlow",
+            "solver" => "DCPowerFlow",
+            "lossy_flows" => true,
+            "correct_bustypes" => false,
+            "network_reductions" => "",
+        ),
+    )
+    @test !haskey(settings, "tolerance")
+    for name in fieldnames(DCPowerFlow)
+        if !(name in (:exporter, :generator_slack_participation_factors))
+            @test _has_setting(settings, name)
+        end
+    end
+end

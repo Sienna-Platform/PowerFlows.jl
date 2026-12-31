@@ -7,10 +7,14 @@ end
 
 GAConverterTerms(n::Int) = GAConverterTerms(zeros(n), zeros(n), zeros(n), zeros(n))
 
-struct GANodalPower
+struct GANodalPower{D <: ACPowerFlowData}
     sP::Vector{ComplexF64}
     sI::Vector{ComplexF64}
     sZ::Vector{ComplexF64}
+    # The loads of the buses `l_ix` in `data` fall at a low voltage, as in the residual.
+    data::D
+    l_ix::Vector{Int}
+    time_step::Int
 end
 
 # Only the real part of s is read at v-buses; their reactive power is extracted (eq. 24).
@@ -39,10 +43,44 @@ function GANodalPower(data::ACPowerFlowData, part::GAPartition, conv::GAConverte
             get_bus_reactive_power_constant_impedance_withdrawals(data)[ix, t],
         ) for ix in part.l_ix
     ]
-    return GANodalPower(sP, sI, sZ)
+    _ga_add_held_devices!(sI, sZ, data, part, t)
+    return GANodalPower(sP, sI, sZ, data, part.l_ix, t)
 end
 
-_ga_s(np::GANodalPower, k::Int, vm::Float64) = np.sP[k] + np.sI[k] * vm + np.sZ[k] * vm^2
+# The loads in `data` hold the shunts and FACTS devices at `u0`. Add the output `u - u0` of the held
+# ones, as `_add_control_injections!` does in the residual.
+function _ga_add_held_devices!(sI::Vector{ComplexF64}, sZ::Vector{ComplexF64},
+    data::ACPowerFlowData, part::GAPartition, ts::Int)
+    set = data.inner_control
+    if isempty(set.rows)
+        return
+    end
+    pos = Dict(ix => j for (j, ix) in enumerate(part.l_ix))
+    for k in (set.offsets.shunts + 1):length(set.rows)
+        j = get(pos, set.rows[k].terminal_ix, 0)
+        if iszero(j)
+            continue
+        end
+        q = -im * (set.u[k, ts] - set.u0[k, ts])
+        if _is_constant_current(_row_device(data.controlled_devices, set.offsets, k))
+            sI[j] += q
+        else
+            sZ[j] += q
+        end
+    end
+    return
+end
+
+_is_constant_current(::ControlledSwitchedShunt) = false
+_is_constant_current(d::ControlledFACTS) = !d.svc
+
+function _ga_s(np::GANodalPower, k::Int, vm::Float64)::ComplexF64
+    s = np.sP[k] + np.sI[k] * vm + np.sZ[k] * vm^2
+    if vm < _threshold(np.data.load_cut)
+        s -= complex(_bus_load_cut(np.data, vm, np.l_ix[k], np.time_step)...)
+    end
+    return s
+end
 
 # Shunts that absorb the bus power at |u| = vm (PQ, eq. 8) or at Vset with net reactive
 # consumption q (PV, eq. 9).
@@ -66,7 +104,7 @@ function _ga_flat_start_q0(b::GABlocks, part::GAPartition, y::Vector{ComplexF64}
     u_q = -imag.(view(ys, (nv + 1):length(ys)) .+ b.Yqv * part.Vset)
     F = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), Bqq)
     _ga_factor_block!(F, Bqq, GABlockYqq(), part, bus_lookup)
-    PNM.solve!(F, u_q)
+    isempty(u_q) || PNM.solve!(F, u_q)
     return part.Vset .* imag.(view(ys, 1:nv) .+ b.Yvv * part.Vset .+ b.Yvq * u_q)
 end
 

@@ -174,7 +174,8 @@ function _copy_for_task(
         af.arcs, af.fb_ix, af.tb_ix)
         substitutes[a] = a
     end
-    lin = _new_solve_cache(order, entry.backend, J.Jv)
+    lin = _new_solve_cache(
+        order, entry.backend, J.Jv; single_block = _has_control_rows(data))
     _start_sequence!(lin, order, view(data.bus_type, :, time_step))
     # PNM forbids deepcopy of a KLU cache, so copy the other fields one by one; the shared
     # `substitutes` keeps J's aliases of the residual's vectors inside the copy.
@@ -425,6 +426,10 @@ function _plan_at_solved!(
     n_last = _n_last_slots(data)
     set = data.inner_control
     saved_dr = [set.dr[:, k, time_step] for k in eachindex(set.rows)]
+    # The later steps also start with no converter held at a Q limit.
+    q_limit_side = get_dc_network(data).q_limit_side
+    solved_side = copy(q_limit_side)
+    fill!(q_limit_side, 0)
     for k in eachindex(set.rows)
         if n_last > 0 || _structural_hold(data, set, k, time_step) != ROW_FREE
             set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
@@ -442,9 +447,11 @@ function _plan_at_solved!(
             backend, J.Jv, start_types, time_step, n_last, _has_control_rows(data))
         data.ac_jacobian_structure_cache[] = ACJacobianStructureCache(
             memo.matrix, memo.slack_slots, memo.structure, memo.area_data, order)
-        _adopt_order!(data.polar_nr_cache[], memo.order, order)
+        _adopt_order!(
+            data.polar_nr_cache[], memo.order, order, _has_control_rows(data))
     finally
         copyto!(column, solved_types)
+        copyto!(q_limit_side, solved_side)
         for k in eachindex(set.rows)
             set.dr[:, k, time_step] .= saved_dr[k]
         end
@@ -469,11 +476,17 @@ function _make_order(
 end
 
 # Only a cache of the memo that got the order moves: another one has another pattern.
-_adopt_order!(::Nothing, ::OrderSource, ::OrderSource) = nothing
-function _adopt_order!(entry::PolarNRCache, old::OrderSource, new::OrderSource)
+_adopt_order!(::Nothing, ::OrderSource, ::OrderSource, ::Bool) = nothing
+function _adopt_order!(
+    entry::PolarNRCache,
+    old::OrderSource,
+    new::OrderSource,
+    single_block::Bool,
+)
     if entry.order === old
         entry.order = new
-        entry.linSolveCache = _new_solve_cache(new, entry.backend, entry.J.Jv)
+        entry.linSolveCache =
+            _new_solve_cache(new, entry.backend, entry.J.Jv; single_block)
     end
     return
 end
@@ -500,16 +513,18 @@ function _remember_order!(
     return true
 end
 
-# A cache on `backend` for `Jv`: a worker of `order` when it holds one for this backend.
+# A cache on `backend` for `Jv`: a worker of `order` when it holds one for this backend. The half
+# solves of the control gains need `single_block`.
 function _new_solve_cache(
     order::OrderSource,
     backend::PNM.LinearSolverType,
-    Jv::SparseMatrixCSC{Float64},
+    Jv::SparseMatrixCSC{Float64};
+    single_block::Bool = false,
 )
     if backend === order.backend
         return PNM.worker_cache(order.cache)
     end
-    return PNM.LinearSolverCache(backend, Jv)
+    return PNM.LinearSolverCache(backend, Jv; single_block)
 end
 
 # The order pivots a PV bus's Q column on its Q row (that column's only entry) and a REF bus's
@@ -543,17 +558,19 @@ _solve_cache(
     ::Any,
     backend::PNM.LinearSolverType,
     Jv::SparseMatrixCSC{Float64},
-    ::AbstractVector{PSY.ACBusTypes.Value},
-) = PNM.LinearSolverCache(backend, Jv)
+    ::AbstractVector{PSY.ACBusTypes.Value};
+    single_block::Bool = false,
+) = PNM.LinearSolverCache(backend, Jv; single_block)
 
 function _solve_cache(
     ::ACPolarPowerFlow,
     memo::ACJacobianStructureCache,
     backend::PNM.LinearSolverType,
     Jv::SparseMatrixCSC{Float64},
-    bus_type::AbstractVector{PSY.ACBusTypes.Value},
+    bus_type::AbstractVector{PSY.ACBusTypes.Value};
+    single_block::Bool = false,
 )
-    cache = _new_solve_cache(memo.order, backend, Jv)
+    cache = _new_solve_cache(memo.order, backend, Jv; single_block)
     _start_sequence!(cache, memo.order, bus_type)
     return cache
 end
@@ -2049,7 +2066,7 @@ function _fresh_solver_state(
 )
     linSolveCache = _solve_cache(
         pf, data.ac_jacobian_structure_cache[], backend, J.Jv,
-        view(data.bus_type, :, time_step))
+        view(data.bus_type, :, time_step); single_block = _has_control_rows(data))
     _count!(data, SYMBOLIC_FACTORS, time_step)
     stateVector = StateVectorCache(x0_init, residual.Rv)
     return residual, J, x0_init, linSolveCache, stateVector, false
@@ -2114,6 +2131,10 @@ function _plan_rect_mixed_at_solved!(
     set = data.inner_control
     saved_hold = copy(view(set.hold, :, time_step))
     saved_dr = copy(view(set.dr, :, :, time_step))
+    # The later steps also start with no converter held at a Q limit.
+    q_limit_side = get_dc_network(data).q_limit_side
+    solved_side = copy(q_limit_side)
+    fill!(q_limit_side, 0)
     for k in eachindex(set.rows)
         set.hold[k, time_step] = _structural_hold(data, set, k, time_step)
     end
@@ -2129,6 +2150,7 @@ function _plan_rect_mixed_at_solved!(
         end
     finally
         copyto!(column, solved_types)
+        copyto!(q_limit_side, solved_side)
         set.dr[:, :, time_step] .= saved_dr
         set.hold[:, time_step] .= saved_hold
     end

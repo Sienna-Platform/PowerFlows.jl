@@ -23,15 +23,16 @@ Pages = [
 ]
 ```
 
-## Flow Reporting and Exit Status
+## Scoped Enumerations
 
-`FlowReporting` and `ExitStatus` are bound to modules by `@scoped_enum`, which the
+`FlowReporting`, `ExitStatus` and `FlatStartStage` are bound to modules by `@scoped_enum`, which the
 `Public = true` filter over `definitions.jl` below does not collect, so they are registered
 here by name.
 
 ```@docs
 FlowReporting
 ExitStatus
+FlatStartStage
 ```
 
 ## Solving Power Flows

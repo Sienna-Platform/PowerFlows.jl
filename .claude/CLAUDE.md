@@ -62,6 +62,8 @@ Exported solver-model types and functions (see `src/PowerFlows.jl`):
 
 **Rectangular power-mismatch numerics.** 2 state slots per bus; PQ and REF rows are (ΔP, ΔQ) with `ΔS = V·conj(Y_bus·V) − S_spec`; PV rows are (ΔP, `|V|²−V_set²`); REF slots hold net (P, Q). Off-diagonal Jacobian blocks are not constant. `V_FLOOR2 = 1e-16` floors `e²+f²` only in the const-I ZIP terms (`|V|` in `S_spec`) and the VSC kernels; the PV `|V|²−V_set²` row keeps RAW `e²+f²` (its −2e/−2f Jacobian is floor-free), so residual and derivative stay consistent. `_update_ref_diag_block!` is mixed-only (MCPB REF current-balance block).
 
+**Start stage.** `flat_start_stage` (`NONE`, `GA`, `FDNR`) selects the stage between the DC angles of a flat start and a polar Newton-type solve. The stage holds the devices and has no area interchange; the solve after it enforces the areas.
+
 **Generalized admittance (GA, `ACPolarPowerFlow{GeneralizedAdmittanceACPowerFlow}`).** Loads and generators are fixed shunts on the non-slack Y-bus block; a fixed-point loop of corrective currents restores the exact power and PV constraints.
 - Polar only. Rectangular and mixed reject it; construction also rejects `check_reactive_power_limits`, distributed slack, discrete control and area interchange (`_validate_solver_specific_settings`).
 - Handoff to NR/TR/LM is opt-in. "No handoff" is the `NoHandoff` sentinel type, never `nothing`; GA and FD share `_maybe_handoff!` and `_validate_handoff_solver(solver, label)`. Without a handoff the exit gap also bounds each island's signed P sum (`ws.psum`, `_ga_exit_gap`), which equals minus the synced REF P row; the stage tolerance is plain `tol`.

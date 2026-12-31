@@ -74,7 +74,9 @@ when you already have a `System` in memory.
 ### What the outputs artifact holds
 
 [`write_outputs`](@ref) writes one model `"model"` of type `"power_flow"`.
-Its settings name the formulation and the solver, and for AC data the tolerance and the iteration cap.
+Its settings hold the fields of the evaluation model, and for AC data each solution parameter, such as `tolerance`, `max_iterations`, and `device_control`.
+The settings are flat: `low_voltage_load_model` holds the model name, and `low_voltage_load_model_v_break` holds its threshold.
+They do not show the keyword arguments of a solve call; [`write_outputs`](@ref) gives the full rules.
 Each dataset is named `<entry type>__<component type>`, on the time axis and one component axis:
 
   - `PowerFlowVoltageMagnitude__ACBus` and `PowerFlowVoltageAngle__ACBus`, on the `ACBus` axis, and the loss and voltage stability factors when the data holds them.
@@ -83,7 +85,8 @@ Each dataset is named `<entry type>__<component type>`, on the time axis and one
   - The branch flows and losses, one dataset per entry and branch type, on the axis of that branch type; a `ThreeWindingTransformer` dataset adds a `winding` axis, one slice per circuit, zero for an unavailable circuit.
     A branch that a network reduction removed has no row, since the solved data does not hold its flow.
     The row of a controlled transformer circuit comes from its solved tap ratio or phase shift, not from the PSY component.
-  - The LCC taps and thyristor angles of AC data, on the `TwoTerminalLCCLine` axis.
+  - The LCC taps and thyristor angles of AC data, and whether the DC voltage is the scheduled one, on the `TwoTerminalLCCLine` axis.
+  - The settings of the devices that the solve controls, on the `controlled_device` axis.
   - `PowerFlowGeneratorReactivePower__<machine type>`, on the axis `<machine type>__reactive_power`.
   - `PowerFlowGeneratorActivePower__<machine type>`, on the axis `<machine type>__active_power`.
 

@@ -120,6 +120,11 @@ end
     @test params.device_control === PF.LockedControl()
     @test !params.net_interchange_control
 
+    # A v34 file has the same block.
+    v34 = joinpath(dir, "v34.raw")
+    write(v34, replace(read(path, String), r"^0, 100\.0, 35" => "0, 100.0, 34"))
+    @test read_solution_parameters(v34).maxIterations == 20
+
     # A v33 file carries no solution records at all.
     @test isnothing(read_solution_parameters(joinpath(TEST_DATA_DIR, "14_bus.raw")))
 
@@ -221,7 +226,7 @@ end
     @test params.dc_warm_start == SolutionParameters().dc_warm_start
 end
 
-@testset "Discrete control under fast-decoupled solving is dropped, not passed through" begin
+@testset "A file with FDNS keeps its device control" begin
     dir = mktempdir()
     path = joinpath(dir, "case.raw")
     open(path, "w") do io
@@ -235,11 +240,70 @@ end
         )
         println(io, "0 / END")
     end
-    params =
-        @test_logs (:warn, r"fast-decoupled") match_mode = :any read_solution_parameters(
-            path,
+    params = read_solution_parameters(path)
+    @test params.device_control === PF.DiscreteControl()
+    @test PF.get_device_control(ACPowerFlow(; solution_parameters = params)) ===
+          PF.DiscreteControl()
+    FD = ACPowerFlow{FastDecoupledACPowerFlow}
+    @test_throws r"LockedControl" FD(; solution_parameters = params)
+    fd = FD(; solution_parameters = params, device_control = PF.LockedControl())
+    @test PF.get_device_control(fd) === PF.LockedControl()
+end
+
+@testset "THRSHZ sets the lines that join their buses" begin
+    path = joinpath(mktempdir(), "case.raw")
+    write_case(general) =
+        write(path, "0, 100.0, 35, 0, 1, 60.0\na case\n\n$(general)0 / END\n")
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.0, 0.0003, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.0, 0.1, 0.0)
+    for (general, n_buses) in (
+        ("GENERAL, THRSHZ=0.0003\n", 2), ("GENERAL, THRSHZ=0.00029\n", 3), ("", 3),
+        ("GENERAL, THRSHZ=0.0\n", 3),
+    )
+        write_case(general)
+        pf = ACPowerFlow(;
+            network_reductions = PNM.NetworkReduction[read_zero_impedance_reduction(path)],
         )
-    @test params.device_control === PF.LockedControl()
+        @test length(PF.get_bus_lookup(PowerFlowData(pf, sys))) == n_buses
+    end
+    write_case("")
+    for (r, x, n_buses) in ((1e-7, 4e-7, 2), (1e-7, 1e-4, 2), (1e-6, 4e-7, 3))
+        line = first(l for l in get_components(Line, sys) if PSY.get_x(l, u"SU") < 0.01)
+        PSY.set_x!(line, x * u"SU")
+        PSY.set_r!(line, r * u"SU")
+        pf = ACPowerFlow(;
+            network_reductions = PNM.NetworkReduction[read_zero_impedance_reduction(path)],
+        )
+        @test length(PF.get_bus_lookup(PowerFlowData(pf, sys))) == n_buses
+    end
+end
+
+@testset "A small THRSHZ keeps a line with a larger reactance" begin
+    path = joinpath(mktempdir(), "case.raw")
+    write(path, "0, 100.0, 35, 0, 1, 60.0\na case\n\nGENERAL, THRSHZ=1e-7\n0 / END\n")
+    reduction = read_zero_impedance_reduction(path)
+    threshold = PNM.get_susceptance_threshold(reduction)
+    @test inv(5e-7) < threshold
+    @test inv(1e-7) >= threshold
+    for thrshz in ("1e-7", "5e-7", "1e-6")
+        write(
+            path,
+            "0, 100.0, 35, 0, 1, 60.0\na case\n\nGENERAL, THRSHZ=$thrshz\n0 / END\n",
+        )
+        small = read_zero_impedance_reduction(path)
+        floor = PNM.get_minimum_retained_impedance(small)
+        # A line with r = x = 0 joins its buses.
+        @test abs(PNM._series_admittance(0.0, 0.0, floor)) >=
+              PNM.get_susceptance_threshold(small)
+    end
+    write(path, "0, 100.0, 35, 0, 1, 60.0\na case\n\nGENERAL, THRSHZ=0.0001\n0 / END\n")
+    @test PNM.get_susceptance_threshold(read_zero_impedance_reduction(path)) ===
+          (1 - 1e-9) / hypot(1e-4, 0.9e-6)
 end
 
 @testset "An unparseable case SBASE errors instead of defaulting to 100 MVA" begin
@@ -264,9 +328,13 @@ end
     ).tie_definition === PF.LinesOnly()
 end
 
-@testset "FLATST is 1 when ga_flat_start implies the DC warm start" begin
-    for (ga, flatst) in ((true, 1), (false, 0))
-        pf = ACPowerFlow(; dc_warm_start = false, ga_flat_start = ga)
+@testset "FLATST is 1 when a flat_start_stage implies the DC warm start" begin
+    for (stage, flatst) in (
+        (PF.FlatStartStage.GA, 1),
+        (PF.FlatStartStage.FDNR, 1),
+        (PF.FlatStartStage.NONE, 0),
+    )
+        pf = ACPowerFlow(; dc_warm_start = false, flat_start_stage = stage)
         values = PF.solution_record_values(pf, PF.get_solution_parameters(pf), 100.0)
         @test values.flatst == flatst
     end

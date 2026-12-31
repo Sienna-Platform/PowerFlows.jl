@@ -102,11 +102,10 @@ engine solve. The steps are:
 
  1. **Pin.** Each discrete row is pinned at its solved value: the row becomes `r = u − level`.
     A discrete member of a group is pinned in the same way, and the continuous members stay free.
- 2. **Sensitivities.** One factorization of the Jacobian at the pinned state gives the matrix
-    `G[i, j] = ∂y_i/∂u_j` of the discrete rows. With a KLU factor that permits half solves,
-    PowerNetworkMatrices gives `G` from half solves on `L` and `U`. Other factors and backends use
-    one plain solve per row. For a discrete member of
-    a group, one more solve gives its column, with the group coordinator frozen.
+ 2. **Sensitivities.** One factorization of the Jacobian at the pinned state gives the gains
+    `G[i, j] = ∂y_i/∂u_j` of the discrete rows. PowerFlows builds no dense `G`: the first pin
+    reads the entries from half solves on `L` and `U` (PowerNetworkMatrices `HalfSolves`). The
+    group coordinator is frozen, so a discrete member of a group has the gain of the device alone.
  3. **First pin.** Take the devices in order of the gap to the nearest level, largest first, and
     break ties by name. Each device takes one of the two grid levels around its solved value. The
     prediction `y_now + Σ_j G[i, j](level_j − p_j)` picks the level. The
@@ -161,6 +160,47 @@ A device that lacks a field its control law requires (a target or actuator band,
 `ControlledFACTS` needs no flag: it enrolls unless `device_control` is `LockedControl()`. Its
 metadata sourcing caveats are in
 [Metadata sourcing](@ref discrete-control-metadata).
+
+## [Remote voltage control](@id discrete-control-remote)
+
+A device can regulate the voltage of a bus that is not its own. PowerFlows supports this for some
+devices only. The table gives the support and what you see where it is missing.
+
+| Device                                                           | Remote bus               | Effect of the missing support                                                                                                                                                                                                                                                                                                                                      |
+|:---------------------------------------------------------------- |:------------------------ |:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Generator, storage, source, synchronous condenser                | Not supported            | The solve holds the *own* bus of the machine, at a magnitude from [`load_outputs!`](@ref). Without one, it throws an `ArgumentError`, so the case cannot start flat from its own data. The regulated bus is not held at its setpoint, and several plants do not share reactive power.                                                                              |
+| VSC converter (line or `InterconnectingConverter`)               | Not supported, a warning | The converter holds its *own* AC bus at the setpoint of the remote bus. The remote bus is not held. For example, with a target of 1.03 pu for the next bus, the converter bus is at 1.03 pu and the target bus at 0.988 pu, and the solve reports convergence. The construction gives a warning. Remove the remote bus from the converter to regulate its own bus. |
+| Transformer tap, `SwitchedAdmittance`, `FACTSControlDevice`      | Supported in the solve   | See the limits below.                                                                                                                                                                                                                                                                                                                                              |
+| `SwitchedAdmittance` that regulates the output of another device | Not supported            | A warning at construction. The shunt stays at its setting.                                                                                                                                                                                                                                                                                                         |
+
+For the devices that support a remote bus, these limits apply:
+
+  - **The flat start stage does not let them regulate.** With `flat_start_stage` set to `GA` or
+    `FDNR`, the FACTS devices that regulate their own bus hold it in the stage, alone or together
+    with the other devices there. Every other device stays at its setting, which is often zero. If
+    the network needs its support, the stage works on a network without a solution, and the solve can
+    fail or converge at a low voltage.
+  - **A generator has priority.** While the regulated bus is a PV or REF bus, the device has no
+    authority. A device that holds its output there does not return to its data setting.
+  - **A device on a PV or REF bus is held.** Its reactive power has no effect there. If it is the
+    discrete shunt with the largest range for a remote bus, the smaller shunts of that bus stay held
+    too, and the bus can stay out of its band.
+
+The first limit also applies to a bus that only continuous shunts regulate. These are the
+results of 600 random 4-bus networks that need reactive support at the end of a line, with
+Newton-Raphson and `ContinuousControl`. *Solved* counts the solutions with all voltages above
+0.7 pu, and *low* the solves that report convergence below that voltage.
+
+| Device at the last bus            | No stage: solved / low | `GA`: solved / low | `FDNR`: solved / low |
+|:--------------------------------- |:---------------------- |:------------------ |:-------------------- |
+| One FACTS device, own bus         | 530 / 5                | 530 / 5            | 530 / 5              |
+| One FACTS device, remote bus      | 530 / 5                | 414 / 13           | 515 / 4              |
+| Two FACTS devices, own bus        | 530 / 5                | 530 / 5            | 530 / 5              |
+| Continuous shunt that starts at 0 | 484 / 3                | 312 / 39           | 464 / 8              |
+
+So keep `flat_start_stage = FlatStartStage.NONE` (the default) for a network that depends on such a
+device, unless the default start fails. In each case, examine the lowest voltage of a converged
+solution.
 
 ## [Multiperiod solves](@id discrete-control-multiperiod)
 
@@ -351,7 +391,8 @@ The component has no field for the delivered `Q`; [`get_controlled_device_result
 
 **Voltage-dependent limit.** The effective susceptance bound `b ∈ [−b_lim, b_lim]`
 depends on the terminal voltage `V` of the device. With `ContinuousControl()` or
-`DiscreteControl()`, the Newton iteration evaluates it at each residual and carries its derivative in the Jacobian,
+`DiscreteControl()`, the Newton iteration evaluates it at each residual and carries its
+derivative in the Jacobian,
 with `rating = SHMX/S_base` and `q_cap = max_reactive_power/S_base`:
 
   - **SVC** (susceptance-limited): `b_lim = min(rating, q_cap/V²)`

@@ -23,6 +23,20 @@ The bare `FastDecoupledACPowerFlow` (no type parameters) picks these
 per-formulation defaults; write `FastDecoupledACPowerFlow{FDDecoupled, FDSchemeBX}`
 to choose explicitly.
 
+## The start stage for Newton-type solvers
+
+With `flat_start_stage = FlatStartStage.FDNR`, a polar Newton-type solve runs the XB iterations
+between the DC angles of a flat start and the solve. The stage runs at each flat start of an attempt
+(see [Flat start with device control](@ref)). It uses the fast decoupled settings, `maxIterations`
+and `handoff_tol` of the model. The taps, phase shifters and shunts stay held. A free FACTS device
+holds the voltage of its bus (see [Flat start with device control](@ref)). The stage solves the DC
+converters, but the solve takes only ``|V|``, ``\theta`` and the start output of the FACTS devices.
+The stage does not enforce area interchange. It always uses the non-divergent backtracking. It stops
+when a cycle does not halve the largest mismatch. Near the voltage limit of the network, this start
+can be too far from the solution for Newton-Raphson: use `FlatStartStage.GA` there. The solve takes
+the stage voltages when they lower the residual, also without convergence. It keeps the DC start
+when B′ or B″ is singular.
+
 ## The exactness-of-fixed-point argument
 
 The single most important property of this solver — the one that de-risks the
@@ -106,13 +120,13 @@ recovered per-branch parameters and taking ``-\mathrm{Im}(Y_\text{bus})`` of the
 restricted submatrix. The two matrices neglect different physical effects, and
 the two schemes differ only in *where the series resistance is neglected*:
 
-| Stamped into               | ``B'`` (``P``–``\theta``)                  | ``B''`` (``Q``–``V``)    |
-|:-------------------------- |:------------------------------------------ |:------------------------ |
-| Line charging ``b_c``      | **neglected** (set to 0)                   | retained                 |
-| Bus shunts                 | **neglected** (set to 0)                   | retained                 |
-| Off-nominal tap magnitude  | **neglected** (``\lvert\tau\rvert = 1``)   | retained                 |
-| Phase shift ``\angle\tau`` | retained (makes ``B'`` mildly unsymmetric) | **neglected** (set to 0) |
-| Series resistance ``r``    | **XB:** neglected here                     | **BX:** neglected here   |
+| Stamped into               | ``B'`` (``P``–``\theta``)                | ``B''`` (``Q``–``V``)    |
+|:-------------------------- |:---------------------------------------- |:------------------------ |
+| Line charging ``b_c``      | **neglected** (set to 0)                 | retained                 |
+| Bus shunts                 | **neglected** (set to 0)                 | retained                 |
+| Off-nominal tap magnitude  | **neglected** (``\lvert\tau\rvert = 1``) | retained                 |
+| Phase shift ``\angle\tau`` | **neglected** (set to 0)                 | **neglected** (set to 0) |
+| Series resistance ``r``    | **XB:** neglected here                   | **BX:** neglected here   |
 
   - **[`FDSchemeXB`](@ref)** (the default): resistance is
     neglected in ``B'`` (each series admittance is replaced by ``1/(jx)``), kept
@@ -122,11 +136,11 @@ the two schemes differ only in *where the series resistance is neglected*:
 
 On normal-``r/x`` systems the two schemes take essentially the same iteration
 count; `:BX` tends to be more robust when problematic ``r/x`` ratios are present.
-``B'`` is symmetric except when phase shifters are present; ``B''`` is always
-symmetric. Both are block-diagonal (and nonsingular per island) across a
+``B'`` and ``B''`` are symmetric. Both are block-diagonal (and nonsingular per island) across a
 multi-island network, so a single factorization covers every island.
 
-These zeroing rules follow the standard XB/BX stamping, and the mismatch
+These zeroing rules follow the standard XB/BX stamping, with one exception: ``B'`` has no phase
+shift, because a branch at ±90° has no coupling with it. The mismatch
 normalization (``\Delta P/V``, ``\Delta Q/V``; ``P`` rows at PV ∪ PQ, ``Q`` rows
 at PQ; factor-once LU; negated updates) is the conventional fast-decoupled form.
 One deliberate choice: rather than converging on the ``V``-normalized mismatches,
@@ -351,4 +365,5 @@ non-divergent/BLOWUP/DVLIM safeguards, and the sequential AC–DC handling of LC
 HVDC are all long-established, widely-documented power-system algorithms; this
 implementation follows the conventional formulations. The XB/BX stamping and the
 factor-once iteration match the open-source MATPOWER reference (`makeB.m`,
-`fdpf.m`).
+`fdpf.m`). The one exception is that ``B'`` has no phase shift, because a branch at ±90° has no
+coupling with it.

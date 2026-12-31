@@ -82,8 +82,8 @@ scheme type `S` so `scheme` is a concretely-typed field.
 - `scheme::S`: the B′/B″ scheme instance, [`FDSchemeXB`](@ref) or [`FDSchemeBX`](@ref).
 - `arc_params::FDArcParams`: cached arc π params + bus shunts (shared by B′ and B″_full).
 - `pvpq::Vector{Int}`: non-REF bus indices (rows/cols of B′), sorted.
-- `bp::SparseMatrixCSC{Float64, J_INDEX_TYPE}`: B′ over `pvpq` (assembled; symmetric except with
-  phase shifters).
+- `bp::SparseMatrixCSC{Float64, J_INDEX_TYPE}`: B′ over `pvpq` (assembled; symmetric, with no phase
+  shift).
 - `bp_cache::C`: B′ factorization (built once, reused across iterations/steps).
 - `bpp_full::SparseMatrixCSC{Float64, J_INDEX_TYPE}`: B″ assembled over ALL buses; the `[pq, pq]`
   submatrix is extracted per driver invocation via [`extract_bpp`](@ref).
@@ -265,7 +265,7 @@ function _restamp_ybus(p::FDArcParams)
 end
 
 # -------------------------------------------------------------------------------------------
-# B′ / B″ assembly (MATPOWER makeB semantics)
+# B′ / B″ assembly (MATPOWER makeB, but B′ has no phase shift)
 # -------------------------------------------------------------------------------------------
 
 # Series admittance for the B′/B″ stamp. When `drop_resistance` is set the branch resistance is
@@ -296,8 +296,8 @@ _bpp_drops_resistance(::FDSchemeBX) = true
         -> SparseMatrixCSC{Float64, J_INDEX_TYPE}
 
 Assemble the full-bus B′ matrix. The off-diagonals are `−imag(Ybus_temp)`. `Ybus_temp` has no
-branch or bus shunts and has `|τ| = 1`. It keeps the phase shift, so B′ is slightly asymmetric
-with phase shifters. Each diagonal is the negative sum of the off-diagonals in its row. The `pvpq`
+branch or bus shunts, `|τ| = 1` and no phase shift, so B′ is symmetric. Each
+diagonal is the negative sum of the off-diagonals in its row. The `pvpq`
 restriction removes the REF rows and columns later.
 """
 function _assemble_bp_full(p::FDArcParams, scheme::FDScheme)
@@ -311,20 +311,17 @@ function _assemble_bp_full(p::FDArcParams, scheme::FDScheme)
         t = p.to[a]
         # B′: XB neglects resistance
         ys = _fd_series(p.ys[a], p.x[a], _bp_drops_resistance(scheme))
-        phase = cis(angle(p.tau[a]))   # |τ| = 1, retain phase shift
-        # shunts = 0:  yff = ys, ytt = ys, yft = −ys/conj(phase), ytf = −ys/phase.
-        b_ft = -imag(-ys / conj(phase))
-        b_tf = -imag(-ys / phase)
-        # The diagonal is the negative row sum, as in ∂P/∂θ at flat start.
-        # With −imag(ys), each phase shifter adds a false angle shunt of (1 − cos φ)/x.
-        diag[f] -= b_ft
-        diag[t] -= b_tf
+        # The DC angles of the start hold the phase shift. With it in B′, a branch at ±90° has no
+        # coupling.
+        b = imag(ys)
+        diag[f] -= b
+        diag[t] -= b
         push!(I, f)
         push!(Jc, t)
-        push!(V, b_ft)
+        push!(V, b)
         push!(I, t)
         push!(Jc, f)
-        push!(V, b_tf)
+        push!(V, b)
     end
     for i in 1:n
         push!(I, i)

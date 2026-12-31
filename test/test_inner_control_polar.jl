@@ -301,6 +301,7 @@ end
     @testset "engine: κ waits when the factor is dropped" begin
         pf, data = _kappa_data()
         c = data.polar_nr_cache[]
+        data.inner_control.has_gain .= false
         κ_before = copy(data.inner_control.κ[:, 1])
         PNM.start_sequence!(c.linSolveCache)
         step_ok = PF._has_usable_factor(c.stateVector, c.linSolveCache)
@@ -308,9 +309,31 @@ end
         @test data.inner_control.κ[:, 1] == κ_before
     end
 
+    @testset "engine: a row keeps its gain until the gain is cleared" begin
+        pf, data = _kappa_data()
+        c = data.polar_nr_cache[]
+        set = data.inner_control
+        rows = PF._kappa_rows(set, 1)
+        @test !isempty(rows)
+        compute!() = PF._compute_control_kappa!(c.residual, data, c.linSolveCache, true, 1)
+        set.has_gain .= false
+        @test compute!()
+        @test all(set.has_gain[rows, 1])
+        κ = set.κ[rows, 1]
+        set.κ[rows, 1] .= 2 .* κ
+        @test compute!()
+        @test set.κ[rows, 1] == 2 .* κ
+        # A cleared gain is computed again.
+        set.release_pending[1] = true
+        set.has_gain .= false
+        @test compute!()
+        @test set.κ[rows, 1] ≈ κ
+    end
+
     @testset "engine: κ waits when the factor is kept but rejected" begin
         pf, data = _kappa_data()
         c = data.polar_nr_cache[]
+        data.inner_control.has_gain .= false
         κ_before = copy(data.inner_control.κ[:, 1])
         c.stateVector.last_step_ok[] = false
         @test PNM.is_factored(c.linSolveCache)
@@ -330,22 +353,23 @@ end
         rows = Int[k for k in eachindex(set.rows) if !PF._is_held(set, k, 1)]
         m = length(rows)
         @test PNM.supports_half_solves(c.linSolveCache)
-        function half_solves(full)
-            X = zeros(m, m)
-            PF._half_solve_rows!(
-                X, c.residual, data, set, rows, c.linSolveCache, c.half_solves, 1; full)
-            return X
+        function half_solves()
+            gains = zeros(m)
+            PF._half_solve_gains!(
+                gains, c.residual, data, set, rows, c.linSolveCache, c.half_solves, 1)
+            return gains
         end
-        X_p = zeros(m, m)
-        PF._forward_rows!(
-            X_p, c.residual, data, set, rows, c.linSolveCache, 1; full = true)
-        @test half_solves(true) ≈ X_p rtol = 1e-8
-        @test diag(half_solves(false)) ≈ diag(X_p) rtol = 1e-8
+        function forward()
+            gains = zeros(m)
+            PF._forward_gains!(gains, c.residual, data, set, rows, c.linSolveCache, 1)
+            return gains
+        end
+        @test half_solves() ≈ forward() rtol = 1e-8
         workspace = only(c.half_solves.solves)
         # A new order and factor give new factors: the workspace reads them again.
         PNM.remember_order!(c.linSolveCache, c.J.Jv)
         PNM.factor!(c.linSolveCache, c.J.Jv)
-        @test half_solves(true) ≈ X_p rtol = 1e-8
+        @test half_solves() ≈ forward() rtol = 1e-8
         @test only(c.half_solves.solves) === workspace
     end
 end
@@ -929,7 +953,8 @@ end
             eachindex(data.inner_control.rows),
         )
         @test PF._control_epsilon_continuation!(pf, data, 1, pre)
-        @test data.inner_control.epsilon_continuations[1] == 2
+        # One of the solve, one of its start with only the FACTS devices free, and this one.
+        @test data.inner_control.epsilon_continuations[1] == 3
         @test isempty(control_residual_violations(pf, data, 1; tol = 1e-8))
     end
 

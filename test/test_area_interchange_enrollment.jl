@@ -705,26 +705,14 @@ end
 _add_tie_fixture_leg!(sys, ::String, from, to, ::Nothing, band) =
     _add_simple_line!(sys, from, to, 1e-2, 5e-2, 0.0)
 function _add_tie_fixture_leg!(sys, name::String, from, to, objective, band)
-    tx = TwoWindingTransformer(;
-        name = name,
-        circuit = TransformerCircuit(;
-            available = true,
-            arc = Arc(; from = from, to = to),
-            r = 0.01,
-            x = 0.10,
-            tap = 1.0,
-            rating = 1.0,
-            base_power = 100.0,
-            control_objective = objective,
-            tap_ratio_limits = (min = 0.9, max = 1.1),
-            phase_angle_limits = (min = -pi / 6, max = pi / 6),
-            controlled_active_power_flow_limits = band,
-            controlled_reactive_power_flow_limits = band,
-            input_basis = u"CU",
-        ), input_basis = u"CU",
+    control = (
+        control_objective = objective,
+        tap = 1.0,
+        alpha = 0.0,
+        controlled_active_power_flow_limits = band,
+        controlled_reactive_power_flow_limits = band,
     )
-    add_component!(sys, tx)
-    return tx
+    return _add_controlled_tie!(sys, name, from, to, control)
 end
 
 # REF(1, AreaA) ─"tie"─ SLACK(2, AreaB) ─"inner"─ PQ(3, AreaB). Each leg is a line (`nothing`)
@@ -764,20 +752,16 @@ function _enroll_controlled_tie_fixture(sys)
     return (pf, data)
 end
 
-@testset "area interchange diag pollution guard skips phase shifters" begin
+@testset "area interchange does not warn for a controlled device next to a tie" begin
     TCO = PSY.TransformerControlObjective
-    sys = _controlled_tie_fixture(; inner = TCO.ACTIVE_POWER_FLOW)
-    pf, data = _enroll_controlled_tie_fixture(sys)
-    aid = @test_logs min_level = Logging.Warn PF.build_area_interchange_data(pf, sys, data)
-    @test PF.n_controlled_areas(aid) == 1
-
-    sys = _controlled_tie_fixture(; inner = TCO.REACTIVE_POWER_FLOW)
-    pf, data = _enroll_controlled_tie_fixture(sys)
-    @test_logs(
-        (:warn, r"ControlledFlowTap \"inner\": incident to the tie"),
-        min_level = Logging.Warn,
-        PF.build_area_interchange_data(pf, sys, data)
-    )
+    for objective in (TCO.ACTIVE_POWER_FLOW, TCO.REACTIVE_POWER_FLOW)
+        sys = _controlled_tie_fixture(; inner = objective)
+        _add_switched_shunt!(sys, 2)
+        pf, data = _enroll_controlled_tie_fixture(sys)
+        aid = @test_logs min_level = Logging.Warn PF.build_area_interchange_data(
+            pf, sys, data)
+        @test PF.n_controlled_areas(aid) == 1
+    end
 end
 
 @testset "area interchange phase shifter on a tie warns" begin
@@ -800,31 +784,6 @@ end
         min_level = Logging.Warn,
         PF.build_area_interchange_data(pf, sys, data)
     )
-end
-
-@testset "area interchange rejects a controlled branch on a tie" begin
-    TCO = PSY.TransformerControlObjective
-    sys = _controlled_tie_fixture(; tie = TCO.REACTIVE_POWER_FLOW)
-    for mode in (PF.ContinuousControl(), PF.DiscreteControl())
-        pf = ACPolarPowerFlow(; net_interchange_control = true, device_control = mode)
-        err = @test_throws ArgumentError PowerFlowData(pf, sys)
-        @test occursin("net_interchange_control", err.value.msg)
-        @test occursin(string(nameof(typeof(mode))), err.value.msg)
-    end
-    pf = ACPolarPowerFlow(;
-        net_interchange_control = true,
-        device_control = PF.LockedControl(),
-    )
-    data = PowerFlowData(pf, sys)
-    @test !isempty(data.area_interchange.ties)
-    # A controlled branch inside one area is not a tie.
-    pf = ACPolarPowerFlow(;
-        net_interchange_control = true,
-        device_control = PF.ContinuousControl(),
-    )
-    sys = _controlled_tie_fixture(; inner = TCO.REACTIVE_POWER_FLOW)
-    data = PowerFlowData(pf, sys)
-    @test !isempty(data.area_interchange.ties)
 end
 
 @testset "area interchange no phase shifter warning off the tie" begin
