@@ -118,9 +118,9 @@ function _check_continuation_settings(;
         ArgumentError(
             "target and max_points must be positive, got $target and $max_points."),
     )
-    0 < min_step <= step <= max_step || throw(
+    0 < min_step <= step <= max_step && isfinite(step) || throw(
         ArgumentError(
-            "The steps must satisfy 0 < min_step <= step <= max_step, got " *
+            "The steps must satisfy 0 < min_step <= step <= max_step, with a finite step, got " *
             "min_step = $min_step, step = $step, max_step = $max_step."),
     )
     return
@@ -574,5 +574,13 @@ function set_continuation_point!(
     get_bus_angles(data)[:, time_step] .= point.bus_angles
     _set_loading!(data, base, direction, point.loading, time_step)
     update_data!(data, point.x, time_step)
-    return solve_power_flow!(_with_newton_raphson(data); time_steps = [time_step])
+    # A solve can start from an earlier time step that converged, and leave the branch of the point.
+    earlier = view(get_converged(data), 1:(time_step - 1))
+    saved = collect(earlier)
+    fill!(earlier, false)
+    try
+        return solve_power_flow!(_with_newton_raphson(data); time_steps = [time_step])
+    finally
+        copyto!(earlier, saved)
+    end
 end

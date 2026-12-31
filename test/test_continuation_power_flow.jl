@@ -266,6 +266,19 @@ end
     end
 end
 
+@testset "continuation: an earlier time step does not change the branch of a point" begin
+    data = PowerFlowData(_cpf_model(; time_steps = 2), _cpf_two_bus_system(0.5))
+    path = solve_continuation_power_flow!(data; time_step = 2, full_curve = true)
+    k = length(path.points)
+    # Time step 1 has the same injections, solved on the high-voltage branch.
+    PF._set_loading!(data, path.base, path.direction, path.points[k].loading, 1)
+    @test solve_power_flow!(data; time_steps = [1], tol = 1e-13)
+    @test set_continuation_point!(data, path, k)
+    @test isapprox(
+        PF.get_bus_magnitude(data)[:, 2], path.points[k].bus_magnitude; atol = 1e-8)
+    @test all(PF.get_converged(data))
+end
+
 @testset "continuation: set_continuation_point! refuses data with a refused option" begin
     sys = _cpf_ieee14()
     _, path = solve_continuation_power_flow(_cpf_model(), sys)
@@ -358,7 +371,13 @@ end
     @test length(path.points) == 3
     @test isnothing(path.nose)
 
-    for kwargs in ((; step = 1.0), (; min_step = 0.0), (; target = 0.0), (; max_points = 0))
+    for kwargs in (
+        (; step = 1.0),
+        (; step = Inf, max_step = Inf),
+        (; min_step = 0.0),
+        (; target = 0.0),
+        (; max_points = 0),
+    )
         @test_throws ArgumentError solve_continuation_power_flow(
             _cpf_model(),
             sys;

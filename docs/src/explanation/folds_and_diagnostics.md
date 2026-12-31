@@ -123,6 +123,7 @@ A solve that fails does not tell how far the fold is.
 The injections at a loading $\lambda$ are `base + λ * direction`.
 By default every constant-power load, and every generator outside the reference bus, grows by its base value.
 The keyword `direction` sets a different growth for each bus.
+With a `low_voltage_load_model`, this is the nominal load: at a low voltage the bus draws less.
 
 Each step has a predictor and a corrector.
 The predictor goes along the tangent of the path.
@@ -137,13 +138,14 @@ This matrix stays regular at the fold, where $J$ is singular.
 So the path goes through the nose, and the nose is located where the $\lambda$ part of the tangent changes sign.
 
 A long step can end on another solution of the same equations.
-So a step is refused, and tried again with half the length, when the corrector changes a voltage by more than a quarter of the largest voltage change that the tangent predicts.
+So a step is refused, and tried again with half the length, when the corrector changes a voltage magnitude or angle by more than a quarter of the largest change that the tangent predicts for them.
 This makes such a change of solution unlikely, but it is not a proof.
 
 The keywords `step` and `max_step` set the distance between the points.
 The nose is located inside its step, so in general its loading does not depend on that distance.
 It does in two cases: when a step ends on another solution, and when the loading has more than one maximum along the path and a step passes over the first one.
 Use a smaller `step` and `max_step` to check a result.
+The path can also stop before the nose: then `path.nose` is `nothing`, and `path.stop_reason` gives the reason.
 
 ```julia
 using PowerFlows, PowerSystemCaseBuilder
