@@ -596,3 +596,66 @@ end
     @test data.q_limit_rounds[1] == 2
     @test v ≈ 0.99 atol = 1e-6
 end
+
+# Active power balance of the published injections against the network flows of the voltages.
+function _active_power_imbalance(data::PF.ACPowerFlowData)
+    V = data.bus_magnitude[:, 1] .* cis.(data.bus_angles[:, 1])
+    P = real.(V .* conj.(data.power_network_matrix.data * V))
+    injected = [
+        data.bus_active_power_injections[i, 1] -
+        PF.get_bus_active_power_total_withdrawals(data, i, 1) +
+        PF.get_bus_total_hvdc_power(data, i, 1) for i in eachindex(P)
+    ]
+    return maximum(abs, injected .- P)
+end
+
+@testset "the solution checks keep the slack shares, REF factor $ref_factor" for ref_factor in
+                                                                                 (1.0, 0.0)
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_band_shunt!(sys, 9, "a", (1.05, 1.06))
+    generators = sort!(
+        collect(get_components(ThermalStandard, sys));
+        by = g -> get_number(get_bus(g)),
+    )
+    factors = [ref_factor, 2.0, 3.0, 4.0, 5.0]
+    pf = _continuous_pf(
+        ACPolarPowerFlow;
+        generator_slack_participation_factors = Dict(
+            (ThermalStandard, get_name(g)) => f for (g, f) in zip(generators, factors)
+        ),
+    )
+    data = PowerFlowData(pf, sys)
+    ix = [PF.get_bus_lookup(data)[get_number(get_bus(g))] for g in generators]
+    setpoints = data.bus_active_power_injections[ix, 1]
+    # The second solve starts at the published injections.
+    for _ in 1:2
+        @test solve_power_flow!(data)
+        @test !iszero(only(data.controlled_devices.shunts).current)
+        slack = data.bus_active_power_injections[ix, 1] .- setpoints
+        @test sum(slack) > 1.0
+        @test slack ≈ sum(slack) .* factors ./ sum(factors) atol = 1e-8
+        @test _active_power_imbalance(data) < 1e-8
+    end
+end
+
+@testset "the solution checks keep the power of a DC line at the REF bus" begin
+    sys = _make_ieee14_scaled_load_system(1.4)
+    _add_band_shunt!(sys, 9, "a", (1.05, 1.06))
+    add_component!(
+        sys,
+        TwoTerminalGenericHVDCLine(;
+            name = "dc",
+            available = true,
+            active_power_setpoint = 0.1,
+            arc = _get_or_make_arc(sys, get_bus(sys, 1), get_bus(sys, 9)),
+            rating = 1.0,
+            reactive_power_limits_from = (min = 0.0, max = 0.0),
+            reactive_power_limits_to = (min = 0.0, max = 0.0),
+            input_basis = u"CU",
+        ),
+    )
+    data = PowerFlowData(_continuous_pf(ACPolarPowerFlow), sys)
+    @test solve_power_flow!(data)
+    @test !iszero(only(data.controlled_devices.shunts).current)
+    @test _active_power_imbalance(data) < 1e-8
+end
