@@ -118,12 +118,22 @@ HVDC).
 ## Follow the solution to the nose
 
 A solve that fails does not tell how far the fold is.
-[`solve_continuation_power_flow`](@ref) answers that question: it starts from the solved base case and follows that solution as the load and generation grow, up to the nose.
+[`solve_continuation_power_flow`](@ref) answers that question: it starts from the solved base case and follows that solution as the power from a source to a sink increases, up to the nose.
+
+The source and the sink are generators and loads of the system.
+In the source the generators give more power, and in the sink the loads draw more.
+A generator in the sink gives less, and a load in the source draws less.
+Each component takes a part of the transfer in proportion to its active power at the solved base case, and a load keeps its power factor.
+The reference bus supplies the change of the losses.
+In a large transfer these can be high, and then the network around the reference bus can set the limit.
+
+One call follows one path.
+For another transfer, or for the system after an outage, call the function again.
 
 The injections at a loading $\lambda$ are `base + λ * direction`.
-By default every constant-power load, and every generator outside the reference bus, grows by its base value.
-The keyword `direction` sets a different growth for each bus.
-With a `low_voltage_load_model`, this is the nominal load: at a low voltage the bus draws less.
+The direction comes from the source and the sink, and a loading of 1 is a transfer equal to the constant-power load of the system.
+[`solve_continuation_power_flow!`](@ref) takes another `direction`, with a value for each bus.
+With a `low_voltage_load_model`, the load of the path is the nominal load: at a low voltage the bus draws less.
 
 Each step has a predictor and a corrector.
 The predictor goes along the tangent of the path.
@@ -147,24 +157,30 @@ It does in two cases: when a step ends on another solution, and when the loading
 Use a smaller `step` and `max_step` to check a result.
 The path can also stop before the nose: then [`has_nose`](@ref) is `false`, and [`get_stop_reason`](@ref) gives the reason.
 
+This example moves power from all the generators to all the loads, so the load of the whole system grows:
+
 ```julia
-using PowerFlows, PowerSystemCaseBuilder
+using PowerFlows, PowerSystems, PowerSystemCaseBuilder
 sys = build_system(PSITestSystems, "c_sys14"; add_forecasts = false)
-data, path = solve_continuation_power_flow(ACPolarPowerFlow(), sys)
-[(1 + get_loading(p), get_bus_magnitude(p)[14]) for p in get_points(path)]
+data, path = solve_continuation_power_flow(
+    ACPolarPowerFlow(), sys;
+    source = get_components(Generator, sys),
+    sink = get_components(StaticLoad, sys),
+)
+[(get_transfer(p), get_bus_magnitude(p)[14]) for p in get_points(path)]
 ```
 
-All loads of this system have constant power, so the load at a point is $1 + \lambda$ times the base.
+The loads draw 259 MW in the base case.
 The path has 12 points; these are six of them:
 
-| Load, times the base | Voltage of bus 14 |           |
-|:-------------------- |:----------------- |:--------- |
-| 1.0000               | 1.0213            | base case |
-| 1.4606               | 0.9943            |           |
-| 2.2670               | 0.9390            |           |
-| 3.2078               | 0.8526            |           |
-| 4.0010               | 0.7074            |           |
-| 4.0331               | 0.6760            | nose      |
+| Transfer (MW) | Voltage of bus 14 |           |
+|:------------- |:----------------- |:--------- |
+| 0.0           | 1.0213            | base case |
+| 119.3         | 0.9943            |           |
+| 328.1         | 0.9390            |           |
+| 571.7         | 0.8526            |           |
+| 776.8         | 0.7075            |           |
+| 784.9         | 0.6764            | nose      |
 
 `data` holds the base case after the call.
 [`set_continuation_point!`](@ref) moves it to a point of the path, with the injections, voltages and branch flows of that loading:

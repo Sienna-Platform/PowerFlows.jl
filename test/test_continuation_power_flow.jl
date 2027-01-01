@@ -1,5 +1,5 @@
-# In these tests the loading of a case is `1 + λ`: the default direction scales every load and
-# every generator outside the reference bus by that factor.
+# In the tests that use `_cpf_grow` the loading of a case is `1 + λ`: every load and every generator
+# outside the reference bus grows by that factor.
 
 const _CPF_X = 0.2
 
@@ -8,7 +8,7 @@ function _cpf_two_bus_system(q_load::Float64)
     sys = System(100.0)
     b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230.0)
     b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230.0)
-    _add_simple_source!(sys, b1)
+    _add_simple_source!(sys, b1, 1.0)
     _add_simple_load!(sys, b2, 100.0, 100.0 * q_load)
     _add_simple_line!(sys, b1, b2, 0.0, _CPF_X, 0.0)
     return sys
@@ -39,6 +39,21 @@ _cpf_ieee14() = system_from_openapi(
     PFP.PowerModelsData(joinpath(TEST_DATA_DIR, "14_bus.raw")); runchecks = false)
 
 _cpf_model(; kwargs...) = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; kwargs...)
+
+"""The base injections at `time_step`, without the generators of the reference bus."""
+function _cpf_growth(data, time_step::Int)
+    growth = PF._continuation_injections(data, time_step)
+    growth.p_gen[PF.get_bus_type(data)[:, time_step] .== ACBusTypes.REF] .= 0.0
+    return growth
+end
+
+"""The path of a case in which the whole load and generation grow."""
+function _cpf_grow(pf, sys::System; kwargs...)
+    data = PowerFlowData(pf, sys)
+    path = solve_continuation_power_flow!(
+        data; direction = _cpf_growth(data, 1), kwargs...)
+    return data, path
+end
 
 """Data of `pf` on `sys` with every load, and every generator outside the reference, scaled by
 `loading`."""
@@ -83,7 +98,7 @@ _cpf_same(a, b) = all(isapprox.(a, b; atol = 1e-12))
         (0.5, 1.5450849718747373, 0.5877852522924731),
         (-0.3, _cpf_two_bus_nose(-0.3)...),
     )
-        _, path = solve_continuation_power_flow(_cpf_model(), _cpf_two_bus_system(q_load))
+        _, path = _cpf_grow(_cpf_model(), _cpf_two_bus_system(q_load))
         @test get_stop_reason(path) == :nose
         @test isapprox(1 + get_loading(get_nose(path)), loading; atol = 1e-8)
         @test isapprox(get_bus_magnitude(get_nose(path))[2], voltage; atol = 1e-8)
@@ -94,14 +109,14 @@ end
 
 @testset "continuation: a generator holds the voltage of the load bus" begin
     # P = sin(θ) / X, so the nose is at θ = 90 degrees.
-    _, path = solve_continuation_power_flow(_cpf_model(), _cpf_pv_load_system())
+    _, path = _cpf_grow(_cpf_model(), _cpf_pv_load_system())
     @test get_stop_reason(path) == :nose
     @test isapprox(1 + get_loading(get_nose(path)), 5.0; atol = 1e-8)
     @test get_bus_magnitude(get_nose(path))[2] == 1.0
 end
 
 @testset "continuation: full curve" begin
-    _, path = solve_continuation_power_flow(
+    _, path = _cpf_grow(
         _cpf_model(), _cpf_two_bus_system(0.5); full_curve = true)
     @test get_stop_reason(path) == :full
     @test isapprox(1 + get_loading(get_nose(path)), 1.5450849718747373; atol = 1e-8)
@@ -116,7 +131,7 @@ end
 @testset "continuation: target loading" begin
     sys = _cpf_ieee14()
     # Any real number is a loading.
-    _, path = solve_continuation_power_flow(_cpf_model(), sys; target = 1)
+    _, path = _cpf_grow(_cpf_model(), sys; target = 1)
     @test get_stop_reason(path) == :target
     @test !has_nose(path)
     @test_throws r"has no nose.*:target"s get_nose(path)
@@ -132,8 +147,8 @@ end
     @test isapprox(get_bus_angles(data)[:, 1], get_bus_angles(last_point); atol = 1e-7)
 
     # A target close to the nose is not skipped.
-    _, path = solve_continuation_power_flow(_cpf_model(), sys)
-    _, near = solve_continuation_power_flow(
+    _, path = _cpf_grow(_cpf_model(), sys)
+    _, near = _cpf_grow(
         _cpf_model(), sys; target = 0.999 * get_loading(get_nose(path)))
     @test get_stop_reason(near) == :target
     @test isapprox(
@@ -146,7 +161,7 @@ end
 @testset "continuation: plain solves confirm the nose of 14_bus.raw" begin
     sys = _cpf_ieee14()
     pf = _cpf_model()
-    _, path = solve_continuation_power_flow(pf, sys)
+    _, path = _cpf_grow(pf, sys)
     @test get_stop_reason(path) == :nose
     nose = 1 + get_loading(get_nose(path))
     @test _cpf_plain_solve(pf, sys, nose - 0.001)
@@ -220,11 +235,11 @@ end
     sys = _cpf_two_bus_system(0.0)
     # The load grows by 2 pu for a unit of λ, so the nose at 2.5 pu is at λ = 0.75.
     direction = (p_gen = [0.0, 0.0], p_load = [0.0, 2.0], q_load = [0.0, 0.0])
-    _, path = solve_continuation_power_flow(_cpf_model(), sys; direction)
+    _, path = _cpf_grow(_cpf_model(), sys; direction)
     @test isapprox(get_loading(get_nose(path)), 0.75; atol = 1e-8)
     # Generation at the load bus that grows at the same rate as the load cancels it in part.
     direction = (p_gen = [0.0, 1.0], p_load = [0.0, 2.0], q_load = [0.0, 0.0])
-    _, path = solve_continuation_power_flow(_cpf_model(), sys; direction)
+    _, path = _cpf_grow(_cpf_model(), sys; direction)
     @test isapprox(get_loading(get_nose(path)), 1.5; atol = 1e-8)
 
     for bad in (
@@ -235,17 +250,140 @@ end
         (p_gen = [0.0, 0.0], p_load = [2.0, 0.0], q_load = [0.0, 0.0]),
     )
         message = _argument_error_message() do
-            solve_continuation_power_flow(_cpf_model(), sys; direction = bad)
+            _cpf_grow(_cpf_model(), sys; direction = bad)
         end
         @test occursin("direction", message)
     end
+end
+
+@testset "continuation: transfer from a source to a sink" begin
+    for q_load in (0.0, 0.5)
+        sys = _cpf_two_bus_system(q_load)
+        source, sink = get_components(Source, sys), get_components(PowerLoad, sys)
+        _, path = solve_continuation_power_flow(_cpf_model(), sys; source, sink)
+        # The base case has 100 MW.
+        loading, voltage = _cpf_two_bus_nose(q_load)
+        @test get_transfer(first(get_points(path))) == 0.0
+        @test get_transfer(get_nose(path)) ≈ 100 * (loading - 1) atol = 1e-6
+        @test get_bus_magnitude(get_nose(path))[2] ≈ voltage atol = 1e-8
+
+        _, path =
+            solve_continuation_power_flow(_cpf_model(), sys; source, sink, target = 20)
+        @test get_stop_reason(path) == :target
+        @test get_transfer(last(get_points(path))) ≈ 20 atol = 1e-6
+    end
+end
+
+@testset "continuation: each component takes its part of the transfer" begin
+    sys = _cpf_ieee14()
+    at_buses(numbers...) = x -> get_number(get_bus(x)) in numbers
+    base = PowerFlowData(_cpf_model(), sys)
+    @test solve_power_flow!(base)
+    rows = (_row(base, 2), _row(base, 9), _row(base, 14))
+    p_gen, p_load, q_load = (
+        get_field(base)[:, 1] for get_field in (
+            PF.get_bus_active_power_injections, PF.get_bus_active_power_withdrawals,
+            PF.get_bus_reactive_power_withdrawals)
+    )
+    # The system base is 100 MVA, so this is 0.3 pu.
+    function change_at_30_mw(; kwargs...)
+        data, path =
+            solve_continuation_power_flow(_cpf_model(), sys; target = 30.0, kwargs...)
+        @test set_continuation_point!(data, path, length(get_points(path)))
+        not_ref = PF.get_bus_type(data)[:, 1] .!= ACBusTypes.REF
+        return (
+            p_gen = (PF.get_bus_active_power_injections(data)[:, 1] .- p_gen) .* not_ref,
+            p_load = PF.get_bus_active_power_withdrawals(data)[:, 1] .- p_load,
+            q_load = PF.get_bus_reactive_power_withdrawals(data)[:, 1] .- q_load,
+        )
+    end
+    only_at(rows, values) = [sum(values[rows .== i]; init = 0.0) for i in 1:14]
+    i2, i9, i14 = rows
+
+    units = get_components(ThermalStandard, sys)
+    loads = get_components(at_buses(9, 14), StaticLoad, sys)
+    # The unit at the reference bus has no set point: its base power is the solved one.
+    total = p_gen[_row(base, 1)] + p_gen[i2]
+    share = p_load[i9] / (p_load[i9] + p_load[i14])
+    parts = [0.3 * share, 0.3 * (1 - share)]
+    change = change_at_30_mw(; source = units, sink = loads)
+    @test change.p_gen ≈ only_at([i2], [0.3 * p_gen[i2] / total]) atol = 1e-9
+    @test change.p_load ≈ only_at([i9, i14], parts) atol = 1e-9
+    @test change.q_load ≈
+          only_at([i9, i14], parts .* q_load[[i9, i14]] ./ p_load[[i9, i14]]) atol = 1e-9
+
+    # A generator in the sink gives less power, and a load in the source takes less power.
+    slack = get_components(at_buses(1), ThermalStandard, sys)
+    unit = get_components(at_buses(2), ThermalStandard, sys)
+    change = change_at_30_mw(; source = slack, sink = unit)
+    @test change.p_gen ≈ only_at([i2], [-0.3]) atol = 1e-9
+    change = change_at_30_mw(; source = loads, sink = unit)
+    @test change.p_load ≈ only_at([i9, i14], -parts) atol = 1e-9
+
+    # A component that is not available has no part.
+    set_available!(only(unit), false)
+    p_gen[i2] = 0.0
+    change = change_at_30_mw(; source = units, sink = loads)
+    @test iszero(change.p_gen)
+end
+
+@testset "continuation: a small transfer does not need many points" begin
+    sys = _cpf_ieee14()
+    _, path = solve_continuation_power_flow(
+        _cpf_model(), sys; source = get_components(ThermalStandard, sys),
+        sink = get_components(l -> get_number(get_bus(l)) == 14, StaticLoad, sys))
+    @test has_nose(path)
+    @test length(get_points(path)) < 25
+end
+
+@testset "continuation: components without a part of the transfer" begin
+    sys = _cpf_two_bus_system(0.0)
+    bus = get_component(ACBus, sys, "bus_2")
+    source = get_components(Source, sys)
+    # A load that gives 20 MW leaves 80 MW at the bus. It stays constant.
+    _add_simple_load!(sys, bus, -20.0, 0.0)
+    sink = get_components(PowerLoad, sys)
+    _, path = solve_continuation_power_flow(_cpf_model(), sys; source, sink)
+    @test get_transfer(get_nose(path)) ≈ 250 - 80 atol = 1e-6
+
+    # Only the constant-power part of a load grows: 10 MW here.
+    zip_load = _add_simple_zip_load!(
+        sys, bus; constant_power_active_power = 1.0,
+        constant_impedance_reactive_power = 1.0)
+    data, path = solve_continuation_power_flow(
+        _cpf_model(), sys; source, sink = [zip_load], target = 10.0)
+    @test set_continuation_point!(data, path, length(get_points(path)))
+    @test PF.get_bus_active_power_withdrawals(data)[2, 1] ≈ 0.8 + 0.1 + 0.1 atol = 1e-9
+end
+
+@testset "continuation: source and sink that have no meaning" begin
+    sys = _cpf_ieee14()
+    units, loads = get_components(ThermalStandard, sys), get_components(StaticLoad, sys)
+    idle = get_components(
+        g -> get_number(get_bus(g)) == 3, ThermalStandard, sys)
+    lines = get_components(Line, sys)
+    for (kwargs, text) in (
+        ((; source = ThermalStandard[], sink = loads), "source"),
+        ((; source = units, sink = idle), "sink"),
+        ((; source = units, sink = Iterators.flatten((loads, units))), "both"),
+        ((; source = lines, sink = loads), "Line"),
+        ((; source = units, sink = loads, direction = nothing), "direction"),
+    )
+        message = _argument_error_message() do
+            solve_continuation_power_flow(_cpf_model(), sys; kwargs...)
+        end
+        @test occursin(text, message)
+    end
+    # A path with a direction of the caller has no transfer.
+    _, path = _cpf_grow(_cpf_model(), sys)
+    @test_throws r"source.*sink" get_transfer(get_nose(path))
 end
 
 @testset "continuation: constant-current and constant-impedance loads stay at the base" begin
     sys = _cpf_two_bus_system(0.0)
     bus = get_component(ACBus, sys, "bus_2")
     _add_simple_zip_load!(sys, bus; constant_impedance_reactive_power = 1.0)
-    data, path = solve_continuation_power_flow(_cpf_model(), sys)
+    data, path = _cpf_grow(_cpf_model(), sys)
     # A shunt reactor of 0.1 pu: Thevenin voltage and reactance both scale by 1 / (1 + 0.1 X).
     k = 1 / (1 + 0.1 * _CPF_X)
     @test isapprox(1 + get_loading(get_nose(path)), k^2 / (2 * k * _CPF_X); atol = 1e-8)
@@ -257,7 +395,7 @@ end
 
 @testset "continuation: set_continuation_point!" begin
     data, path =
-        solve_continuation_power_flow(_cpf_model(), _cpf_ieee14(); full_curve = true)
+        _cpf_grow(_cpf_model(), _cpf_ieee14(); full_curve = true)
     row = _row(data, 14)
     base_load = PF.get_bus_active_power_withdrawals(data)[row, 1]
     for k in reverse(eachindex(get_points(path)))
@@ -278,7 +416,8 @@ end
 
 @testset "continuation: an earlier time step does not change the branch of a point" begin
     data = PowerFlowData(_cpf_model(; time_steps = 2), _cpf_two_bus_system(0.5))
-    path = solve_continuation_power_flow!(data; time_step = 2, full_curve = true)
+    path = solve_continuation_power_flow!(
+        data; direction = _cpf_growth(data, 2), time_step = 2, full_curve = true)
     k = length(get_points(path))
     # Time step 1 has the same injections, solved on the high-voltage branch.
     PF._set_loading!(data, path.base, path.direction, get_loading(get_points(path)[k]), 1)
@@ -291,7 +430,7 @@ end
 
 @testset "continuation: set_continuation_point! refuses data with a refused option" begin
     sys = _cpf_ieee14()
-    _, path = solve_continuation_power_flow(_cpf_model(), sys)
+    _, path = _cpf_grow(_cpf_model(), sys)
     data = PowerFlowData(_cpf_model(; check_reactive_power_limits = true), sys)
     inputs, bus_types = _cpf_snapshot(data), copy(PF.get_bus_type(data))
     message = _argument_error_message() do
@@ -307,7 +446,7 @@ end
     klu = SolutionParameters(; linear_solver = "KLU")
     for pf in (_cpf_model(), _cpf_model(; solution_parameters = klu))
         data = PowerFlowData(pf, _cpf_two_bus_system(0.5))
-        direction = PF._continuation_direction(nothing, data, 1)
+        direction = _cpf_growth(data, 1)
         problem = PF.ContinuationProblem(data, direction, 1, 1e-9)
         PF._evaluate!(problem, [PF.calculate_x0(data, 1); 0.0])
         row = [0.0, 0.0, 0.0, 0.0, 1.0]
@@ -324,11 +463,11 @@ end
 
 @testset "continuation: a point does not depend on the solver of the model" begin
     sys = _cpf_two_bus_system(0.5)
-    _, reference = solve_continuation_power_flow(_cpf_model(), sys; full_curve = true)
+    _, reference = _cpf_grow(_cpf_model(), sys; full_curve = true)
     # These two solvers do not keep a start that is already solved.
     for solver in (RobustHomotopyPowerFlow, GeneralizedAdmittanceACPowerFlow)
         data, path =
-            solve_continuation_power_flow(
+            _cpf_grow(
                 ACPolarPowerFlow{solver}(),
                 sys;
                 full_curve = true,
@@ -353,7 +492,8 @@ end
     base = PowerFlowData(pf, sys)
     @test solve_power_flow!(base; time_steps = [2])
     data = PowerFlowData(pf, sys)
-    path = solve_continuation_power_flow!(data; time_step = 2)
+    path = solve_continuation_power_flow!(
+        data; direction = _cpf_growth(data, 2), time_step = 2)
     @test get_stop_reason(path) == :nose
     @test _cpf_same(_cpf_snapshot(data), _cpf_snapshot(base))
     @test PF.get_bus_type(data) == PF.get_bus_type(base)
@@ -373,7 +513,8 @@ end
     PF.get_bus_active_power_withdrawals(data) .*= 100.0
     inputs = _cpf_snapshot(data)
     with_logger(NullLogger()) do
-        @test_throws "base case" solve_continuation_power_flow!(data)
+        @test_throws "base case" solve_continuation_power_flow!(
+            data; direction = _cpf_growth(data, 1))
     end
     @test _cpf_snapshot(data) == inputs
     @test !PF.get_converged(data)[1]
@@ -381,7 +522,7 @@ end
 
 @testset "continuation: early stops" begin
     sys = _cpf_two_bus_system(0.0)
-    _, path = solve_continuation_power_flow(_cpf_model(), sys; max_points = 3)
+    _, path = _cpf_grow(_cpf_model(), sys; max_points = 3)
     @test get_stop_reason(path) == :max_points
     @test length(get_points(path)) == 3
     @test !has_nose(path)
@@ -393,7 +534,7 @@ end
         (; target = 0.0),
         (; max_points = 0),
     )
-        @test_throws ArgumentError solve_continuation_power_flow(
+        @test_throws ArgumentError _cpf_grow(
             _cpf_model(),
             sys;
             kwargs...,
@@ -408,7 +549,7 @@ end
         solution_parameters = PF.SolutionParameters(; low_voltage_load_model))
     sys = _cpf_two_bus_system(0.0)
     pf = model(ConstantImpedanceLoadModel(; v_break))
-    data, path = solve_continuation_power_flow(pf, sys; target = 9.0)
+    data, path = _cpf_grow(pf, sys; target = 9.0)
     @test get_stop_reason(path) == :target
     @test !has_nose(path)
     conductance = (1 + 9.0) / v_break^2
@@ -418,7 +559,7 @@ end
     @test length(get_points(path)) < 60
     # Each point is a solution of the plain power flow with the same loads.
     for pf in (pf, model(EllipticalLoadModel(; v_break)))
-        data, path = solve_continuation_power_flow(
+        data, path = _cpf_grow(
             pf, _cpf_two_bus_system(0.3); target = 3.0, full_curve = true)
         @test any(point -> minimum(get_bus_magnitude(point)) < v_break, get_points(path))
         for k in eachindex(get_points(path))
@@ -430,7 +571,7 @@ end
 end
 
 @testset "continuation: refused options" begin
-    refusal(pf, sys) = _argument_error_message(() -> solve_continuation_power_flow(pf, sys))
+    refusal(pf, sys) = _argument_error_message(() -> _cpf_grow(pf, sys))
     sys = _cpf_ieee14()
     @test occursin("ACRectangularPowerFlow", refusal(ACRectangularPowerFlow(), sys))
     @test occursin("ACMixedPowerFlow", refusal(ACMixedPowerFlow(), sys))

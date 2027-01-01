@@ -67,6 +67,7 @@ export get_stop_reason
 export has_nose
 export get_nose
 export get_loading
+export get_transfer
 export get_bus_magnitude
 export get_bus_angles
 export get_hvdc_results

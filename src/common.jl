@@ -399,6 +399,8 @@ _load_reactive_power_parts(
 )
 _load_reactive_power_parts(::PowerFlowEvaluationModel, l::PSY.ExponentialLoad) =
     _exponential_zip_parts(l, PSY.get_beta(l), PSY.get_reactive_power(l, u"SU"))
+_load_reactive_power_parts(::PowerFlowEvaluationModel, l::PSY.ElectricLoad) =
+    (PSY.get_reactive_power(l, u"SU"), 0.0, 0.0)
 
 function _add_parts!(
     withdrawals::NTuple{3, Vector{Float64}},

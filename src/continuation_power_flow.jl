@@ -21,11 +21,12 @@ const ContinuationInjections =
     @NamedTuple{p_gen::Vector{Float64}, p_load::Vector{Float64}, q_load::Vector{Float64}}
 
 """
-One solution on the path of a continuation power flow. Read it with [`get_loading`](@ref),
-[`get_bus_magnitude`](@ref) and [`get_bus_angles`](@ref).
+One solution on the path of a continuation power flow. Read it with [`get_transfer`](@ref),
+[`get_bus_magnitude`](@ref), [`get_bus_angles`](@ref) and [`get_loading`](@ref).
 """
 struct ContinuationPoint
     loading::Float64
+    transfer::Float64  # MW, or NaN for a direction of the caller
     x::Vector{Float64}  # the polar state
     bus_magnitude::Vector{Float64}
     bus_angles::Vector{Float64}
@@ -42,6 +43,19 @@ struct ContinuationResults
     base::ContinuationInjections
     direction::ContinuationInjections
     time_step::Int
+end
+
+"""
+The power in MW that goes from the `source` to the `sink` at a [`ContinuationPoint`](@ref), in
+addition to the base case. Only the paths of [`solve_continuation_power_flow`](@ref) have it.
+"""
+function get_transfer(point::ContinuationPoint)
+    isnan(point.transfer) && throw(
+        ArgumentError(
+            "The path follows a direction, not a transfer from a source to a sink. Use " *
+            "get_loading."),
+    )
+    return point.transfer
 end
 
 """
@@ -105,6 +119,7 @@ struct ContinuationProblem{D <: ACPowerFlowData, C <: PNM.LinearSolverCache}
     time_step::Int
     base::ContinuationInjections
     direction::ContinuationInjections
+    unit_transfer::Float64  # MW for a loading of 1, or NaN
     tol::Float64
     residual::ACPowerFlowResidual
     jacobian::ACPowerFlowJacobian
@@ -171,14 +186,6 @@ _continuation_injections(data::ACPowerFlowData, time_step::Int) = (;
     q_load = get_bus_reactive_power_withdrawals(data)[:, time_step],
 )
 
-# Every constant-power load, and every generator outside the reference, grows by its base value.
-function _continuation_direction(::Nothing, data::ACPowerFlowData, time_step::Int)
-    direction = _continuation_injections(data, time_step)
-    is_ref = view(get_bus_type(data), :, time_step) .== PSY.ACBusTypes.REF
-    direction.p_gen[is_ref] .= 0.0
-    return direction
-end
-
 function _continuation_direction(direction::NamedTuple, data::ACPowerFlowData, ::Int)
     names = (:p_gen, :p_load, :q_load)
     n_buses = size(get_bus_type(data), 1)
@@ -189,6 +196,85 @@ function _continuation_direction(direction::NamedTuple, data::ACPowerFlowData, :
             "the $n_buses buses."),
     )
     return map(values -> collect(Float64, values), direction[names])
+end
+
+# Active power of each available generator at the solved base case, as the outputs give it: the unit
+# at a reference bus has its part of the solved power there.
+function _base_generation(data::ACPowerFlowData, sys::PSY.System, time_step::Int)
+    generation = IdDict{PSY.StaticInjection, Float64}()
+    for (ix, devices) in enumerate(_row_devices(data, sys))
+        isempty(devices) && continue
+        powers = _row_active_power(
+            data, devices, PSY.get_bus(first(devices)),
+            get_bus_type(data)[ix, time_step] == PSY.ACBusTypes.REF,
+            get_bus_active_power_injections(data)[ix, time_step], time_step)
+        foreach((device, power) -> generation[device] = power, devices, powers)
+    end
+    return generation
+end
+
+# Constant power of a component at the base case, in per unit on the system base.
+_base_injections(::AbstractACPowerFlow, component, generation) = throw(
+    ArgumentError(
+        "A $(nameof(typeof(component))) cannot be in the source or the sink. Use generators " *
+        "and loads."))
+_base_injections(::AbstractACPowerFlow, device::PSY.StaticInjection, generation) =
+    (; p_gen = get(generation, device, 0.0), p_load = 0.0, q_load = 0.0)
+_base_injections(pf::AbstractACPowerFlow, load::PSY.ElectricLoad, generation) = (;
+    p_gen = 0.0,
+    p_load = first(_load_active_power_parts(pf, load)),
+    q_load = first(_load_reactive_power_parts(pf, load)),
+)
+
+# The bus row and base injections of each component that takes a part of the transfer: those that
+# are available, in the power flow, and give or draw active power.
+function _transfer_parts(
+    data::ACPowerFlowData, sys::PSY.System, components, name::String,
+    generation::IdDict{PSY.StaticInjection, Float64},
+)
+    nrd = get_network_reduction_data(data)
+    removed_buses = _removed_buses(data, sys)
+    parts = Tuple{Int, @NamedTuple{p_gen::Float64, p_load::Float64, q_load::Float64}}[]
+    for component in components
+        PSY.get_available(component) || continue
+        base = _base_injections(get_pf(data), component, generation)
+        base.p_gen + base.p_load > 0.0 || continue
+        number = PSY.get_number(PSY.get_bus(component))
+        number in removed_buses && continue
+        ix = _get_bus_ix(
+            get_bus_lookup(data), PNM.get_reverse_bus_search_map(nrd), number)
+        push!(parts, (ix, base))
+    end
+    isempty(parts) && throw(
+        ArgumentError(
+            "No component of the $name is available and has a constant active power larger " *
+            "than zero."),
+    )
+    return parts
+end
+
+# The direction of a transfer. A loading of 1 is a transfer equal to the load of the system: with
+# this unit a small and a large transfer need a similar number of steps.
+function _transfer_direction(
+    data::ACPowerFlowData, sys::PSY.System, source, sink, time_step::Int,
+)
+    isdisjoint(map(objectid, collect(source)), map(objectid, collect(sink))) ||
+        throw(ArgumentError("A component is in both the source and the sink."))
+    direction = map(zero, _continuation_injections(data, time_step))
+    load = sum(p -> max(p, 0.0), view(get_bus_active_power_withdrawals(data), :, time_step))
+    unit = load > 0.0 ? load : 1.0
+    generation = _base_generation(data, sys, time_step)
+    # More generation and less load in the source, and the opposite in the sink.
+    for (components, name, sign) in ((source, "source", 1), (sink, "sink", -1))
+        parts = _transfer_parts(data, sys, components, name, generation)
+        total = sum(base.p_gen + base.p_load for (_, base) in parts)
+        for (ix, base) in parts
+            direction.p_gen[ix] += sign * unit * base.p_gen / total
+            direction.p_load[ix] -= sign * unit * base.p_load / total
+            direction.q_load[ix] -= sign * unit * base.q_load / total
+        end
+    end
+    return direction, unit * PSY.get_base_power(sys)
 end
 
 function _set_loading!(
@@ -210,6 +296,7 @@ end
 
 function ContinuationProblem(
     data::ACPowerFlowData, direction::ContinuationInjections, time_step::Int, tol::Real,
+    unit_transfer::Float64 = NaN,
 )
     parameters = get_solution_parameters(get_pf(data))
     residual = ACPowerFlowResidual(data, time_step)
@@ -234,6 +321,7 @@ function ContinuationProblem(
         time_step,
         _continuation_injections(data, time_step),
         direction,
+        unit_transfer,
         # A point must also be a solved case for the model; see `set_continuation_point!`.
         Float64(min(tol, parameters.tol)),
         residual,
@@ -415,6 +503,7 @@ function _continuation_point(problem::ContinuationProblem, u::Vector{Float64})
     _evaluate!(problem, u)
     return ContinuationPoint(
         last(u),
+        last(u) * problem.unit_transfer,
         u[1:(end - 1)],
         get_bus_magnitude(data)[:, time_step],
         get_bus_angles(data)[:, time_step],
@@ -492,10 +581,9 @@ The nose is located on the path, not taken as the last point that converged.
 case itself does not converge, the function throws and `data` keeps its inputs.
 
 # Keyword Arguments
-- `direction::Union{Nothing, NamedTuple} = nothing`: the change of the injections for a unit of
-  `λ`, as `(; p_gen, p_load, q_load)`. Each field has one value per bus, in the bus order of
-  `data` and in per unit on the system base. By default every constant-power load, and every
-  generator outside the reference bus, grows by its base value.
+- `direction::NamedTuple`: the change of the injections for a unit of `λ`, as
+  `(; p_gen, p_load, q_load)`. Each field has one value per bus, in the bus order of `data` and
+  in per unit on the system base. It is required.
 - `target::Real = Inf`: stop at this loading `λ` when the path gets there before the nose.
 - `full_curve::Bool = false`: go past the nose, down to `λ = 0` on the low-voltage branch.
 - `step::Real = 0.1`, `min_step::Real = 1e-7`, `max_step::Real = 0.5`: first, smallest and
@@ -520,8 +608,17 @@ See also [`solve_continuation_power_flow`](@ref), [`set_continuation_point!`](@r
 [`ContinuationResults`](@ref).
 """
 function solve_continuation_power_flow!(
-    data::ACPowerFlowData;
-    direction::Union{Nothing, NamedTuple} = nothing,
+    data::ACPowerFlowData; direction::NamedTuple, kwargs...,
+)
+    return _follow_path!(data; kwargs...) do time_step
+        (_continuation_direction(direction, data, time_step), NaN)
+    end
+end
+
+# `get_direction(time_step)` gives the direction and the MW of a loading of 1, or NaN, from the
+# solved base case. The target is in MW when the direction has them.
+function _follow_path!(
+    get_direction::F, data::ACPowerFlowData;
     target::Real = Inf,
     full_curve::Bool = false,
     step::Real = 0.1,
@@ -530,7 +627,7 @@ function solve_continuation_power_flow!(
     max_points::Int = 500,
     tol::Real = 1e-9,
     time_step::Int = 1,
-)
+) where {F <: Function}
     _check_continuation_data(data, time_step)
     _check_continuation_settings(; target, step, min_step, max_step, max_points)
     columns = _continuation_columns(data, time_step)
@@ -539,8 +636,9 @@ function solve_continuation_power_flow!(
         solve_power_flow!(data; time_steps = [time_step]) ||
             error("The base case of the continuation power flow does not converge.")
         foreach(copyto!, saved, columns)
-        change = _continuation_direction(direction, data, time_step)
-        problem = ContinuationProblem(data, change, time_step, tol)
+        direction, unit_transfer = get_direction(time_step)
+        unit_loading = isnan(unit_transfer) ? 1.0 : unit_transfer
+        problem = ContinuationProblem(data, direction, time_step, tol, unit_transfer)
         iszero(problem.residual_slope) && throw(
             ArgumentError("The direction changes no injection outside the reference bus."))
         # From the base case the path goes to larger loadings.
@@ -551,7 +649,7 @@ function solve_continuation_power_flow!(
             "The base case of the continuation power flow does not converge to $tol, or its " *
             "Jacobian is singular.")
         return _trace_path(
-            problem, base.u, base.z; target = Float64(target), full_curve,
+            problem, base.u, base.z; target = target / unit_loading, full_curve,
             step = Float64(step), min_step = Float64(min_step),
             max_step = Float64(max_step), max_points)
     finally
@@ -560,24 +658,53 @@ function solve_continuation_power_flow!(
 end
 
 """
-    solve_continuation_power_flow(pf::AbstractACPowerFlow, sys::PSY.System; kwargs...)
+    solve_continuation_power_flow(pf::AbstractACPowerFlow, sys::PSY.System; source, sink, kwargs...)
 
-Follow the power flow solution of `sys` to its nose. Return the `PowerFlowData`, which
-holds the solved base case, and the [`ContinuationResults`](@ref). The function does not change
-`sys`. The keyword arguments are those of [`solve_continuation_power_flow!`](@ref).
+Increase the power that goes from `source` to `sink`, and follow the power flow solution of `sys`
+to its nose: the largest transfer that the power flow equations allow. Return the
+`PowerFlowData`, which holds the solved base case, and the [`ContinuationResults`](@ref). The
+function does not change `sys`.
+
+# Keyword Arguments
+- `source`, `sink`: the generators and loads that change, such as the result of `get_components`.
+  In the source the generators give more and the loads draw less. In the sink the generators give
+  less and the loads draw more. Both are required.
+- `target::Real = Inf`: stop at this transfer in MW when the path gets there before the nose.
+- `step`, `min_step`, `max_step`: as in [`solve_continuation_power_flow!`](@ref). A transfer
+  equal to the constant-power load of the system is a loading `λ` of 1.
+- The others are those of [`solve_continuation_power_flow!`](@ref), without `direction`.
+
+Each component takes a part of the transfer in proportion to its active power at the solved base
+case, and a load keeps its power factor. Only the constant-power part of a load changes. A component has no part
+when it is not available or its active power is not larger than zero. The reference bus supplies
+the change of the losses.
 
 # Examples
 ```julia
-data, path = solve_continuation_power_flow(ACPolarPowerFlow(), sys)
-get_loading(get_nose(path))  # the load can grow by this fraction
-[get_loading(p) => minimum(get_bus_magnitude(p)) for p in get_points(path)]
+in_area(name) = x -> get_name(get_area(get_bus(x))) == name
+data, path = solve_continuation_power_flow(
+    ACPolarPowerFlow(), sys;
+    source = get_components(in_area("1"), Generator, sys),
+    sink = get_components(in_area("3"), StaticLoad, sys),
+)
+get_transfer(get_nose(path))  # the largest transfer in MW
+[get_transfer(p) => minimum(get_bus_magnitude(p)) for p in get_points(path)]
 ```
 """
 function solve_continuation_power_flow(
-    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType}, sys::PSY.System; kwargs...,
+    pf::AbstractACPowerFlow{<:ACPowerFlowSolverType}, sys::PSY.System;
+    source, sink, kwargs...,
 )
+    haskey(kwargs, :direction) && throw(
+        ArgumentError(
+            "The source and the sink set the direction. Use solve_continuation_power_flow! " *
+            "for another one."),
+    )
     data = PowerFlowData(pf, sys)
-    return data, solve_continuation_power_flow!(data; kwargs...)
+    path = _follow_path!(data; kwargs...) do time_step
+        _transfer_direction(data, sys, source, sink, time_step)
+    end
+    return data, path
 end
 
 # `data` with the Newton-Raphson solver, sharing every array. Newton-Raphson keeps a start that
