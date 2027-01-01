@@ -1497,9 +1497,12 @@ function _try_loaded_settings!(
     kwargs...,
 )::Bool
     set = data.inner_control
-    # `x0` holds its own settings.
+    # `x0` holds its own settings. The start of the load stays.
+    if !isnothing(get(kwargs, :x0, nothing))
+        set.loaded_u[:, time_step] .= NaN
+        return false
+    end
     solved =
-        isnothing(get(kwargs, :x0, nothing)) &&
         _solve_from_loaded_settings!(data, pf, time_step; kwargs...) &&
         _is_above_voltage_floor(data, time_step) &&
         _has_normal_voltages(data, time_step)
@@ -1565,6 +1568,10 @@ function _restore_stage_start!(
 )::Nothing
     _restore_state!(data, time_step, start)
     _restore_settings!(data, time_step, start)
+    # The gains of a rejected solution do not hold at the start: the attempt calculates new ones.
+    if !isempty(data.inner_control.rows)
+        data.inner_control.resume[time_step] = false
+    end
     data.q_limit_rounds[time_step] = 0
     load_device_state!(data.controlled_devices, data, time_step)
     return
@@ -1582,7 +1589,6 @@ function _restore_settings!(
     set.u_fix[:, time_step] .= snap.u_fix
     set.ξ[:, time_step] .= snap.ξ
     set.loaded_u[:, time_step] .= snap.loaded_u
-    set.resume[time_step] = snap.resume
     return
 end
 

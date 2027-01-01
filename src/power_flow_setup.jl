@@ -263,11 +263,17 @@ function _pick_stage_start!(
         @info "success: $stage yields smaller residual"
         copyto!(x0, newx0)
         _eval_stage_start!(x0, data, residual, time_step)
-        # A unit that ends at a limit cannot hold its voltage.
-        for k in _stage_holders(data, time_step)
-            if _is_at_stage_limit(x0, data, k, time_step)
-                data.inner_control.holds_voltage[k, time_step] = false
-            end
+        # A unit that ends at a limit cannot hold its voltage. The first Jacobian reads the rows that
+        # the residual wrote, so the residual runs again with the new rows.
+        at_limit = filter(
+            k ->
+                data.inner_control.holds_voltage[k, time_step] &&
+                    _is_at_stage_limit(x0, data, k, time_step),
+            _stage_holders(data, time_step),
+        )
+        if !isempty(at_limit)
+            data.inner_control.holds_voltage[at_limit, time_step] .= false
+            residual(data, x0, time_step)
         end
     end
     return

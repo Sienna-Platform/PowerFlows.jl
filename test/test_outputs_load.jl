@@ -1619,6 +1619,116 @@ end
     )
 end
 
+@testset "the Q-limit estimate of a load reads the device settings, $device" for device in
+                                                                                 (
+    :tap, :shunt, :facts)
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PV, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    gen = _add_simple_thermal_standard!(sys, b3, 0.2, 0.0)
+    set_reactive_power_limits!(gen, (min = -0.05u"SU", max = 0.05u"SU"))
+    _add_mp_load!(sys, b2, 0.5, 0.7)
+    _add_simple_line!(sys, b1, b2, 1e-2, 1e-1, 0.0)
+    _add_simple_line!(sys, b2, b3, 1e-2, 5e-2, 0.0)
+    if device == :tap
+        add_component!(
+            sys,
+            TwoWindingTransformer(;
+                name = "tap_1_3",
+                circuit = TransformerCircuit(;
+                    available = true, arc = Arc(; from = b1, to = b3), r = 0.01, x = 0.10,
+                    tap = 1.0, rating = 1.0, base_power = 100.0,
+                    control_objective = PSY.TransformerControlObjective.REACTIVE_POWER_FLOW,
+                    tap_ratio_limits = (min = 0.9, max = 1.1),
+                    controlled_reactive_power_flow_limits = (min = 0.05, max = 0.07),
+                    input_basis = u"CU",
+                ),
+                input_basis = u"CU",
+            ),
+        )
+    elseif device == :shunt
+        _add_switched_shunt!(sys, 3; voltage_setpoint = 0.99, deadband = 0.002)
+    else
+        _add_facts_shunt!(sys, 3; voltage_setpoint = 0.99)
+    end
+    pf = ACPolarPowerFlow(;
+        device_control = PF.ContinuousControl(), check_reactive_power_limits = true)
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    ix = PF.get_bus_lookup(source)[3]
+    set = source.inner_control
+    @test isapprox(source.bus_reactive_power_injections[ix, 1], 0.05; atol = 1e-8)
+    @test abs(only(set.u) - only(set.u0)) > 1e-2
+    dir = write_outputs(mktempdir(), source, sys)
+    target = PowerFlowData(pf, sys)
+    load_outputs!(target, _without_entry(dir, "PowerFlowGeneratorReactivePower"), sys)
+    q =
+        PF._balancing_reactive_injection(target, ix, 1) -
+        PF._loaded_facts_injection(target, ix, 1)
+    @test isapprox(q, source.bus_reactive_power_injections[ix, 1]; atol = 1e-6)
+    @test solve_power_flow!(target)
+    @test PF.get_q_limit_round_count(target, 1) == 1
+    @test only(PF.get_iterations(target)) <= 2
+    @test isapprox(target.bus_magnitude, source.bus_magnitude; atol = 1e-8)
+end
+
+@testset "the Q-limit estimate reads the start of a shunt that a caller changed" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 1e-2, 1e-1, 0.0)
+    _add_mp_load!(sys, b2, 0.5, 0.7)
+    shunt = _add_switched_shunt!(sys, 2; voltage_setpoint = 0.99, deadband = 0.002)
+    data = PowerFlowData(
+        ACPolarPowerFlow(; device_control = PF.ContinuousControl()), sys)
+    set = data.inner_control
+    set.loaded_u[:, 1] .= 0.2
+    @test isapprox(PF._loaded_control_injection(data, 2, 1), 0.2; atol = 1e-12)
+    PF.clear_injection_data!(data)
+    PF.add_switched_admittance!(data, shunt, [0.05])
+    set.loaded_u[:, 1] .= 0.2
+    @test isapprox(PF._loaded_control_injection(data, 2, 1), 0.15; atol = 1e-12)
+end
+
+@testset "the Q-limit estimate takes the FACTS limit at the loaded voltage" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 1e-2, 1e-1, 0.0)
+    facts = _add_facts_shunt!(sys, 2)
+    set_max_reactive_power!(facts, 20.0 * u"MVA")
+    data = PowerFlowData(
+        ACPolarPowerFlow(; device_control = PF.ContinuousControl()), sys)
+    data.q_limit_start[2, 1] = 0.8
+    data.inner_control.loaded_u[:, 1] .= -0.25
+    @test isapprox(PF._loaded_facts_injection(data, 2, 1), -0.2; atol = 1e-12)
+end
+
+@testset "a solve with x0 keeps the start of a load" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.0)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_line!(sys, b1, b2, 0.005, 0.38, 0.0)
+    _add_simple_line!(sys, b2, b3, 0.005, 0.2, 0.0)
+    _add_mp_load!(sys, b2, 0.9, 0.9)
+    _add_mp_load!(sys, b3, 0.5, 0.5)
+    _add_facts_shunt!(sys, 3; voltage_setpoint = 1.02, max_shunt_current = 500.0)
+    pf = ACPolarPowerFlow(; device_control = PF.ContinuousControl())
+    source = PowerFlowData(pf, sys)
+    @test solve_power_flow!(source)
+    target = PowerFlowData(pf, sys)
+    load_outputs!(target, write_outputs(mktempdir(), source, sys), sys)
+    @test solve_power_flow!(target; x0 = PF.calculate_x0(target, 1))
+    @test only(PF.get_iterations(target)) <= 2
+    @test isapprox(target.bus_magnitude, source.bus_magnitude; atol = 1e-6)
+end
+
 @testset "load_outputs! keeps the setpoint of a bus that a solve held at a Q limit" begin
     pf = ACPowerFlow(; check_reactive_power_limits = true)
     sys = _make_ieee14_scaled_load_system(1.4)
@@ -1727,6 +1837,21 @@ end
     load_outputs!(target, write_outputs(mktempdir(), source, sys), sys)
     @test isapprox(
         target.area_interchange.delta_p, source.area_interchange.delta_p; atol = 1e-8)
+
+    # Also for a machine with a setpoint, and in data that holds its own solution.
+    PSY.set_active_power_setpoint!(gen9, 0.1u"SU")
+    source = PowerFlowData(pf, sys)
+    PF.add_active_power!(source, gen9, [0.2])
+    @test solve_power_flow!(source)
+    dp = copy(source.area_interchange.delta_p)
+    dir = write_outputs(mktempdir(), source, sys)
+    target = PowerFlowData(pf, sys)
+    PF.add_active_power!(target, gen9, [0.2])
+    load_outputs!(target, dir, sys)
+    @test isapprox(target.area_interchange.delta_p, dp; atol = 1e-8)
+    load_outputs!(source, dir, sys)
+    @test solve_power_flow!(source)
+    @test iszero(only(PF.get_iterations(source)))
 end
 
 @testset "a load of a shunt group starts at the stored group state" begin

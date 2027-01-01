@@ -1500,6 +1500,40 @@ end
     @test PF.get_dc_network(data).q_c[2, 1] == 0.3
 end
 
+@testset "VSC: a converter that loses AC-voltage control holds its Q setpoint" begin
+    sys = deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
+    pv = get_bus(sys, 2)
+    @test PSY.get_bustype(pv) == PSY.ACBusTypes.PV
+    vsc = PSY.TwoTerminalVSCLine(;
+        name = "vsc_pv",
+        available = true,
+        arc = _get_or_make_arc(sys, get_bus(sys, 4), pv),
+        rating = 2.0,
+        g = 1 / 32.0,
+        dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
+        ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
+        reactive_power_setpoint_from = 0.0,
+        dc_voltage_setpoint_from = 1.03,
+        rated_dc_voltage = 400.0,
+        dc_control_to = PSY.VSCDCControlModes.DC_POWER,
+        ac_control_to = PSY.VSCACControlModes.AC_VOLTAGE,
+        dc_power_setpoint_to = 0.3,
+        reactive_power_setpoint_to = 0.5,
+        reactive_power_limits_to = (min = -0.3, max = 0.3),
+        input_basis = u"CU",
+    )
+    PSY.add_component!(sys, vsc)
+    q_set = PSY.get_reactive_power_setpoint_to(vsc, u"SU")
+    data = PowerFlowData(ACPowerFlow(), sys)
+    dcn = PF.get_dc_network(data)
+    @test !PF.controls_ac_voltage(dcn.converter_mode[2])
+    @test isapprox(dcn.q_set[2, 1], q_set)
+    @test q_set > dcn.q_max[2]
+    @test_logs (:warn, r"outside") match_mode = :any min_level = Logging.Warn @test(
+        solve_power_flow!(data))
+    @test isapprox(dcn.q_c[2, 1], q_set; atol = 1e-8)
+end
+
 @testset "VSC: a droop converter in AC voltage control warns once" begin
     sys, _, _ = _vsc_system(;
         dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE_DROOP,

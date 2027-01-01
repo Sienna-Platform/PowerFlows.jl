@@ -919,6 +919,21 @@ function _radial_system(x, loads, facts, shunts)
     return sys
 end
 
+@testset "a start stage that frees a voltage hold gives Newton the new row, $stage" for (
+    stage, x, loads, facts) in (
+    (PF.FlatStartStage.GA, (0.38, 0.19), ((0.15, 0.27), (0.12, 0.28)),
+        ((2, 0.99, 24.0), (3, 1.0, 12.0))),
+    (PF.FlatStartStage.FDNR, (0.39, 0.06), ((0.18, 0.38), (0.17, 0.16)),
+        ((2, 1.01, 9.0), (3, 1.03, 19.0))),
+)
+    pf = ACPolarPowerFlow(;
+        device_control = PF.ContinuousControl(), flat_start_stage = stage)
+    data = PowerFlowData(pf, _radial_system(x, loads, facts, ()))
+    @test solve_power_flow!(data)
+    # A first step with the old row takes five iterations.
+    @test only(PF.get_iterations(data)) <= 2
+end
+
 function _flat_start_system()
     return _radial_system(
         (0.38670655567881573, 0.06012659675014774),

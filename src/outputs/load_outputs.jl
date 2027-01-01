@@ -850,7 +850,9 @@ end
 
 # The stored P of a slack bus of a controlled area holds the `ΔP` of its area. So the load starts
 # each area there, and at 0.0 without a stored value: the `ΔP` of an earlier solve does not stay.
+# `injections` holds the active power injections after the load: a caller can set its own.
 function _read_area_delta_p(
+    injections::Matrix{Float64},
     listed::ListedMachines,
     reader::IS.OutputsReader,
     model_name::String,
@@ -865,15 +867,11 @@ function _read_area_delta_p(
     end
     stored = _stored_bus_power(PowerFlowGeneratorActivePower, listed, reader, model_name,
         data, sys, execution)
-    built = _built_injections(PowerFlowGeneratorActivePower, data, sys)
-    row_devices = _row_devices(data, sys)
     delta_p = zeros(size(aid.delta_p))
     for area in aid.pristine_areas, t in axes(delta_p, 2)
         row = area.slack_bus_ix
         if !isnan(stored[row, t])
-            delta_p[area.tail_ix, t] =
-                stored[row, t] - built[row] -
-                _supplied_power(PowerFlowGeneratorActivePower, data, row_devices[row], t)
+            delta_p[area.tail_ix, t] = stored[row, t] - injections[row, t]
         end
     end
     for dest in (aid.delta_p, aid.pristine_delta_p)
@@ -883,6 +881,7 @@ function _read_area_delta_p(
 end
 
 _read_area_delta_p(
+    ::Matrix{Float64},
     ::ListedMachines,
     ::IS.OutputsReader,
     ::String,
@@ -1241,8 +1240,11 @@ function _keep_starts_at_q_limits!(
                 !iszero(data.q_limit_start[ix, ts]) && !at_setpoint(ix),
         axes(data.q_limit_start, 1),
     )
+    # The estimate is the Q of the generators alone, so the FACTS devices of the bus count too.
     for ix in balanced
-        bus_q[ix] = _balancing_reactive_injection(data, ix, ts)
+        bus_q[ix] =
+            _balancing_reactive_injection(data, ix, ts) -
+            _loaded_facts_injection(data, ix, ts)
     end
     for ix in axes(data.q_limit_start, 1)
         q = bus_q[ix]
@@ -1272,17 +1274,88 @@ function _keep_starts_at_q_limits!(
     return
 end
 
-# Reactive injection that balances bus `ix` at the start voltages, with the converters at the bus and
-# the part of the load that a low voltage cuts.
+# Reactive injection that balances bus `ix` at the start voltages, with the converters at the bus,
+# the part of the load that a low voltage cuts, and the loaded settings of the branches and shunts.
 function _balancing_reactive_injection(data::ACPowerFlowData, ix::Int, ts::Int)
     vm = _start_magnitude(data, ix, ts)
-    V = vm * cis(data.bus_angles[ix, ts])
+    V = _start_voltage(data, ix, ts)
     Yii = data.power_network_matrix.data[ix, ix]
     return imag(V * conj(_transfer_current(data, ix, ts) + Yii * V)) +
            get_bus_reactive_power_total_withdrawals(data, ix, ts, vm) -
            last(_bus_load_cut(data, vm, ix, ts)) -
-           _converter_reactive_injection(data, ix, ts, vm)
+           _converter_reactive_injection(data, ix, ts, vm) -
+           _loaded_control_injection(data, ix, ts)
 end
+
+# Reactive power that the controlled branches and shunts inject at bus `ix` because their loaded
+# settings differ from the data settings. The Y-bus and the withdrawals hold the data settings.
+function _loaded_control_injection(data::ACPowerFlowData, ix::Int, ts::Int)::Float64
+    # `controlled_devices` is `nothing` without device control.
+    if isempty(data.inner_control.rows)
+        return 0.0
+    end
+    cd = data.controlled_devices
+    offs = data.inner_control.offsets
+    return _loaded_family_injection(data, cd.voltage_taps, 0, ix, ts) +
+           _loaded_family_injection(data, cd.flow_taps, offs.flow_taps, ix, ts) +
+           _loaded_family_injection(data, cd.phase_shifters, offs.phase_shifters, ix, ts) +
+           _loaded_family_injection(data, cd.shunts, offs.shunts, ix, ts)
+end
+
+# The same for the FACTS devices. `_balancing_facts_output` counts them itself.
+function _loaded_facts_injection(data::ACPowerFlowData, ix::Int, ts::Int)::Float64
+    set = data.inner_control
+    if isempty(set.rows)
+        return 0.0
+    end
+    return _loaded_family_injection(
+        data, data.controlled_devices.facts, set.offsets.facts, ix, ts)
+end
+
+function _loaded_family_injection(
+    data::ACPowerFlowData, devs::AbstractVector{<:AbstractControlledDevice}, off::Int,
+    ix::Int, ts::Int,
+)::Float64
+    set = data.inner_control
+    vm = _start_magnitude(data, ix, ts)
+    q = 0.0
+    for (i, d) in enumerate(devs)
+        k = off + i
+        if _is_terminal(d, ix) && !isnan(set.loaded_u[k, ts])
+            u_lo, u_hi, _, _ = _effective_rails(d, set.rows[k], vm)
+            u = clamp(set.loaded_u[k, ts], u_lo, u_hi)
+            # A caller can change the start of a shunt after the build, before `u0` follows.
+            u0 = stored_initial(data.controlled_devices, d, i, ts)
+            q += _loaded_injection(data, d, u, u0, ix, ts)
+        end
+    end
+    return q
+end
+
+_is_terminal(d::ControlledBranch, ix::Int) = ix == d.from_ix || ix == d.to_ix
+_is_terminal(d::AbstractControlledDevice, ix::Int) = ix == d.bus_ix
+
+function _loaded_injection(
+    data::ACPowerFlowData, d::AbstractControlledDevice, u::Float64, u0::Float64,
+    ix::Int, ts::Int,
+)::Float64
+    return (u - u0) * _injection_scale(d, _start_magnitude(data, ix, ts))
+end
+
+function _loaded_injection(
+    data::ACPowerFlowData, d::ControlledBranch, u::Float64, ::Float64, ix::Int, ts::Int,
+)::Float64
+    Vf = _start_voltage(data, d.from_ix, ts)
+    Vt = _start_voltage(data, d.to_ix, ts)
+    dIf, dIt = _branch_currents(_branch_delta_terms(d, u)..., Vf, Vt)
+    if ix == d.from_ix
+        return -imag(Vf * conj(dIf))
+    end
+    return -imag(Vt * conj(dIt))
+end
+
+_start_voltage(data::ACPowerFlowData, ix::Int, ts::Int)::ComplexF64 =
+    _start_magnitude(data, ix, ts) * cis(data.bus_angles[ix, ts])
 
 function _start_magnitude(data::ACPowerFlowData, ix::Int, ts::Int)
     if iszero(data.q_limit_start[ix, ts])
@@ -1299,8 +1372,7 @@ function _transfer_current(data::ACPowerFlowData, ix::Int, ts::Int)
     for p in SparseArrays.nzrange(Y, ix)
         j = SparseArrays.rowvals(Y)[p]
         if j != ix
-            current +=
-                Y[ix, j] * _start_magnitude(data, j, ts) * cis(data.bus_angles[j, ts])
+            current += Y[ix, j] * _start_voltage(data, j, ts)
         end
     end
     return current
@@ -1711,7 +1783,9 @@ function load_outputs!(
         _read_control_settings(
             outputs_model, reader, model_name, data, execution, has_magnitudes))
     append!(loaded,
-        _read_area_delta_p(listed.active, reader, model_name, data, sys, execution))
+        _read_area_delta_p(
+            _after_load(loaded, get_bus_active_power_injections(data)),
+            listed.active, reader, model_name, data, sys, execution))
     stored_q = zeros(0, 0)
     if has_magnitudes
         stored_q = _stored_bus_power(PowerFlowGeneratorReactivePower, listed.reactive,

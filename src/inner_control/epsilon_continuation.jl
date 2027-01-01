@@ -25,7 +25,6 @@ struct ControlStateSnapshot
     u_fix::Vector{Float64}
     ξ::Vector{Float64}
     loaded_u::Vector{Float64}
-    resume::Bool
 end
 
 @inline function _dc_state_cols(data::ACPowerFlowData, ts::Int)
@@ -54,9 +53,9 @@ end
 end
 @inline function _setting_cols(set::InnerControlSet, ts::Int)
     if isempty(set.rows)
-        return Float64[], Float64[], Float64[], Float64[], false
+        return Float64[], Float64[], Float64[], Float64[]
     end
-    return set.u[:, ts], set.u_fix[:, ts], set.ξ[:, ts], set.loaded_u[:, ts], set.resume[ts]
+    return set.u[:, ts], set.u_fix[:, ts], set.ξ[:, ts], set.loaded_u[:, ts]
 end
 @inline function _snapshot_state(data::ACPowerFlowData, ts::Int)
     dc_p, dc_q, dc_v, dc_q_side = _dc_state_cols(data, ts)

@@ -144,7 +144,7 @@ A power that [`add_active_power!`](@ref) supplied for a null `active_power_setpo
 | QG of a machine               | start Q of a machine without a `reactive_power_setpoint` at a PV or REF bus; Q limit state of a PV bus |
 | PG of a machine               | start P of a machine without an `active_power_setpoint` at a REF bus; start ΔP of a controlled area    |
 | LCC taps and thyristor angles | start state of each LCC                                                                                |
-| LCC at its schedule           | new DC voltage of an LCC whose order or data changed, unless a limit gave the voltage                  |
+| LCC at its schedule           | new DC voltage of an LCC whose order or line data changed, unless a limit gave the voltage             |
 | converter states (P, Q, V DC) | start state of each converter of a DC network                                                          |
 | device settings               | start setting of each controlled tap, phase shifter, shunt and FACTS device                            |
 

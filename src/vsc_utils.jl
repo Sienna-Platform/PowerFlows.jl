@@ -481,9 +481,8 @@ end
 # A converter has no active-power band of its own: its MVA rating bounds P in both directions.
 _symmetric_limits(rating::Float64) = (min = -rating, max = rating)
 
-_clamped_vsc_setpoint(setpoint::Float64, limits::NamedTuple) =
-    clamp(setpoint, limits.min, limits.max)
-_clamped_vsc_setpoint(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, limits.max)
+_vsc_start_setpoint(setpoint::Float64, ::NamedTuple) = setpoint
+_vsc_start_setpoint(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, limits.max)
 
 # `dc_set` of `_push_converter!`: the DC voltage target (per unit) when the mode holds V_dc, else
 # the DC power order (system per unit).
@@ -512,7 +511,8 @@ function _vsc_dc_set_to(line::PSY.TwoTerminalVSCLine)
 end
 
 # `q_set` of `_push_converter!`. Where the mode holds |V_ac|, Q is a state and the setpoint is
-# only its start value; in every other mode the second row is `Q_c - Q_set`, a target. A
+# only its start value, which `_start_dc_network!` clamps. `_resolve_vsc_ac_controls!` can change
+# that mode later. In every other mode the second row is `Q_c - Q_set`, a target. A
 # power-factor target has no fixed Q, except at unity, where Q is zero at any P.
 function _vsc_q_set(
     line::PSY.Component,
@@ -524,7 +524,7 @@ function _vsc_q_set(
     field::Symbol,
 )
     if controls_ac_voltage(mode)
-        return _clamped_vsc_setpoint(setpoint, limits)
+        return _vsc_start_setpoint(setpoint, limits)
     end
     if ac_control == PSY.VSCACControlModes.AC_POWER_FACTOR && isnothing(setpoint)
         return _power_factor_q_set(line, power_factor)
@@ -907,8 +907,12 @@ function _start_dc_network!(dcn::DCNetwork, vm::AbstractVector{Float64}, t::Int)
     dcn.q_c[:, t] .= view(dcn.q_set, :, t)
     dcn.node_vdc[:, t] .= 1.0
     for c in 1:n_vsc_converters(dcn)
-        if uses_vdc_setpoint(dcn.converter_mode[c])
+        mode = dcn.converter_mode[c]
+        if uses_vdc_setpoint(mode)
             dcn.node_vdc[dcn.converter_dc_node_ix[c], t] = dcn.vdc_set[c, t]
+        end
+        if controls_ac_voltage(mode)
+            dcn.q_c[c, t] = clamp(dcn.q_set[c, t], dcn.q_min[c], dcn.q_max[c])
         end
     end
     _vsc_warm_start!(dcn, vm, t)

@@ -1022,7 +1022,8 @@ end
         @test all(==(0.7), view(set.ξ, :, 1))
         @test all(==(0.2), view(set.loaded_u, :, 1))
         @test set.u_fix[:, 1] == start.u_fix
-        @test set.resume[1]
+        # The gains of a rejected solution do not hold at the start: the attempt calculates new ones.
+        @test !set.resume[1]
         @test all(==(1.02), view(data.q_limit_start, :, 1))
     end
 

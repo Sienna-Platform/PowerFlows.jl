@@ -53,11 +53,16 @@ Two rules apply at the converter limits, at the start voltages:
   - **DC voltage.** The inverter cannot give the scheduled voltage at its minimum angle and smallest
     tap setting (`TMN`): the DC voltage falls to the value that it gives there. If the inverter angle
     is fixed (``\gamma_{max} = \gamma_{min}``) and the tap is at `TMX`, the DC voltage can also rise
-    above the schedule. The order does not change, so the DC current changes.
+    above the schedule. When the rectifier cannot supply the DC voltage at its minimum angle and
+    `TMN`, the DC voltage falls to the value that the rectifier gives. The order does not change, so
+    the DC current changes.
 
-A load of a solution with converter states takes the DC voltage from the loaded inverter state. When
-the rectifier cannot supply the DC voltage at its minimum angle and `TMN`, the DC voltage falls to
-the value that the rectifier gives. The DC voltage and the angle targets hold the values of the start voltages: the solve does not update
+A load of a solution with converter states takes the DC voltage from the loaded inverter state, so an
+unchanged system solves again at once. The load does not apply the converter limits again. If the
+order or the line data changed after the write and the line was at its schedule, the load computes a
+new DC voltage with these limits. If you change only the tap or angle limits, solve without the load.
+
+The DC voltage and the angle targets hold the values of the start voltages: the solve does not update
 them.
 
 The angle that gives the active power is
