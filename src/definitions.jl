@@ -304,6 +304,8 @@ const CONTROL_GAIN_SIGN_RETRIES = 2
 const CONTROL_KAPPA_FLOOR = 1e-3
 # The gain κ is computed again once at the first accepted step with a residual below this norm.
 const CONTROL_KAPPA_REFRESH_NORM = 1e-2
+# A FACTS device this close to a rail, as a part of its range, holds no voltage.
+const FACTS_RAIL_MARGIN = 1e-6
 # The rows do not release at a step whose residual grew more than this factor.
 const CONTROL_RELEASE_GROWTH = 1e3
 # Largest `κ·∂y/∂u` of a kept gain. One device can jump between its two rails without end only when

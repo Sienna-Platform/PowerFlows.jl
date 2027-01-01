@@ -86,9 +86,12 @@ Each dataset is named `<entry type>__<component type>`, on the time axis and one
     A branch that a network reduction removed has no row, since the solved data does not hold its flow.
     The row of a controlled transformer circuit comes from its solved tap ratio or phase shift, not from the PSY component.
   - The LCC taps and thyristor angles of AC data, and whether the DC voltage is the scheduled one, on the `TwoTerminalLCCLine` axis.
+  - The active power, reactive power and DC voltage of each converter of a DC network, on the `vsc_converter` axis.
   - The settings of the devices that the solve controls, on the `controlled_device` axis.
   - `PowerFlowGeneratorReactivePower__<machine type>`, on the axis `<machine type>__reactive_power`.
   - `PowerFlowGeneratorActivePower__<machine type>`, on the axis `<machine type>__active_power`.
+
+The converter datasets and the device settings are on a label axis, so their names are the entry type alone.
 
 `PowerFlowConverged` is on the time axis only, and the `solver_stats` table holds the convergence and iteration count of each step.
 The artifact holds no bus injection rows.

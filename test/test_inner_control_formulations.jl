@@ -421,7 +421,7 @@ end
 end
 
 # κ of the first release (the Newton hook) against κ recomputed at the state of that factor.
-function _form_release_kappa(F, make_sys)
+function _form_release_kappa(F, make_sys; holds_voltage)
     pf = _form_pf(F)
     data = PF.PowerFlowData(pf, make_sys())
     @test PF._solve_with_inner_control!(pf, data, 1)
@@ -438,6 +438,7 @@ function _form_release_kappa(F, make_sys)
     end
     fset = fresh.inner_control
     fset.release_pending[1] = true
+    fset.holds_voltage[(fset.offsets.facts + 1):end, 1] .= holds_voltage
     fset.hold[:, 1] .= set.hold[:, 1]
     fset.u[:, 1] .= set.u_fix[:, 1]
     fset.ξ[:, 1] .= 0.5
@@ -447,17 +448,16 @@ function _form_release_kappa(F, make_sys)
 end
 
 @testset "inner control release kappa" begin
+    # The last κ of the solve comes from the first release or from a refresh near the solution. The
+    # FACTS device holds its voltage at both.
     @testset "engine: κ of the Newton hook uses the state of its factor, $(nameof(F))" for F in
                                                                                            (
-        PF.ACRectangularPowerFlow,
-        PF.ACMixedPowerFlow,
-    )
-        hook, fresh = _form_release_kappa(F, _form_fixture)
+        PF.ACRectangularPowerFlow, PF.ACMixedPowerFlow)
+        hook, fresh = _form_release_kappa(F, _form_fixture; holds_voltage = true)
         @test !isempty(hook)
-        # The hook computes κ near the solution from a factor with held rows.
-        for k in eachindex(hook)
-            @test isapprox(hook[k], fresh[k]; rtol = 1e-8)
-        end
+        @test hook ≈ fresh rtol = 1e-8
+        _, other = _form_release_kappa(F, _form_fixture; holds_voltage = false)
+        @test !isapprox(hook, other; rtol = 1e-3)
     end
 end
 

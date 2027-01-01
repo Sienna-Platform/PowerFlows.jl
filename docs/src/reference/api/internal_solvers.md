@@ -15,6 +15,9 @@ Public = false
 Private = true
 Pages = [
     "power_flow_method.jl",
+    "elimination_order.jl",
+    "minimum_fill_order.jl",
+    "bus_rotation.jl",
     "gradient_descent_ac_power_flow.jl",
 ]
 ```
@@ -109,8 +112,6 @@ Public = true
 Private = true
 Pages = [
     "linear_solver_backend.jl",
-    "LinearSolverCache/klu_linear_solver.jl",
-    "LinearSolverCache/linear_solver_cache.jl",
 ]
 ```
 

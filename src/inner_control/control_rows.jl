@@ -72,6 +72,10 @@ Actuator and row evaluation, `[row, ts]`:
 
 Fixed rows, `[row, ts]`:
 - `hold`: the PV-bus rule, a device conflict, a waiting row, or the gain check.
+- `holds_voltage`: a FACTS row, or the first row of a FACTS group, that keeps its bus at the
+  voltage `v_hold` while the rows wait for a release, as a PV bus does. Its output is free: a
+  network that needs the device does not stand while the output is fixed, and the gains of the
+  other rows then have the wrong sign. A device at a rail does not hold a voltage.
 - `waiting`: a row that waits for another unit of its bus, at `u0` or at a rail.
 - `pinned`: a pin of the discrete tier. It persists across solves.
 - `u_fix`: the value of a fixed row: `u0`, the value of the last Q-limit round in a
@@ -127,8 +131,10 @@ mutable struct InnerControlSet
     member_rails::Array{Float64, 3}
     hold::Matrix{ControlRowHold}
     waiting::Matrix{Bool}
+    holds_voltage::Matrix{Bool}
     pinned::Matrix{Bool}
     u_fix::Matrix{Float64}
+    v_hold::Matrix{Float64}
     latched::Matrix{Bool}
     band_pinned::Matrix{Bool}
     band_pin::Matrix{Float64}
@@ -413,8 +419,10 @@ function _size_inner_control_set!(
     set.member_rails = member_rails
     set.hold = fill(ROW_FREE, n_rows, n_ts)
     set.waiting = zeros(Bool, n_rows, n_ts)
+    set.holds_voltage = zeros(Bool, n_rows, n_ts)
     set.pinned = zeros(Bool, n_rows, n_ts)
     set.u_fix = zeros(n_rows, n_ts)
+    set.v_hold = zeros(n_rows, n_ts)
     set.latched = zeros(Bool, n_rows, n_ts)
     set.band_pinned = zeros(Bool, n_rows, n_ts)
     set.band_pin = zeros(n_rows, n_ts)
@@ -522,7 +530,14 @@ _is_held(set::InnerControlSet, k::Int, ts::Int)::Bool = set.hold[k, ts] != ROW_F
 """`true` when row `k` is an identity row `r = u - u_fix`. `_is_held` leaves out the pin and the
 pending release."""
 function _row_fixed(set::InnerControlSet, k::Int, ts::Int)::Bool
-    return set.pinned[k, ts] || set.release_pending[ts] || _is_held(set, k, ts)
+    return set.pinned[k, ts] || _is_held(set, k, ts) ||
+           (set.release_pending[ts] && !set.holds_voltage[k, ts])
+end
+
+"""`true` when row `k` is `r = y - v_hold`."""
+function _row_holds_voltage(set::InnerControlSet, k::Int, ts::Int)::Bool
+    return set.release_pending[ts] && set.holds_voltage[k, ts] && !set.pinned[k, ts] &&
+           !_is_held(set, k, ts)
 end
 
 """`true` when `|V|` is a free state at bus `b`: a PQ bus."""

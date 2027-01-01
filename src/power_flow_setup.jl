@@ -21,7 +21,7 @@ function improve_x0!(x0::Vector{Float64},
     residual(data, x0, time_step)
     prev = findlast(@view(data.converged[1:(time_step - 1)]))
     if !isnothing(prev)
-        newx0 = _previous_solution_start(x0, data, prev)
+        newx0 = _previous_solution_start(x0, data, prev, time_step)
         _pick_better_x0(x0, newx0, time_step, residual, data, "previous converged solution")
     end
     # Warn on the given start: the start stage may replace it.
@@ -263,6 +263,18 @@ function _pick_stage_start!(
         @info "success: $stage yields smaller residual"
         copyto!(x0, newx0)
         _eval_stage_start!(x0, data, residual, time_step)
+        # A unit that ends at a limit cannot hold its voltage. The first Jacobian reads the rows that
+        # the residual wrote, so the residual runs again with the new rows.
+        at_limit = filter(
+            k ->
+                data.inner_control.holds_voltage[k, time_step] &&
+                    _is_at_stage_limit(x0, data, k, time_step),
+            _stage_holders(data, time_step),
+        )
+        if !isempty(at_limit)
+            data.inner_control.holds_voltage[at_limit, time_step] .= false
+            residual(data, x0, time_step)
+        end
     end
     return
 end
@@ -397,7 +409,8 @@ function _fdnr_voltages(
     for k in _stage_holders(data, time_step)
         row = data.inner_control.rows[k]
         data.bus_type[row.regulated_ix, time_step] = PSY.ACBusTypes.PV
-        data.bus_magnitude[row.regulated_ix, time_step] = row.y_lo
+        data.bus_magnitude[row.regulated_ix, time_step] =
+            first(_row_band(data.inner_control, k, time_step))
     end
     try
         residual, x = _eval_polar_residual(data, time_step)
@@ -723,9 +736,10 @@ function _previous_solution_start(
     x0::Vector{Float64},
     data::ACPowerFlowData,
     prev::Int64,
+    time_step::Int64,
 )
     newx0 = copy(x0)
-    update_state!(newx0, data, prev)
+    update_state!(newx0, data, prev, time_step)
     # The control tail always comes from the solving time step.
     control_tail =
         control_tail_offset(data, get_dc_network(data)) .+ (1:control_tail_length(data))
@@ -834,7 +848,8 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
     solver_cache = try
         _dc_start_factor(data)
     catch e
-        e isa LinearAlgebra.SingularException || rethrow()
+        e isa Union{LinearAlgebra.SingularException, UngroundedDCNetworkError} ||
+            rethrow()
         @warn "DC start skipped in time step $time_step: the ABA matrix is singular."
         return false
     end
@@ -844,7 +859,7 @@ function _dc_power_flow_fallback!(data::ACPowerFlowData, time_step::Int)
         [_net_active_power_injection(data, ix, time_step) for ix in axes(data.bus_type, 1)]
     _add_converter_power!(p_bus, data, time_step)
     _spread_surplus!(p_bus, data, time_step)
-    p_inj = p_bus[rows]
+    p_inj = keepat!(p_bus, rows)
     # Threaded time-step workers share the factored ABA, and a KLU solve writes its numeric
     # workspace. One global lock is enough: the fallback runs only on a cold start or a large
     # residual.

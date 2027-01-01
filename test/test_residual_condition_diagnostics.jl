@@ -487,6 +487,119 @@ end
     @test !occursin("Largest residual at bus", first(warns).message)
 end
 
+# A cache that records what `factor!` returned.
+struct _RecordingCache{C <: PNM.LinearSolverCache} <: PNM.LinearSolverCache
+    inner::C
+    used::Vector{PNM.Pivoting.Value}
+end
+
+Base.size(c::_RecordingCache) = size(c.inner)
+Base.eltype(c::_RecordingCache) = eltype(c.inner)
+PNM.is_factored(c::_RecordingCache) = PNM.is_factored(c.inner)
+PNM.solve!(c::_RecordingCache, b::StridedVecOrMat) = PNM.solve!(c.inner, b)
+PNM.condest!(c::_RecordingCache, A) = PNM.condest!(c.inner, A)
+
+function PNM.factor!(c::_RecordingCache, A::PF.SparseMatrixCSC)
+    used = PNM.factor!(c.inner, A)
+    push!(c.used, used)
+    return used
+end
+
+function PNM.start_sequence!(c::_RecordingCache; swapped_columns = (), fresh::Bool = false)
+    PNM.start_sequence!(c.inner; swapped_columns, fresh)
+    return c
+end
+
+# A rectangular solve with an order factors `J R`: the Jacobian with rotated bus columns.
+# The diagnostics must report on `Jv` and leave the order of that factor alone.
+function _rect_diagnostic_run(rotate::Bool)
+    T = 6
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    pf = PF.ACRectangularPowerFlow{NewtonRaphsonACPowerFlow}(; correct_bustypes = true,
+        time_steps = T, log_solver_diagnostics = true,
+        solution_parameters = _KLU_SETTINGS)
+    data = PowerFlowData(pf, sys)
+    n = size(data.bus_type, 1)
+    profile = [1 + 0.02 * cos(0.7 * i + 1.3 * t) for i in 1:n, t in 1:T]
+    data.bus_active_power_withdrawals .*= profile
+    data.bus_reactive_power_withdrawals .*= profile
+    PF._USE_BUS_ROTATION[] = rotate
+    logger = Test.TestLogger(; min_level = Logging.Info)
+    recorder = try
+        Logging.with_logger(logger) do
+            @test solve_power_flow!(data)
+            @test data.solver_cache[].stateVector.rotation.active == rotate
+            # A second solve reuses the order, through a cache that records each factor.
+            old = data.solver_cache[]
+            recorder = _RecordingCache(old.linSolveCache, PNM.Pivoting.Value[])
+            data.solver_cache[] = PF.RectMixedNRCache(
+                old.colptr, old.rowval, old.m, old.n, old.backend, recorder,
+                old.stateVector, old.order_types, old.order_tried,
+            )
+            data.bus_active_power_withdrawals .*= 1.01
+            @test solve_power_flow!(data)
+            return recorder
+        end
+    finally
+        PF._USE_BUS_ROTATION[] = true
+    end
+    lines = [r.message for r in logger.logs if occursin(r"iter \d+", r.message)]
+    κ = [parse(Float64, only(match(r"κ̂\(J\) = ([0-9.e+-]+)", l).captures)) for l in lines]
+    λ = [
+        parse(Float64, only(match(r"\|λ_min\| = ([0-9.e+-]+)", l).captures)) for l in lines
+    ]
+    return data, κ, λ, recorder.used
+end
+
+@testset "diagnostics factor Jv in a cache of their own when the order holds J R" begin
+    # The PQ blocks of `Jv` are anti-diagonal. The rotation at (e, f) = (0, 1) makes the
+    # blocks of `J R` diagonal, so `factor!` on `Jv` replaces the pivots of that order.
+    n_bus = 4
+    n = 2 * n_bus
+    A = zeros(n, n)
+    for i in 1:n_bus
+        if isone(i)
+            A[1:2, 1:2] = [4.0 0.1; 0.1 4.0]
+        else
+            A[(2i - 1):(2i), (2i - 1):(2i)] = [1e-9 -4.0; 4.0 1e-9]
+        end
+        if i > 1
+            A[(2i - 1):(2i), (2i - 3):(2i - 2)] .= 0.1
+            A[(2i - 3):(2i - 2), (2i - 1):(2i)] .= 0.1
+        end
+    end
+    Jv = SparseMatrixCSC{Float64, PF.J_INDEX_TYPE}(sparse(A))
+    types = [PSY.ACBusTypes.REF; fill(PSY.ACBusTypes.PQ, n_bus - 1)]
+    rotation = PF.BusRotation(Jv, types)
+    JR = PF._rotate_values!(rotation, Jv, repeat([0.0, 1.0], n_bus))
+    cache = PNM.LinearSolverCache(PNM.linear_solver_backend("KLU"), Jv)
+    PNM.remember_order!(cache, JR)
+    PNM.start_sequence!(cache)
+    @test PNM.factor!(cache, JR) == PNM.Pivoting.REUSED
+    PNM.start_sequence!(cache)
+    @test PNM.factor!(cache, Jv) == PNM.Pivoting.REPLACED
+    state = PF.SolverDiagnosticsState(n)
+    diag_cache = PF._diagnostics_cache(state, rotation, cache, Jv)
+    @test diag_cache !== cache
+    @test PNM.factor!(diag_cache, Jv) != PNM.Pivoting.REPLACED
+    @test PF._diagnostics_cache(state, PF.BusRotation(), cache, Jv) === cache
+    @test PF._diagnostics_cache(nothing, rotation, cache, Jv) === cache
+end
+
+@testset "diagnostics of a rotated rectangular solve report on the original Jacobian" begin
+    data, κ, λ, used = _rect_diagnostic_run(true)
+    plain, κ_plain, λ_plain, _ = _rect_diagnostic_run(false)
+    @test !isempty(used) && !(PNM.Pivoting.REPLACED in used)
+    @test length(κ) > 6
+    counts = PF._factor_counts(data)
+    @test counts.reused > 0
+    @test iszero(counts.replaced) && iszero(counts.fresh) && iszero(counts.retries)
+    @test length(κ) == length(κ_plain)
+    @test isapprox(κ, κ_plain; rtol = 1e-6)
+    @test isapprox(λ, λ_plain; rtol = 1e-4)
+    @test isapprox(data.bus_magnitude, plain.bus_magnitude; atol = 1e-10)
+end
+
 @testset "a singular Jacobian stops the search under stop_at_fold and does not throw" begin
     sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
     pf = ACPolarPowerFlow()

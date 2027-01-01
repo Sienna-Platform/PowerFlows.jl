@@ -15,6 +15,7 @@ named by `entry_name`. The methods on the type give its descriptor and its value
 The subgroups set the axes: [`PowerFlowBusOutputType`](@ref) (time × bus),
 [`PowerFlowBranchOutputType`](@ref) (time × branch, with a winding axis for a three-winding transformer),
 [`PowerFlowLCCOutputType`](@ref) (time × LCC),
+[`PowerFlowConverterOutputType`](@ref) (time × converter),
 [`PowerFlowGeneratorOutputType`](@ref) (time × device, one dataset per device type), and
 [`PowerFlowStepOutputType`](@ref) (time only).
 """
@@ -43,6 +44,12 @@ angles, which are state variables of the AC solve, and the origin of the DC volt
 `load_outputs!` reads them back as the start state of the solve.
 """
 abstract type PowerFlowLCCOutputType <: PowerFlowOutputType end
+
+"""
+Outputs with one value per converter of the DC network and time step: the converter states of
+the AC solve. `load_outputs!` reads them back as the start state of the solve.
+"""
+abstract type PowerFlowConverterOutputType <: PowerFlowOutputType end
 
 """
 Outputs with one value per device and time step: the power of the machines that
@@ -108,6 +115,13 @@ struct PowerFlowLCCInverterThyristorAngle <: PowerFlowLCCOutputType end
 states alone do not tell it when the order or the data of the line change."
 struct PowerFlowLCCAtSchedule <: PowerFlowLCCOutputType end
 
+"Active power that each converter injects at its AC bus, per unit on the system base."
+struct PowerFlowConverterActivePower <: PowerFlowConverterOutputType end
+"Reactive power that each converter injects at its AC bus, per unit on the system base."
+struct PowerFlowConverterReactivePower <: PowerFlowConverterOutputType end
+"Voltage of the DC node of each converter, per unit on the DC base voltage."
+struct PowerFlowConverterDCVoltage <: PowerFlowConverterOutputType end
+
 "Active power of each machine that [`generator_output_rows`](@ref) lists, per unit on the system base."
 struct PowerFlowGeneratorActivePower <: PowerFlowGeneratorOutputType end
 "Reactive power of each machine that [`generator_output_rows`](@ref) lists, per unit on the system base."
@@ -140,6 +154,9 @@ quantity_kind(::Type{PowerFlowLCCInverterTap}) = "Dimensionless"
 quantity_kind(::Type{PowerFlowLCCRectifierThyristorAngle}) = "Angle"
 quantity_kind(::Type{PowerFlowLCCInverterThyristorAngle}) = "Angle"
 quantity_kind(::Type{PowerFlowLCCAtSchedule}) = "Dimensionless"
+quantity_kind(::Type{PowerFlowConverterActivePower}) = "ActivePower"
+quantity_kind(::Type{PowerFlowConverterReactivePower}) = "ReactivePower"
+quantity_kind(::Type{PowerFlowConverterDCVoltage}) = "Voltage"
 quantity_kind(::Type{PowerFlowGeneratorActivePower}) = "ActivePower"
 quantity_kind(::Type{PowerFlowGeneratorReactivePower}) = "ReactivePower"
 quantity_kind(::Type{PowerFlowConverged}) = "Dimensionless"
@@ -147,6 +164,8 @@ quantity_kind(::Type{PowerFlowControlSetting}) = "Dimensionless"
 
 output_unit_system(::Type{<:PowerFlowBranchOutputType}) = IS.SU
 output_unit_system(::Type{<:PowerFlowGeneratorOutputType}) = IS.SU
+output_unit_system(::Type{<:PowerFlowConverterOutputType}) = IS.SU
+output_unit_system(::Type{PowerFlowConverterDCVoltage}) = IS.CU
 output_unit_system(::Type{PowerFlowLoadActivePower}) = IS.SU
 output_unit_system(::Type{PowerFlowLoadReactivePower}) = IS.SU
 output_unit_system(::Type{<:PowerFlowLoadReductionOutputType}) = IS.SU
@@ -220,6 +239,14 @@ function _load_reductions(data::ACPowerFlowData)
     return δP, δQ
 end
 
+output_array(::Type{PowerFlowConverterActivePower}, data::PowerFlowData) =
+    get_dc_network(data).p_c
+output_array(::Type{PowerFlowConverterReactivePower}, data::PowerFlowData) =
+    get_dc_network(data).q_c
+function output_array(::Type{PowerFlowConverterDCVoltage}, data::PowerFlowData)
+    dcn = get_dc_network(data)
+    return dcn.node_vdc[dcn.converter_dc_node_ix, :]
+end
 output_array(::Type{PowerFlowLCCRectifierTap}, data::PowerFlowData) =
     get_lcc_rectifier_tap(data)
 output_array(::Type{PowerFlowLCCInverterTap}, data::PowerFlowData) =
@@ -263,6 +290,8 @@ end
 _holds_values(::Type{PowerFlowControlSetting}, ::PowerFlowData) = false
 _holds_values(::Type{PowerFlowControlSetting}, data::ACPowerFlowData) =
     _has_control_rows(data)
+_holds_values(::Type{<:PowerFlowConverterOutputType}, data::PowerFlowData) =
+    has_dc_network(get_dc_network(data))
 _holds_values(::Type{<:PowerFlowLCCOutputType}, data::PowerFlowData) =
     get_lcc_count(data) > 0
 
@@ -278,6 +307,7 @@ _needs_ac(::Type{PowerFlowBranchReactivePowerFromTo}) = true
 _needs_ac(::Type{PowerFlowBranchReactivePowerToFrom}) = true
 _needs_ac(::Type{PowerFlowGeneratorReactivePower}) = true
 _needs_ac(::Type{<:PowerFlowLCCOutputType}) = true
+_needs_ac(::Type{<:PowerFlowConverterOutputType}) = true
 
 has_output(::Type{T}, data::PowerFlowData) where {T <: PowerFlowOutputType} =
     _holds_values(T, data) && (considers_reactive_power(get_pf(data)) || !_needs_ac(T))

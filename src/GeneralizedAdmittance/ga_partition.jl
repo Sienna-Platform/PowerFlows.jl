@@ -24,7 +24,7 @@ function _ga_ac_voltage_targets(data::ACPowerFlowData, time_step::Int)
     end
     for k in _stage_holders(data, time_step)
         row = data.inner_control.rows[k]
-        targets[row.regulated_ix] = row.y_lo
+        targets[row.regulated_ix] = first(_row_band(data.inner_control, k, time_step))
     end
     return targets
 end

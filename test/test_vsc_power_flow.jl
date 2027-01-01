@@ -1271,7 +1271,8 @@ end
     end
 
     sys, pf, pv_number, v_pv = vac_at_pv(identity)
-    data = PowerFlowData(pf, sys)
+    data = @test_logs (:warn, r"AC-voltage control at a PV or REF bus: vsc_pv") match_mode =
+        :any PowerFlowData(pf, sys)
     dcn = PF.get_dc_network(data)
     @test dcn.converter_mode == [PF.ControlVdc, PF.ControlPQ]
     solve_power_flow!(data)
@@ -1452,4 +1453,116 @@ end
     @test all(res.mtdc_converters.time_step .== 1)
     @test isempty(res.vsc)
     @test isempty(res.lcc)
+end
+
+@testset "InterconnectingConverter reactive power setpoint is the start and the target" begin
+    pf = ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS)
+    sys = _build_mtdc_system()
+    ic = PSY.get_component(PSY.InterconnectingConverter, sys, "ic2")
+    PSY.set_reactive_power_setpoint!(ic, 0.2u"SU")
+    data = PowerFlowData(pf, sys)
+    dcn = PF.get_dc_network(data)
+    c = findfirst(==("ic2"), dcn.converter_name)
+    @test dcn.q_c[c, 1] == 0.2
+    @test solve_power_flow!(data)
+    @test dcn.q_c[c, 1] ≈ 0.2
+
+    PSY.set_reactive_power_setpoint!(ic, nothing)
+    data = @test_logs (:warn, r"no `reactive_power_setpoint`: ic2") match_mode = :any begin
+        PowerFlowData(pf, sys)
+    end
+    @test PF.get_dc_network(data).q_c[c, 1] == 0.0
+end
+
+@testset "add_active_power! on a converter updates the start of the DC network" begin
+    pf = ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS)
+    sys = _build_mtdc_system()
+    data = PowerFlowData(pf, sys)
+    dcn = PF.get_dc_network(data)
+    c = findfirst(==("ic2"), dcn.converter_name)
+    slack = findfirst(==("ic1"), dcn.converter_name)
+    p_slack = dcn.p_c[slack, 1]
+    PF.add_active_power!(
+        data, PSY.get_component(PSY.InterconnectingConverter, sys, "ic2"), [1.5])
+    @test dcn.p_c[c, 1] ≈ 1.5
+    @test dcn.p_c[slack, 1] < p_slack - 1.0
+end
+
+@testset "A stored AC-voltage converter Q start is inside the limits" begin
+    sys = _build_vsc_pq_system(;
+        ac_control_to = PSY.VSCACControlModes.AC_VOLTAGE,
+        ac_voltage_setpoint_to = 1.05,
+        reactive_power_setpoint_to = 5.0,
+        reactive_power_limits_to = (min = -0.3, max = 0.3),
+    )
+    data = PowerFlowData(
+        ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS), sys)
+    @test PF.get_dc_network(data).q_c[2, 1] == 0.3
+end
+
+@testset "VSC: a converter that loses AC-voltage control holds its Q setpoint" begin
+    sys = deepcopy(PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false))
+    pv = get_bus(sys, 2)
+    @test PSY.get_bustype(pv) == PSY.ACBusTypes.PV
+    vsc = PSY.TwoTerminalVSCLine(;
+        name = "vsc_pv",
+        available = true,
+        arc = _get_or_make_arc(sys, get_bus(sys, 4), pv),
+        rating = 2.0,
+        g = 1 / 32.0,
+        dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE,
+        ac_control_from = PSY.VSCACControlModes.AC_REACTIVE_POWER,
+        reactive_power_setpoint_from = 0.0,
+        dc_voltage_setpoint_from = 1.03,
+        rated_dc_voltage = 400.0,
+        dc_control_to = PSY.VSCDCControlModes.DC_POWER,
+        ac_control_to = PSY.VSCACControlModes.AC_VOLTAGE,
+        dc_power_setpoint_to = 0.3,
+        reactive_power_setpoint_to = 0.5,
+        reactive_power_limits_to = (min = -0.3, max = 0.3),
+        input_basis = u"CU",
+    )
+    PSY.add_component!(sys, vsc)
+    q_set = PSY.get_reactive_power_setpoint_to(vsc, u"SU")
+    data = PowerFlowData(ACPowerFlow(), sys)
+    dcn = PF.get_dc_network(data)
+    @test !PF.controls_ac_voltage(dcn.converter_mode[2])
+    @test isapprox(dcn.q_set[2, 1], q_set)
+    @test q_set > dcn.q_max[2]
+    @test_logs (:warn, r"outside") match_mode = :any min_level = Logging.Warn @test(
+        solve_power_flow!(data))
+    @test isapprox(dcn.q_c[2, 1], q_set; atol = 1e-8)
+end
+
+@testset "VSC: a droop converter in AC voltage control warns once" begin
+    sys, _, _ = _vsc_system(;
+        dc_control_from = PSY.VSCDCControlModes.DC_VOLTAGE_DROOP,
+        ac_control_from = PSY.VSCACControlModes.AC_VOLTAGE,
+        ac_voltage_setpoint_from = 1.0,
+        dc_voltage_droop_from = 0.08,
+        dc_voltage_setpoint_from = 1.05,
+        rated_dc_voltage = 400.0,
+        reactive_power_setpoint_from = 0.0,
+        dc_control_to = PSY.VSCDCControlModes.DC_VOLTAGE_DROOP,
+        dc_voltage_droop_to = 0.12,
+        dc_voltage_setpoint_to = 1.03,
+    )
+    logs, _ = Test.collect_test_logs(; min_level = Logging.Warn) do
+        PowerFlowData(ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS), sys)
+    end
+    @test count(r -> occursin("DC_VOLTAGE_DROOP with AC_VOLTAGE", r.message), logs) == 1
+end
+
+@testset "VSC: the reset of a failed step releases the converter Q limit" begin
+    data = PowerFlowData(
+        ACPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS),
+        _build_vsc_pq_system(),
+    )
+    dcn = PF.get_dc_network(data)
+    dcn.q_limit_side[1, 1] = 1
+    dcn.q_c[1, 1] = 0.7
+    data.bus_magnitude[1, 1] = NaN
+    PF.reset_nan_voltages!(data)
+    @test iszero(dcn.q_limit_side)
+    @test dcn.q_c == dcn.q_set
 end

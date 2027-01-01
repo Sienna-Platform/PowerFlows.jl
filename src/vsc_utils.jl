@@ -27,10 +27,6 @@ end
 # Map the PSY per-terminal DC-side / AC-side control enums to a `DCNetwork` control mode.
 function _vsc_control_mode(dc_control, ac_control)
     if dc_control == PSY.VSCDCControlModes.DC_VOLTAGE_DROOP
-        if ac_control == PSY.VSCACControlModes.AC_VOLTAGE
-            @warn "DC_VOLTAGE_DROOP with AC_VOLTAGE control is not supported; the converter's " *
-                  "AC side is treated as reactive-power control (Q pinned at its setpoint)."
-        end
         return ControlPVdcDroop
     end
     is_dc_voltage = dc_control == PSY.VSCDCControlModes.DC_VOLTAGE
@@ -165,6 +161,7 @@ function _resolve_vsc_ac_controls!(
     bus_magnitude::AbstractMatrix{Float64},
 )
     vac_pinned = Set{Int}()
+    demoted = String[]
     for c in 1:n_vsc_converters(dcn)
         controls_ac_voltage(dcn.converter_mode[c]) || continue
         ix = dcn.converter_ac_bus_ix[c]
@@ -183,6 +180,10 @@ function _resolve_vsc_ac_controls!(
                 end
             end
             dcn.converter_mode[c] = _reactive_power_mode(dcn.converter_mode[c])
+            push!(
+                demoted,
+                "$(dcn.converter_name[c]) (bus $(number), Q = $(dcn.q_set[c, 1]) p.u.)",
+            )
             continue
         end
         if ix in vac_pinned
@@ -193,6 +194,12 @@ function _resolve_vsc_ac_controls!(
             )
         end
         push!(vac_pinned, ix)
+    end
+    if !isempty(demoted)
+        @warn "VSC converters use AC-voltage control at a PV or REF bus: " *
+              "$(join(demoted, ", ")). The bus already holds its voltage, so each converter " *
+              "holds this Q and the generators supply the rest. If the generators reach " *
+              "their reactive limits, the bus does not hold its voltage."
     end
     return
 end
@@ -430,6 +437,11 @@ function _push_converter!(
     q_set::Float64,
 )
     mode = _vsc_control_mode(dc_control, ac_control)
+    if mode == ControlPVdcDroop && ac_control == PSY.VSCACControlModes.AC_VOLTAGE
+        @warn "DC_VOLTAGE_DROOP with AC_VOLTAGE control is not supported; the AC side of " *
+              "converter $(name) is treated as reactive-power control (Q pinned at its " *
+              "setpoint)."
+    end
     # A V_dc target ≤ 0 makes the DC-KCL term P_dc/V_dc non-finite at the seed.
     if uses_vdc_setpoint(mode) && !(dc_set > 0.0)
         error(
@@ -469,8 +481,8 @@ end
 # A converter has no active-power band of its own: its MVA rating bounds P in both directions.
 _symmetric_limits(rating::Float64) = (min = -rating, max = rating)
 
-_clamped_vsc_setpoint(setpoint::Float64, ::NamedTuple) = setpoint
-_clamped_vsc_setpoint(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, limits.max)
+_vsc_start_setpoint(setpoint::Float64, ::NamedTuple) = setpoint
+_vsc_start_setpoint(::Nothing, limits::NamedTuple) = clamp(0.0, limits.min, limits.max)
 
 # `dc_set` of `_push_converter!`: the DC voltage target (per unit) when the mode holds V_dc, else
 # the DC power order (system per unit).
@@ -499,10 +511,11 @@ function _vsc_dc_set_to(line::PSY.TwoTerminalVSCLine)
 end
 
 # `q_set` of `_push_converter!`. Where the mode holds |V_ac|, Q is a state and the setpoint is
-# only its start value; in every other mode the second row is `Q_c - Q_set`, a target. A
+# only its start value, which `_start_dc_network!` clamps. `_resolve_vsc_ac_controls!` can change
+# that mode later. In every other mode the second row is `Q_c - Q_set`, a target. A
 # power-factor target has no fixed Q, except at unity, where Q is zero at any P.
 function _vsc_q_set(
-    line::PSY.TwoTerminalVSCLine,
+    line::PSY.Component,
     mode::VSCControlMode,
     ac_control::PSY.VSCACControlModes.Value,
     power_factor::Union{Nothing, Float64},
@@ -511,7 +524,7 @@ function _vsc_q_set(
     field::Symbol,
 )
     if controls_ac_voltage(mode)
-        return _clamped_vsc_setpoint(setpoint, limits)
+        return _vsc_start_setpoint(setpoint, limits)
     end
     if ac_control == PSY.VSCACControlModes.AC_POWER_FACTOR && isnothing(setpoint)
         return _power_factor_q_set(line, power_factor)
@@ -520,7 +533,7 @@ function _vsc_q_set(
 end
 
 function _power_factor_q_set(
-    line::PSY.TwoTerminalVSCLine,
+    line::PSY.Component,
     power_factor::Union{Nothing, Float64},
 )
     if power_factor == 1.0
@@ -543,7 +556,7 @@ function _vsc_q_set_from(line::PSY.TwoTerminalVSCLine)
         PSY.get_ac_control_from(line),
         PSY.get_power_factor_setpoint_from(line),
         PSY.get_reactive_power_setpoint_from(line, u"SU"),
-        PSY.get_reactive_power_limits_from(line, u"SU"),
+        _line_q_limits(PSY.get_reactive_power_limits_from(line, u"SU")),
         :reactive_power_setpoint_from,
     )
 end
@@ -555,7 +568,7 @@ function _vsc_q_set_to(line::PSY.TwoTerminalVSCLine)
         PSY.get_ac_control_to(line),
         PSY.get_power_factor_setpoint_to(line),
         PSY.get_reactive_power_setpoint_to(line, u"SU"),
-        PSY.get_reactive_power_limits_to(line, u"SU"),
+        _line_q_limits(PSY.get_reactive_power_limits_to(line, u"SU")),
         :reactive_power_setpoint_to,
     )
 end
@@ -621,6 +634,24 @@ function _converter_ac_set(ic::PSY.InterconnectingConverter)
         )
     end
     return 1.0
+end
+
+# `q_set` of an `InterconnectingConverter`, with the rules of a VSC line terminal. A reactive power
+# control without a setpoint holds the value nearest to 0 inside the limits, and goes into `unset`.
+function _converter_q_set!(unset::Vector{String}, ic::PSY.InterconnectingConverter)
+    ac_control = PSY.get_ac_control(ic)
+    mode = _vsc_control_mode(PSY.get_dc_control(ic), ac_control)
+    setpoint = PSY.get_reactive_power_setpoint(ic, u"SU")
+    (lo, hi) = _q_limits(PSY.get_reactive_power_limits(ic, u"SU"))
+    if isnothing(setpoint) && !controls_ac_voltage(mode) &&
+       ac_control != PSY.VSCACControlModes.AC_POWER_FACTOR
+        push!(unset, PSY.get_name(ic))
+        return clamp(0.0, lo, hi)
+    end
+    return _vsc_q_set(
+        ic, mode, ac_control, PSY.get_power_factor_setpoint(ic), setpoint,
+        (min = lo, max = hi), :reactive_power_setpoint,
+    )
 end
 
 # Lower point-to-point `TwoTerminalVSCLine`: 2 implicit DC nodes + 2 converters + 1 DC branch.
@@ -744,6 +775,7 @@ function _lower_mtdc!(
     removed_buses,
 )
     sys_base = PSY.get_base_power(sys)
+    unset_q = String[]
     for ic in PSY.get_available_components(PSY.InterconnectingConverter, sys)
         bus_number = PSY.get_number(PSY.get_bus(ic))
         bus_number in removed_buses && continue
@@ -759,8 +791,13 @@ function _lower_mtdc!(
             PSY.get_loss_function(ic, u"SU"),
             PSY.get_rating(ic, u"SU"), PSY.get_active_power_limits(ic, u"SU"),
             PSY.get_reactive_power_limits(ic, u"SU"), _converter_dc_set(ic),
-            _converter_ac_set(ic), 0.0,
+            _converter_ac_set(ic), _converter_q_set!(unset_q, ic),
         )
+    end
+    if !isempty(unset_q)
+        @warn "InterconnectingConverters have no `reactive_power_setpoint`: " *
+              "$(join(unset_q, ", ")). Each one holds the reactive power nearest to 0 " *
+              "inside its limits."
     end
     for dcline in PSY.get_available_components(PSY.TModelHVDCLine, sys)
         arc = PSY.get_arc(dcline)
@@ -816,15 +853,6 @@ function initialize_DCNetwork!(
     vac_set = expand(b.vac_set)
     vdc_set = expand(b.vdc_set)
 
-    # Seed each DC node's V_dc at a Vdc/droop converter's target if one sits on it, else 1.0.
-    # Gate on the mode (power-control converters carry a placeholder vdc_set = 1.0 and must not seed).
-    node_vdc = ones(Float64, n_node, n_time)
-    for c in 1:n_conv
-        if uses_vdc_setpoint(b.mode[c])
-            node_vdc[b.dc_node_ix[c], :] .= b.vdc_set[c]
-        end
-    end
-
     G_dc = _build_G_dc(n_node, b.branch_from, b.branch_to, b.branch_g)
 
     dcn = DCNetwork(;
@@ -851,7 +879,7 @@ function initialize_DCNetwork!(
         q_limit_side = zeros(Int8, n_conv, n_time),
         node_is_slack = b.node_is_slack,
         node_number = b.node_number,
-        node_vdc,
+        node_vdc = ones(n_node, n_time),
         branch_from = b.branch_from,
         branch_to = b.branch_to,
         branch_g = b.branch_g,
@@ -864,7 +892,37 @@ function initialize_DCNetwork!(
     # the joint AC↔DC Newton starts from a consistent DC operating point: the robustness of a
     # sequential AC–DC initializer, without giving up the single-Jacobian solve.
     for t in 1:n_time
-        _vsc_warm_start!(dcn, view(data.bus_magnitude, :, t), t)
+        _start_dc_network!(dcn, view(data.bus_magnitude, :, t), t)
+    end
+    return
+end
+
+# Put the DC network of time step `t` at its setpoints. Each DC node starts at the target of a
+# DC voltage or droop converter on it, else at 1.0. A converter in power control has only a
+# placeholder target.
+function _start_dc_network!(dcn::DCNetwork, vm::AbstractVector{Float64}, t::Int)
+    # No converter is at a Q limit at its setpoints.
+    dcn.q_limit_side[:, t] .= 0
+    dcn.p_c[:, t] .= view(dcn.p_set, :, t)
+    dcn.q_c[:, t] .= view(dcn.q_set, :, t)
+    dcn.node_vdc[:, t] .= 1.0
+    for c in 1:n_vsc_converters(dcn)
+        mode = dcn.converter_mode[c]
+        if uses_vdc_setpoint(mode)
+            dcn.node_vdc[dcn.converter_dc_node_ix[c], t] = dcn.vdc_set[c, t]
+        end
+        if controls_ac_voltage(mode)
+            dcn.q_c[c, t] = clamp(dcn.q_set[c, t], dcn.q_min[c], dcn.q_max[c])
+        end
+    end
+    _vsc_warm_start!(dcn, vm, t)
+    return
+end
+
+# Every time step.
+function _vsc_warm_start!(dcn::DCNetwork, vm::AbstractMatrix{Float64})
+    for t in axes(vm, 2)
+        _vsc_warm_start!(dcn, view(vm, :, t), t)
     end
     return
 end

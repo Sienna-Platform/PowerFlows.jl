@@ -58,7 +58,67 @@ function _make_dc_scratch(data::PowerFlowData)
     )
 end
 
+"""
+    UngroundedDCNetworkError(buses)
+
+The ABA matrix is singular: `buses` have no path to a reference bus through arcs with a
+nonzero susceptance.
+"""
+struct UngroundedDCNetworkError <: Exception
+    buses::Vector{Int}
+end
+
+function Base.showerror(io::IO, e::UngroundedDCNetworkError)
+    shown = join(first(e.buses, 10), ", ")
+    print(io, "DC power flow: $(length(e.buses)) buses have no path to a reference bus ")
+    print(io, "through branches with a nonzero susceptance (x != 0), for example: $shown.")
+    return
+end
+
+# The buses of the islands of the ABA matrix that have no tie to a reference bus. A tie is a
+# column with a nonzero sum: the reference columns are not in the matrix. A factorization does
+# not always detect such a singular matrix, and then it returns wrong angles.
+function _ungrounded_buses(aba_matrix::PNM.ABA_Matrix)::Vector{Int}
+    M = aba_matrix.data
+    rows = SparseArrays.rowvals(M)
+    values = SparseArrays.nonzeros(M)
+    island = collect(axes(M, 2))
+    tied = falses(size(M, 2))
+    for j in axes(M, 2)
+        total = 0.0
+        magnitude = 0.0
+        for e in SparseArrays.nzrange(M, j)
+            total += values[e]
+            magnitude += abs(values[e])
+            if !iszero(values[e])
+                a = _island_root!(island, j)
+                island[a] = _island_root!(island, rows[e])
+            end
+        end
+        tied[j] = abs(total) > length(SparseArrays.nzrange(M, j)) * eps() * magnitude
+    end
+    grounded = falses(size(M, 2))
+    for j in axes(M, 2)
+        if tied[j]
+            grounded[_island_root!(island, j)] = true
+        end
+    end
+    buses = aba_matrix.axes[1]
+    return [buses[j] for j in axes(M, 2) if !grounded[_island_root!(island, j)]]
+end
+
+# Union-find with path halving.
+function _island_root!(island::Vector{Int}, i::Int)::Int
+    while island[i] != i
+        island[i] = island[island[i]]
+        i = island[i]
+    end
+    return i
+end
+
 function _dc_initial_cache(backend, aba_matrix::PNM.ABA_Matrix)
+    buses = _ungrounded_buses(aba_matrix)
+    isempty(buses) || throw(UngroundedDCNetworkError(buses))
     M = aba_matrix.data
     cache = PNM.LinearSolverCache(backend, M)
     PNM.factor!(cache, M)

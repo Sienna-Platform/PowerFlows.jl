@@ -630,3 +630,64 @@ end
         @test PF.solve_power_flow!(data)
     end
 end
+
+# A heavy load makes the solve fail. The retry after `clear_injection_data!` must be a fresh start.
+function _assert_fresh_start_after_failure(make_data, heavy::Float64, load::Float64)
+    data = make_data()
+    base = map(
+        copy,
+        (data.bus_active_power_withdrawals, data.bus_reactive_power_withdrawals,
+            data.bus_active_power_injections, data.bus_reactive_power_injections),
+    )
+    function set_case!(d, k)
+        d.bus_active_power_withdrawals .= k .* base[1]
+        d.bus_reactive_power_withdrawals .= k .* base[2]
+        d.bus_active_power_injections .= base[3]
+        d.bus_reactive_power_injections .= base[4]
+        return d
+    end
+    failed = with_logger(NullLogger()) do
+        !solve_power_flow!(set_case!(data, heavy))
+    end
+    @test failed
+    PF.clear_injection_data!(data)
+    set_case!(data, load)
+    fresh = set_case!(make_data(), load)
+    @test solve_power_flow!(data)
+    @test solve_power_flow!(fresh)
+    @test PF.get_iterations(data) == PF.get_iterations(fresh)
+    @test data.bus_magnitude ≈ fresh.bus_magnitude
+    return
+end
+
+@testset "clear_injection_data! returns the LCC states of a failed solve to their start" begin
+    sys = System(100.0)
+    b1 = _add_simple_bus!(sys, 1, ACBusTypes.REF, 230, 1.05)
+    b2 = _add_simple_bus!(sys, 2, ACBusTypes.PQ, 230, 1.0)
+    b3 = _add_simple_bus!(sys, 3, ACBusTypes.PQ, 230, 1.0)
+    _add_simple_source!(sys, b1, 0.0, 0.0)
+    _add_simple_load!(sys, b2, 10, 5)
+    _add_simple_load!(sys, b3, 60, 20)
+    _add_simple_line!(sys, b1, b2, 0.01, 0.05, 1e-3)
+    _add_simple_line!(sys, b1, b3, 0.01, 0.05, 1e-3)
+    _add_simple_lcc!(sys, b2, b3, 0.05, 0.05, 0.08)
+    _assert_fresh_start_after_failure(
+        () -> PowerFlowData(ACPolarPowerFlow(), sys),
+        300.0,
+        1.0,
+    )
+end
+
+@testset "clear_injection_data! returns the VSC states of a failed solve to their start" begin
+    sys = _build_vsc_pq_system(;
+        ac_control_to = PSY.VSCACControlModes.AC_VOLTAGE,
+        ac_voltage_setpoint_to = 1.05,
+        reactive_power_limits_to = (min = -20.0, max = 20.0),
+    )
+    line = only(PSY.get_components(PSY.TwoTerminalVSCLine, sys))
+    loss = PSY.LossCurve(PSY.QuadraticCurve(0.01, 0.01, 0.005), PSY.SU)
+    PSY.set_converter_loss_from!(line, loss)
+    PSY.set_converter_loss_to!(line, loss)
+    pf = ACPolarPowerFlow(; solution_parameters = VSC_SOLUTION_PARAMETERS)
+    _assert_fresh_start_after_failure(() -> PowerFlowData(pf, sys), 30.0, 1.0)
+end

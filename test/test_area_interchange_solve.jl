@@ -2673,13 +2673,18 @@ end
     sys = _weak_tie_three_area_fixture()
     pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(; net_interchange_control = true)
     data = PowerFlowData(pf, sys)
-    start = PF._solve_start(data, 1)
+    start = PF._snapshot_state(data, 1)
     data.bus_magnitude[:, 1] .= -89.8
     data.bus_angles[:, 1] .= 1.0e3
     data.bus_active_power_injections[:, 1] .= 7.0
     data.bus_reactive_power_injections[:, 1] .= 7.0
-    PF._restore_solve_start!(data, start, 1)
-    @test all(isequal.(PF._solve_start(data, 1), start))
+    data.area_interchange.delta_p[:, 1] .= 100.0
+    PF._restore_stage_start!(data, 1, start)
+    @test data.bus_magnitude[:, 1] == start.vmag
+    @test data.bus_angles[:, 1] == start.vang
+    @test data.bus_active_power_injections[:, 1] == start.pinj
+    @test data.bus_reactive_power_injections[:, 1] == start.qinj
+    @test data.area_interchange.delta_p[:, 1] == start.area_dp
     @test with_logger(() -> solve_power_flow!(data), NullLogger())
     @test only(data.area_interchange.relaxed[1]).name == "Area3"
 end
@@ -3130,4 +3135,29 @@ end
     end
     @test_logs (:warn, r"generic_tie.*\"AreaA\".*\"AreaB\"") match_mode = :any PowerFlowData(
         _controlled_area_tie_pf(), sys)
+end
+
+@testset "area interchange relax with loaded device settings" begin
+    sys = _weak_tie_three_area_fixture()
+    bus = _add_simple_bus!(sys, 4, ACBusTypes.PQ, 230)
+    ref = only(PSY.get_components(x -> PSY.get_number(x) == 1, PSY.ACBus, sys))
+    PSY.set_area!(bus, PSY.get_area(ref))
+    _add_simple_line!(sys, ref, bus, 0.01, 0.1)
+    _add_simple_load!(sys, bus, 0.3, 0.1)
+    _add_facts_shunt!(sys, 4)
+    pf = ACPolarPowerFlow{NewtonRaphsonACPowerFlow}(;
+        net_interchange_control = true, device_control = PF.ContinuousControl())
+    data = PowerFlowData(pf, sys)
+    # Above the rail: each use of the settings gives a warning.
+    data.inner_control.loaded_u .= 1e3
+    logger = TestLogger(; respect_maxlog = false)
+    @test with_logger(() -> solve_power_flow!(data), logger)
+    # The first attempt and the attempt without the relaxed area both use them.
+    @test count(
+        l -> occursin("loaded settings are outside", string(l.message)),
+        logger.logs,
+    ) == 2
+    @test only(data.area_interchange.relaxed[1]).name == "Area3"
+    # The loaded settings serve one solve.
+    @test all(isnan, data.inner_control.loaded_u)
 end

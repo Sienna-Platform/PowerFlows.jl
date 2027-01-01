@@ -430,7 +430,7 @@ end
     # With the bus at REF, the copy exchanges its two columns and reuses the order.
     dup = PF._copy_for_task(entry, order, data, 1)
     @test PNM.factor!(dup.linSolveCache, dup.J.Jv) == PNM.Pivoting.REUSED
-    # The same matrix without the exchange puts an exact zero on a pivot of the order.
+    # The same matrix without the swap puts an exact zero on a pivot of the order.
     data.bus_type[k, 1] = PSY.ACBusTypes.PV
     plain = PF._new_solve_cache(order, entry.backend, entry.J.Jv)
     PF._start_sequence!(plain, order, data.bus_type[:, 1])
@@ -625,9 +625,12 @@ end
         @test seq.converged == thr.converged == [false; trues(T - 1)]
         # The failed head step changes which solves factor, so the counters differ.
         _test_threaded_parity(seq, thr; counters = false)
-        # The serial driver plans on the first converged step; the threaded tasks never plan.
+        # A solve with controls makes the order at the start of its first step, so the failed
+        # step leaves one. Without them the serial driver makes it at the first converged step,
+        # and the threaded tasks make none.
         @test PF._tried(seq.ac_jacobian_structure_cache[].order)
-        @test !PF._tried(thr.ac_jacobian_structure_cache[].order)
+        @test PF._tried(thr.ac_jacobian_structure_cache[].order) ==
+              PF._has_control_rows(thr)
 
         for f in fields
             getfield(thr, f)[:, 1] .= start[f]

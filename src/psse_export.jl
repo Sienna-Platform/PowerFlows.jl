@@ -341,10 +341,30 @@ function update_exporter!(exporter::PSSEExporter, data::PowerFlowData)
     _attach_source_model!(exporter, get_pf(data))
     # NOTE this relies on exporter.system being a deepcopy of the original system so we're not changing that one here
     update_system!(exporter.system, data)
+    _write_lcc_taps!(exporter.system, data)
     _store_solved_voltages!(exporter, data)
     _sync_scheduled_net_interchange!(exporter.system, data)
     return
 end
+
+# The solved LCC tap settings of time step 1. `tap` in `data` is a DC to AC ratio.
+function _write_lcc_taps!(sys::PSY.System, data::ACPowerFlowData)
+    for (i, name) in enumerate(data.lcc.names)
+        lcc = PSY.get_component(PSY.TwoTerminalLCCLine, sys, name)
+        # A converter without transformer data has no tap setting.
+        for (converter, set_tap!) in (
+            (data.lcc.rectifier, PSY.set_rectifier_tap_setting!),
+            (data.lcc.inverter, PSY.set_inverter_tap_setting!),
+        )
+            if !iszero(converter.tap_base[i])
+                set_tap!(lcc, converter.tap_base[i] / converter.tap[i, 1])
+            end
+        end
+    end
+    return
+end
+
+_write_lcc_taps!(::PSY.System, ::PowerFlowData) = nothing
 
 # Time step 1, as `update_system!` writes. `update_system!` rejects every network reduction, so
 # the only bus without an entry is an ISOLATED one, which PNM records as removed; its record

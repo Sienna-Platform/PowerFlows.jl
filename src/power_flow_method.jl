@@ -1,28 +1,15 @@
-"""What `PNM.factor!` returned in the Newton solves of one cache. `first_use` and `run_factors`
-describe the current solve; the other fields count all solves. `retries` counts the steps
+"""What `PNM.factor!` returned in the Newton solves of one cache. `retries` counts the steps
 that were factored again on new pivots."""
 mutable struct FactorTally
-    first_use::PNM.Pivoting.Value
-    run_factors::Int
     reused::Int
     replaced::Int
     fresh::Int
     retries::Int
 end
 
-FactorTally() = FactorTally(PNM.Pivoting.FRESH, 0, 0, 0, 0, 0)
-
-function _start_run!(tally::FactorTally)
-    tally.first_use = PNM.Pivoting.FRESH
-    tally.run_factors = 0
-    return
-end
+FactorTally() = FactorTally(0, 0, 0, 0)
 
 function _count!(tally::FactorTally, used::PNM.Pivoting.Value)
-    if iszero(tally.run_factors)
-        tally.first_use = used
-    end
-    tally.run_factors += 1
     if used == PNM.Pivoting.REUSED
         tally.reused += 1
     elseif used == PNM.Pivoting.REPLACED
@@ -69,9 +56,15 @@ struct StateVectorCache
     last_step_ok::Base.RefValue{Bool}
     # A `Ref`, so that a handoff counts on the tally of the cache that it keeps.
     factors::Base.RefValue{FactorTally}
+    # The rotation of the bus columns of a rectangular solve with an order, else inactive.
+    rotation::BusRotation
 end
 
-function StateVectorCache(x0::Vector{Float64}, f0::Vector{Float64})
+function StateVectorCache(
+    x0::Vector{Float64},
+    f0::Vector{Float64},
+    rotation::BusRotation = BusRotation(),
+)
     x = copy(x0)
     r = copy(f0)
     r_predict = copy(x0)
@@ -85,6 +78,7 @@ function StateVectorCache(x0::Vector{Float64}, f0::Vector{Float64})
         Base.RefValue{Union{Nothing, SparseMatrixCSC{Float64, J_INDEX_TYPE}}}(nothing),
         Base.RefValue(false),
         Base.RefValue(FactorTally()),
+        rotation,
     )
 end
 
@@ -99,7 +93,6 @@ function _reset_for_reuse!(stateVector::StateVectorCache)
     stateVector.last_step_ok[] = false
     stateVector.fallback_cache[] = nothing
     stateVector.fallback_matrix[] = nothing
-    _start_run!(stateVector.factors[])
     return
 end
 
@@ -335,6 +328,10 @@ _half_solves(::Any, c) = ControlHalfSolves()
 # Test-only switch: `false` gives PNM no order, for comparing against it.
 const _USE_LEAN_LU = Ref(true)
 
+# Only KLU holds an order. The other backends ignore it, so they get none and no rotation.
+const _KLU_BACKEND = PNM.linear_solver_backend("KLU")
+_plans_order(backend::PNM.LinearSolverType) = _USE_LEAN_LU[] && backend === _KLU_BACKEND
+
 _slot_tried(::Nothing) = false
 _slot_tried(memo::ACJacobianStructureCache) = _tried(memo.order)
 
@@ -380,21 +377,50 @@ function _settle_lean_plan!(
     return
 end
 
-# The order eliminates the control slots last, with the area slots that follow them in the state.
-# A released row can have a zero diagonal, and its pivot then exists only there. Each such slot
-# adds fill: on the Eastern Interconnection, 200 slots add half of the refactor time and 800 add six
-# times. With more slots than this, control and area together, the order stays plain AMD.
-const MAX_LAST_SLOTS = 200
+# The state of every formulation is the bus blocks `(2i - 1, 2i)`, then the LCC and VSC
+# columns, then the control and area slots. A slot row is an identity row in the build.
+# After the release it can have a zero diagonal, so each slot comes directly after its
+# anchor in the elimination tree.
+function _state_elimination_order(data::ACPowerFlowData, Jv::SparseMatrixCSC{Float64})
+    n_bus = size(data.bus_type, 1)
+    n = size(Jv, 1)
+    blocks = vcat(
+        UnitRange{Int}[(2i - 1):(2i) for i in 1:n_bus],
+        UnitRange{Int}[c:c for c in (2 * n_bus + 1):n],
+    )
+    first_slot = control_tail_offset(data, get_dc_network(data)) + 1
+    return elimination_order(Jv, blocks, (first_slot - n_bus):(n - n_bus))
+end
 
-function _n_last_slots(data::ACPowerFlowData)::Int
-    if !_has_control_rows(data)
-        return 0
+# How the two columns of a bus pair with its two equations. `CROSSED`: in polar and in a rotated
+# rectangular Jacobian, the first column pairs with the second equation and the second column
+# with `ΔP`, for a PQ and for a PV bus. `BY_VALUE`: without the rotation the pair depends on the
+# angle of the bus.
+@enum BusPairs CROSSED BY_VALUE
+
+# The row to prefer as the pivot of each column of `columns`. A bus pivots on its own two
+# equations: a pivot in the row of a neighbor bus depends on the operating point, and it can
+# leave a control row without a pivot after its release. A `CROSSED` pair also serves a bus
+# that changes between PQ and PV in a later period, which the values of one period do not
+# show. A REF bus, a control column and a tail column pivot on their own row.
+function _pivot_rows(
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    columns::Vector{Int},
+    bus_types::AbstractVector{PSY.ACBusTypes.Value},
+    pairs::BusPairs,
+)
+    rows = copy(columns)
+    n_bus = length(bus_types)
+    for (k, c) in enumerate(columns)
+        if c <= 2 * n_bus && bus_types[div(c + 1, 2)] != PSY.ACBusTypes.REF
+            o = 2 * div(c - 1, 2) + 1
+            if pairs == CROSSED ||
+               abs(Jv[o, o + 1] * Jv[o + 1, o]) > abs(Jv[o, o] * Jv[o + 1, o + 1])
+                rows[k] = 2 * o + 1 - c
+            end
+        end
     end
-    n_last = control_tail_length(data) + area_tail_length(data.area_interchange)
-    if n_last > MAX_LAST_SLOTS
-        return 0
-    end
-    return n_last
+    return rows
 end
 
 """Make the order of the Jacobian structure of `data`, once. The order uses `start_types`, the
@@ -415,15 +441,13 @@ function _plan_at_solved!(
     start_types::Vector{PSY.ACBusTypes.Value},
 )
     converged || return
-    _USE_LEAN_LU[] || return
+    _plans_order(backend) || return
     _slot_tried(data.ac_jacobian_structure_cache[]) && return
     column = view(data.bus_type, :, time_step)
     solved_types = copy(column)
     copyto!(column, start_types)
-    # A row that the start types hold is an identity row. The solved `dr` holds the released
-    # partials of a row that a Q-limit flip released. With the control slots last, every row is
-    # held: an identity row takes its own pivot.
-    n_last = _n_last_slots(data)
+    # Every control row is an identity row in the build and takes its own pivot. The solved
+    # `dr` holds the released partials of a row that a Q-limit flip released.
     set = data.inner_control
     saved_dr = [set.dr[:, k, time_step] for k in eachindex(set.rows)]
     # The later steps also start with no converter held at a Q limit.
@@ -431,9 +455,7 @@ function _plan_at_solved!(
     solved_side = copy(q_limit_side)
     fill!(q_limit_side, 0)
     for k in eachindex(set.rows)
-        if n_last > 0 || _structural_hold(data, set, k, time_step) != ROW_FREE
-            set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
-        end
+        set.dr[:, k, time_step] .= (1.0, 0.0, 0.0, 0.0)
     end
     try
         residual = ACPowerFlowResidual(data, time_step)
@@ -444,11 +466,9 @@ function _plan_at_solved!(
         _update_jacobian_matrix_values!(J, data, time_step)
         memo = data.ac_jacobian_structure_cache[]::ACJacobianStructureCache
         order = _make_order(
-            backend, J.Jv, start_types, time_step, n_last, _has_control_rows(data))
-        data.ac_jacobian_structure_cache[] = ACJacobianStructureCache(
-            memo.matrix, memo.slack_slots, memo.structure, memo.area_data, order)
-        _adopt_order!(
-            data.polar_nr_cache[], memo.order, order, _has_control_rows(data))
+            backend, J.Jv, start_types, time_step, _state_elimination_order(data, J.Jv),
+            _has_control_rows(data))
+        _install_order!(data, order)
     finally
         copyto!(column, solved_types)
         copyto!(q_limit_side, solved_side)
@@ -459,17 +479,26 @@ function _plan_at_solved!(
     return
 end
 
+# Give `order` to the Jacobian structure of `data` and to the Newton cache on it.
+function _install_order!(data::ACPowerFlowData, order::OrderSource)
+    memo = data.ac_jacobian_structure_cache[]::ACJacobianStructureCache
+    data.ac_jacobian_structure_cache[] = ACJacobianStructureCache(
+        memo.matrix, memo.slack_slots, memo.structure, memo.area_data, order)
+    _adopt_order!(data.polar_nr_cache[], memo.order, order, _has_control_rows(data))
+    return
+end
+
 function _make_order(
     backend::PNM.LinearSolverType,
     Jv::SparseMatrixCSC{Float64},
     bus_types::Vector{PSY.ACBusTypes.Value},
     time_step::Int,
-    n_last::Int,
+    last_columns::Vector{Int},
     single_block::Bool,
 )
     # The half solves of the control gains need one block.
     cache = PNM.LinearSolverCache(backend, Jv; single_block)
-    if _remember_order!(cache, Jv, time_step, n_last)
+    if _remember_order!(cache, Jv, time_step, last_columns, bus_types, CROSSED)
         return OrderSource(copy(bus_types), backend, cache)
     end
     return OrderSource(copy(bus_types), nothing, nothing)
@@ -491,19 +520,20 @@ function _adopt_order!(
     return
 end
 
-# `false` when `Jv` is singular or not finite: `cache` then holds no order.
+# `false` when `Jv` is singular or not finite: `cache` then holds no order. A complete
+# `last_columns` is the whole order.
 function _remember_order!(
     cache::PNM.LinearSolverCache,
     Jv::SparseMatrixCSC{Float64},
     time_step::Int64,
-    n_last::Int = 0,
+    last_columns::Vector{Int},
+    bus_types::AbstractVector{PSY.ACBusTypes.Value},
+    pairs::BusPairs,
 )
     try
         PNM.remember_order!(
-            cache,
-            Jv;
-            last_columns = (size(Jv, 1) - n_last + 1):size(Jv, 1),
-        )
+            cache, Jv; last_columns,
+            pivot_rows = _pivot_rows(Jv, last_columns, bus_types, pairs))
     catch e
         _is_failed_factor(e, Jv) || rethrow()
         @warn "The Jacobian of the elimination order is singular or not finite; this " *
@@ -529,7 +559,7 @@ end
 
 # The order pivots a PV bus's Q column on its Q row (that column's only entry) and a REF bus's
 # P column on its P row. A bus that moved between PV and REF since the order was made puts an
-# exact zero on such a pivot, so its two state columns exchange roles for this sequence.
+# exact zero on such a pivot, so its two state columns swap roles for this sequence.
 function _start_sequence!(
     cache::PNM.LinearSolverCache,
     order::OrderSource,
@@ -539,16 +569,19 @@ function _start_sequence!(
     if isempty(types)
         PNM.start_sequence!(cache)
     else
-        swaps(i) = _swaps_state_columns(types[i], bus_type[i])
-        pairs = ((2i - 1, 2i) for i in eachindex(bus_type, types) if swaps(i))
-        PNM.start_sequence!(cache; exchange = pairs)
+        PNM.start_sequence!(cache; swapped_columns = _moved_ref_columns(types, bus_type))
     end
     return
 end
 
-function _swaps_state_columns(planned::PSY.ACBusTypes.Value, now::PSY.ACBusTypes.Value)
-    return (planned == PSY.ACBusTypes.PV && now == PSY.ACBusTypes.REF) ||
-           (planned == PSY.ACBusTypes.REF && now == PSY.ACBusTypes.PV)
+# The column pairs of the buses that moved to or from REF since the order was made.
+function _moved_ref_columns(
+    planned::AbstractVector{PSY.ACBusTypes.Value},
+    now::AbstractVector{PSY.ACBusTypes.Value},
+)
+    ref = PSY.ACBusTypes.REF
+    moved(i) = (planned[i] == ref) != (now[i] == ref)
+    return ((2i - 1, 2i) for i in eachindex(now, planned) if moved(i))
 end
 
 # The linear-solver cache of a new Newton solve. Only a polar solve with a Jacobian-structure
@@ -660,16 +693,39 @@ function _fill_flow_voltages!(
     return
 end
 
-function _ref_set_changed(
-    before::Vector{PSY.ACBusTypes.Value},
-    after::AbstractVector{PSY.ACBusTypes.Value},
+# A cache with an order for `J R` would count a false replacement on `Jv`, and its factor
+# would not be that of `Jv`. The diagnostics then use a cache of their own.
+_diagnostics_cache(
+    ::Nothing,
+    ::BusRotation,
+    cache::PNM.LinearSolverCache,
+    ::SparseMatrixCSC,
+) = cache
+function _diagnostics_cache(
+    ::SolverDiagnosticsState,
+    rotation::BusRotation,
+    cache::PNM.LinearSolverCache,
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
 )
-    for i in eachindex(before, after)
-        if (before[i] == PSY.ACBusTypes.REF) != (after[i] == PSY.ACBusTypes.REF)
-            return true
+    if rotation.active
+        return PNM.LinearSolverCache(_KLU_BACKEND, Jv)
+    end
+    return cache
+end
+
+function _same_ref_buses(
+    a::AbstractVector{PSY.ACBusTypes.Value},
+    b::AbstractVector{PSY.ACBusTypes.Value},
+)
+    if length(a) != length(b)
+        return false
+    end
+    for i in eachindex(a, b)
+        if (a[i] == PSY.ACBusTypes.REF) != (b[i] == PSY.ACBusTypes.REF)
+            return false
         end
     end
-    return false
+    return true
 end
 
 """Refresh `entry` in place for `time_step`. The island partition is re-derived only after
@@ -684,7 +740,7 @@ function _refresh_polar_residual!(
     bus_type = view(data.bus_type, :, time_step)
     snapshot = entry.bus_type_snapshot
     if bus_type != snapshot
-        if isempty(snapshot) || _ref_set_changed(snapshot, bus_type)
+        if !_same_ref_buses(snapshot, bus_type)
             subnetworks = residual.subnetworks
             _find_subnetworks_for_reference_buses!(
                 subnetworks, entry.partition, data.power_network_matrix.data, bus_type)
@@ -756,25 +812,41 @@ function _factor_step!(
     linSolveCache::PNM.LinearSolverCache,
     refinement_threshold::Float64,
     refinement_eps::Float64)
+    rotation = stateVector.rotation
+    A = _rotate_values!(rotation, Jv, stateVector.x)
     used = try
-        PNM.factor!(linSolveCache, Jv)
+        PNM.factor!(linSolveCache, A)
     catch e
         # AppleAccelerate and MKLPardiso report a singular matrix through their probe solve.
         # Any other exception is a solver failure, not a singular Jacobian.
-        _is_failed_factor(e, Jv) || rethrow()
+        _is_failed_factor(e, A) || rethrow()
         # New pivots also failed, so there is nothing to repeat.
         return PNM.Pivoting.FRESH, false
     end
     _count!(stateVector.factors[], used)
+    ok = _solve_step!(stateVector, A, linSolveCache, refinement_threshold, refinement_eps)
+    return used, ok
+end
+
+# Solve for `Δx_nr` with the factor of `A` in `linSolveCache`, and refine. Returns `false` when
+# the residual stays above `refinement_threshold`.
+function _solve_step!(
+    stateVector::StateVectorCache,
+    A::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    linSolveCache::PNM.LinearSolverCache,
+    refinement_threshold::Float64,
+    refinement_eps::Float64,
+)
     _solve_Δx_nr!(stateVector, linSolveCache)
     residual = _do_refinement!(
         stateVector,
-        Jv,
+        A,
         linSolveCache,
         refinement_threshold,
         refinement_eps,
     )
-    return used, isfinite(residual) && residual <= refinement_threshold
+    _unrotate_step!(stateVector.rotation, stateVector.Δx_nr)
+    return isfinite(residual) && residual <= refinement_threshold
 end
 
 """Solve for `Δx_nr` and check its residual. A poor step on reused pivots does not show that
@@ -839,6 +911,24 @@ function _set_Δx_nr!(time_step::Int, stateVector::StateVectorCache,
     stateVector.Δx_nr .= .-stateVector.Δx_nr
     stateVector.last_step_ok[] = ok
     return ok
+end
+
+# The Newton step of the last factorization, for the same `x` and `J`: a rejected trust region
+# step changes only the radius.
+function _repeat_Δx_nr!(
+    stateVector::StateVectorCache,
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    linSolveCache::PNM.LinearSolverCache,
+    refinement_threshold::Float64,
+    refinement_eps::Float64,
+)
+    A = Jv
+    if stateVector.rotation.active
+        A = stateVector.rotation.matrix
+    end
+    _solve_step!(stateVector, A, linSolveCache, refinement_threshold, refinement_eps)
+    stateVector.Δx_nr .= .-stateVector.Δx_nr
+    return
 end
 
 # Least-squares step: (JᵀJ + λI) Δx = Jᵀr, with `M` the matrix on the left. A step that is not
@@ -1025,7 +1115,8 @@ end
 updates the `x` and `r` fields of the `stateVector` and computes
 the value of the Jacobian at the new `x`, if needed. Unlike
 `_simple_step`, this returns `(delta, accepted)`: the updated trust region radius, and whether
-the ρ test or the Iwamoto fallback accepted a step."""
+the ρ test or the Iwamoto fallback accepted a step. With `keep_factor`, the last step was
+rejected and `linSolveCache` holds the factorization of `J` at `x`."""
 function _trust_region_step(time_step::Int,
     stateVector::StateVectorCache,
     linSolveCache::PNM.LinearSolverCache,
@@ -1037,18 +1128,29 @@ function _trust_region_step(time_step::Int,
     eta::Float64,
     autoscale::Bool,
     iwamoto_fallback::Bool,
+    keep_factor::Bool,
 )::Tuple{Float64, Bool}
     old_delta = delta
-    _set_Δx_nr!(
-        time_step,
-        stateVector,
-        J,
-        data,
-        linSolveCache,
-        TrustRegionACPowerFlow(),
-        DEFAULT_REFINEMENT_THRESHOLD,
-        DEFAULT_REFINEMENT_EPS,
-    )
+    if keep_factor
+        _repeat_Δx_nr!(
+            stateVector,
+            J.Jv,
+            linSolveCache,
+            DEFAULT_REFINEMENT_THRESHOLD,
+            DEFAULT_REFINEMENT_EPS,
+        )
+    else
+        _set_Δx_nr!(
+            time_step,
+            stateVector,
+            J,
+            data,
+            linSolveCache,
+            TrustRegionACPowerFlow(),
+            DEFAULT_REFINEMENT_THRESHOLD,
+            DEFAULT_REFINEMENT_EPS,
+        )
+    end
     nr_norm = _dogleg!(
         stateVector.Δx_proposed,
         stateVector.Δx_cauchy,
@@ -1329,8 +1431,9 @@ const _CHORD_STEPS = Threads.Atomic{Int}(0)
 """A step from the last factorization in `linSolveCache`, kept when `‖F‖∞` falls to
 `CHORD_CONTRACTION` of `residual_norm` or below `tol`; `J` is then left where it was. A rejected
 step that still lowers `‖F‖∞` is kept with `J` refilled there; any other is undone with `F` and
-`J` refilled at the restored `x`. Returns `(‖F(x)‖∞, accepted)`; on an undone step the norm is `residual_norm`,
-since the caller's Newton step recomputes it."""
+`J` refilled at the restored `x`. A step that is not finite is not applied. Returns
+`(‖F(x)‖∞, accepted)`; on an undone step the norm is `residual_norm`, since the caller's Newton
+step recomputes it."""
 function _chord_step!(time_step::Int,
     stateVector::StateVectorCache,
     linSolveCache::PNM.LinearSolverCache,
@@ -1342,7 +1445,14 @@ function _chord_step!(time_step::Int,
 )
     copyto!(stateVector.r, residual.Rv)
     _solve_Δx_nr!(stateVector, linSolveCache)
+    _unrotate_step!(stateVector.rotation, stateVector.Δx_nr)
     stateVector.Δx_nr .= .-stateVector.Δx_nr
+    if !all(isfinite, stateVector.Δx_nr)
+        J(data, time_step)
+        return residual_norm, false
+    end
+    # A copy of `x`: `(x + Δx) - Δx` is not `x` for a large step.
+    copyto!(stateVector.r_predict, stateVector.x)
     stateVector.x .+= stateVector.Δx_nr
     residual(data, stateVector.x, time_step)
     new_norm = norm(residual.Rv, Inf)
@@ -1353,10 +1463,35 @@ function _chord_step!(time_step::Int,
         J(data, time_step)
         return new_norm, false
     end
-    stateVector.x .-= stateVector.Δx_nr
+    copyto!(stateVector.x, stateVector.r_predict)
     # After an accepted chord step `J` is older than the restored `x`.
     _residual_at_step!(residual, J, data, stateVector.x, time_step) || J(data, time_step)
     return residual_norm, false
+end
+
+"""A chord step ([`_chord_step!`](@ref)) and, when it is kept, the update of the control rows.
+Returns `(‖F(x)‖∞, accepted, factored)`: `factored` is false when the update changed `J`."""
+function _chord_step_with_controls!(time_step::Int,
+    stateVector::StateVectorCache,
+    linSolveCache::PNM.LinearSolverCache,
+    residual::Union{ACPowerFlowResidual, ACRectangularCIResidual, ACMixedCPBResidual},
+    J::Union{ACPowerFlowJacobian, ACRectangularCIJacobian, ACMixedCPBJacobian},
+    data::ACPowerFlowData,
+    residual_norm::Float64,
+    tol::Float64,
+)
+    new_norm, accepted = _chord_step!(
+        time_step, stateVector, linSolveCache, residual, J, data, residual_norm, tol)
+    accepted || return new_norm, false, true
+    Threads.atomic_add!(_CHORD_STEPS, 1)
+    changed = _update_control_rows!(
+        data, residual, linSolveCache, stateVector, stateVector.x, time_step)
+    if changed
+        _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
+            J(data, time_step)
+        new_norm = norm(residual.Rv, Inf)
+    end
+    return new_norm, true, !changed
 end
 
 function _residual_at_step!(
@@ -1522,6 +1657,7 @@ function _run_power_flow_method(time_step::Int,
     i, converged = 0, false
     consecutive_reverts = 0
     monitor, diag_state = setup_solver_diagnostics(J, data, stop_at_fold)
+    diag_cache = _diagnostics_cache(diag_state, stateVector.rotation, linSolveCache, J.Jv)
     # J at the converged iterate is read only by the diagnostics and the loss and
     # voltage-stability factors; otherwise its fill there is wasted.
     keep_converged_J =
@@ -1538,20 +1674,12 @@ function _run_power_flow_method(time_step::Int,
     while i < maxIterations && !converged
         i += 1
         if factored && residual_norm < CHORD_TRIGGER
-            residual_norm, accepted = _chord_step!(
+            residual_norm, accepted, factored = _chord_step_with_controls!(
                 time_step, stateVector, linSolveCache, residual, J, data, residual_norm,
                 tol,
             )
             if accepted
-                Threads.atomic_add!(_CHORD_STEPS, 1)
-                if _update_control_rows!(
-                    data, residual, linSolveCache, stateVector, stateVector.x, time_step,
-                )
-                    _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
-                        J(data, time_step)
-                    factored = false
-                end
-                converged = norm(residual.Rv, Inf) < tol
+                converged = residual_norm < tol
                 converged && keep_converged_J && J(data, time_step)
                 validate_vms && _validate_state_magnitudes(
                     residual,
@@ -1629,7 +1757,7 @@ function _run_power_flow_method(time_step::Int,
             # the log line and the bail-out.
             run_solver_diagnostics!(
                 diag_state, "NR iter $i", residual, J, data, time_step,
-                linSolveCache, monitor, stop_at_fold) &&
+                diag_cache, monitor, stop_at_fold) &&
                 return false, i
         end
     end
@@ -1689,7 +1817,31 @@ function _run_power_flow_method(time_step::Int,
     @debug "initially: sum of squares $(siground(residualSize)), L ∞ norm $(siground(linf)), Δ $(siground(delta))"
 
     monitor, diag_state = setup_solver_diagnostics(J, data, stop_at_fold)
+    diag_cache = _diagnostics_cache(diag_state, stateVector.rotation, linSolveCache, J.Jv)
+    # J at the converged iterate is read only by the loss and voltage-stability factors.
+    keep_converged_J =
+        get_calculate_loss_factors(data) || get_calculate_voltage_stability_factors(data)
+    # The diagnostics refactor J at every iterate, so they run without chord steps.
+    chord = _USE_CHORD[] && isnothing(diag_state)
+    factored = false
+    keep_factor = false
     while i < maxIterations && !converged
+        # After a rejected step, the chord step is that step again.
+        if chord && factored && !keep_factor && linf < CHORD_TRIGGER
+            linf, accepted, factored = _chord_step_with_controls!(
+                time_step, stateVector, linSolveCache, residual, J, data, linf, tol)
+            copyto!(stateVector.r, residual.Rv)
+            if accepted
+                factored ||
+                    _accept_trust_region_step!(stateVector, residual, J.Jv, autoscale)
+                converged = linf < tol
+                converged && keep_converged_J && J(data, time_step)
+                validate_vms && _validate_state_magnitudes(
+                    residual, stateVector.x, vm_validation_range, i)
+                converged || (i += 1)
+                continue
+            end
+        end
         delta, step_accepted = _trust_region_step(
             time_step,
             stateVector,
@@ -1702,7 +1854,10 @@ function _run_power_flow_method(time_step::Int,
             eta,
             autoscale,
             iwamoto_fallback,
+            keep_factor && PNM.is_factored(linSolveCache),
         )
+        factored = stateVector.last_step_ok[]
+        keep_factor = factored && !step_accepted
         if step_accepted
             changed = _update_control_rows!(
                 data, residual, linSolveCache, stateVector, stateVector.x, time_step,
@@ -1711,6 +1866,7 @@ function _run_power_flow_method(time_step::Int,
                 _residual_at_step!(residual, J, data, stateVector.x, time_step) ||
                     J(data, time_step)
                 _accept_trust_region_step!(stateVector, residual, J.Jv, autoscale)
+                factored = false
             end
         end
         validate_vms && _validate_state_magnitudes(
@@ -1724,10 +1880,11 @@ function _run_power_flow_method(time_step::Int,
             # residual.Rv are at the same iterate, so one refactor feeds both.
             run_solver_diagnostics!(
                 diag_state, "TR iter $i", residual, J, data, time_step,
-                linSolveCache, monitor, stop_at_fold) &&
+                diag_cache, monitor, stop_at_fold) &&
                 return false, i
         end
-        converged = norm(residual.Rv, Inf) < tol
+        linf = norm(residual.Rv, Inf)
+        converged = linf < tol
         if !converged
             i += 1
         end
@@ -2072,11 +2229,23 @@ function _fresh_solver_state(
     return residual, J, x0_init, linSolveCache, stateVector, false
 end
 
+# The order of a rect or mixed Jacobian. `cache` keeps it.
+function _remember_rect_mixed_order!(
+    cache::PNM.LinearSolverCache,
+    data::ACPowerFlowData,
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    time_step::Int,
+)
+    return _remember_order!(
+        cache, Jv, time_step, _state_elimination_order(data, Jv),
+        view(data.bus_type, :, time_step), BY_VALUE,
+    )
+end
+
 """Rectangular/mixed NR/TR linear-solver cache stored in `data.solver_cache`. Reused when the
 rebuilt Jacobian has the recorded sparsity pattern (`colptr`, `rowval`, `m`, `n`).
 `order_types` are the bus types of the order that `linSolveCache` holds, empty without an order.
-`order_tried` is true when this cache gets no later order.
-`rejected` is true after a run whose first factorization replaced the order."""
+`order_tried` is true when this cache gets no later order."""
 mutable struct RectMixedNRCache{C <: PNM.LinearSolverCache} <: SolverCache
     colptr::Vector{J_INDEX_TYPE}
     rowval::Vector{J_INDEX_TYPE}
@@ -2087,28 +2256,39 @@ mutable struct RectMixedNRCache{C <: PNM.LinearSolverCache} <: SolverCache
     stateVector::StateVectorCache
     order_types::Vector{PSY.ACBusTypes.Value}
     order_tried::Bool
-    rejected::Bool
 end
 
 _factor_counts(cache::RectMixedNRCache) = _factor_counts(cache.stateVector.factors[])
 
-# A rect/mixed solve with control rows starts on held identity rows, so its cache gets no order at
-# build (`_build_rect_mixed_cache!`). The order is made after the step converges, on the Jacobian
-# at the solved state with the start bus types: the rule of `_plan_at_solved!`
-# without control slots.
+# A rect/mixed NR or TR step with 0 iterations makes no cache: make it, with its order, at the
+# solved state, so that threaded workers share it. A solve with control rows whose start
+# Jacobian gave no order gets it after the step converges, on the Jacobian at the solved state
+# with the start bus types: the rule of `_plan_at_solved!`.
 function _settle_lean_plan!(
     pf::Union{ACRectangularPowerFlow, ACMixedPowerFlow},
-    ::PNM.LinearSolverType,
+    backend::PNM.LinearSolverType,
     data::ACPowerFlowData,
     time_step::Int,
     converged::Bool,
     start_types::Vector{PSY.ACBusTypes.Value},
 )
-    if converged && _USE_LEAN_LU[] && _has_control_rows(data)
+    converged && _plans_order(backend) || return
+    if _is_newton(pf) && isnothing(data.solver_cache[])
+        residual, J = _sensitivity_residual_jacobian(pf, data, time_step)
+        _build_rect_mixed_cache!(
+            pf, data, time_step, backend, J.Jv,
+            _sensitivity_x0(residual, data, time_step), residual.Rv, true)
+    end
+    if _has_control_rows(data)
         _plan_rect_mixed_at_solved!(data.solver_cache[], pf, data, time_step, start_types)
     end
     return
 end
+
+_is_newton(::AbstractACPowerFlow) = false
+_is_newton(
+    ::AbstractACPowerFlow{<:Union{NewtonRaphsonACPowerFlow, TrustRegionACPowerFlow}},
+) = true
 
 _plan_rect_mixed_at_solved!(
     ::Union{Nothing, SolverCache},
@@ -2135,14 +2315,15 @@ function _plan_rect_mixed_at_solved!(
     q_limit_side = get_dc_network(data).q_limit_side
     solved_side = copy(q_limit_side)
     fill!(q_limit_side, 0)
+    # The build holds every control row, so a delayed slot is zero off its diagonal.
     for k in eachindex(set.rows)
-        set.hold[k, time_step] = _structural_hold(data, set, k, time_step)
+        set.hold[k, time_step] = ROW_HELD
     end
     try
         Jv = last(_sensitivity_residual_jacobian(pf, data, time_step)).Jv
         cache.order_tried = true
         if _same_sparsity(cache, Jv) &&
-           _remember_order!(cache.linSolveCache, Jv, time_step)
+           _remember_rect_mixed_order!(cache.linSolveCache, data, Jv, time_step)
             resize!(cache.order_types, length(start_types))
             copyto!(cache.order_types, start_types)
             # The new order leaves the cache without a factor.
@@ -2158,6 +2339,7 @@ function _plan_rect_mixed_at_solved!(
 end
 
 function _build_rect_mixed_cache!(
+    pf::Union{ACRectangularPowerFlow, ACMixedPowerFlow},
     data::ACPowerFlowData,
     time_step::Int64,
     backend,
@@ -2166,41 +2348,127 @@ function _build_rect_mixed_cache!(
     r0::Vector{Float64},
     plan::Bool,
 )
-    # A bus-type change rewrites a rect bus's second row (ΔQ ↔ |V|²) or moves a mixed block's
-    # entries, so rect/mixed cannot take polar's order with column exchanges: the order is made
-    # on the Jacobian a fresh cache is built for (at the solve's start) and used only while the
-    # bus types are the same.
+    # A PV/PQ change rewrites a rect bus's second row (ΔQ ↔ |V|²) or moves a mixed block's
+    # entries, so rect/mixed cannot take polar's column exchanges. The order is made on the
+    # Jacobian at the solve's start. `_start_sequence!` tells when a solve keeps it.
     control = _has_control_rows(data)
     linSolveCache = PNM.LinearSolverCache(backend, Jv; single_block = control)
     order_types = PSY.ACBusTypes.Value[]
-    # An order made on the held identity rows does not fit the Jacobian after the release.
-    if plan && _USE_LEAN_LU[] && !control &&
-       _remember_order!(linSolveCache, Jv, time_step)
-        order_types = data.bus_type[:, time_step]
+    rotation = BusRotation()
+    if plan && _plans_order(backend)
+        # The gain solves of the control rows read the factor, so they need it unrotated.
+        if !control
+            rotation = _new_rotation(pf, data, Jv, time_step)
+        end
+        if _remember_start_order!(linSolveCache, rotation, data, Jv, x0, time_step)
+            order_types = data.bus_type[:, time_step]
+        end
     end
+    stateVector = StateVectorCache(x0, r0, rotation)
     _count!(data, SYMBOLIC_FACTORS, time_step)
-    stateVector = StateVectorCache(x0, r0)
     data.solver_cache[] = RectMixedNRCache(
         copy(Jv.colptr), copy(Jv.rowval), size(Jv, 1), size(Jv, 2), backend,
-        linSolveCache, stateVector, order_types, !(plan && control), false,
+        linSolveCache, stateVector, order_types,
+        !(plan && control && isempty(order_types)),
     )
     return linSolveCache, stateVector
 end
 
-# Off the bus types of the order, or after a run that rejected it, the solve pivots afresh. A
-# rejected order was made at another solve's start and would fail again each solve.
+# Rectangular solves rotate the bus columns. A mixed CPB solve does not.
+_new_rotation(::ACMixedPowerFlow, ::ACPowerFlowData, ::SparseMatrixCSC, ::Int) =
+    BusRotation()
+function _new_rotation(
+    ::ACRectangularPowerFlow,
+    data::ACPowerFlowData,
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    time_step::Int,
+)
+    if _USE_BUS_ROTATION[]
+        return BusRotation(Jv, view(data.bus_type, :, time_step))
+    end
+    return BusRotation()
+end
+
+# The order at the start of a solve. With a rotation it is the order of `J R` at the start
+# voltages `x0`: the rotated pairs are strong at every angle.
+function _remember_start_order!(
+    cache::PNM.LinearSolverCache,
+    rotation::BusRotation,
+    data::ACPowerFlowData,
+    Jv::SparseMatrixCSC{Float64, J_INDEX_TYPE},
+    x0::Vector{Float64},
+    time_step::Int,
+)
+    if !rotation.active
+        return _remember_rect_mixed_order!(cache, data, Jv, time_step)
+    end
+    held = _remember_order!(
+        cache, _rotate_values!(rotation, Jv, x0), time_step,
+        _state_elimination_order(data, Jv), view(data.bus_type, :, time_step), CROSSED,
+    )
+    rotation.active = held
+    return held
+end
+
+# A PV or PQ bus keeps its pairs when it changes between the two. A REF block pairs its columns
+# the other way round: a rotated solve exchanges the two columns of a bus that moved to or from
+# REF, as the polar one does. Without the rotation the solve pivots afresh. `PNM.factor!` tests
+# each pivot, and each solve tries the order again after a replacement.
 function _start_sequence!(
     cache::RectMixedNRCache,
     bus_type::AbstractVector{PSY.ACBusTypes.Value},
 )
-    cache.rejected = _rejected(cache)
-    PNM.start_sequence!(
-        cache.linSolveCache; fresh = cache.rejected || bus_type != cache.order_types)
+    rotation = cache.stateVector.rotation
+    types = cache.order_types
+    _set_ref_buses!(rotation, bus_type)
+    if rotation.active
+        PNM.start_sequence!(
+            cache.linSolveCache; swapped_columns = _moved_ref_columns(types, bus_type))
+    else
+        PNM.start_sequence!(
+            cache.linSolveCache; fresh = !_same_ref_buses(bus_type, types))
+    end
     return
 end
 
-_rejected(cache::RectMixedNRCache) =
-    cache.rejected || cache.stateVector.factors[].first_use == PNM.Pivoting.REPLACED
+# Reactive limits and controls restart Newton many times in one period, and each restart without
+# an order selects new pivots. The order then repays its cost in the period that makes it, so the
+# first Newton solve of that period makes it, at its start point after the start stages. A stored
+# flat state can have a singular Jacobian. Returns the cache of the solve.
+_order_at_start!(
+    ::AbstractACPowerFlow, ::ACPowerFlowData, backend, J, cache, ::Int, make_order::Bool,
+    check_q_limits::Bool,
+) = cache
+function _order_at_start!(
+    pf::ACPolarPowerFlow,
+    data::ACPowerFlowData,
+    backend::PNM.LinearSolverType,
+    J::ACPowerFlowJacobian,
+    cache::PNM.LinearSolverCache,
+    time_step::Int,
+    make_order::Bool,
+    check_q_limits::Bool,
+)
+    make_order || return cache
+    memo = data.ac_jacobian_structure_cache[]::ACJacobianStructureCache
+    entry = data.polar_nr_cache[]
+    restarts = check_q_limits || _has_control_rows(data)
+    if !_plans_order(backend) || _tried(memo.order) || isnothing(entry) || !restarts
+        return cache
+    end
+    control = _has_control_rows(data)
+    order = _make_order(
+        backend, J.Jv, data.bus_type[:, time_step], time_step,
+        _state_elimination_order(data, J.Jv), control)
+    if isnothing(order.cache)
+        # `_plan_at_solved!` tries again at the solved state.
+        return cache
+    end
+    _install_order!(data, order)
+    adopted = data.polar_nr_cache[]
+    _start_sequence!(adopted.linSolveCache, order, view(data.bus_type, :, time_step))
+    return adopted.linSolveCache
+end
 
 """Give `work` (a threaded worker, or a downstream working copy) a rect/mixed cache on `seed`'s
 pattern and order, so it pivots like `seed` instead of making an order on whatever it solves
@@ -2213,11 +2481,11 @@ function _seed_rect_mixed!(
 )
     isempty(seed.order_types) && return
     sv = seed.stateVector
+    worker_sv = StateVectorCache(copy(sv.x), copy(sv.r), _worker_rotation(sv.rotation))
     work.solver_cache[] = RectMixedNRCache(
         copy(seed.colptr), copy(seed.rowval), seed.m, seed.n, seed.backend,
-        PNM.worker_cache(seed.linSolveCache),
-        StateVectorCache(copy(sv.x), copy(sv.r)), copy(seed.order_types),
-        seed.order_tried, _rejected(seed),
+        PNM.worker_cache(seed.linSolveCache), worker_sv, copy(seed.order_types),
+        seed.order_tried,
     )
     return
 end
@@ -2225,11 +2493,12 @@ end
 # No cache yet, or another solver's cache (e.g. FastDecoupled ran on this `data` first): rect/mixed
 # share the slot with FD across an ordinary solver switch, so rebuild rather than error.
 _get_or_build_rect_mixed_cache!(
-    ::Union{Nothing, SolverCache}, data, time_step, backend, Jv, x0, r0,
-) = _build_rect_mixed_cache!(data, time_step, backend, Jv, x0, r0, true)
+    ::Union{Nothing, SolverCache}, pf, data, time_step, backend, Jv, x0, r0,
+) = _build_rect_mixed_cache!(pf, data, time_step, backend, Jv, x0, r0, true)
 
 function _get_or_build_rect_mixed_cache!(
     cache::RectMixedNRCache,
+    pf::Union{ACRectangularPowerFlow, ACMixedPowerFlow},
     data::ACPowerFlowData,
     time_step::Int64,
     backend,
@@ -2246,8 +2515,10 @@ function _get_or_build_rect_mixed_cache!(
         return cache.linSolveCache, stateVector
     end
     # A new pattern on a reused slot (a contingency branch outage) gets no order: the order
-    # costs a factorization and an extract that its few remaining steps do not repay.
-    return _build_rect_mixed_cache!(data, time_step, backend, Jv, x0, r0, false)
+    # costs a factorization and an extract that its few remaining steps do not repay. A new
+    # backend on the same pattern gets one.
+    return _build_rect_mixed_cache!(
+        pf, data, time_step, backend, Jv, x0, r0, _same_sparsity(cache, Jv))
 end
 
 """Newton workspace for one `_newton_power_flow` call. Returns
@@ -2278,7 +2549,7 @@ function _newton_workspace!(
     converged && return residual, J_deferred, x0_init, nothing, nothing, true
     J = _nr_build_jacobian(pf, data, residual, J_deferred, time_step)
     linSolveCache, stateVector = _get_or_build_rect_mixed_cache!(
-        data.solver_cache[], data, time_step, backend, J.Jv, x0_init, residual.Rv)
+        data.solver_cache[], pf, data, time_step, backend, J.Jv, x0_init, residual.Rv)
     return residual, J, x0_init, linSolveCache, stateVector, false
 end
 
@@ -2406,6 +2677,9 @@ function _newton_power_flow(
     # "KLU" | "AppleAccelerateLU" | "MKLPardiso" (PNM is the source of truth for any
     # aliases); `nothing` uses PNM's platform default.
     linear_solver::Union{Nothing, AbstractString} = nothing,
+    # Only the solve that may write the shared order sets it, see `_order_at_start!`.
+    make_order::Bool = false,
+    check_reactive_power_limits::Bool = get_check_reactive_power_limits(pf),
     _ignored...,
 ) where {T <: Union{TrustRegionACPowerFlow, NewtonRaphsonACPowerFlow}}
 
@@ -2425,10 +2699,13 @@ function _newton_power_flow(
     x_final = x0_init
     if !converged
         J = J_or_nothing
+        solve_cache = _order_at_start!(
+            pf, data, backend, J, linSolveCache, time_step, make_order,
+            check_reactive_power_limits)
         run_method() = _run_power_flow_method(
             time_step,
             stateVector,
-            linSolveCache,
+            solve_cache,
             residual,
             J,
             data,

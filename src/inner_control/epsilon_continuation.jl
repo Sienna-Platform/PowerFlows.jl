@@ -1,6 +1,7 @@
-# State a rolled-back trial must restore. `bus_type` is here because the inner solve's Q-limit
-# logic makes one-way PV→PQ flips. An absent VSC or LCC subsystem is carried as empty vectors,
-# which is what the restore guards test.
+# The complete start of a time step. `_restore_state!` returns the electrical state, for a
+# rolled-back trial. `_restore_stage_start!` also returns the device settings, for a new attempt.
+# `bus_type` is here because the Q-limit logic flips PV to PQ. An absent VSC, LCC or control
+# subsystem is carried as empty vectors, which is what the restore guards test.
 struct ControlStateSnapshot
     vmag::Vector{Float64}
     vang::Vector{Float64}
@@ -19,6 +20,11 @@ struct ControlStateSnapshot
     lcc_i_dc::Vector{Float64}
     area_dp::Vector{Float64}
     latched::Vector{Bool}
+    q_limit_start::Vector{Float64}
+    u::Vector{Float64}
+    u_fix::Vector{Float64}
+    ξ::Vector{Float64}
+    loaded_u::Vector{Float64}
 end
 
 @inline function _dc_state_cols(data::ACPowerFlowData, ts::Int)
@@ -36,7 +42,7 @@ end
         lcc.rectifier.thyristor_angle[:, ts], lcc.inverter.thyristor_angle[:, ts],
         lcc.i_dc[:, ts]
     end
-    return Float64[], Float64[], Float64[], Float64[], Float64[]
+    return ntuple(_ -> Float64[], 5)
 end
 # An empty set has no time steps.
 @inline function _latched_col(set::InnerControlSet, ts::Int)
@@ -45,9 +51,14 @@ end
     end
     return set.latched[:, ts]
 end
+@inline function _setting_cols(set::InnerControlSet, ts::Int)
+    if isempty(set.rows)
+        return Float64[], Float64[], Float64[], Float64[]
+    end
+    return set.u[:, ts], set.u_fix[:, ts], set.ξ[:, ts], set.loaded_u[:, ts]
+end
 @inline function _snapshot_state(data::ACPowerFlowData, ts::Int)
     dc_p, dc_q, dc_v, dc_q_side = _dc_state_cols(data, ts)
-    lcc_rt, lcc_it, lcc_ra, lcc_ia, lcc_idc = _lcc_state_cols(data, ts)
     return ControlStateSnapshot(
         data.bus_magnitude[:, ts],
         data.bus_angles[:, ts],
@@ -56,9 +67,11 @@ end
         data.bus_active_power_injections[:, ts],
         data.bus_reactive_power_injections[:, ts],
         dc_p, dc_q, dc_v, dc_q_side,
-        lcc_rt, lcc_it, lcc_ra, lcc_ia, lcc_idc,
+        _lcc_state_cols(data, ts)...,
         data.area_interchange.delta_p[:, ts],
         _latched_col(data.inner_control, ts),
+        data.q_limit_start[:, ts],
+        _setting_cols(data.inner_control, ts)...,
     )
 end
 @inline function _restore_state!(data::ACPowerFlowData, ts::Int, snap::ControlStateSnapshot)
@@ -102,14 +115,10 @@ function _reset_control_start!(data::ACPowerFlowData, ts::Int, pre::ControlState
         set.hold[k, ts] = _structural_hold(data, set, k, ts)
     end
     set.u[:, ts] .= view(set.u_fix, :, ts)
-    set.ξ[:, ts] .= 0.5
-    for g in eachindex(set.groups)
-        if !set.group_pinned[g, ts]
-            set.ξ_fix[g, ts] = 0.5
-        end
-    end
+    set.ξ[:, ts] .= view(set.ξ_fix, :, ts)
     set.has_gain[:, ts] .= false
     set.release_pending[ts] = true
+    _hold_facts_voltages!(set, data, ts, false)
     set.kappa_refresh[ts] = false
     set.gain_check[ts] = false
     set.f_min[ts] = Inf

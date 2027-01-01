@@ -194,3 +194,22 @@ end
     residual(data, x, time_step)
     @test norm(residual.Rv, Inf) < 1e-8
 end
+
+@testset "the start from an earlier step uses the bus types of the solving step" begin
+    sys = PSB.build_system(PSB.PSITestSystems, "c_sys14"; add_forecasts = false)
+    data = PowerFlowData(ACPolarPowerFlow(; time_steps = 2), sys)
+    @test solve_power_flow!(data)
+    ix = findfirst(==(PSY.ACBusTypes.PV), data.bus_type[:, 2])
+    q =
+        data.bus_reactive_power_injections[ix, 1] -
+        PF.get_bus_reactive_power_total_withdrawals(data, ix, 1)
+    # A Q limit made the bus PQ in step 1.
+    data.bus_type[ix, 1] = PSY.ACBusTypes.PQ
+    x0 = PF._previous_solution_start(PF.calculate_x0(data, 2), data, 1, 2)
+    @test x0[(2 * ix - 1):(2 * ix)] == [q, data.bus_angles[ix, 1]]
+    # And the reverse: the slot of a PQ bus holds |V|.
+    data.bus_type[ix, 1] = PSY.ACBusTypes.PV
+    data.bus_type[ix, 2] = PSY.ACBusTypes.PQ
+    x0 = PF._previous_solution_start(PF.calculate_x0(data, 2), data, 1, 2)
+    @test x0[2 * ix - 1] == data.bus_magnitude[ix, 1]
+end

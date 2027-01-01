@@ -137,27 +137,34 @@ A power that [`add_active_power!`](@ref) supplied for a null `active_power_setpo
 
 ## What `load_outputs!` takes from an artifact
 
-| Artifact dataset              | Used for                                                                              |
-|:----------------------------- |:------------------------------------------------------------------------------------- |
-| bus voltage angle (VA)        | start angle of each non-REF bus, relative to the REF angle of its island              |
-| bus voltage magnitude (VM)    | start magnitude of each PQ bus; voltage target of a PV or REF bus without a setpoint  |
-| QG of a machine               | start Q of a machine without a `reactive_power_setpoint` at a PV or REF bus           |
-| PG of a machine               | start P of a machine without an `active_power_setpoint` at a REF bus                  |
-| LCC taps and thyristor angles | start state of each LCC                                                               |
-| LCC at its schedule           | new DC voltage of an LCC whose order or data changed, unless a limit gave the voltage |
-| device settings               | start setting of each controlled tap, phase shifter, shunt and FACTS device           |
+| Artifact dataset              | Used for                                                                                               |
+|:----------------------------- |:------------------------------------------------------------------------------------------------------ |
+| bus voltage angle (VA)        | start angle of each non-REF bus, relative to the REF angle of its island                               |
+| bus voltage magnitude (VM)    | start magnitude of each PQ bus; voltage target of a PV or REF bus without a setpoint                   |
+| QG of a machine               | start Q of a machine without a `reactive_power_setpoint` at a PV or REF bus; Q limit state of a PV bus |
+| PG of a machine               | start P of a machine without an `active_power_setpoint` at a REF bus; start ΔP of a controlled area    |
+| LCC taps and thyristor angles | start state of each LCC                                                                                |
+| LCC at its schedule           | new DC voltage of an LCC whose order or line data changed, unless a limit gave the voltage             |
+| converter states (P, Q, V DC) | start state of each converter of a DC network                                                          |
+| device settings               | start setting of each controlled tap, phase shifter, shunt and FACTS device                            |
 
-An artifact of a case file does not hold every state. The loader derives these start values from the loaded voltages:
+An artifact of a case file does not hold every state. The loader derives these start values from the loaded values:
 
-  - A PV bus whose machines have their reactive power at a limit starts PQ at that limit, when the solve enforces reactive limits. The Q-limit check returns it to PV when its voltage passes the setpoint. With device settings in the artifact, a bus at its voltage setpoint stays PV.
+  - A PV bus whose machines have their reactive power at a limit starts PQ at that limit, when the solve enforces reactive limits. The stored QG rows of the bus decide, also for a machine with a setpoint. The Q-limit check returns the bus to PV when its voltage passes the setpoint. With device settings in the artifact, a bus at its voltage setpoint stays PV.
+  - When the model has no QG row for a machine of the bus, and the loaded magnitude differs from the voltage setpoint, the reactive power that balances the bus decides. The loader logs a warning with the bus numbers.
+  - A controlled area starts at the `ΔP` that the stored PG rows of its slack bus give. Without these rows it starts at 0.0.
   - An LCC starts at its tap settings, with the thyristor angles that transfer the scheduled power (see [Line-Commutated Converter (LCC) Implementations](@ref)). This applies when the artifact holds no LCC state.
   - A FACTS device that the device control moves starts at the reactive power that balances its bus, inside its rating.
+  - Each converter of a DC network starts at its setpoints, and its active power and DC voltage agree with the loaded voltages. The load logs a warning.
   - A bus with one neighbor and no device starts at the voltage that makes its current zero. The star point of a transformer with one winding in service is such a bus.
 
-A setpoint in the `System` takes precedence over the artifact.
+A setpoint in the `System` takes precedence over the artifact for the start power of its machine. It does not decide the Q limit state or the `ΔP` of an area.
+Under distributed slack, the loader takes no stored P for a REF bus that shares the slack with a PV bus, or, in DC data, with any other bus. That P holds a share of the slack, which the solve adds again.
+A load also returns each bus and converter that an earlier solve held at a Q limit to voltage control.
 A PV or REF bus with a voltage setpoint keeps it, and a machine with a setpoint keeps it.
 Only the representative bus of a row that a network reduction merged gives the voltage of that row, and the loader skips a bus that the power flow network does not include.
 The labels of the LCC datasets must be the LCC names of `data`, and a model holds all LCC datasets or none.
+The same rules apply to the converter datasets.
 
 The loader checks each machine row by these rules, in order:
 
@@ -185,11 +192,12 @@ It also sums the injections again from the `System`, with the loaded machine val
 There the sums replace any injection that a caller set after the build, from time series or by POM.
 The loader logs one warning with the time steps that a failed solve left with NaN injections: set those injections again before the solve.
 A power that [`add_active_power!`](@ref) supplied for a null setpoint stays where the load does not write its row; where the load writes it, the null setpoint is an error.
+The LCC taps and angles, the converter and DC node states, and the area `ΔP` of such a time step also return to their start values.
 So data whose AC solve failed solves again after a load.
-The loader does not change bus types, the withdrawals, or the `System`.
+The loader does not change the withdrawals or the `System`. It changes a bus type only to return a bus that a solve held at a Q limit to PV.
 
 After the load of an artifact that PowerFlows wrote for the same case, a polar AC solve starts at its solution when the REF angles of `data` are 0.0 and no machine that takes a share of a solved power has a setpoint for that power.
-With device control, the next solve starts at the device settings of the artifact and does not search for them again. `DiscreteControl()` still moves a device that leaves its band, so the settings are only a start when the case changed after the write. When this start fails, the solve starts again from the data settings.
+With device control, the next solve starts at the device settings of the artifact and does not search for them again. Devices that regulate one bus start at the group state that these settings give. A setting outside the limits of its device starts at the limit. A device that the artifact does not list starts at its data setting, a FACTS device at its balance. The solve logs a warning with the names in both cases. A load into data that controls no device, or without magnitudes, logs a warning with the names of the stored devices. `DiscreteControl()` still moves a device that leaves its band, so the settings are only a start when the case changed after the write. When this start fails, the solve starts again from the data settings.
 If a device setting in the `System` changes after the write, the result depends on the device. A discrete device with `DiscreteControl()` keeps the setting of the artifact, rounded to a step, while its value is in the band. Each other device returns to its setting in the `System` when its value can stay in the band there. To start a discrete device at its changed setting, do not load the artifact.
 If the control objective of a circuit changes between a tap ratio and a phase angle, the loader does not use the setting of the artifact for that circuit.
 A case file and an artifact without device settings start each controlled device at its data setting, except a FACTS device.
